@@ -138,13 +138,6 @@ impl LayoutPlan {
             }
         }
 
-        if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() {
-            for (k, sd) in &model.structs {
-                if k.contains("RenameScoreboardSetReq") {
-                    eprintln!("layout struct {k}: generic={} fields={} rust={}", sd.is_generic, sd.fields.len(), sd.rust_path);
-                }
-            }
-        }
         for sd in model.structs.values() {
             if sd.is_generic && !all_generic_params_have_defaults(&sd.generics) {
                 continue;
@@ -209,13 +202,7 @@ impl LayoutPlan {
             index.insert(key, idx);
         };
 
-        if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() {
-            eprintln!("types has RenameScoreboardSetReq__16: {}", types.contains_key("s_RenameScoreboardSetReq__16"));
-        }
         for (key, ty) in &types {
-            if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() && key.contains("RenameScoreboardSetReq__16") {
-                eprintln!("layout type key {key} ty {:?}", ty);
-            }
             let prefix = format!("ty.{key}");
             let rty = rust_type(ty, &model.structs);
             match ty {

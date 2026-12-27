@@ -1,194 +1,162 @@
 # Bare-metal TB frontend ABI — work status
 
-Date: 2026-12-25
-Worktree: `/data/home/.capy/worktrees/jam_01MAKF67GD5EDF778YS50FD9QM/ratchet`
+Date: 2026-12-27
 Branch: `variant-b-frontend`
-HEAD: `0847b64` (`Support VecDeque, Vec::clear, Option::or, and Sim ABI lowering`)
-Uncommitted: 7 files, +1464 / -387 lines
+Nova: `2a6896b` (LSQv2), `O3CoreBareMetalTb`
 
 ## Objective
 
-Compile the Nova `O3CoreBareMetalTb` testbench in the custom Ratchet frontend
-using a runtime ABI/facade, without breaking existing rustc-compiled Ratchet
-libraries. The immediate optimization target is **core-only change compile
-time**.
+Compile the Nova `O3CoreBareMetalTb` testbench in the custom Ratchet
+frontend using a runtime ABI/facade, without breaking existing
+rustc-compiled Ratchet libraries. The optimization target is
+**core-only change compile time**.
 
 ## Executive summary
 
-The generated crate is currently monolithic: `src/lib.rs` is ~17.9 MB and
-contains all Nova source, wrappers, descriptors, and fallbacks. Rustc compiles
-that whole crate on every change, which dominates compile time.
+Done for the current Nova tree. `emit-tree-tb` compiles the whole
+testbench with **0 action fallbacks and 0 TB/plain-method fallbacks**
+(2,070 Cranelift objects), and execution matches the plain-rustc
+baseline exactly on the cases run so far (below). A body-only core
+edit now turns around in ~1.4s on the measurement VM, vs 107.8s for
+warm rustc incremental — the original ~3.5s target is met with
+margin.
 
-Two facts now established:
+Fallback count 0 does not mean rustc share 0: shim bodies
+(`O3Core::build`, `cl_new`, Sim facade, `bind`, `format!`, Result
+helpers, `parse_elf64`, plus ~380 unlowerable ISA helpers) still
+compile in the generated stub crate.
+Editing a shim body is the remaining cliff (~19s), down from ~240s
+when the stub was monolithic.
 
-1. When a frontend-compiled function body changes, the generated `src/lib.rs`
-   is byte-identical; only the corresponding `.o` file changes.
-2. If the build script links objects through a stable response file and the
-   test source is touched to force relink, cargo relinks in **0.59s** without
-   recompiling the Rust crate.
+## Correctness evidence
 
-So the path to fast core changes is: compile generic component actions/plain
-methods to objects, keep `src/lib.rs` stable for body-only edits, and use
-response-file linking. The remaining work is getting the newly specialized
-generic code through rustc and then wiring the response-file build script into
-the frontend.
+- 4 hand-crafted ELF cases (exit, branch+mem with latencies and
+  randomized I-cache, 100-iteration sum loop, timeout): frontend
+  output byte-identical to plain-cargo baseline (exit code, cycles,
+  committed, registers, memory).
+- 17/17 riscv-tests ELFs byte-identical frontend vs rustc baseline
+  (rc/halted/exit/cycles/committed/pc/all 31 regs), including Sv39
+  `-v-` cases, AMO/LRSC, FP, CSR, WFI. The known `-v-` Sail-vs-Nova
+  divergence is a model issue; frontend and rustc Nova agree.
+- FST identical on two cases: 202,654 signals, per-signal
+  value-change hashes identical; files differ only in header
+  timestamp.
+- `scripts/frontend-bench.py --verify`: pipeline stub cargo test
+  (18 tests), stdlib emit-tree stub (4 tests), body-only relink gate.
+- `scripts/frontend-oracle.py` (rattle-style random edits):
+  incremental output byte-identical to clean one-shot, monolithic
+  and `--split` (split-crate stub) modes.
+
+Not yet run: the full 481-case `-p-` riscv-tests set through the
+frontend, and Nova's own test suite through the frontend (the
+generated stub carries no Nova tests; a driver example is used).
 
 ## Measured compile times
 
-All measurements on the device, `debug=0`, `incremental=0`, `-Awarnings`,
-dependencies cached unless noted.
+Measurement VM (4 cores, slower than the original status-doc
+machine; ratios transfer better than absolutes), `debug=0`,
+`incremental=0`, Nova LSQv2 unless noted.
 
 | Scenario | Time |
 |---|---:|
-| Original Nova, direct rustc, clean TB test compile | 78.8s |
-| Original Nova, direct rustc, core edit with incremental | 62.3s |
-| New frontend, full TB crate: frontend emit | 16.9s |
-| New frontend, full TB crate: rustc compile/link | 111.3s |
-| New frontend, full TB crate: total | ~128s |
-| New frontend, generated crate `cargo build --lib` | 121.8s |
-| Warm frontend emit for a core helper edit | 2.9s |
-| Relink after object-only change with response file + test touch | 0.59s |
-| Target for compiled core change (emit + relink) | ~3.5s |
+| rustc body edit, incremental warm (pre-LSQv2 Nova) | 107.8s |
+| Frontend warm body-edit emit | 0.67s |
+| Frontend body-edit turnaround (emit + relink + run) | ~1.4s |
+| Frontend shim-body edit (`O3Core::build`, emit + build) | ~19s |
+| Frontend clean emit (2,070 objects) | 27s |
+| Frontend clean stub build (split, ~96 crates) | ~58s |
+| Frontend no-op re-emit (manifest hit) | 0.03–0.16s |
 
-The runtime facade (`ratchet`, `ratchet-abi`) is already cached and is not the
-bottleneck.
+## Architecture
 
-## Key findings
+- **Lowering**: syn parse → model/specialization (generic components,
+  composite structs, type-alias instantiations collected exactly) →
+  Cranelift objects per action/plain method/helper. Honest fallback
+  to a rustc body in the stub for anything unlowerable; fallback
+  warnings under `RATCHET_FRONTEND_TB_WARN=1`.
+- **Stub**: generated crate(s) with derive-expanded glue, layout
+  descriptors computed by rustc (`size_of!`/`align_of!`/`offset_of!`),
+  fault status codes translated to exact panic messages, and shims
+  for `cl_new`/Sim facade/`bind`/`format!`/plain-call targets.
+  Tree emits with enough modules split into per-module crates
+  (iface + SCC module groups + layouts/wrap chunks + main
+  re-exports; `RATCHET_FRONTEND_NO_SPLIT=1` opts out, unplaceable
+  references fall back to the monolith), so cargo compiles crates
+  in parallel and shim edits recompile only affected chunks.
+- **Linking**: stable `objects.rsp` response file
+  (`-Wl,@objects.rsp`, GNU ld/LLD form; MSVC not supported);
+  generated `build.rs` prints only `rerun-if-changed=build.rs` plus
+  the link arg. Object changes touch `tests/**/*.rs` (plus
+  examples/main) so cargo relinks without recompiling the stub lib.
+  `src/lib.rs` is deliberately not touched.
+- **Caches** (all exact-keyed, corrupt/stale = miss, each with a
+  `RATCHET_FRONTEND_NO_*_CACHE=1` disable):
+  - per-function codegen cache incl. negative caching of lowering
+    failures and plain methods, aggregate meta index;
+  - header/body split parse cache (bodies blanked byte-preserving,
+    fragments validated against a full syn parse);
+  - derive-expansion cache, keyed by item text + expander source
+    hash, shared under `~/.cache/ratchet-frontend/expand`;
+  - per-module patch cache with name-based dependency hashes;
+  - instantiation-collection cache; stub signature skip (no 19 MB
+    render on body-only edits); source manifest no-op fast path.
+  - `RATCHET_FRONTEND_TIMING=1` prints phase breakdowns.
 
-- `src/lib.rs` is monolithic; any change to it recompiles all Nova code.
-- Frontend-compiled component actions and helpers are emitted as
-  `model_*.o`; body-only changes do not alter `src/lib.rs`.
-- The current generated `build.rs` emits `cargo:rerun-if-changed` and
-  `cargo:rustc-link-arg` per object. Any object change reruns the build script
-  and causes cargo to recompile the crate (~86s).
-- Replacing that with a stable response-file link arg
-  (`cargo:rustc-link-arg=-Wl,@objects.rsp`) plus touching the test source
-  forces only a test relink (0.59s).
-- Generic components were previously not compiled at all: instantiation
-  collection only scanned `CompHandle` fields of components, missing
-  `O3Core -> FrontendV2/O3Control/IEW -> CompHandle<...>` composite structs.
-- Generic component plain methods were also not specialized; `Self` return
-  types and module-local type names needed handling.
+## Caveats / known risks
 
-## Implemented in the worktree
-
-### `frontend/ratchet-frontend/src/model.rs`
-
-- Added recursive generic component instantiation collection
-  (`collect_generic_instantiations`) from concrete structs, including nested
-  composite structs and generic components.
-- Added specialized plain methods for generic component instantiations
-  (`specialize_plain_methods`).
-- Fixed module-map setup while parsing plain methods so module-local types
-  such as `TranslateReq` resolve correctly.
-
-### `frontend/ratchet-frontend/src/codegen.rs`
-
-- Added `fallback_actions` to `CodegenOutput`; component action compile errors
-  now fall back per action instead of aborting the whole emit.
-- Reset `FunctionBuilderContext` after a failed compile to avoid stale
-  Cranelift block state (`remove_constant_phis: entry block unknown`).
-- Compile plain methods for specialized/non-generic components.
-- Plain-method calls now consistently pass the layout descriptor.
-- Added temporary trace prints under `RATCHET_FRONTEND_TB_TRACE` (should be
-  removed or kept debug-only).
-
-### `frontend/ratchet-frontend/src/layouts.rs`
-
-- Generate layout keys for specialized `StructInst` types (e.g.
-  `RenameScoreboardSetReq__16`) so field offsets are available.
-- Temporary debug output under `RATCHET_FRONTEND_DEBUG_LAYOUTS`.
-
-### `frontend/ratchet-frontend/src/stub.rs`
-
-- Generic dispatch lookup skips fallback actions.
-- Strip generic parameter defaults from generated dispatch traits/impls.
-- Sanitize trait method signatures (remove `mut`/patterns in bodyless trait
-  declarations).
-- Use turbofish in generated specialized plain-method wrappers.
-- Plain-method wrappers now always include the descriptor parameter.
-- Skip patching generic component plain methods; leave them rustc-compiled.
-
-### Earlier uncommitted work in this slice
-
-- Option layout/helper fix (`layouts.rs`, `codegen.rs`, `stub.rs`,
-  `types.rs`) resolved the `cl_rob_pure_build_entry_5` FreeList double-free.
-- `crates/ratchet-abi/src/lib.rs` and `crates/ratchet/src/sim.rs` contain the
-  runtime ABI/facade changes from the earlier slice.
-
-## Current state
-
-- `emit-tree-tb` succeeds on clean Nova with **1,426 model objects** (up from
-  1,175), 31 action fallbacks, and 41 plain-method/TB fallbacks.
-- Generated crate `cargo check --lib` currently fails with **14 type mismatch
-  errors** in fallback wrappers for specialized components.
-
-Example:
-
-```
-expected struct `BPredUnitV2CL<32, _, 20>`
-found struct `BPredUnitV2CL<16, _, 10>`
-```
-
-Cause: plain methods returning `Self` keep `Ty::Struct("BPredUnitV2CL")`
-instead of the specialized `Ty::Struct("BPredUnitV2CL__16__1__10")` after
-`specialize_plain_methods`. The wrapper writes to the generic type.
+- Shim bodies remain rustc-compiled (above); specializing
+  `O3Core::build` would cascade through the build tree.
+- Big stack frames: functions retry at 4× stack up to 1 MB;
+  drivers use a 64 MB stack thread. Deep call chains on small
+  test-thread stacks could still overflow.
+- Const match patterns are detected by an uppercase letter in the
+  name; a lowercase const pattern would be treated as a binding.
+- String values move via `ptr::read` in compiled code (no drops);
+  reusing a moved String would double-own — not observed in Nova,
+  not guarded.
+- Patch-cache dependency hashes are name-based: an entry affecting
+  module text without being named in its items (or its components'
+  types) would stale-hit. Oracle + byte-identical checks pass;
+  this is the main correctness risk to review.
+- Cache invalidation on frontend-binary change is manual
+  (version constants), except the expansion cache, which hashes
+  the expander source. Emit manifest does not hash the frontend
+  binary.
+- Alias expansion is name-keyed: ambiguous alias names refuse
+  rather than guess; alias instantiations referenced only from
+  method bodies honest-fallback.
+- Textual path rewriting in the split stub could miss exotic path
+  forms; detected cases abort to the monolith, undetected ones
+  surface as stub compile errors.
+- `type_name()` str placeholder is garbage if passed as an
+  argument; latency/probe fallback wiring untouched;
+  `join_result_ty` is heuristic; Option payload-extraction sites
+  beyond `map` not audited.
 
 ## Next steps
 
-1. Rewrite `Ty::Struct(original_component)` to the specialized instantiation
-   in `specialize_plain_methods` (including nested types), then re-emit and
-   get `cargo check --lib` clean.
-2. Wire the response-file build script and test-touch behavior into
-   `stub.rs`:
-   - emit `objects.rsp` with absolute object paths;
-   - build.rs prints only `cargo:rerun-if-changed=build.rs` and
-     `cargo:rustc-link-arg=-Wl,@<out>/objects.rsp`;
-   - touch `tests/**/*.rs` when objects change so cargo relinks.
-3. Re-run the TB suite. Earlier test 2/3 timeout failures are still unresolved
-   and may change now that generic actions are compiled.
-4. Remove temporary debug prints or gate them cleanly.
-5. Run verification:
-   - `cargo test -p ratchet-abi`
-   - `cargo check --workspace`
-   - `python3 scripts/frontend-bench.py --check`
-   - strict `emit-tree` on Nova
-6. Commit and push the slice.
+1. Full 481-case `-p-` riscv-tests set through the frontend vs
+   baseline.
+2. Merge `variant-b-frontend` to `main` (branch contains main as
+   of the 2026-12-27 merge; re-merge main first if it moved).
+3. Optional further optimization, diminishing returns: resident
+   watch session (warm emit 0.67s → ~0.2s), shim-tail iface
+   narrowing, parallel clean codegen, shared generics (root of
+   object count, high risk, deferred).
 
 ## Reference commands
 
-Frontend build:
-
 ```sh
-cd /data/home/.capy/worktrees/jam_01MAKF67GD5EDF778YS50FD9QM/ratchet
-RUSTUP_TOOLCHAIN=1.99.0 cargo build --release --manifest-path frontend/Cargo.toml -p ratchet-frontend
+export PATH="$HOME/.cargo/bin:$PATH"
+cd frontend && cargo build --release -p ratchet-frontend && cd ..
+RATCHET_FRONTEND_TB_WARN=1 ./frontend/target/release/ratchet-frontend \
+  emit-tree-tb ~/workspace/nova/src/lib.rs .nova-tb-out
+python3 scripts/frontend-bench.py --verify
+python3 scripts/frontend-oracle.py            # monolithic
+python3 scripts/frontend-oracle.py --split    # split-crate stub
 ```
 
-TB emit:
-
-```sh
-rm -rf /data/home/.capy/work/nova-tb-inst-out
-RATCHET_FRONTEND_TB_WARN=1 RUSTUP_TOOLCHAIN=1.99.0 \
-  ./frontend/target/release/ratchet-frontend emit-tree-tb \
-  /data/home/.capy/work/nova-clean-src/lib.rs \
-  /data/home/.capy/work/nova-tb-inst-out
-```
-
-Generated crate check:
-
-```sh
-cd /data/home/.capy/work/nova-tb-inst-out
-RUSTUP_HOME=/data/home/.capy/work/rustup RUSTUP_TOOLCHAIN=1.100.1 \
-  CARGO_TARGET_DIR=/data/home/.capy/work/nova-abi-target \
-  CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 RUSTFLAGS='-Awarnings' \
-  cargo check --lib
-```
-
-## Cautions
-
-- Do not revert Nova's uncommitted `src/cl/decode.rs`; use
-  `/data/home/.capy/work/nova-clean-src` for clean tests.
-- Never expose `GH_KEY`; use `GH_TOKEN="$GH_KEY"` only.
-- Keep `emit`/`emit-tree` strict and working.
-- Disk is tight (~8 GB free after cleanup); remove scratch target dirs before
-  large builds.
+Toolchain: repo pins Rust 1.100.1 (`rust-toolchain.toml`); the
+frontend builds and verifies with it. Generated stub crates set
+`[profile.dev] debug = false` (override via
+`CARGO_PROFILE_DEV_DEBUG`); Cranelift objects carry no DWARF.

@@ -266,7 +266,6 @@ struct ModuleIndex {
     items: FastMap<Vec<String>, Vec<usize>>,
     source_hash: FastMap<Vec<String>, u64>,
     subtree_hash: FastMap<Vec<String>, u64>,
-    has_cl_pure_impl: FastSet<Vec<String>>,
     struct_item_names: FastSet<String>,
     comps_by_module: FastMap<Vec<String>, Vec<String>>,
     /// Identifiers mentioned in each module's own items:
@@ -280,7 +279,6 @@ impl ModuleIndex {
         let mut children: FastMap<Vec<String>, Vec<String>> = FastMap::default();
         let mut items: FastMap<Vec<String>, Vec<usize>> = FastMap::default();
         let mut hashers: FastMap<Vec<String>, crate::hash::FastHasher> = FastMap::default();
-        let mut has_cl_pure_impl: FastSet<Vec<String>> = FastSet::default();
         let mut struct_item_names: FastSet<String> = FastSet::default();
         let mut idents: FastMap<Vec<String>, FastSet<String>> = FastMap::default();
         let mut scratch = String::new();
@@ -297,9 +295,6 @@ impl ModuleIndex {
             let h = hashers.entry(path.clone()).or_default();
             hash_tokens_of(h, item, &mut scratch);
             collect_idents(item.to_token_stream(), idents.entry(path.clone()).or_default());
-            if matches!(item, syn::Item::Impl(_)) && item_has_attr(item, "cl_pure") {
-                has_cl_pure_impl.insert(path.clone());
-            }
             if let syn::Item::Struct(s) = item {
                 struct_item_names.insert(s.ident.to_string());
             }
@@ -359,7 +354,6 @@ impl ModuleIndex {
             items,
             source_hash,
             subtree_hash,
-            has_cl_pure_impl,
             struct_item_names,
             comps_by_module,
             idents,
@@ -398,7 +392,7 @@ impl DepHashes {
             return DepHashes { per_name: FastMap::default(), global, disabled: true };
         }
         let mut acc: FastMap<String, crate::hash::FastHasher> = FastMap::default();
-        let mut add = |acc: &mut FastMap<String, crate::hash::FastHasher>,
+        let add = |acc: &mut FastMap<String, crate::hash::FastHasher>,
                        name: &str,
                        text: &str| {
             acc.entry(name.to_string()).or_default().write_str(text);
@@ -529,7 +523,7 @@ impl DepHashes {
         // Codegen outcome entries, registered under every
         // underscore-separated token of the key so a module
         // mentioning the type/function name picks it up.
-        let mut add_key_tokens = |acc: &mut FastMap<String, crate::hash::FastHasher>, key: &str, tag: &str| {
+        let add_key_tokens = |acc: &mut FastMap<String, crate::hash::FastHasher>, key: &str, tag: &str| {
             for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
                 if !tok.is_empty() {
                     acc.entry(tok.to_string()).or_default().write_str(tag);
@@ -604,7 +598,7 @@ impl DepHashes {
             for cname in comps {
                 names.insert(cname.clone());
                 if let Some(c) = model.components.get(cname) {
-                    let mut ty_names = |key: &str, names: &mut FastSet<String>| {
+                    let ty_names = |key: &str, names: &mut FastSet<String>| {
                         for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
                             if !tok.is_empty() {
                                 names.insert(tok.to_string());

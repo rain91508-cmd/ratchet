@@ -2230,7 +2230,7 @@ fn parse_model_inner(
             if timing {
                 eprintln!("timing model {}: {:.3}s", $name, t_phase.elapsed().as_secs_f64());
             }
-            t_phase = std::time::Instant::now();
+            let _ = std::mem::replace(&mut t_phase, std::time::Instant::now());
         };
     }
     let mut struct_items: Vec<(Vec<String>, syn::ItemStruct)> = Vec::new();

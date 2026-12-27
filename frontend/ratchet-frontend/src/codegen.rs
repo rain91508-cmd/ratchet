@@ -2856,7 +2856,6 @@ fn lower_path(
     }
     // Qualified const path: crate::cl::params::CLUSTER_VECTOR etc.
     if p.path.segments.len() > 1 {
-        let name = p.path.segments.last().unwrap().ident.to_string();
         let segs: Vec<String> = p
             .path
             .segments
@@ -12992,9 +12991,6 @@ fn compile_helper_fn(
         builder.seal_block(*b);
     }
     builder.finalize(module.target_config());
-    if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
-        eprintln!("finalized {fname}: entry={:?} blocks={} insts={}", ctx.func.layout.entry_block(), ctx.func.layout.blocks().count(), ctx.func.dfg.num_insts());
-    }
     if let Err(e) = module.define_function(fid, &mut ctx) {
         return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
     }
@@ -13309,9 +13305,6 @@ pub fn emit_object(
                     .insert(format!("{}::{}", comp.name, action.name));
                 continue;
             }
-            if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
-                eprintln!("action compile: {}::{}", comp.name, action.name);
-            }
             let key = action_cache_key(comp, action, ctx);
             let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
             let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &fname)? {
@@ -13385,9 +13378,6 @@ pub fn emit_object(
         if force_fallback.contains(&format!("{cname}::{mname}")) {
             global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
             continue;
-        }
-        if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
-            eprintln!("tb compile: {cname}::{mname}");
         }
         let key = plain_method_cache_key(pm, ctx, next_assert, next_oob);
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
@@ -13491,10 +13481,7 @@ pub fn emit_object(
         let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
             CacheLoad::Hit(bytes, part) => (Some(bytes), part),
             CacheLoad::InPlace(part) => (None, part),
-            CacheLoad::Failed(e) => {
-                if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
-                    eprintln!("helper fallback: {e}");
-                }
+            CacheLoad::Failed(_) => {
                 continue;
             }
             CacheLoad::Miss => {
@@ -13515,10 +13502,6 @@ pub fn emit_object(
                 Ok(v) => v,
                 Err(e) => {
                     cache_store_failure(&mut index, &cache_dir, &key, &e);
-                    if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
-                        eprintln!("helper fallback: {e}");
-                    }
-                    fctx = FunctionBuilderContext::new();
                     continue;
                 }
             };
@@ -13581,10 +13564,7 @@ pub fn emit_object(
         let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
             CacheLoad::Hit(bytes, part) => (Some(bytes), part),
             CacheLoad::InPlace(part) => (None, part),
-            CacheLoad::Failed(e) => {
-                if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
-                    eprintln!("helper instance fallback: {e}");
-                }
+            CacheLoad::Failed(_) => {
                 continue;
             }
             CacheLoad::Miss => {
@@ -13605,10 +13585,6 @@ pub fn emit_object(
                 Ok(v) => v,
                 Err(e) => {
                     cache_store_failure(&mut index, &cache_dir, &key, &e);
-                    if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
-                        eprintln!("helper instance fallback: {e}");
-                    }
-                    fctx = FunctionBuilderContext::new();
                     continue;
                 }
             };
@@ -13792,17 +13768,10 @@ fn compile_action_named(
         builder.ins().return_(&[zero]);
         state.terminated = true;
     }
-    if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
-        let body = &action.body;
-        eprintln!("pre-finalize {fname}: blocks={} terminated={} body={}", state.blocks.len(), state.terminated, quote::quote!(#body));
-    }
     for b in &state.blocks {
         builder.seal_block(*b);
     }
     builder.finalize(module.target_config());
-    if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
-        eprintln!("finalized {fname}: entry={:?} blocks={} insts={}", ctx.func.layout.entry_block(), ctx.func.layout.blocks().count(), ctx.func.dfg.num_insts());
-    }
     if let Err(e) = module.define_function(fid, &mut ctx) {
         return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
     }
