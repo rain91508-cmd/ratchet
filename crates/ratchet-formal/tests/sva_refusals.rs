@@ -27,22 +27,32 @@ fn sva_missing_constructs_refuse_by_name() {
     // (source after census, construct needle)
     let cases: &[(&str, &str)] = &[
         // Assertion statements & declarations.
+        // (restrict / cover sequence / immediate /
+        // deferred / action blocks / expect are
+        // supported since the statement-forms landing;
+        // their remaining refusals are below and in
+        // tests/sva_stmt.rs.)
+        ("assert (req ##1 grant);", "temporal ## delay in immediate"),
+        ("assert #1 (req);", "deferred assert #1"),
+        ("restrict (req);", "immediate restrict"),
         (
-            "restrict property (@(posedge clk) req);",
-            "restrict property",
+            "restrict property (@(posedge clk) req) $error(\"x\");",
+            "restrict property action block",
         ),
-        ("cover sequence (@(posedge clk) req);", "cover sequence"),
-        ("assert (req);", "immediate assert"),
-        ("assume (req);", "immediate assume"),
-        ("cover (req);", "immediate cover"),
-        ("assert #0 (req);", "deferred assert #0"),
-        ("assert final (req);", "deferred assert final"),
         (
-            "assert property (@(posedge clk) req) else $error;",
-            "action block",
+            "cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");",
+            "cover action block else",
         ),
-        ("cover property (@(posedge clk) req) grant;", "action block"),
-        ("expect (@(posedge clk) req);", "expect statement"),
+        ("cover property (@(posedge clk) req) grant;", "action block statement"),
+        (
+            "cover sequence (@(posedge clk) req |-> grant);",
+            "cover sequence operand is a property form",
+        ),
+        ("assert sequence (@(posedge clk) req);", "assert sequence"),
+        (
+            "assert property (@(posedge clk) req) else $finish;",
+            "action block $finish",
+        ),
         (
             "sequence s(input a); req; endsequence",
             "directional formal",
@@ -329,59 +339,10 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) $error);",
             "$error action-block",
         ),
-        // Boolean / arithmetic expression breadth.
-        (
-            "assert property (@(posedge clk) count & 1 == 1);",
-            "bitwise/reduction &",
-        ),
-        (
-            "assert property (@(posedge clk) count | 1 == 1);",
-            "bitwise/reduction |",
-        ),
-        (
-            "assert property (@(posedge clk) count ^ 1 == 1);",
-            "bitwise/reduction ^",
-        ),
-        (
-            "assert property (@(posedge clk) ~req);",
-            "bitwise ~ operator",
-        ),
-        (
-            "assert property (@(posedge clk) &count == 1);",
-            "bitwise/reduction &",
-        ),
-        (
-            "assert property (@(posedge clk) |count == 1);",
-            "bitwise/reduction |",
-        ),
-        (
-            "assert property (@(posedge clk) ^count == 1);",
-            "bitwise/reduction ^",
-        ),
-        (
-            "assert property (@(posedge clk) (count & 1) + 1 == 2);",
-            "bitwise/reduction &",
-        ),
-        (
-            "assert property (@(posedge clk) count << 1 == 2);",
-            "shift << operator",
-        ),
-        (
-            "assert property (@(posedge clk) count >> 1 == 2);",
-            "shift >> operator",
-        ),
-        (
-            "assert property (@(posedge clk) count <<< 1 == 2);",
-            "shift << operator",
-        ),
-        (
-            "assert property (@(posedge clk) (req ? grant : busy));",
-            "ternary ?: operator",
-        ),
-        (
-            "assert property (@(posedge clk) count == (req ? 1 : 2) + 1);",
-            "ternary ?: operator",
-        ),
+        // Boolean / arithmetic expression breadth:
+        // bitwise/shift/ternary/select/sized-literal forms
+        // are supported (near-misses below); the remaining
+        // expression constructs refuse by name.
         (
             "assert property (@(posedge clk) count inside {1, 2});",
             "inside set-membership",
@@ -411,20 +372,12 @@ fn sva_missing_constructs_refuse_by_name() {
             "concatenation/replication/streaming",
         ),
         (
-            "assert property (@(posedge clk) count[7:0] == 1);",
-            "part select x[hi:lo]",
+            "assert property (@(posedge clk) (req ##1 grant) & busy);",
+            "bitwise & here",
         ),
         (
-            "assert property (@(posedge clk) count[i +: 4] == 1);",
-            "indexed part select",
-        ),
-        (
-            "assert property (@(posedge clk) count[i -: 4] == 1);",
-            "indexed part select",
-        ),
-        (
-            "assert property (@(posedge clk) count[i] == 1);",
-            "variable/constant-expression index",
+            "assert property (@(posedge clk) req[*2] & grant);",
+            "bitwise & here",
         ),
         (
             "assert property (@(posedge clk) foo(req));",
@@ -436,11 +389,19 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
-            "assert property (@(posedge clk) count == 4'b1010);",
-            "sized based literal",
+            "assert property (@(posedge clk) count == 4'bx101);",
+            "x/z digits",
         ),
         (
-            "assert property (@(posedge clk) count == 'b1010);",
+            "assert property (@(posedge clk) count == 129'b1);",
+            "sized based literal width outside",
+        ),
+        (
+            "assert property (@(posedge clk) count == 0'b1);",
+            "sized based literal width outside",
+        ),
+        (
+            "assert property (@(posedge clk) count == 4'q1010);",
             "based literal or cast",
         ),
     ];
@@ -459,8 +420,8 @@ fn sva_missing_constructs_refuse_by_name() {
     }
     // Distinctness mutation control: constructs must not
     // collapse into one generic message. Spelling variants
-    // of one construct (local/int/var, .ended forms,
-    // bitwise positions) share a message by design.
+    // of one construct (local/int/var, .ended forms)
+    // share a message by design.
     assert!(
         messages.len() >= 85,
         "refusal messages collapsed: {} distinct for {} cases",
@@ -542,6 +503,36 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) s_nexttime [2] req);",
         "assert property (@(posedge clk) busy until_with done);",
         "assert property (@(posedge clk) busy s_until_with done);",
+        "restrict property (@(posedge clk) req |-> grant);",
+        "cover sequence (@(posedge clk) req ##1 grant) $display(\"hit\");",
+        "assert (req || grant) $info(\"ok\") else $error(\"bad\");",
+        "assume (grant || reset);",
+        "cover (grant) begin $display(\"cov\"); end",
+        "assert #0 (req) else $warning(\"d0\");",
+        "assert final (grant) $info(\"df\") else $fatal(1, \"dff\");",
+        "assert property (@(posedge clk) req) else $error;",
+        "expect (@(posedge clk) req ##[1:3] grant) $display(\"p\") else $error(\"f\");",
+        "assert property (@(posedge clk) (count & 1) == 1);",
+        "assert property (@(posedge clk) count & 2 == 2);",
+        "assert property (@(posedge clk) (count | 1) == 1);",
+        "assert property (@(posedge clk) (count ^ 1) == 1);",
+        "assert property (@(posedge clk) (~count & 4'hf) == 4'hf);",
+        "assert property (@(posedge clk) &count);",
+        "assert property (@(posedge clk) |count);",
+        "assert property (@(posedge clk) ^count);",
+        "assert property (@(posedge clk) ~&count);",
+        "assert property (@(posedge clk) (count << 1) == 2);",
+        "assert property (@(posedge clk) (count >> 1) == 2);",
+        "assert property (@(posedge clk) (count <<< 1) == 2);",
+        "assert property (@(posedge clk) (req ? grant : busy));",
+        "assert property (@(posedge clk) count == (req ? 1 : 2) + 1);",
+        "assert property (@(posedge clk) count[7:0] == 1);",
+        "assert property (@(posedge clk) count[i +: 4] == 1);",
+        "assert property (@(posedge clk) count[i -: 4] == 1);",
+        "assert property (@(posedge clk) count[i] == 1);",
+        "assert property (@(posedge clk) count == 4'b1010);",
+        "assert property (@(posedge clk) count == 'b1010);",
+        "assert property (@(posedge clk) count == 4'sb1111);",
         "sequence hs(sequence a, sequence b = grant); a ##1 b; endsequence \
          assert property (@(posedge clk) hs(req));",
         "sequence hs(sequence a, sequence b); a ##1 b; endsequence : hs \

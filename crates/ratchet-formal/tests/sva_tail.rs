@@ -427,6 +427,8 @@ fn tail_monitor_and_native_text() {
         kind: PropKind::Assert,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     // $isunknown spells natively on both routes, no
     // history.
@@ -572,6 +574,8 @@ fn tail_monitor_native_differential() {
             kind: PropKind::Assert,
             name: Some(name.to_string()),
             prop: prop.clone(),
+            form: ratchet_formal::prop::StmtForm::Property,
+            action: None,
         };
         let mon = emit_monitor(&format!("mon{i}"), &named, &binds).unwrap();
         let nat = emit_native_sva(&format!("chk{i}"), &named, &binds).unwrap();

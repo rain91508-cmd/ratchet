@@ -444,6 +444,8 @@ fn probe_native_sva_expands_inline_rw_refuses() {
         kind: PropKind::Assert,
         name: Some("probe_ge_base".to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     let out = emit_native_sva("chk_probe", &named, &binds).expect("native sva");
     assert!(out.sv.contains("assert property"), "{}", out.sv);

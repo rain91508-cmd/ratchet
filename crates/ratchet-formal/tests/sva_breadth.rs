@@ -218,6 +218,8 @@ fn breadth_surface_and_refusals() {
             kind: PropKind::Assert,
             name: Some("chk".into()),
             prop,
+            form: ratchet_formal::prop::StmtForm::Property,
+            action: None,
         };
         let out = emit_native_sva("chk", &named, &binds).unwrap();
         assert!(out.property.contains(needle), "{} vs {needle}", out.property);
@@ -306,6 +308,8 @@ fn breadth_monitor_native_differential() {
             kind: PropKind::Assert,
             name: Some(name.to_string()),
             prop: prop.clone(),
+            form: ratchet_formal::prop::StmtForm::Property,
+            action: None,
         };
         design.push_str(&emit_monitor(&format!("mon{i}"), &named, &binds).unwrap().sv);
         design.push_str(&emit_native_sva(&format!("chk{i}"), &named, &binds).unwrap().sv);

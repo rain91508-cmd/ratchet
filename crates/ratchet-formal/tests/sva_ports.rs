@@ -281,6 +281,8 @@ fn capture_monitor_and_native_forms() {
         kind: PropKind::Assert,
         name: Some("p_pipe".to_string()),
         prop: props[0].prop.clone(),
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     let mon = emit_monitor("m_pipe", &named, &binds).unwrap();
     assert_eq!(mon.window, 2);

@@ -125,7 +125,8 @@ IEEE occurrence-range goto `a[->2:4]` (combinator
 `goto_range(p, lo, hi)`) ends at the 2nd, 3rd, or 4th
 `a` whenever they come; non-consecutive `a[=2:4]`
 (`nonconsecutive_range(p, lo, hi)`) may end on any cycle
-whose `a` count so far is 2..=4. The colon form is the
+after the 2nd `a` while the count through the end is
+at most 4 (end rule below). The colon form is the
 IEEE count range, never a cycle bound (the cycle-bounded
 form spells `[->n within bound]`, above). Ranges are
 liveness like unbounded goto: three-valued evaluator,
@@ -171,9 +172,10 @@ Repetition completion: consecutive repetition
 `concat_unbounded(a, lo, b)`), and sequence `and`/`or`
 (`seq_and(a, b)` / `seq_or(a, b)`: both/either match
 from a common start; `and` ends at the later operand
-end, unlike `intersect`'s common end, and unlike
-boolean `&&`/`||` or property `and`/`or`, which refuse
-by name). Concatenation is left-associative with exact
+end, unlike `intersect`'s common end and unlike
+boolean `&&`/`||`; `and`/`or` disambiguate by operand:
+sequence operands are sequence `and`/`or`, property
+operands are property `and`/`or`). Concatenation is left-associative with exact
 match ends (`a ##1 b ##1 c` ends `c` two cycles after
 `a`), repetition operands may be multi-cycle
 (`(a ##1 b)[*2]`), and an implication consequent starts
@@ -302,6 +304,97 @@ let ops = ratchet::sva! {
 };
 ```
 
+Statement forms: `restrict property` (formal-only
+directive: ignored in simulation evaluation — never a
+violation, no action block — and a legality constraint
+like `assume` in SMT, monitor, and native `restrict`),
+`cover sequence (@(posedge clk) seq)` (hit at sequence
+match end; property-form operands and `disable iff`
+refuse by name), immediate `assert/assume/cover (expr)`
+and deferred `assert #0 (expr)` / `assert final (expr)`
+(boolean window-0 expression only, attempted every
+cycle in the declarative block; temporal expressions,
+sequence references, and `.triggered` refuse by name),
+action blocks (pass statement and/or `else` fail
+statement, each a single severity call
+`$display/$info/$warning/$error/$fatal` with an
+optional string message and `$fatal` finish number,
+optionally `begin .. end`-wrapped; other statements,
+multiple statements, and message format arguments
+refuse by name; cover takes a pass action only), and
+`expect (@(posedge clk) prop)` (single blocking
+attempt at cycle 0, pass/fail action at the deciding
+cycle). `NamedProp::action_events` executes action
+blocks concretely over a trace at exact deciding
+cycles (disable-aborted attempts execute nothing);
+`NamedProp::first_violation` is kind-aware
+(cover/restrict never violate in simulation). Monitor
+action execution is opt-in under
+`RATCHET_MONITOR_ACTION`; native SVA spells the real
+action blocks. Boundaries, named: Verilator 5.055
+rejects `expect` and cannot parse deferred pass+else
+action blocks (both checked), so those native texts
+are for external tools and evaluator/monitor are the
+differential routes; bounded cover-sequence native
+emission uses the deciding-cycle `$past` formula (hit
+at attempt+window, the monitor convention) because SVA
+sequence `and` operand start semantics differ from
+the evaluator match-end semantics (checked).
+
+```rust
+let stmt = ratchet::sva! {
+    census(req, grant, reset);
+    r1: restrict property (@(posedge clk) req |-> ##[1:4] grant);
+    cs: cover sequence (@(posedge clk) req ##1 grant) $display("hit");
+    ia: assert (req || grant) $info("ok") else $error("bad");
+    d0: assert #0 (req || reset) else $warning("d0");
+    ap: assert property (@(posedge clk) req |-> ##1 grant)
+        begin $info("pass"); end else begin $error("fail"); end
+    ex: expect (@(posedge clk) req ##[1:3] grant) $display("expass") else $error("exfail");
+};
+```
+
+Expression breadth (IEEE 1800 expressions in arithmetic
+predicates): bitwise `& | ^ ~`, reduction
+`&x |x ^x ~&x ~|x ~^x`, shifts `<< >> >>>` (`<<<` is
+`<<`; `>>>` is arithmetic only under a signed context —
+a cast or signed sized literal — and logical otherwise,
+as in SV), ternary `c ? a : b` (boolean condition,
+expression branches), bit/part/indexed-part selects
+`x[i]`, `x[hi:lo]`, `x[i +: w]`, `x[i -: w]` (part bounds
+and indexed width constant; an indexed select below bit
+0 reads the out-of-range bits as zero), and sized/unsized
+based literals `4'b1010`, `8'hff`, `4'sb1111`, `'b1010`
+(width 1..=128, value truncated to the width, x/z digits
+refused by name; unsized is 32-bit). Precedence is SV,
+not Rust: equality binds tighter than `&`, so
+`count & 2 == 2` is `count & (2 == 2)` — parenthesize
+`(count & 2) == 2` for the other reading. Bare `x[3]`
+stays the const family index, not a bit select; spell a
+bit select `x[3:3]`, `x[i]`, or `(x)[3]`. Width
+semantics, named: property arithmetic is mathematical —
+add/shift/bitwise results do not truncate to a leaf
+width — and the width-carrying forms are sized literals,
+selects, and casts `(x as u8)`. Bare `~x` and reduction
+`&x`/`~&x` need the leaf width trace rows do not carry,
+so the concrete evaluator is undecided for them (exact
+under `& const`, a select, or a cast for `~x`) while
+SMT/monitor/native are exact at the bound width; a
+signed sized literal compared against a leaf is likewise
+evaluator-undecided and exact on the bound routes.
+Concatenation/replication/streaming, `inside`, and
+case/wildcard equality stay refused by name.
+
+```rust
+let expr = ratchet::sva! {
+    census(req, grant, count, i, mask);
+    e1: assert property (@(posedge clk) (count & mask) == 4'b0010);
+    e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
+    e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
+    e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+};
+```
+
 Sequence/property ports, instances, local variables,
 and match items (IEEE 1800 16.12/16.13):
 `sequence name(formals); [locals] body; endsequence`
@@ -350,13 +443,14 @@ let ports = ratchet::sva! {
 
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
-statement forms — `restrict property`, `cover sequence`,
-immediate/deferred (`#0`/`final`) assertions, action
-blocks (`else $error`), `expect`, directional/`local`
-formals, match-item subroutine calls, local use after
-a variable-length delay, `let`,
+statement forms — directional/`local` formals,
+match-item subroutine calls, local use after a
+variable-length delay, `let`,
 `checker`, `default clocking`/`default disable iff`,
-`bind` in the surface, `$asserton`-family control tasks;
+`bind` in the surface, `$asserton`-family control tasks,
+temporal immediate expressions, cover `else` actions,
+restrict action blocks, non-severity/multiple/format-arg
+action statements;
 clocking — omitted/default clock, non-`@(posedge clk)`
 edges, nested/multi-clock events, sequence event
 control `@(seq)`; sequence operators — `[*+]` (not IEEE;
@@ -372,17 +466,16 @@ system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-bitwise/reduction `& | ^ ~`, shifts, ternary `?:`,
 `inside {}`, case/wildcard equality `=== !== ==? !=?`,
-concatenation/replication/streaming `{..}`, part and
-indexed part selects, variable/constant-expression
-indices, function calls (in-block `spec` calls only),
-string and sized based literals. `x[3]` is the const
-family index, not an IEEE bit select. Cast and
-unsized-literal spellings that do not tokenize as Rust
-macro input (`int'(x)`, `'0`) fail at Rust lexing before
-the macro runs; spellings that reach the macro
-(`4'b1010`, `'b1010`) refuse by name. A census leaf
+concatenation/replication/streaming `{..}`, bitwise
+operators in sequence/property position (`seq & p`;
+expression position only), function calls (in-block
+`spec` calls only), string literals, sized literals
+with x/z digits or width outside 1..=128, part-select
+bounds that are not constant, and indexed-part width
+that is not constant. Cast spellings that do not
+tokenize as Rust macro input (`int'(x)`) fail at Rust
+lexing before the macro runs; casts spell `(x as u8)`. A census leaf
 named like a keyword (`eventually`, `and`) shadows the
 refusal table and still parses as a leaf.
 

@@ -50,11 +50,7 @@ fn binding(leaf: &str) -> BoundLeaf {
     }
 }
 fn named(name: &str, kind: PropKind, prop: Prop) -> NamedProp {
-    NamedProp {
-        kind,
-        name: Some(name.to_string()),
-        prop,
-    }
+    NamedProp::new(kind, Some(name.to_string()), prop)
 }
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
