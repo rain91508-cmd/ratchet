@@ -43,7 +43,12 @@ fn ports_surface_ast_equals_inline() {
         p_seq_actual: assert property (@(posedge clk) hs(req ##1 busy, done));
     };
     let got: Vec<Prop> = props.into_iter().map(|p| p.prop).collect();
-    let hs = Prop::And(vec![leaf("req"), Prop::Delay(1, Box::new(leaf("grant")))]);
+    let hs = Prop::Concat(
+        Box::new(leaf("req")),
+        1,
+        Some(1),
+        Box::new(leaf("grant")),
+    );
     assert_eq!(got[0], hs, "positional instance = inline");
     assert_eq!(got[1], hs, "named actuals = inline");
     assert_eq!(got[2], hs, "default actual");
@@ -54,10 +59,12 @@ fn ports_surface_ast_equals_inline() {
         Prop::Overlap(
             Box::new(leaf("req")),
             // Leading ##[1:3] seq_expr shape.
-            Box::new(Prop::And(vec![
-                Prop::And(vec![]),
-                Prop::DelayRange(1, 3, Box::new(leaf("grant"))),
-            ])),
+            Box::new(Prop::Concat(
+                Box::new(Prop::And(vec![])),
+                1,
+                Some(3),
+                Box::new(leaf("grant")),
+            )),
         ),
         "property port + data default in bound"
     );
@@ -65,20 +72,29 @@ fn ports_surface_ast_equals_inline() {
         got[5],
         Prop::Overlap(
             Box::new(leaf("req")),
-            Box::new(Prop::And(vec![
-                Prop::And(vec![]),
-                Prop::Delay(1, Box::new(leaf("grant"))),
-            ])),
+            Box::new(Prop::Concat(
+                Box::new(Prop::And(vec![])),
+                1,
+                Some(1),
+                Box::new(leaf("grant")),
+            )),
         ),
         "bare property reference"
     );
     assert_eq!(got[6], Prop::Triggered(Box::new(hs.clone())), "instance .triggered");
     assert_eq!(
         got[7],
-        Prop::And(vec![
-            Prop::And(vec![leaf("req"), Prop::Delay(1, Box::new(leaf("busy")))]),
-            Prop::Delay(1, Box::new(leaf("done"))),
-        ]),
+        Prop::Concat(
+            Box::new(Prop::Concat(
+                Box::new(leaf("req")),
+                1,
+                Some(1),
+                Box::new(leaf("busy")),
+            )),
+            1,
+            Some(1),
+            Box::new(leaf("done")),
+        ),
         "sequence actual parenthesized"
     );
     println!("ports surface AST = inline exact");
@@ -107,26 +123,34 @@ fn local_capture_evaluator_and_ast() {
     let got: Vec<Prop> = props.into_iter().map(|p| p.prop).collect();
     // Capture at offset 0, use at offset 2: Past(data, 2)
     // inside the ##2 predicate.
-    let want_pipe = Prop::And(vec![
-        leaf("req"),
-        Prop::Delay(
-            2,
-            Box::new(Prop::ArithCmp {
-                lhs: PropExpr::Leaf("out_data".into()),
-                op: "==",
-                rhs: PropExpr::Past(Box::new(PropExpr::Leaf("data".into())), 2),
-            }),
-        ),
-    ]);
+    let want_pipe = Prop::Concat(
+        Box::new(leaf("req")),
+        2,
+        Some(2),
+        Box::new(Prop::ArithCmp {
+            lhs: PropExpr::Leaf("out_data".into()),
+            op: "==",
+            rhs: PropExpr::Past(Box::new(PropExpr::Leaf("data".into())), 2),
+        }),
+    );
     assert_eq!(got[0], want_pipe, "sequence capture lowering");
     assert_eq!(
         got[1],
         Prop::Overlap(
             Box::new(leaf("req")),
-            Box::new(Prop::And(vec![
-                Prop::And(vec![]),
-                want_pipe.clone().into_delay2(),
-            ])),
+            Box::new(Prop::Concat(
+                Box::new(Prop::And(vec![])),
+                2,
+                Some(2),
+                Box::new(Prop::ArithCmp {
+                    lhs: PropExpr::Leaf("out_data".into()),
+                    op: "==",
+                    rhs: PropExpr::Past(
+                        Box::new(PropExpr::Leaf("data".into())),
+                        2,
+                    ),
+                }),
+            )),
         ),
         "property capture lowering"
     );
