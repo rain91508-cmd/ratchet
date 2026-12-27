@@ -6576,6 +6576,7 @@ impl Prop {
                             PropExpr::CountOnes(_) => true,
                             PropExpr::Select(..)
                             | PropExpr::Concat(_)
+                            | PropExpr::StreamConcat(..)
                             | PropExpr::Reduce(..) => false,
                             PropExpr::Neg(x)
                             | PropExpr::BitNot(x)
