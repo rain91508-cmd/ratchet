@@ -502,12 +502,22 @@ impl<'a> InstCollector<'a> {
         found
     }
 
-    fn merged_consts(&self, const_env: &FastMap<String, i128>) -> FastMap<String, i128> {
-        let mut m = self.const_vals.clone();
-        for (k, v) in const_env {
-            m.insert(k.clone(), *v);
+    /// Run `f` with const_env as the const overlay over
+    /// const_vals (see types::const_lookup). Cloning the
+    /// whole const map per resolve was the collect phase's
+    /// main cost.
+    fn with_const_overlay<R>(
+        &self,
+        const_env: &FastMap<String, i128>,
+        f: impl FnOnce(&FastMap<String, i128>) -> R,
+    ) -> R {
+        if const_env.is_empty() {
+            return f(self.const_vals);
         }
-        m
+        crate::types::set_const_overlay(Some(std::rc::Rc::new(const_env.clone())));
+        let r = f(self.const_vals);
+        crate::types::set_const_overlay(None);
+        r
     }
 
     fn resolve_type_arg(
@@ -517,17 +527,18 @@ impl<'a> InstCollector<'a> {
         const_env: &FastMap<String, i128>,
         current_type_params: &FastSet<String>,
     ) -> Option<Ty> {
-        let consts = self.merged_consts(const_env);
-        let ty = resolve_type_with_generics(
+        let ty = self.with_const_overlay(const_env, |consts| {
+            resolve_type_with_generics(
             t,
-            &consts,
+            consts,
             self.struct_names,
             self.enum_names,
             None,
             current_type_params,
             &FastSet::default(),
             self.generic_structs,
-        )
+            )
+        })
         .ok()?;
         let ty = subst_ty(&ty, type_env, const_env);
         if ty_has_param(&ty) {
@@ -541,8 +552,7 @@ impl<'a> InstCollector<'a> {
         e: &syn::Expr,
         const_env: &FastMap<String, i128>,
     ) -> Option<i128> {
-        let consts = self.merged_consts(const_env);
-        eval_const_int(e, &consts).ok()
+        self.with_const_overlay(const_env, |consts| eval_const_int(e, consts).ok())
     }
 
     fn resolve_args(
@@ -592,8 +602,13 @@ impl<'a> InstCollector<'a> {
                                 if tp.qself.is_none() && tp.path.segments.len() == 1 =>
                             {
                                 let name = tp.path.segments[0].ident.to_string();
-                                let consts = self.merged_consts(const_env);
-                                *consts.get(&crate::types::resolve_name(&name)).or_else(|| consts.get(&name))?
+                                self.with_const_overlay(const_env, |consts| {
+                                    crate::types::const_lookup(
+                                        consts,
+                                        &crate::types::resolve_name(&name),
+                                    )
+                                    .or_else(|| crate::types::const_lookup(consts, &name))
+                                })?
                             }
                             _ => return None,
                         }
@@ -854,6 +869,211 @@ impl<'a> InstCollector<'a> {
                 self.visit_type(&g.elem, path, type_env, const_env, current_type_params)
             }
             _ => {}
+        }
+    }
+}
+
+/// Instantiation-collection cache: collect is ~0.3s of warm
+/// model-build on Nova and its result depends only on
+/// struct field types/generics, name resolution maps, const
+/// values, generic struct info, component generics, and
+/// alias definitions — not on action/plain/helper bodies.
+/// Key hashes all of those inputs exactly; a body-only edit
+/// hits, any relevant shape/const/alias change misses.
+/// Stored in the output cache dir (like parse fragments);
+/// disable with RATCHET_FRONTEND_NO_MODEL_CACHE=1.
+const MODEL_INST_CACHE_VERSION: u64 = 1;
+
+fn hash_tokens_model(h: &mut crate::hash::FastHasher, ts: proc_macro2::TokenStream) {
+    use std::fmt::Write as _;
+    let mut scratch = String::new();
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => {
+                h.write_u64(g.delimiter() as u64 + 1);
+                hash_tokens_model(h, g.stream());
+                h.write_u64(0xff);
+            }
+            proc_macro2::TokenTree::Ident(id) => {
+                scratch.clear();
+                let _ = write!(scratch, "{id}");
+                h.write_str(&scratch);
+            }
+            proc_macro2::TokenTree::Punct(p) => {
+                h.write_u64(p.as_char() as u64);
+                h.write_u64(p.spacing() as u64);
+            }
+            proc_macro2::TokenTree::Literal(l) => {
+                scratch.clear();
+                let _ = write!(scratch, "{l}");
+                h.write_str(&scratch);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instantiations_cache_key(
+    struct_items: &[(Vec<String>, syn::ItemStruct)],
+    type_items: &[(Vec<String>, syn::ItemType)],
+    def_keys: &FastMap<(Vec<String>, String), String>,
+    module_maps: &FastMap<Vec<String>, std::rc::Rc<FastMap<String, String>>>,
+    const_vals: &FastMap<String, i128>,
+    struct_names: &FastSet<String>,
+    enum_names: &FastSet<String>,
+    generic_structs: &BTreeMap<String, GenericStructInfo>,
+    components: &BTreeMap<String, ComponentDef>,
+    alias_defs: &BTreeMap<String, AliasDef>,
+    compile_plain_methods: bool,
+) -> u64 {
+    use quote::ToTokens as _;
+    let mut h = crate::hash::FastHasher::new();
+    h.write_u64(MODEL_INST_CACHE_VERSION);
+    h.write_u64(compile_plain_methods as u64);
+    for (path, s) in struct_items {
+        for seg in path {
+            h.write_str(seg);
+        }
+        h.write_u64(0x51);
+        hash_tokens_model(&mut h, s.to_token_stream());
+    }
+    for (path, t) in type_items {
+        for seg in path {
+            h.write_str(seg);
+        }
+        h.write_u64(0x52);
+        hash_tokens_model(&mut h, t.to_token_stream());
+    }
+    let mut dk: Vec<(&(Vec<String>, String), &String)> = def_keys.iter().collect();
+    dk.sort();
+    for ((path, name), key) in dk {
+        for seg in path {
+            h.write_str(seg);
+        }
+        h.write_str(name);
+        h.write_str(key);
+    }
+    let mut mm: Vec<(&Vec<String>, &std::rc::Rc<FastMap<String, String>>)> =
+        module_maps.iter().collect();
+    mm.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, map) in mm {
+        for seg in path {
+            h.write_str(seg);
+        }
+        h.write_u64(0x53);
+        let mut entries: Vec<(&String, &String)> = map.iter().collect();
+        entries.sort();
+        for (k, v) in entries {
+            h.write_str(k);
+            h.write_str(v);
+        }
+    }
+    let mut cv: Vec<(&String, &i128)> = const_vals.iter().collect();
+    cv.sort();
+    for (k, v) in cv {
+        h.write_str(k);
+        h.write_bytes(&v.to_le_bytes());
+    }
+    for names in [struct_names, enum_names] {
+        let mut ns: Vec<&String> = names.iter().collect();
+        ns.sort();
+        for n in ns {
+            h.write_str(n);
+        }
+        h.write_u64(0x54);
+    }
+    for (name, g) in generic_structs {
+        h.write_str(name);
+        h.write_u64(g.is_enum as u64);
+        for (is_const, p) in &g.params {
+            h.write_u64(*is_const as u64);
+            h.write_str(p);
+        }
+        for d in &g.defaults {
+            match d {
+                Some(e) => hash_tokens_model(&mut h, e.to_token_stream()),
+                None => h.write_u64(0),
+            }
+        }
+        for d in &g.type_defaults {
+            match d {
+                Some(t) => hash_tokens_model(&mut h, t.to_token_stream()),
+                None => h.write_u64(0),
+            }
+        }
+    }
+    for (name, c) in components {
+        h.write_str(name);
+        h.write_u64(c.is_generic as u64);
+        hash_tokens_model(&mut h, c.generics.to_token_stream());
+        for p in &c.const_params {
+            h.write_str(p);
+        }
+        for (n, t) in &c.const_param_types {
+            h.write_str(n);
+            h.write_str(&t.key());
+        }
+    }
+    for (name, a) in alias_defs {
+        h.write_str(name);
+        for seg in &a.module_path {
+            h.write_str(seg);
+        }
+        h.write_str(&a.rust_path);
+        h.write_str(&a.target_name);
+        h.write_u64(a.ambiguous as u64);
+        for (is_const, p) in &a.params {
+            h.write_u64(*is_const as u64);
+            h.write_str(p);
+        }
+    }
+    h.finish()
+}
+
+type InstCacheEntry = (String, Vec<Ty>, Vec<(String, Ty, String)>, String);
+
+fn load_instantiations_cache(cache_dir: &Path, key: u64) -> Option<Vec<Instantiation>> {
+    if std::env::var_os("RATCHET_FRONTEND_NO_MODEL_CACHE").is_some() {
+        return None;
+    }
+    let text = std::fs::read_to_string(cache_dir.join("model_instantiations.json")).ok()?;
+    let (k, entries): (u64, Vec<InstCacheEntry>) = serde_json::from_str(&text).ok()?;
+    if k != key {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (comp_name, type_args, const_args, mangled) in entries {
+        let mut cas = Vec::with_capacity(const_args.len());
+        for (n, t, v) in const_args {
+            cas.push((n, t, v.parse::<i128>().ok()?));
+        }
+        out.push(Instantiation { comp_name, type_args, const_args: cas, mangled });
+    }
+    Some(out)
+}
+
+fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation]) {
+    if std::env::var_os("RATCHET_FRONTEND_NO_MODEL_CACHE").is_some() {
+        return;
+    }
+    let entries: Vec<InstCacheEntry> = insts
+        .iter()
+        .map(|i| {
+            (
+                i.comp_name.clone(),
+                i.type_args.clone(),
+                i.const_args
+                    .iter()
+                    .map(|(n, t, v)| (n.clone(), t.clone(), v.to_string()))
+                    .collect(),
+                i.mangled.clone(),
+            )
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&(key, entries)) {
+        let tmp = cache_dir.join(format!("model_instantiations.json.tmp{}", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, cache_dir.join("model_instantiations.json"));
         }
     }
 }
@@ -1251,25 +1471,25 @@ fn collect_mod_items(
 }
 
 pub fn parse_model(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, false, false, None)
+    parse_model_inner(paths, false, false, None, None)
 }
 
 pub fn parse_model_tree(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, true, false, None)
+    parse_model_inner(paths, true, false, None, None)
 }
 
 pub fn parse_model_with_plain_methods(
     paths: &[&Path],
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
-    parse_model_inner(paths, false, compile_plain_methods, None)
+    parse_model_inner(paths, false, compile_plain_methods, None, None)
 }
 
 pub fn parse_model_tree_with_plain_methods(
     paths: &[&Path],
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
-    parse_model_inner(paths, true, compile_plain_methods, None)
+    parse_model_inner(paths, true, compile_plain_methods, None, None)
 }
 
 /// Parse with the header/body fragment cache in
@@ -1280,7 +1500,7 @@ pub fn parse_model_cached(
     compile_plain_methods: bool,
     cache_dir: &Path,
 ) -> Result<Model, String> {
-    parse_model_inner(paths, tree, compile_plain_methods, Some(cache_dir))
+    parse_model_inner(paths, tree, compile_plain_methods, Some(cache_dir), Some(cache_dir))
 }
 
 fn collect_struct_insts_ty(ty: &Ty, out: &mut Vec<(String, Vec<Ty>, Vec<ArrayLen>)>) {
@@ -1918,11 +2138,25 @@ fn set_module_map(module_maps: &FastMap<Vec<String>, std::rc::Rc<FastMap<String,
     crate::types::set_name_map(map);
 }
 
+/// Full parse (no fragment cache, bodies present) but with
+/// the instantiation-collection cache in `cache_dir`: the
+/// signature-miss stub render re-parses fully, and collect
+/// is its largest model-build phase.
+pub fn parse_model_full_cached(
+    paths: &[&Path],
+    tree: bool,
+    compile_plain_methods: bool,
+    cache_dir: &Path,
+) -> Result<Model, String> {
+    parse_model_inner(paths, tree, compile_plain_methods, None, Some(cache_dir))
+}
+
 fn parse_model_inner(
     paths: &[&Path],
     recurse_mods: bool,
     compile_plain_methods: bool,
     cache_dir: Option<&Path>,
+    inst_cache_dir: Option<&Path>,
 ) -> Result<Model, String> {
     crate::types::set_allow_opaque(compile_plain_methods);
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
@@ -2274,6 +2508,30 @@ fn parse_model_inner(
         }
     };
     let mut const_def_vals: FastMap<(Vec<String>, String), i128> = FastMap::default();
+    // Incremental per-module eval envs. Rebuilding the env
+    // (and bare-agree map) for every unresolved const was
+    // O(consts^2) hash inserts (~0.5s on Nova warm emit).
+    // Envs are built lazily per module from current values,
+    // then updated in place on each resolution, so env
+    // contents at each eval match the rebuild semantics:
+    // qualified keys for every valued def; bare name when
+    // same-module, unambiguous, or all valued defs agree.
+    let mut const_envs: FastMap<Vec<String>, FastMap<String, i128>> = FastMap::default();
+    let bare_agree_of = |vals: &FastMap<(Vec<String>, String), i128>,
+                         name: &str|
+     -> Option<i128> {
+        let mut agree: Option<Option<i128>> = None;
+        for ((_, n), v) in vals {
+            if n == name {
+                match agree {
+                    None => agree = Some(Some(*v)),
+                    Some(Some(prev)) if prev != *v => agree = Some(None),
+                    _ => {}
+                }
+            }
+        }
+        agree.flatten()
+    };
     for _ in 0..const_items.len().max(1) {
         let mut changed = false;
         for (path, c) in &const_items {
@@ -2281,34 +2539,59 @@ fn parse_model_inner(
             if const_def_vals.contains_key(&(path.clone(), name.clone())) {
                 continue;
             }
-            let mut env: FastMap<String, i128> = FastMap::default();
-            // Bare names whose valued defs all agree (identical
-            // duplicates imported from another module).
-            let mut bare_agree: FastMap<String, Option<i128>> = FastMap::default();
-            for ((_, n), v) in &const_def_vals {
-                match bare_agree.get(n) {
-                    None => {
-                        bare_agree.insert(n.clone(), Some(*v));
+            if !const_envs.contains_key(path) {
+                let mut bare_agree: FastMap<String, Option<i128>> = FastMap::default();
+                for ((_, n), v) in &const_def_vals {
+                    match bare_agree.get(n) {
+                        None => {
+                            bare_agree.insert(n.clone(), Some(*v));
+                        }
+                        Some(Some(prev)) if *prev != *v => {
+                            bare_agree.insert(n.clone(), None);
+                        }
+                        _ => {}
                     }
-                    Some(Some(prev)) if *prev != *v => {
-                        bare_agree.insert(n.clone(), None);
+                }
+                let mut env: FastMap<String, i128> = FastMap::default();
+                for ((p, n), v) in &const_def_vals {
+                    env.insert(qualified_key(p, n), *v);
+                    if p == path
+                        || const_counts.get(n).copied().unwrap_or(0) <= 1
+                        || bare_agree.get(n).copied().flatten() == Some(*v)
+                    {
+                        env.insert(n.clone(), *v);
                     }
-                    _ => {}
                 }
-            }
-            for ((p, n), v) in &const_def_vals {
-                env.insert(qualified_key(p, n), *v);
-                if p == path
-                    || const_counts.get(n).copied().unwrap_or(0) <= 1
-                    || bare_agree.get(n).copied().flatten() == Some(*v)
-                {
-                    env.insert(n.clone(), *v);
-                }
+                const_envs.insert(path.clone(), env);
             }
             set_module_map(&module_maps, path);
-            if let Ok(v) = eval_const_int(&c.expr, &env) {
-                const_def_vals.insert((path.clone(), name), v);
+            let resolved = {
+                let env = const_envs.get(path).unwrap();
+                eval_const_int(&c.expr, env).ok()
+            };
+            if let Some(v) = resolved {
+                const_def_vals.insert((path.clone(), name.clone()), v);
                 changed = true;
+                // Update every live env with the new def.
+                let agree = bare_agree_of(&const_def_vals, &name);
+                let unambiguous = const_counts.get(&name).copied().unwrap_or(0) <= 1;
+                for (epath, env) in const_envs.iter_mut() {
+                    env.insert(qualified_key(path, &name), v);
+                    if epath == path || unambiguous {
+                        env.insert(name.clone(), v);
+                    } else if let Some(av) = agree {
+                        env.insert(name.clone(), av);
+                    } else if env.get(&name).is_some()
+                        && !const_def_vals.contains_key(&(epath.clone(), name.clone()))
+                    {
+                        // Valued defs now disagree: bare name
+                        // no longer resolves in other modules
+                        // (unless it is that module's own def,
+                        // handled by epath == path / own-def
+                        // check above).
+                        env.remove(&name);
+                    }
+                }
             }
         }
         if !changed {
@@ -3066,17 +3349,53 @@ fn parse_model_inner(
     phase!("components");
     // Collect generic component instantiations from concrete struct fields,
     // including nested composite structs and generic components.
-    let mut instantiations: Vec<Instantiation> = collect_generic_instantiations(
-        &struct_items,
-        &def_keys,
-        &module_maps,
-        &const_vals,
-        &struct_names,
-        &enum_names,
-        &generic_structs,
-        &components,
-        &alias_defs,
-    );
+    let inst_cache_key = inst_cache_dir.map(|_| {
+        instantiations_cache_key(
+            &struct_items,
+            &type_items,
+            &def_keys,
+            &module_maps,
+            &const_vals,
+            &struct_names,
+            &enum_names,
+            &generic_structs,
+            &components,
+            &alias_defs,
+            compile_plain_methods,
+        )
+    });
+    let mut instantiations: Vec<Instantiation> = match (inst_cache_dir, inst_cache_key) {
+        (Some(dir), Some(key)) => match load_instantiations_cache(dir, key) {
+            Some(insts) => insts,
+            None => {
+                let insts = collect_generic_instantiations(
+                    &struct_items,
+                    &def_keys,
+                    &module_maps,
+                    &const_vals,
+                    &struct_names,
+                    &enum_names,
+                    &generic_structs,
+                    &components,
+                    &alias_defs,
+                );
+                store_instantiations_cache(dir, key, &insts);
+                insts
+            }
+        },
+        _ => collect_generic_instantiations(
+            &struct_items,
+            &def_keys,
+            &module_maps,
+            &const_vals,
+            &struct_names,
+            &enum_names,
+            &generic_structs,
+            &components,
+            &alias_defs,
+        ),
+    };
+    phase!("collect-instantiations");
 
     // Create specialized component definitions for each instantiation.
     for inst in &instantiations {

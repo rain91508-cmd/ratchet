@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "9";
+const STUB_MODULE_CACHE_VERSION: &str = "10";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -243,6 +243,18 @@ fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
     crate::hash::fast_hash_str(&s)
 }
 
+fn collect_idents(ts: TokenStream, out: &mut FastSet<String>) {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => collect_idents(g.stream(), out),
+            proc_macro2::TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Precomputed module tree index: children, item indices,
 /// per-module source hashes, and components by module, all
 /// in one pass. Previously every module re-scanned all
@@ -257,6 +269,10 @@ struct ModuleIndex {
     has_cl_pure_impl: FastSet<Vec<String>>,
     struct_item_names: FastSet<String>,
     comps_by_module: FastMap<Vec<String>, Vec<String>>,
+    /// Identifiers mentioned in each module's own items:
+    /// the dependency names for the per-module patch cache
+    /// key (see DepHashes).
+    idents: FastMap<Vec<String>, FastSet<String>>,
 }
 
 impl ModuleIndex {
@@ -266,6 +282,7 @@ impl ModuleIndex {
         let mut hashers: FastMap<Vec<String>, crate::hash::FastHasher> = FastMap::default();
         let mut has_cl_pure_impl: FastSet<Vec<String>> = FastSet::default();
         let mut struct_item_names: FastSet<String> = FastSet::default();
+        let mut idents: FastMap<Vec<String>, FastSet<String>> = FastMap::default();
         let mut scratch = String::new();
         for (idx, (path, item)) in model.module_items.iter().enumerate() {
             items.entry(path.clone()).or_default().push(idx);
@@ -279,6 +296,7 @@ impl ModuleIndex {
             }
             let h = hashers.entry(path.clone()).or_default();
             hash_tokens_of(h, item, &mut scratch);
+            collect_idents(item.to_token_stream(), idents.entry(path.clone()).or_default());
             if matches!(item, syn::Item::Impl(_)) && item_has_attr(item, "cl_pure") {
                 has_cl_pure_impl.insert(path.clone());
             }
@@ -344,6 +362,7 @@ impl ModuleIndex {
             has_cl_pure_impl,
             struct_item_names,
             comps_by_module,
+            idents,
         }
     }
 
@@ -352,11 +371,283 @@ impl ModuleIndex {
     }
 }
 
+/// Per-name dependency hashes for the patched module-text
+/// cache. Previously the module cache key included the
+/// global model shape + codegen hashes, so any shape/const/
+/// fallback change anywhere invalidated every module's
+/// patched text (signature-miss render re-patched all ~108
+/// Nova modules, ~3s with expand cache warm). Now each
+/// module's key hashes only model/codegen entries named by
+/// identifiers in its own items (plus components defined in
+/// the module and type names in their fields/actions).
+/// Entries are registered under every name a module could
+/// reference them by (bare and qualified-last-segment).
+/// Disable with RATCHET_FRONTEND_NO_PATCH_CACHE=1 (falls
+/// back to the global hashes).
+struct DepHashes {
+    per_name: FastMap<String, u64>,
+    global: u64,
+    disabled: bool,
+}
+
+impl DepHashes {
+    fn build(model: &Model, cg: &codegen::CodegenOutput, index: &ModuleIndex) -> Self {
+        use std::fmt::Write as _;
+        let global = model_shape_hash(model) ^ cg_helper_hash(cg).rotate_left(32);
+        if std::env::var_os("RATCHET_FRONTEND_NO_PATCH_CACHE").is_some() {
+            return DepHashes { per_name: FastMap::default(), global, disabled: true };
+        }
+        let mut acc: FastMap<String, crate::hash::FastHasher> = FastMap::default();
+        let mut add = |acc: &mut FastMap<String, crate::hash::FastHasher>,
+                       name: &str,
+                       text: &str| {
+            acc.entry(name.to_string()).or_default().write_str(text);
+        };
+        let mut s = String::new();
+        for (name, sd) in &model.structs {
+            s.clear();
+            let _ = write!(s, "S{}|{}|{}|{}|{}|{}|", sd.is_component, sd.rust_name, sd.rust_path, sd.is_generic, sd.type_params.join(","), sd.const_params.join(","));
+            for f in &sd.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+            }
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, ed) in &model.enums {
+            s.clear();
+            let _ = write!(s, "E{}|{}|{}|", ed.rust_path, ed.is_generic, ed.type_params.join(","));
+            for v in &ed.variants {
+                let _ = write!(s, "{v};");
+            }
+            for (v, ts) in &ed.variant_fields {
+                let _ = write!(s, "{v}:");
+                for t in ts {
+                    let _ = write!(s, "{},", t.key());
+                }
+            }
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, c) in &model.consts {
+            s.clear();
+            let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, p) in &model.const_paths {
+            add(&mut acc, name, p);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, p);
+                }
+            }
+        }
+        for inst in &model.instantiations {
+            s.clear();
+            let _ = write!(s, "I{}|{}|{}|", inst.comp_name, inst.mangled, inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+            for (n, t, v) in &inst.const_args {
+                let _ = write!(s, "{}:{}={},", n, t.key(), v);
+            }
+            add(&mut acc, &inst.comp_name, &s);
+            add(&mut acc, &inst.mangled, &s);
+        }
+        for si in &model.struct_instantiations {
+            s.clear();
+            let _ = write!(s, "SI{}|{}|{}|{:?};", si.base, si.mangled, si.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","), si.const_args);
+            add(&mut acc, &si.base, &s);
+            add(&mut acc, &si.mangled, &s);
+        }
+        for (name, c) in &model.components {
+            s.clear();
+            let _ = write!(s, "K{}|{}|{}|{}|{}|{}|{}|", c.module_path.join("::"), c.rust_path, c.rust_name, c.synth, c.is_generic, c.type_params.join(","), c.const_params.join(","));
+            for f in &c.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+            }
+            for a in &c.actions {
+                let _ = write!(s, "{}:{:?}:{:?}:{}:{};", a.name, a.kind, a.self_kind, a.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), a.ret.key());
+            }
+            add(&mut acc, name, &s);
+        }
+        for (name, h) in &model.helper_fns {
+            s.clear();
+            let _ = write!(s, "H{:?}|{}|{}|{}|", h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+            add(&mut acc, name, &s);
+        }
+        for (name, hs) in &model.helper_overloads {
+            for h in hs {
+                s.clear();
+                let _ = write!(s, "O{:?}:{}:{}:{}|", h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+                add(&mut acc, name, &s);
+            }
+        }
+        for f in &model.plain_fns {
+            add(&mut acc, f, "F;");
+        }
+        for ((cname, mname), pm) in &model.plain_methods {
+            s.clear();
+            let _ = write!(s, "PM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            add(&mut acc, cname, &s);
+        }
+        for ((cname, mname), pm) in &model.generic_plain_methods {
+            s.clear();
+            let _ = write!(s, "GPM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            add(&mut acc, cname, &s);
+        }
+        for (name, g) in &model.generic_structs {
+            s.clear();
+            let _ = write!(s, "GS{}|{:?};", g.is_enum, g.params);
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, target) in &model.type_aliases {
+            add(&mut acc, name, target);
+        }
+        for (name, a) in &model.alias_defs {
+            s.clear();
+            let _ = write!(s, "AL{}|{}|{}|{:?};", a.module_path.join("::"), a.rust_path, a.target_name, a.params);
+            add(&mut acc, name, &s);
+        }
+        for name in &index.struct_item_names {
+            add(&mut acc, name, "SIN;");
+        }
+        // Codegen outcome entries, registered under every
+        // underscore-separated token of the key so a module
+        // mentioning the type/function name picks it up.
+        let mut add_key_tokens = |acc: &mut FastMap<String, crate::hash::FastHasher>, key: &str, tag: &str| {
+            for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+                if !tok.is_empty() {
+                    acc.entry(tok.to_string()).or_default().write_str(tag);
+                    acc.entry(tok.to_string()).or_default().write_str(key);
+                }
+            }
+            for tok in key.split('_') {
+                if !tok.is_empty() {
+                    acc.entry(tok.to_string()).or_default().write_str(tag);
+                    acc.entry(tok.to_string()).or_default().write_str(key);
+                }
+            }
+        };
+        for k in cg.compiled_helpers.keys() {
+            add_key_tokens(&mut acc, k, "CH:");
+        }
+        for inst in &cg.helper_instances {
+            add_key_tokens(&mut acc, &inst.wrapper_name, "HI:");
+            add(&mut acc, &inst.name, &inst.wrapper_name);
+            if let Some(m) = &inst.module {
+                add(&mut acc, &inst.name, m);
+            }
+            for (n, t, v) in &inst.const_args {
+                s.clear();
+                let _ = write!(s, "{}:{}={};", n, t.key(), v);
+                add(&mut acc, &inst.name, &s);
+            }
+        }
+        for k in &cg.fallback_actions {
+            add_key_tokens(&mut acc, k, "FA:");
+        }
+        for k in &cg.fallback_plain_methods {
+            add_key_tokens(&mut acc, k, "FP:");
+        }
+        DepHashes {
+            per_name: acc.into_iter().map(|(k, h)| (k, h.finish())).collect(),
+            global,
+            disabled: false,
+        }
+    }
+
+    /// Dependency hash for one module's patched text.
+    fn module_dep_hash(&self, model: &Model, index: &ModuleIndex, path: &[String], pure: bool) -> u64 {
+        if self.disabled {
+            return self.global;
+        }
+        let mut names: FastSet<String> = FastSet::default();
+        fn collect_subtree(
+            index: &ModuleIndex,
+            path: &[String],
+            names: &mut FastSet<String>,
+        ) {
+            if let Some(ids) = index.idents.get(path) {
+                names.extend(ids.iter().cloned());
+            }
+            if let Some(cs) = index.children.get(path) {
+                for c in cs {
+                    let mut cp = path.to_vec();
+                    cp.push(c.clone());
+                    collect_subtree(index, &cp, names);
+                }
+            }
+        }
+        if pure {
+            collect_subtree(index, path, &mut names);
+        } else if let Some(ids) = index.idents.get(path) {
+            names.extend(ids.iter().cloned());
+        }
+        // Components defined here: dispatch/patch inputs
+        // include their field/action type names.
+        if let Some(comps) = index.comps_by_module.get(path) {
+            for cname in comps {
+                names.insert(cname.clone());
+                if let Some(c) = model.components.get(cname) {
+                    let mut ty_names = |key: &str, names: &mut FastSet<String>| {
+                        for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+                            if !tok.is_empty() {
+                                names.insert(tok.to_string());
+                            }
+                        }
+                    };
+                    for f in &c.fields {
+                        ty_names(&f.ty.key(), &mut names);
+                    }
+                    for a in &c.actions {
+                        for (_, t) in &a.args {
+                            ty_names(&t.key(), &mut names);
+                        }
+                        ty_names(&a.ret.key(), &mut names);
+                    }
+                }
+            }
+        }
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort();
+        let mut h = crate::hash::FastHasher::new();
+        h.write_str(env!("RATCHET_EXPANDER_HASH"));
+        for var in [
+            "RATCHET_FRONTEND_SKIP_HELPERS",
+            "RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS",
+            "RATCHET_FRONTEND_TRACE_HELPERS",
+        ] {
+            h.write_u64(std::env::var_os(var).is_some() as u64);
+        }
+        for n in sorted {
+            if let Some(v) = self.per_name.get(n) {
+                h.write_str(n);
+                h.write_u64(*v);
+            }
+        }
+        h.finish()
+    }
+}
+
 fn module_cache_key(
     index: &ModuleIndex,
     path: &[String],
-    model_hash: u64,
-    cg_hash: u64,
+    dep_hash: u64,
     pure: bool,
 ) -> u64 {
     let mut h = crate::hash::FastHasher::new();
@@ -364,11 +655,7 @@ fn module_cache_key(
     for seg in path {
         h.write_str(seg);
     }
-    h.write_u64(model_hash);
-    // Module text depends on codegen outcome beyond pure
-    // helpers: fallback sets decide retained rustc bodies
-    // and dispatch fallback branches in every module.
-    h.write_u64(cg_hash);
+    h.write_u64(dep_hash);
     h.write_u64(if pure {
         index.subtree_hash.get(path).copied().unwrap_or(0)
     } else {
@@ -3265,12 +3552,11 @@ fn module_own_text(
     path: &[String],
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
-    model_hash: u64,
-    cg_hash: u64,
+    dep: &DepHashes,
     index: &ModuleIndex,
     ec: &mut ExpandCache,
 ) -> Result<String, String> {
-    let key = module_cache_key(index, path, model_hash, cg_hash, false);
+    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, false), false);
     let cache_path = module_cache_path(cache_dir, path);
     if let Some(cached) = read_module_cache(&cache_path, key) {
         return Ok(cached);
@@ -3339,14 +3625,13 @@ fn pure_module_text(
     path: &[String],
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
-    model_hash: u64,
-    cg_hash: u64,
+    dep: &DepHashes,
     index: &ModuleIndex,
     inner: bool,
     ec: &mut ExpandCache,
 ) -> Result<String, String> {
     let c = path.last().cloned().unwrap_or_default();
-    let key = module_cache_key(index, path, model_hash, cg_hash, true);
+    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, true), true);
     let mut cache_path = module_cache_path(cache_dir, path);
     if inner {
         cache_path.set_extension("inner.txt");
@@ -3388,25 +3673,24 @@ fn emit_module_tree(
     out: &mut String,
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
-    model_hash: u64,
-    cg_hash: u64,
+    dep: &DepHashes,
     index: &ModuleIndex,
     ec: &mut ExpandCache,
 ) -> Result<(), String> {
     let children: Vec<String> = index.children_of(path).to_vec();
-    let own = module_own_text(model, path, cg, cache_dir, model_hash, cg_hash, index, ec)?;
+    let own = module_own_text(model, path, cg, cache_dir, dep, index, ec)?;
     out.push_str(&own);
     for c in children {
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
             let text = pure_module_text(
-                model, &cp, cg, cache_dir, model_hash, cg_hash, index, false, ec,
+                model, &cp, cg, cache_dir, dep, index, false, ec,
             )?;
             out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash, index, ec)?;
+            emit_module_tree(model, &cp, out, cg, cache_dir, dep, index, ec)?;
             out.push_str("}\n\n");
         }
     }
@@ -3436,12 +3720,11 @@ pub fn emit_stub(
     out.push_str(&layout_source(layouts));
 
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
-    let model_hash = model_shape_hash(model);
-    let cg_hash = cg_helper_hash(cg);
     let t = Instant::now();
     let index = ModuleIndex::build(model);
+    let dep = DepHashes::build(model, cg, &index);
     let mut ec = ExpandCache::load(cache_dir);
-    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?;
+    emit_module_tree(model, &[], &mut out, cg, cache_dir, &dep, &index, &mut ec)?;
     if timing {
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
@@ -5806,15 +6089,14 @@ fn emit_split_crates(
     let t = Instant::now();
     let index = ModuleIndex::build(model);
     let mut ec = ExpandCache::load(cache_dir);
-    let model_hash = model_shape_hash(model);
-    let cg_hash = cg_helper_hash(cg);
+    let dep = DepHashes::build(model, cg, &index);
     let nodes = split_nodes(model, &index);
     if nodes.len() < 8 {
         return Err(format!("split: only {} module nodes", nodes.len()));
     }
     // Own text per node (root included when it has items).
     let mut texts: FastMap<Vec<String>, String> = FastMap::default();
-    let root_text = module_own_text(model, &[], cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?;
+    let root_text = module_own_text(model, &[], cg, cache_dir, &dep, &index, &mut ec)?;
     let has_root = !root_text.trim().is_empty();
     if has_root {
         let mut root_text = root_text;
@@ -5834,9 +6116,9 @@ fn emit_split_crates(
     }
     for p in &nodes {
         let mut text = if model.pure_paths.contains(p) {
-            pure_module_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, true, &mut ec)?
+            pure_module_text(model, p, cg, cache_dir, &dep, &index, true, &mut ec)?
         } else {
-            module_own_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?
+            module_own_text(model, p, cg, cache_dir, &dep, &index, &mut ec)?
         };
         // Dispatch lookups for this module's generic comps.
         let comps: &[String] = index
@@ -6594,11 +6876,7 @@ fn emit_crate_with(
         if timing {
             eprintln!("timing parse cache: ambiguous body lookup, full reparse");
         }
-        if tree {
-            crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
-        } else {
-            crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
-        }
+        crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir_early)?
     } else {
         model
     };
@@ -6670,11 +6948,8 @@ fn emit_crate_with(
         // stub render itself.
         let full_model;
         let render_model = if model.lazy_bodies {
-            full_model = if tree {
-                crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
-            } else {
-                crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
-            };
+            full_model =
+                crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir)?;
             &full_model
         } else {
             &model

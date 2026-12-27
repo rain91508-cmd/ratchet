@@ -356,6 +356,32 @@ pub fn resolve_name(name: &str) -> String {
     map_name(name)
 }
 
+// Const overlay: generic-parameter const bindings layered
+// over the global const map during instantiation
+// collection. Cloning the whole const map per resolve
+// (merged_consts) was O(consts) per call; the overlay is
+// consulted first by const_lookup, exact same semantics
+// (overlay wins, as the merged clone's inserts did).
+thread_local! {
+    static CONST_OVERLAY: std::cell::RefCell<Option<std::rc::Rc<FastMap<String, i128>>>> =
+        std::cell::RefCell::new(None);
+}
+
+pub fn set_const_overlay(map: Option<std::rc::Rc<FastMap<String, i128>>>) {
+    CONST_OVERLAY.with(|m| *m.borrow_mut() = map);
+}
+
+pub fn const_lookup(consts: &FastMap<String, i128>, name: &str) -> Option<i128> {
+    CONST_OVERLAY.with(|m| {
+        if let Some(overlay) = m.borrow().as_ref() {
+            if let Some(v) = overlay.get(name) {
+                return Some(*v);
+            }
+        }
+        consts.get(name).copied()
+    })
+}
+
 struct AliasSubst {
     types: FastMap<String, syn::Type>,
     consts: FastMap<String, syn::Expr>,
@@ -624,12 +650,12 @@ pub fn resolve_type_with_generics(
                                             ordered_args.push((true, Ty::Unit, len));
                                             continue;
                                         }
-                                        if let Some(v) = consts.get(&resolve_name(&id)).or_else(|| consts.get(&id)) {
+                                        if let Some(v) = const_lookup(consts, &resolve_name(&id)).or_else(|| const_lookup(consts, &id)) {
                                             if !type_params.contains(&id)
                                                 && !structs.contains(&id)
                                                 && !enums.contains(&id)
                                             {
-                                                let len = ArrayLen::Const(*v as usize);
+                                                let len = ArrayLen::Const(v as usize);
                                                 const_args.push(len.clone());
                                                 ordered_args.push((true, Ty::Unit, len));
                                                 continue;
@@ -944,18 +970,16 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &FastMap<String, i128>) -> Resul
                 let name = &segs[0];
                 // Module name map resolves a bare duplicate
                 // const to its qualified key.
-                consts
-                    .get(&resolve_name(name))
-                    .or_else(|| consts.get(name))
-                    .copied()
+                const_lookup(consts, &resolve_name(name))
+                    .or_else(|| const_lookup(consts, name))
                     .ok_or_else(|| format!("unknown const `{name}`"))
             } else {
                 // Qualified const path: keys are module path
                 // joined with the name (no `crate::` prefix).
                 let start = if segs[0] == "crate" { 1 } else { 0 };
                 let key = segs[start..].join("::");
-                if let Some(v) = consts.get(&key) {
-                    return Ok(*v);
+                if let Some(v) = const_lookup(consts, &key) {
+                    return Ok(v);
                 }
                 // Relative path: accept a unique suffix match.
                 let suffix = format!("::{key}");
