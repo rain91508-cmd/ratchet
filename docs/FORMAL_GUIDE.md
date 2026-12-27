@@ -42,9 +42,14 @@ skip-with-lines; `RATCHET_FORMAL_REQUIRE_SOLVERS=1` (or
 
 ## SVA properties (`sva!`)
 
-Primary surface is near-verbatim SVA. Leaves are census
-names, validated against the encoded component; unknown or
-out-of-fragment leaves refuse by name.
+Primary surface is near-verbatim SVA for the single-clock
+concurrent fragment — not IEEE 1800 syntax-equivalent
+(2026-12-27 syntax audit). Leaves are census names,
+validated against the encoded component; unknown or
+out-of-fragment leaves refuse by name, and every IEEE
+construct outside the fragment refuses naming the
+construct and the supported alternative (catalogue
+below; differential table `tests/sva_refusals.rs`).
 
 ```rust
 let props = ratchet::sva! {
@@ -165,6 +170,47 @@ let tail = ratchet::sva! {
     arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
 };
 ```
+
+Named-refusal catalogue (outside the fragment, refused
+by name at macro time, never silently dropped):
+statement forms — `restrict property`, `cover sequence`,
+immediate/deferred (`#0`/`final`) assertions, action
+blocks (`else $error`), `expect`, `property` declarations
+and ports, sequence ports/instances with actuals, local
+variables, match items `(seq, x = expr)`, `let`,
+`checker`, `default clocking`/`default disable iff`,
+`bind` in the surface, `$asserton`-family control tasks;
+clocking — omitted/default clock, non-`@(posedge clk)`
+edges, nested/multi-clock events, sequence event
+control `@(seq)`; sequence operators — `##[*]`/`##[+]`/
+`##[m:$]`, `[*0]`/`[+]`/`[*+]`/`[*m:n]`/`[*m:$]`,
+unbounded `[=n]`/`[=n:$]`, sequence `and`/`or`,
+`.matched`/`.ended`, constant-expression/parameter
+delay and repetition bounds (integer literals only);
+property operators — `not`/`and`/`or`/`implies`/`iff`
+(use `!`/`&&`/`||`/`->`), property `if`/`case`,
+followed-by `#-#`/`#=#`, `nexttime`/`s_nexttime`,
+ranged `always [m:n]`/`s_eventually [m:n]`, weak
+`eventually`, `s_always`, `until_with`/`s_until_with`,
+abort family `accept_on`/`reject_on`/`sync_*`,
+`strong(seq)`/`weak(seq)`, nested `disable iff`;
+system functions — `$past(expr, n, enable, clock)`
+arguments, sampled-value clock arguments, `$sampled`,
+`$global_clock`, `$inferred_clock`/`$inferred_disable`,
+unknown `$name` functions/tasks; expression breadth —
+bitwise/reduction `& | ^ ~`, shifts, ternary `?:`,
+`inside {}`, case/wildcard equality `=== !== ==? !=?`,
+concatenation/replication/streaming `{..}`, part and
+indexed part selects, variable/constant-expression
+indices, function calls (in-block `spec` calls only),
+string and sized based literals. `x[3]` is the const
+family index, not an IEEE bit select. Cast and
+unsized-literal spellings that do not tokenize as Rust
+macro input (`int'(x)`, `'0`) fail at Rust lexing before
+the macro runs; spellings that reach the macro
+(`4'b1010`, `'b1010`) refuse by name. A census leaf
+named like a keyword (`eventually`, `and`) shadows the
+refusal table and still parses as a leaf.
 
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules
