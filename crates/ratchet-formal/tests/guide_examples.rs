@@ -141,8 +141,9 @@ fn guide_expr_examples() {
         e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
         e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
         e7: cover property (@(posedge clk) count ==? 4'b10??);
+        e8: assert property (@(posedge clk) count + count == 4'd14 |-> count == 4'd7 || count == 4'd15);
     };
-    assert_eq!(expr.len(), 7);
+    assert_eq!(expr.len(), 8);
 }
 
 #[test]
@@ -326,4 +327,23 @@ impl CounterCL {
     assert_eq!(encoded.probe_layers.len(), 1);
     assert_eq!(encoded.probe_leaves, vec!["count_probe"]);
     assert!(encoded.ts.leaves.contains_key("count_probe"));
+}
+
+#[test]
+fn guide_followed_by_examples() {
+    let followed = ratchet::sva! {
+        census(req, grant, busy, done);
+        f1: assert property (@(posedge clk) req ##1 grant #-# busy);
+        f2: assert property (@(posedge clk) req #=# grant);
+        f3: cover property (@(posedge clk) req |-> grant #-# busy |-> done);
+    };
+    assert_eq!(followed.len(), 3);
+    assert!(matches!(
+        followed[0].prop,
+        ratchet_formal::prop::Prop::FollowedBy(true, ..)
+    ));
+    assert!(matches!(
+        followed[1].prop,
+        ratchet_formal::prop::Prop::FollowedBy(false, ..)
+    ));
 }

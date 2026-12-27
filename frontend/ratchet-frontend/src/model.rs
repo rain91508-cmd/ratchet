@@ -239,6 +239,12 @@ pub struct Model {
     /// re-parse without the fragment cache.
     pub body_lookup_failed: bool,
     pub source_hash: u64,
+    /// Hash of header sources only (fn bodies blanked;
+    /// full source for files without a fragment). Equal
+    /// header_hash + equal instantiations => layouts and
+    /// dep-ctx are identical, which the resident session
+    /// memoizes across body-only edits.
+    pub header_hash: u64,
     pub source_files: Vec<(String, u64)>,
 }
 
@@ -1329,6 +1335,7 @@ fn collect_items(
     out_files: &mut Vec<u32>,
     pure_paths: &mut FastSet<Vec<String>>,
     source_hash: &mut crate::hash::FastHasher,
+    header_hash: &mut crate::hash::FastHasher,
     source_files: &mut Vec<(String, u64)>,
     ctx: &mut CollectCtx,
 ) -> Result<(), String> {
@@ -1338,13 +1345,13 @@ fn collect_items(
     if !seen.insert(canon.clone()) {
         return Ok(());
     }
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    let file_hash = crate::hash::fast_hash(src.as_bytes());
+    let (src_rc, file_hash) = crate::resident::read_source(&canon, path)?;
+    let src: &str = &src_rc;
     let file_id = source_files.len() as u32;
     source_files.push((canon.to_string_lossy().to_string(), file_hash));
     source_hash.write_bytes(canon.to_string_lossy().as_bytes());
     source_hash.write_bytes(src.as_bytes());
+    header_hash.write_bytes(canon.to_string_lossy().as_bytes());
     // Header/body split: on a fragment hit, syn-parse only
     // the header source (fn bodies blanked, positions
     // preserved) and register lazy bodies. On a miss,
@@ -1352,12 +1359,21 @@ fn collect_items(
     let mut header_items: Option<Vec<syn::Item>> = None;
     if crate::parse_cache::cache_enabled() {
         if let Some(dir) = &ctx.cache_dir {
-            if let Some(frag) = crate::parse_cache::load_fragment(dir, &canon, file_hash) {
-                if let Ok(file) = syn::parse_file(&frag.header_src) {
+            if let Some(frag) = crate::parse_cache::load_fragment_memo(dir, &canon, file_hash) {
+                if let Some(items) = crate::parse_cache::header_items(&canon, &frag.header_src) {
+                    if crate::resident::enabled() {
+                        header_hash.write_u64(crate::parse_cache::header_token_hash(
+                            &canon,
+                            &frag.header_src,
+                            &items,
+                        ));
+                    } else {
+                        header_hash.write_bytes(frag.header_src.as_bytes());
+                    }
                     ctx.register(frag);
                     ctx.lazy_bodies = true;
                     ctx.hits += 1;
-                    header_items = Some(file.items);
+                    header_items = Some(items);
                 }
             }
         }
@@ -1366,18 +1382,42 @@ fn collect_items(
         Some(items) => items,
         None => {
             let file =
-                syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+                syn::parse_file(src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            let mut hashed_header = false;
             if crate::parse_cache::cache_enabled() && ctx.cache_dir.is_some() {
                 if let Some(frag) = crate::parse_cache::build_fragment(
                     ctx.cache_dir.as_deref(),
                     &canon,
-                    &src,
+                    src,
                     file_hash,
                     &file.items,
                 ) {
+                    if crate::resident::enabled() {
+                        match crate::parse_cache::header_items(&canon, &frag.header_src) {
+                            Some(hitems) => header_hash.write_u64(
+                                crate::parse_cache::header_token_hash(
+                                    &canon,
+                                    &frag.header_src,
+                                    &hitems,
+                                ),
+                            ),
+                            None => header_hash.write_bytes(frag.header_src.as_bytes()),
+                        }
+                    } else {
+                        header_hash.write_bytes(frag.header_src.as_bytes());
+                    }
+                    hashed_header = true;
+                    if let Some(dir) = &ctx.cache_dir {
+                        crate::parse_cache::note_fragment(dir, &canon, file_hash, &frag);
+                    }
                     ctx.register(frag);
                     ctx.misses += 1;
                 }
+            }
+            if !hashed_header {
+                // No fragment: header is the full source, so
+                // any edit (body included) changes header_hash.
+                header_hash.write_bytes(src.as_bytes());
             }
             file.items
         }
@@ -1400,6 +1440,7 @@ fn collect_items(
         file_id,
         pure_paths,
         source_hash,
+        header_hash,
         source_files,
         ctx,
     )
@@ -1416,6 +1457,7 @@ fn collect_mod_items(
     file_id: u32,
     pure_paths: &mut FastSet<Vec<String>>,
     source_hash: &mut crate::hash::FastHasher,
+    header_hash: &mut crate::hash::FastHasher,
     source_files: &mut Vec<(String, u64)>,
     ctx: &mut CollectCtx,
 ) -> Result<(), String> {
@@ -1433,7 +1475,7 @@ fn collect_mod_items(
                         pure_paths.insert(child.clone());
                     }
                     let child_dir = mod_dir.join(&name);
-                    collect_mod_items(sub_items, recurse_mods, seen, &child, &child_dir, out, out_files, file_id, pure_paths, source_hash, source_files, ctx)?;
+                    collect_mod_items(sub_items, recurse_mods, seen, &child, &child_dir, out, out_files, file_id, pure_paths, source_hash, header_hash, source_files, ctx)?;
                 } else if recurse_mods {
                     let cand1 = mod_dir.join(format!("{name}.rs"));
                     let cand2 = mod_dir.join(&name).join("mod.rs");
@@ -1445,7 +1487,7 @@ fn collect_mod_items(
                         None
                     };
                     if let Some(t) = target {
-                        collect_items(&t, recurse_mods, seen, &child, out, out_files, pure_paths, source_hash, source_files, ctx)?;
+                        collect_items(&t, recurse_mods, seen, &child, out, out_files, pure_paths, source_hash, header_hash, source_files, ctx)?;
                     } else {
                         out.push((prefix.to_vec(), syn::Item::Mod(m)));
                     out_files.push(file_id);
@@ -2180,6 +2222,7 @@ fn parse_model_inner(
             Vec<u32>,
             FastSet<Vec<String>>,
             crate::hash::FastHasher,
+            crate::hash::FastHasher,
             Vec<(String, u64)>,
             CollectCtx,
         ),
@@ -2190,6 +2233,7 @@ fn parse_model_inner(
         let mut pure_paths: FastSet<Vec<String>> = FastSet::default();
         let mut seen: FastSet<PathBuf> = FastSet::default();
         let mut source_hash = crate::hash::FastHasher::new();
+        let mut header_hash = crate::hash::FastHasher::new();
         let mut source_files: Vec<(String, u64)> = Vec::new();
         let mut ctx = CollectCtx {
             cache_dir: cache_dir.map(|d| d.to_path_buf()),
@@ -2201,13 +2245,13 @@ fn parse_model_inner(
             misses: 0,
         };
         for p in paths {
-            collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut item_files, &mut pure_paths, &mut source_hash, &mut source_files, &mut ctx)?;
+            collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut item_files, &mut pure_paths, &mut source_hash, &mut header_hash, &mut source_files, &mut ctx)?;
         }
-        Ok((module_items, item_files, pure_paths, source_hash, source_files, ctx))
+        Ok((module_items, item_files, pure_paths, source_hash, header_hash, source_files, ctx))
     };
-    let (module_items, item_files, pure_paths, source_hash, source_files, mut ctx) =
+    let (module_items, item_files, pure_paths, source_hash, header_hash, source_files, mut ctx) =
         collect_all(cache_dir)?;
-    let (module_items, item_files, pure_paths, source_hash, source_files, ctx) =
+    let (module_items, item_files, pure_paths, source_hash, header_hash, source_files, ctx) =
         if ctx.ambiguous && ctx.lazy_bodies {
             if timing {
                 eprintln!("timing parse cache: ambiguous fn identity, full reparse");
@@ -2218,7 +2262,7 @@ fn parse_model_inner(
                 // Full bodies present; just don't trust lookup.
                 ctx.bodies.clear();
             }
-            (module_items, item_files, pure_paths, source_hash, source_files, ctx)
+            (module_items, item_files, pure_paths, source_hash, header_hash, source_files, ctx)
         };
     let mut body_ctx = ctx;
 
@@ -4358,6 +4402,7 @@ fn parse_model_inner(
         lazy_bodies: body_ctx.lazy_bodies,
         body_lookup_failed: body_ctx.lookup_failed,
         source_hash: source_hash.finish(),
+        header_hash: header_hash.finish(),
         source_files,
     })
 }
@@ -4515,6 +4560,36 @@ impl Model {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Hash of the instantiation sets (component + struct).
+    /// Together with header_hash this keys resident memos
+    /// of layouts/dep-ctx: everything else those derive
+    /// from is header text, but turbofish in bodies can
+    /// add instantiations without touching headers.
+    pub fn instantiation_hash(&self) -> u64 {
+        let mut h = crate::hash::FastHasher::new();
+        for inst in &self.instantiations {
+            h.write_str(&inst.mangled);
+            for t in &inst.type_args {
+                h.write_str(&t.key());
+            }
+            for (n, t, v) in &inst.const_args {
+                h.write_str(n);
+                h.write_str(&t.key());
+                h.write_u64(*v as u64);
+            }
+        }
+        for inst in &self.struct_instantiations {
+            h.write_str(&inst.mangled);
+            for t in &inst.type_args {
+                h.write_str(&t.key());
+            }
+            for v in &inst.const_args {
+                h.write_u64(*v as u64);
+            }
+        }
+        h.finish()
     }
 
     pub fn const_vals(&self) -> FastMap<String, i128> {

@@ -400,6 +400,38 @@ let abort_ranged = ratchet::sva! {
 };
 ```
 
+Followed-by (IEEE 1800 16.12.9): `seq #-# p` starts
+the property `p` at a `seq` match end, `seq #=# p`
+the cycle after. It is the existential dual of
+implication — true iff some match end has `p` holding
+there; no `seq` match is false, never vacuous
+(equivalently `not (seq |-> not p)`, where implication
+requires `p` at every match end). The left operand
+must be a sequence (a property-form or empty-match
+left operand refuses by name); the right operand is
+any property, and the operators are right-associative
+with `|->`/`|=>` (`a |-> b #-# c |-> d` is
+`a |-> (b #-# (c |-> d))`). Combinators
+`followed_by(seq, p)` / `followed_by_next(seq, p)`.
+Bounded forms are exact on evaluator/SMT/monitor and
+native emission is the deciding-cycle expansion
+(Verilator 5.055 rejects a sequence antecedent of
+followed-by, checked); a liveness sequence or
+property refuses SMT/monitor by name and native
+spells `seq #-# p` / `seq #=# p` for external formal
+tools. A disable/abort over a bounded followed-by
+refuses native by name (deciding-cycle expansion
+body; monitor/SMT/evaluator exact).
+
+```rust
+let followed = ratchet::sva! {
+    census(req, grant, busy, done);
+    f1: assert property (@(posedge clk) req ##1 grant #-# busy);
+    f2: assert property (@(posedge clk) req #=# grant);
+    f3: cover property (@(posedge clk) req |-> grant #-# busy |-> done);
+};
+```
+
 Statement forms: `restrict property` (formal-only
 directive: ignored in simulation evaluation — never a
 violation, no action block — and a legality constraint
@@ -468,24 +500,37 @@ not Rust: equality binds tighter than `&`, so
 `(count & 2) == 2` for the other reading. Bare `x[3]`
 stays the const family index, not a bit select; spell a
 bit select `x[3:3]`, `x[i]`, or `(x)[3]`. Width
-semantics, named: property arithmetic is mathematical —
-add/shift/bitwise results do not truncate to a leaf
-width — and the width-carrying forms are sized literals,
-selects, and casts `(x as u8)`. Bare `~x` and reduction
-`&x`/`~&x` need the leaf width trace rows do not carry,
-so the concrete evaluator is undecided for them (exact
-under `& const`, a select, or a cast for `~x`) while
-SMT/monitor/native are exact at the bound width; a
-signed sized literal compared against a leaf is likewise
-evaluator-undecided and exact on the bound routes.
+semantics are IEEE-true at a binding: a comparison
+sizes both sides to the wider operand and truncates
+there (`count + count == 4'd14` holds at count 15 on a
+4-bit leaf), an unsized constant is 32-bit signed (so
+`count + 1 == 0` does not wrap at the leaf width, and
+`count == 20` is false, never `count == 4`), signedness
+holds only when every operand is signed (one unsigned
+operand makes the expression unsigned and zero-extends:
+`count == 4'sb1111` holds at count 15, `count > -1` is
+false), shifts take the left operand's size with a
+self-determined shift amount, a bare arithmetic
+expression is self-determined (`count + count` as a
+boolean wraps at 4 bits), and select/concat/reduction
+operands are self-determined. SMT compilation, monitor
+RTL, and native SVA apply the sizing from the census /
+bound leaves automatically; the concrete evaluator
+takes it through `eval_with_widths` /
+`check_trace_with_widths` (unbound `eval` has no leaf
+widths in its trace rows, so bare `~x`, `&x`/`~&x`,
+signed-sized-vs-leaf, and bare-leaf concat stay
+undecided there, never a wrong pass). Int-sorted
+(count-like) leaves keep mathematical arithmetic at
+every route: the census carries no SV width for them.
 Concatenation `{a, b}` and replication `{n{a}}` are
 width-carrying: operand widths sum (leaf width at the
 binding, static width for sized literals/selects/casts),
 an unsized constant operand refuses by name (IEEE), and
 streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
 evaluator is exact when every operand width is static
-and undecided for a bare-leaf operand, SMT/monitor/
-native exact at the bound width. `e inside {v, [lo:hi]}`
+or bound, and undecided for a bare-leaf operand
+unbound. `e inside {v, [lo:hi]}`
 desugars to the equality/range disjunction (native
 emission spells the expansion; a pattern item
 `4'b10xx` matches don't-care bits). Case equality
@@ -508,6 +553,7 @@ let expr = ratchet::sva! {
     e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
     e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
     e7: cover property (@(posedge clk) count ==? 4'b10??);
+        e8: assert property (@(posedge clk) count + count == 4'd14 |-> count == 4'd7 || count == 4'd15);
 };
 ```
 
@@ -617,7 +663,7 @@ sequence event control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 undeclared parameter bounds (declare
 `parameter`/`localparam` in-block); property operators —
-followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
+IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
 system functions — non-`@(posedge clk)` sampled-value
@@ -657,7 +703,8 @@ nested combinator), and a disable over a deciding-cycle
 expansion body (bounded until with boolean sides, bounded
 goto/non-consecutive/intersect/throughout/within/
 first_match, bounded repetition/concatenation/sequence
-and-or, bounded sequence implication) refuses because
+and-or, bounded sequence implication, bounded
+followed-by) refuses because
 that SVA attempt stays
 pending until attempt+window — monitor/SMT/evaluator are
 exact for those bodies. SMT/monitor disable expansion

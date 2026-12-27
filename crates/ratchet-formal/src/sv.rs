@@ -931,11 +931,34 @@ fn arith_cmp_expr(
             PropExpr::Neg(inner) => {
                 let (x, w, signed) =
                     arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                // Negation at the context width: resize
+                // the operand first.
+                let (x, w) = match ctx {
+                    Some((cs, cw)) if cw > w => (
+                        if cs {
+                            format!("{cw}'($signed({x}))")
+                        } else {
+                            format!("{cw}'($unsigned({x}))")
+                        },
+                        cw,
+                    ),
+                    _ => (x, w),
+                };
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
                 let (x, xw, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
-                let text = if xw != *w {
+                let text = if xw < *w {
+                    // Widening cast extends per its
+                    // signedness (a plain size cast of an
+                    // unsigned leaf zero-extends even
+                    // under a signed context).
+                    if *signed {
+                        format!("{w}'($signed({x}))")
+                    } else {
+                        format!("{w}'($unsigned({x}))")
+                    }
+                } else if xw != *w {
                     format!("{w}'({x})")
                 } else {
                     x
@@ -957,8 +980,19 @@ fn arith_cmp_expr(
             }
             PropExpr::BitNot(inner) => {
                 let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                // Bitwise not at the context width:
+                // resize the operand first, then invert
+                // (a cast around ~x would zero-extend
+                // the narrow inversion).
                 let text = match ctx {
-                    Some((_, cw)) if cw != w => format!("{cw}'(~{x})"),
+                    Some((cs, cw)) if cw > w => {
+                        if cs {
+                            format!("(~{cw}'($signed({x})))")
+                        } else {
+                            format!("(~{cw}'($unsigned({x})))")
+                        }
+                    }
+                    Some((_, cw)) if cw < w => format!("{cw}'(~{x})"),
                     _ => format!("(~{x})"),
                 };
                 Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
@@ -1177,16 +1211,25 @@ fn arith_cmp_expr(
             PropExpr::Bin(bop, a, b) => {
                 let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
                 let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
-                let signed = sx || sy;
+                // IEEE signedness: signed only when every
+                // operand is signed (shift: the left
+                // operand alone); one unsigned operand
+                // zero-extends both.
+                let signed = if matches!(*bop, "<<" | ">>" | ">>>") {
+                    sx
+                } else {
+                    sx && sy
+                };
                 let (x, y) = if signed {
                     (format!("$signed({x})"), format!("$signed({y})"))
                 } else {
                     (x, y)
                 };
-                // Mathematical arithmetic, matching the
-                // SMT compiler: resize operands to 128
-                // (or the cast width) so leaf-width
-                // truncation never leaks into the result.
+                // Resize operands to the context width,
+                // matching the SMT compiler: at a binding
+                // that is the IEEE sizing width, so
+                // results truncate there; unbound forms
+                // widen to 128.
                 let target = ctx
                     .map(|(_, w)| w)
                     .unwrap_or(128)
@@ -1200,7 +1243,7 @@ fn arith_cmp_expr(
     }
     let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None, base, native)?;
     let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None, base, native)?;
-    let (x, y) = if sx || sy {
+    let (x, y) = if sx && sy {
         (format!("$signed({x})"), format!("$signed({y})"))
     } else {
         (x, y)
@@ -1275,6 +1318,7 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Iff(a, b)
         | Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
+        | Prop::FollowedBy(_, a, b)
         | Prop::DisableIf(a, b)
         | Prop::Abort(_, a, b)
         | Prop::Intersect(a, b)
@@ -1353,6 +1397,20 @@ fn lit(v: u128, w: u32) -> String {
     format!("{w}'h{:x}", v & mask)
 }
 
+/// Leaf widths of a binding set for IEEE expression
+/// sizing (Bool = 1 bit, BV = its width, both unsigned;
+/// Int absent: mathematical arithmetic).
+fn binding_widths(bindings: &[BoundLeaf]) -> crate::prop::LeafWidths {
+    bindings
+        .iter()
+        .filter_map(|b| match b.sort {
+            Sort::Bool => Some((b.leaf.clone(), (false, 1))),
+            Sort::Bv(w) => Some((b.leaf.clone(), (false, w))),
+            Sort::Int => None,
+        })
+        .collect()
+}
+
 /// Emit a plain-RTL monitor module for one named property.
 /// Leaf inputs are `in_<leaf>`; the instantiating wrapper
 /// connects each to the bound DUT expression.
@@ -1364,7 +1422,9 @@ pub fn emit_monitor(
     named
         .validate_form()
         .map_err(|e| format!("monitor: {e}"))?;
-    let prop = &named.prop;
+    // IEEE expression sizing at this binding.
+    let bound_prop = named.prop.bind_leaf_widths(&binding_widths(bindings));
+    let prop = &bound_prop;
     if let Some(e) = prop.breadth_error() {
         return Err(format!("monitor: {e}"));
     }
@@ -2073,6 +2133,36 @@ pub fn emit_monitor(
                         prop_expr(b, d + shift, by_leaf, leaf_at)?
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Some match end with p holding there
+                // (existential dual of implication).
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                if a.admits_empty() {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "monitor: followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(format!(
+                        "({} && {})",
+                        seq_end_expr(a, d, d + o, by_leaf, leaf_at)?,
+                        prop_expr(b, d + o + shift, by_leaf, leaf_at)?
+                    ));
+                }
+                format!("({})", terms.join(" || "))
             }
             Prop::Implies(a, b) => format!(
                 "(!{} || {})",
@@ -3171,6 +3261,32 @@ pub fn emit_monitor(
                         bool_and(vec![at, bf]),
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential dual of the implication pair.
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "monitor: followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for o in 0..=w {
+                    let (et, ef) =
+                        seq_end_pair(a, d, d + o, horizon, by_leaf, leaf_at)?;
+                    let (bt, bf) =
+                        prop_pair(b, d + o + shift, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(bool_and(vec![et, bt]));
+                    false_terms.push(bool_or(vec![ef, bf]));
+                }
+                (bool_or(true_terms), bool_and(false_terms))
             }
             Prop::Implies(a, b) => {
                 let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
@@ -5052,6 +5168,34 @@ fn sva_deciding_pair_formula(
                 )
             }
         }
+        Prop::FollowedBy(overlap, a, b) => {
+            // Existential dual of the implication pair
+            // above, as a deciding-cycle formula.
+            let shift = if *overlap { 0 } else { 1 };
+            let w = a.window().ok_or_else(|| {
+                "native SVA: followed-by sequence is liveness with no deciding-cycle expansion (refused by name)"
+                    .to_string()
+            })? as i64;
+            let mut true_terms = Vec::new();
+            let mut false_terms = Vec::new();
+            for o in 0..=w {
+                let end_f =
+                    sva_seq_end_formula(a, d, d + o, window, by_leaf, kind)?;
+                let (bt, bf) = sva_deciding_pair_formula(
+                    b,
+                    d + o + shift,
+                    window,
+                    by_leaf,
+                    kind,
+                )?;
+                true_terms.push(format!("({end_f} && {bt})"));
+                false_terms.push(format!("(!{end_f} || {bf})"));
+            }
+            (
+                format!("({})", true_terms.join(" || ")),
+                format!("({})", false_terms.join(" && ")),
+            )
+        }
         Prop::Past(p) => {
             sva_deciding_pair_formula(p, d - 1, window, by_leaf, kind)?
         }
@@ -5297,6 +5441,55 @@ fn sva_translate(
                         fa.text(),
                         fb.text()
                     ))
+                }
+            }
+        }
+        Prop::FollowedBy(overlap, a, b) => {
+            let shift = if *overlap { 0 } else { 1 };
+            let op = if *overlap { "#-#" } else { "#=#" };
+            if a.admits_empty() {
+                return Err(format!(
+                    "native SVA: followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                ));
+            }
+            match (a.window(), b.window()) {
+                (Some(aw), Some(bw)) => {
+                    // Bounded sequence + bounded property:
+                    // deciding-cycle expansion, exact at
+                    // attempt+aw+shift+bw, like bounded
+                    // sequence implication (native spelling
+                    // would decide at the match end, and
+                    // Verilator 5.055 rejects a sequence
+                    // antecedent of followed-by, checked).
+                    let w = aw as i64 + shift + bw as i64;
+                    if w > 128 {
+                        return Err(format!(
+                            "native SVA: followed-by {op} window {w} exceeds the named expansion cap 128 (refused by name)"
+                        ));
+                    }
+                    let (true_f, _false_f) =
+                        sva_deciding_pair_formula(prop, 0, w, by_leaf, kind)?;
+                    if w == 0 {
+                        SvaForm::Bool(true_f)
+                    } else {
+                        SvaForm::Prop(format!("(##{w} {true_f})"))
+                    }
+                }
+                _ => {
+                    // Liveness sequence or property: native
+                    // followed-by spelling of the sequence,
+                    // property as-is.
+                    match sva_translate_seq(a, by_leaf)? {
+                        Some(x) => {
+                            let fb = sva_translate(b, by_leaf, kind)?;
+                            SvaForm::Prop(format!("({x} {op} {})", fb.text()))
+                        }
+                        None => {
+                            return Err(format!(
+                                "native SVA: followed-by {op} sequence has no native sequence spelling (bounded goto/intersect/throughout/within/first_match or [*0:hi] repetition operand; named refusal -- evaluator/SMT/monitor are exact for bounded sequences)"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -5788,6 +5981,12 @@ pub fn emit_native_sva(
     named
         .validate_form()
         .map_err(|e| format!("native SVA: {e}"))?;
+    // IEEE expression sizing at this binding.
+    let bound_named = NamedProp {
+        prop: named.prop.bind_leaf_widths(&binding_widths(bindings)),
+        ..named.clone()
+    };
+    let named = &bound_named;
     // Top-level disable extraction: `disable iff (c) p`,
     // `always disable_if(c, p)`, and
     // `disable_if(c, always p)` all unwrap to per-attempt
@@ -5845,6 +6044,7 @@ pub fn emit_native_sva(
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -5980,6 +6180,16 @@ pub fn emit_native_sva(
                     && a.window().is_some()
                     && a.window() != Some(0)
                     && b.window().is_some())
+                    || contains_deciding_expansion(a, by_leaf)
+                    || contains_deciding_expansion(b, by_leaf)
+            }
+            Prop::FollowedBy(_, a, b) => {
+                // Bounded sequence + bounded property
+                // expands to the deciding cycle (boolean
+                // sequence included: the expansion is
+                // ##window, pending past the logical
+                // decision for the non-overlap form).
+                (a.window().is_some() && b.window().is_some())
                     || contains_deciding_expansion(a, by_leaf)
                     || contains_deciding_expansion(b, by_leaf)
             }

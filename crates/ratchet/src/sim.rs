@@ -2317,6 +2317,13 @@ impl Sim {
                         }
                     };
                     for t in targets {
+                        if t.comp == a.comp && inst_of(&t).latency.is_none() {
+                            return err(format!(
+                                "{display}: self-call through caller field `{}` bound to its own component {}; the callee would re-borrow the component already borrowed by the calling action (combinational self-loop) — use a pending/next boundary inside the component or a separate component",
+                                site.caller_field,
+                                self.comp_name(a.comp)
+                            ));
+                        }
                         if !touch.contains(&t.comp) {
                             touch.push(t.comp);
                         }
