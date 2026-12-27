@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "11";
+const STUB_MODULE_CACHE_VERSION: &str = "12";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -884,9 +884,16 @@ struct SourceManifest {
 
 fn frontend_version() -> String {
     format!(
-        "{}:{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{:016x}:{}:{}:{}:{}",
         crate::codegen::CACHE_VERSION,
         STUB_SIGNATURE_VERSION,
+        SPLIT_RENDER_CACHE_VERSION,
+        STUB_MODULE_CACHE_VERSION,
+        // Header text (extern decls etc.) is in every
+        // generated crate; a header change must invalidate
+        // the manifest fast path.
+        crate::hash::fast_hash(stub_header(true).as_bytes())
+            ^ crate::hash::fast_hash(stub_header(false).as_bytes()),
         std::env::var("RATCHET_FRONTEND_FORCE_FALLBACK").unwrap_or_default(),
         std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
@@ -1013,7 +1020,7 @@ fn action_wrapper_block(
         Ok(syn::parse_quote!({
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", crate::__cl_fault_message(__cl_code));
+                unsafe { crate::__cl_fault_panic(__cl_code) }
             }
         }))
     } else {
@@ -1032,7 +1039,7 @@ fn action_wrapper_block(
             let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", crate::__cl_fault_message(__cl_code));
+                unsafe { crate::__cl_fault_panic(__cl_code) }
             }
             unsafe { __cl_out.assume_init() }
         }))
@@ -1549,7 +1556,7 @@ fn dispatch_blanket_impls_source(
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", crate::__cl_fault_message(__cl_code));
+                        unsafe { crate::__cl_fault_panic(__cl_code) }
                     }
                 }
             } else {
@@ -1566,7 +1573,7 @@ fn dispatch_blanket_impls_source(
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", crate::__cl_fault_message(__cl_code));
+                        unsafe { crate::__cl_fault_panic(__cl_code) }
                     }
                     unsafe { __cl_out.assume_init() }
                 }
@@ -2661,6 +2668,13 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     for (code, msg) in standard {
         arms.push_str(&format!("        {code} => {msg:?},\n"));
     }
+    // Dynamic arms sorted by code and deduped: the table
+    // text depends only on the fault set, not on entry
+    // compile/merge order. (Same code with a different
+    // message is rejected in codegen::emit_object.)
+    let mut dynamic: Vec<&(i32, String)> = dynamic.iter().collect();
+    dynamic.sort();
+    dynamic.dedup();
     for (code, msg) in dynamic {
         arms.push_str(&format!("        {code} => {msg:?},\n"));
     }
@@ -2669,6 +2683,21 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     match code {{
 {arms}        _ => "CL hard error: unknown fault",
     }}
+}}
+
+/// Panic with the fault message for `code`. Exported as
+/// the plain symbol `__cl_fault_panic` so generated
+/// wrappers in other crates can declare it `extern "C-unwind"`
+/// (unwinding, so the panic propagates like a Rust panic)
+/// instead of depending on the fault crate: a fault-table
+/// change then recompiles only this crate and the main
+/// crate, not every module crate with a wrapper. The
+/// Rust name differs so the extern declaration in the
+/// shared stub header does not clash with the definition
+/// in the fault crate itself.
+#[export_name = "__cl_fault_panic"]
+pub extern "C-unwind" fn __cl_fault_panic_impl(code: i32) -> ! {{
+    panic!("{{}}", __cl_fault_message(code))
 }}
 
 "#
@@ -3826,6 +3855,7 @@ pub fn emit_stub(
         out.push_str("extern crate ratchet_abi;\n\n");
     }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out.push_str("extern \"C-unwind\" { fn __cl_fault_panic(code: i32) -> !; }\n\n");
     out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
@@ -4538,7 +4568,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 17;
+const STUB_SIGNATURE_VERSION: u64 = 18;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -5091,7 +5121,9 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 //                     compiled actions/methods/helpers,
 //                     chunked by owning module (see
 //                     decl_chunk_plan). Depends on iface.
-//   retire_m0_fault   fault messages. No deps.
+//   retire_m0_fault   fault messages + __cl_fault_panic
+//                     symbol. No deps; only main depends
+//                     on it (wrappers declare it extern).
 //                     Splitting decl/fault out of iface keeps
 //                     layout/wrap chunks (Layouts-only users)
 //                     out of decl/fault-change rebuilds.
@@ -5138,6 +5170,10 @@ fn stub_header(has_plain_methods: bool) -> String {
         out.push_str("extern crate ratchet_abi;\n\n");
     }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    // Fault panic entry point, defined in the fault crate
+    // (see fault_message_source). Declared extern in every
+    // crate so wrappers need no fault-crate dependency.
+    out.push_str("extern \"C-unwind\" { fn __cl_fault_panic(code: i32) -> !; }\n\n");
     out
 }
 
@@ -5820,7 +5856,7 @@ fn node_deps(
         if first.starts_with("__cl_")
             || matches!(
                 first,
-                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_panic" | "__cl_align_up" | "__cl_max"
             )
         {
             iface = true;
@@ -5952,8 +5988,10 @@ fn rewrite_refs(
                 segs.join("::")
             )));
         }
-        if first == "__cl_fault_message" {
-            return Ok(Some(format!("{FAULT_CRATE}::{}", segs.join("::"))));
+        if first == "__cl_fault_panic" {
+            // Extern decl in every crate root (stub header);
+            // no fault-crate dependency.
+            return Ok(Some(format!("crate::{}", segs.join("::"))));
         }
         if first.starts_with("__cl_")
             && !matches!(first, "__cl_align_up" | "__cl_max")
@@ -6128,7 +6166,7 @@ const SPLIT_CHUNK_TARGET: usize = 128 * 1024;
 /// a shim edit then recompiled ~300 KB layout/wrap chunks
 /// that referenced the edited module in only a few items).
 const SPLIT_CHUNK_SMALL_TARGET: usize = 16 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 11;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 12;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -6387,10 +6425,12 @@ fn rewrite_decl_lookups(text: &str, crate_of: &FastMap<String, String>) -> Strin
     }
 }
 
-/// Add decl/fault deps iff the final crate text actually
+/// Add decl deps iff the final crate text actually
 /// references them (rewritten references are crate-qualified,
 /// so a substring check is exact up to string literals,
-/// which can only add a harmless extra dep).
+/// which can only add a harmless extra dep). Fault
+/// references are extern (see fault_message_source), so
+/// no crate depends on the fault crate except main.
 fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>) {
     // Decl chunk crates: retire_m0_iface_decl[_<chunk>]:: refs.
     let mut rest = text;
@@ -6404,9 +6444,6 @@ fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>
             deps.insert(format!("{DECL_CRATE}{}", &tail[..suffix_len]));
         }
         rest = &rest[pos + DECL_CRATE.len()..];
-    }
-    if text.contains(&format!("{FAULT_CRATE}::")) {
-        deps.insert(FAULT_CRATE.to_string());
     }
 }
 
@@ -6476,7 +6513,7 @@ fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
             // Decl/fault users group apart from no-dep items,
             // so a decl/fault change recompiles only chunks
             // that actually reference them.
-            if first == "__cl_fault_message" {
+            if first == "__cl_fault_panic" {
                 if !groups.iter().any(|g| g == "@fault") {
                     groups.push("@fault".to_string());
                 }
@@ -7531,10 +7568,13 @@ fn emit_crate_with(
             // by a previous emit so stale crates cannot be
             // picked up by the oracle/manifest.
             let _ = std::fs::remove_dir_all(out_dir.join("crates"));
+            // Key includes the stub signature (header,
+            // shape, layouts, cg): a header/wrapper change
+            // must not serve a stale cached stub.
             let stub_key = format!(
-                "stub_{:016x}_{:016x}.rs",
+                "stub_{sig:016x}_{:016x}_{:016x}.rs",
                 model.source_hash,
-                crate::hash::fast_hash_str(&format!("4|{cg_json}"))
+                crate::hash::fast_hash_str(&cg_json)
             );
             let stub_cache = cache_dir.join(&stub_key);
             let stub = if stub_cache.exists() {

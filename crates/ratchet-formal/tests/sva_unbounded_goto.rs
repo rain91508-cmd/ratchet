@@ -132,17 +132,18 @@ fn unbounded_goto_surface_and_refusals() {
         ("throughout(b, goto_unbounded(a, 2))", "not a bounded sequence"),
         ("within(goto_unbounded(a, 2), delay(2, b))", "not a bounded sequence"),
         ("first_match(goto_unbounded(a, 2))", "not a bounded sequence"),
-        ("triggered(goto_unbounded(a, 2))", "not a bounded sequence"),
+        ("triggered(goto_unbounded(a, 2))", "not a bounded nonempty sequence"),
     ] {
         let e: syn::Expr = syn::parse_str(text).unwrap();
         let err = parse_prop(&e).expect_err(text);
         assert!(err.contains(needle), "{text}: {err}");
     }
-    // sva! refusals by name: unbounded non-consecutive
-    // and bad counts.
+    // sva! refusals by name: bad counts (unbounded
+    // non-consecutive [=n]/[=n:$] supported since the
+    // 2026-12-27 repetition completion).
     for (text, needle) in [
-        ("census(a); assert property (@(posedge clk) a[=2]);", "non-consecutive"),
-        ("census(a); assert property (@(posedge clk) a[=2:$]);", "non-consecutive"),
+        ("census(a); assert property (@(posedge clk) a[=0]);", "count"),
+        ("census(a); assert property (@(posedge clk) a[=65:$]);", "count"),
         ("census(a); assert property (@(posedge clk) a[->0]);", "count"),
         ("census(a); assert property (@(posedge clk) a[->65]);", "cap 64"),
     ] {

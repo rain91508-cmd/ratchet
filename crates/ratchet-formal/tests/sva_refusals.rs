@@ -136,37 +136,30 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) @(posedge clk) req);",
             "multi-clock",
         ),
-        // Sequence operators.
-        ("assert property (@(posedge clk) req ##[*] grant);", "##[*]"),
-        ("assert property (@(posedge clk) req ##[+] grant);", "##[+]"),
-        (
-            "assert property (@(posedge clk) req ##[1:$] grant);",
-            "##[m:$] unbounded delay",
-        ),
-        (
-            "assert property (@(posedge clk) req[*0]);",
-            "[*0] empty-match",
-        ),
-        ("assert property (@(posedge clk) req[+]);", "[+] unbounded"),
+        // Sequence operators. Repetition completion
+        // (2026-12-27) supports [*m:n]/[*0]/[*m:$]/[*]/
+        // [+], ##[*]/##[+]/##[m:$], [=n]/[=n:$], and
+        // sequence and/or (positive controls below);
+        // malformed bounds refuse.
         (
             "assert property (@(posedge clk) req[*+]);",
-            "[*+] unbounded",
+            "[*+] repetition (not IEEE",
         ),
         (
-            "assert property (@(posedge clk) req[*1:$]);",
-            "[*m:$] unbounded repetition range",
+            "assert property (@(posedge clk) req[*2:1]);",
+            "bad [*m:n] repetition range",
         ),
         (
-            "assert property (@(posedge clk) req[*2:4]);",
-            "[*m:n] repetition range",
+            "assert property (@(posedge clk) req[*65]);",
+            "bad [*n] repetition count",
         ),
         (
-            "assert property (@(posedge clk) req[=2]);",
-            "unbounded [=n] non-consecutive",
+            "assert property (@(posedge clk) req[=0]);",
+            "bad unbounded repetition count",
         ),
         (
-            "assert property (@(posedge clk) req[=2:$]);",
-            "unbounded [=n] non-consecutive",
+            "assert property (@(posedge clk) req ##[2:1] grant);",
+            "bad ##[m:n] bounds",
         ),
         (
             "sequence handshake; req ##1 grant; endsequence \
@@ -347,36 +340,17 @@ fn sva_missing_constructs_refuse_by_name() {
             "$error action-block",
         ),
         // Boolean / arithmetic expression breadth:
-        // bitwise/shift/ternary/select/sized-literal forms
+        // bitwise/shift/ternary/select/sized-literal and
+        // concat/replication/inside/case/wildcard forms
         // are supported (near-misses below); the remaining
         // expression constructs refuse by name.
         (
-            "assert property (@(posedge clk) count inside {1, 2});",
-            "inside set-membership",
+            "assert property (@(posedge clk) {>>{count}} == 1);",
+            "streaming concatenation",
         ),
         (
-            "assert property (@(posedge clk) count === 1);",
-            "case equality ===",
-        ),
-        (
-            "assert property (@(posedge clk) count !== 1);",
-            "case inequality !==",
-        ),
-        (
-            "assert property (@(posedge clk) count ==? 1);",
-            "wildcard equality ==?",
-        ),
-        (
-            "assert property (@(posedge clk) count !=? 1);",
-            "wildcard inequality !=?",
-        ),
-        (
-            "assert property (@(posedge clk) {req, grant} == 1);",
-            "concatenation/replication/streaming",
-        ),
-        (
-            "assert property (@(posedge clk) {2{req}} == 1);",
-            "concatenation/replication/streaming",
+            "assert property (@(posedge clk) {1, req} == 1);",
+            "unsized constant operand",
         ),
         (
             "assert property (@(posedge clk) (req ##1 grant) & busy);",
@@ -397,7 +371,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
             "assert property (@(posedge clk) count == 4'bx101);",
-            "x/z digits",
+            "x/z digits (4-state; pattern digits",
         ),
         (
             "assert property (@(posedge clk) count == 129'b1);",
@@ -456,6 +430,21 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) req ##1 grant);",
         "assert property (@(posedge clk) req ##[1:4] grant);",
         "assert property (@(posedge clk) req[*2]);",
+        "assert property (@(posedge clk) req[*2:4]);",
+        "assert property (@(posedge clk) req[*0]);",
+        "assert property (@(posedge clk) req[*0:2] ##1 grant);",
+        "assert property (@(posedge clk) req[*1:$]);",
+        "assert property (@(posedge clk) req[*]);",
+        "assert property (@(posedge clk) req[+]);",
+        "assert property (@(posedge clk) req ##[*] grant);",
+        "assert property (@(posedge clk) req ##[+] grant);",
+        "assert property (@(posedge clk) req ##[1:$] grant);",
+        "assert property (@(posedge clk) req[=2]);",
+        "assert property (@(posedge clk) req[=2:$]);",
+        "assert property (@(posedge clk) req and grant);",
+        "assert property (@(posedge clk) req or grant);",
+        "assert property (@(posedge clk) (req ##1 grant) and busy[*2]);",
+        "assert property (@(posedge clk) req ##1 grant ##1 done);",
         "assert property (@(posedge clk) req[->2]);",
         "assert property (@(posedge clk) req[->2:$]);",
         "assert property (@(posedge clk) $past(req) |-> grant);",
@@ -525,6 +514,14 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) count == 4'b1010);",
         "assert property (@(posedge clk) count == 'b1010);",
         "assert property (@(posedge clk) count == 4'sb1111);",
+        "assert property (@(posedge clk) {count[3:2], req} == 3'b101);",
+        "assert property (@(posedge clk) {2{req}} == 2'b11);",
+        "assert property (@(posedge clk) count inside {1, [3:5], 9});",
+        "assert property (@(posedge clk) count inside {4'b10xx});",
+        "assert property (@(posedge clk) count === 1);",
+        "assert property (@(posedge clk) count !== 1);",
+        "assert property (@(posedge clk) count ==? 4'b10??);",
+        "assert property (@(posedge clk) count !=? 4'b10xx);",
         "sequence hs(sequence a, sequence b = grant); a ##1 b; endsequence \
          assert property (@(posedge clk) hs(req));",
         "sequence hs(sequence a, sequence b); a ##1 b; endsequence : hs \

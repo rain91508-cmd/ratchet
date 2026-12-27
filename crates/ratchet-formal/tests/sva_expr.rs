@@ -6,7 +6,9 @@
 //! AST exact, evaluator directed + mutation controls,
 //! SMT bad/hit vs evaluator over every leaf value,
 //! monitor RTL vs native SVA under Verilator at exact
-//! cycles. Width boundary pinned: bare `~x` / `&x` and a
+//! cycles. Concat/replication, `inside`, case/wildcard
+//! equality (2026-12-27) ride the same gates. Width
+//! boundary pinned: bare `~x` / `&x` and a
 //! signed sized literal against a leaf are evaluator-
 //! undecided (trace rows carry no leaf width) and exact
 //! on the bound SMT/monitor/native routes.
@@ -58,6 +60,11 @@ fn expr_surface_ast_and_precedence() {
         p_idx: assert property (@(posedge clk) count[i +: 2] == 2'b11);
         p_sized: assert property (@(posedge clk) count == 4'sd3);
         p_prec: assert property (@(posedge clk) count & 2 == 2);
+        p_concat: assert property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+        p_repl: assert property (@(posedge clk) {2{a}} == 2'b11);
+        p_inside: assert property (@(posedge clk) count inside {1, [3:5], 4'b10xx});
+        p_case: assert property (@(posedge clk) count === 4'd3);
+        p_wild: assert property (@(posedge clk) count ==? 4'b10??);
     };
     let got: Vec<Prop> = props.into_iter().map(|p| p.prop).collect();
     let cmp = |lhs: PropExpr, op: &'static str, rhs: PropExpr| Prop::ArithCmp {
@@ -160,6 +167,63 @@ fn expr_surface_ast_and_precedence() {
             "!=",
             PropExpr::Const(0),
         ),
+        cmp(
+            PropExpr::Concat(vec![
+                PropExpr::Select(
+                    Box::new(leaf("count")),
+                    Box::new(PropExpr::Const(2)),
+                    2,
+                ),
+                PropExpr::Select(
+                    Box::new(leaf("mask")),
+                    Box::new(PropExpr::Const(0)),
+                    2,
+                ),
+            ]),
+            "==",
+            PropExpr::SizedConst(10, 4, false),
+        ),
+        cmp(
+            PropExpr::Concat(vec![leaf("a"), leaf("a")]),
+            "==",
+            PropExpr::SizedConst(3, 2, false),
+        ),
+        Prop::Or(vec![
+            cmp(leaf("count"), "==", PropExpr::Const(1)),
+            Prop::And(vec![
+                cmp(leaf("count"), ">=", PropExpr::Const(3)),
+                cmp(leaf("count"), "<=", PropExpr::Const(5)),
+            ]),
+            // Pattern 4'b10xx: value 8, mask 1100, known
+            // MSB pins bits above the width to zero.
+            cmp(
+                PropExpr::Bin(
+                    "&",
+                    Box::new(leaf("count")),
+                    Box::new(PropExpr::SizedConst(
+                        (0b1100u128 | (u128::MAX << 4)) as i128,
+                        128,
+                        false,
+                    )),
+                ),
+                "==",
+                PropExpr::SizedConst(8, 4, false),
+            ),
+        ]),
+        cmp(leaf("count"), "==", PropExpr::SizedConst(3, 4, false)),
+        cmp(
+            PropExpr::Bin(
+                "&",
+                Box::new(leaf("count")),
+                Box::new(PropExpr::SizedConst(
+                    (0b1100u128 | (u128::MAX << 4)) as i128,
+                    128,
+                    false,
+                )),
+            ),
+            "==",
+            PropExpr::SizedConst(8, 4, false),
+        ),
     ];
     assert_eq!(got, want);
     // Precedence mutation: parenthesized form differs on
@@ -213,6 +277,35 @@ fn expr_evaluator_directed_and_mutations() {
         ("i != 0 && (count / i & 1) == 1", 0, 6, 2, Some(true)),
         ("a & b", 1, 0, 0, Some(false)),
         ("a | b", 1, 0, 0, Some(true)),
+        // Concat/replication: static-width operands are
+        // evaluator-exact (mask row is 0110).
+        ("{count[3:2], mask[1:0]} == 4'b1010", 0, 0b1010, 0, Some(true)),
+        ("{count[3:2], mask[1:0]} == 4'b1010", 0, 0b0110, 0, Some(false)),
+        ("{2{count[1:0]}} == 4'b1010", 0, 0b10, 0, Some(true)),
+        ("{2{count[1:0]}} == 4'b1010", 0, 0b01, 0, Some(false)),
+        ("{count[1:0], 2'b01} == 4'b1001", 0, 2, 0, Some(true)),
+        // Bare-leaf concat operand: evaluator-undecided.
+        ("{a, b} == 2'b10", 1, 0, 0, None),
+        // inside: values, ranges, patterns.
+        ("count inside {1, [3:5], 9}", 0, 4, 0, Some(true)),
+        ("count inside {1, [3:5], 9}", 0, 2, 0, Some(false)),
+        ("count inside {1, [3:5], 9}", 0, 9, 0, Some(true)),
+        ("count inside {4'b10xx}", 0, 0b1011, 0, Some(true)),
+        ("count inside {4'b10xx}", 0, 0b0111, 0, Some(false)),
+        // Known pattern MSB pins high bits to zero;
+        // a mask-only mutation would pass 26.
+        ("count inside {4'b10xx}", 0, 26, 0, Some(false)),
+        // Wildcard MSB leaves high bits free.
+        ("count inside {4'bx0xx}", 0, 26, 0, Some(true)),
+        ("count inside {4'bx0xx}", 0, 14, 0, Some(false)),
+        ("count ==? 4'b10??", 0, 11, 0, Some(true)),
+        ("count ==? 4'b10??", 0, 7, 0, Some(false)),
+        ("count !=? 4'b10??", 0, 7, 0, Some(true)),
+        ("4'b10?? ==? count", 0, 9, 0, Some(true)),
+        ("count === 4'd3", 0, 3, 0, Some(true)),
+        ("count === 4'd3", 0, 4, 0, Some(false)),
+        ("count !== 3", 0, 4, 0, Some(true)),
+        ("count inside {[2:3]} && a", 1, 3, 0, Some(true)),
     ];
     for (text, a, count, i, want) in cases {
         let rows = vec![row(*a, 0, *count, *i)];
@@ -227,11 +320,16 @@ fn expr_evaluator_directed_and_mutations() {
         ("count[1:3] == 1", "hi < lo"),
         ("count[i +: 0] == 1", "indexed part select width"),
         ("(a ? count) == 1", "ternary ?: without ':'"),
-        ("count == 4'bx101", "x/z digits"),
+        ("count == 4'bx101", "wildcard pattern literal outside"),
         ("count == 0'b1", "width 0"),
-        ("count inside {1, 2}", "inside set-membership"),
-        ("{a, b} == 1", "concatenation"),
-        ("count === 1", "case equality"),
+        ("{1, count} == 1", "unsized constant operand"),
+        ("{} == 1", "empty concatenation"),
+        ("{>>{count}} == 1", "streaming concatenation"),
+        ("count inside {}", "empty set"),
+        ("count inside {1,}", "trailing comma"),
+        ("count ==? 1", "requires a pattern literal"),
+        ("{65{a}} == 1", "replication count"),
+        ("inside {1, 2}", "without a left operand"),
     ] {
         let err = parse_prop_str(text, &SpecRegistry::default()).unwrap_err();
         assert!(err.contains(needle), "{text}: {err}");
@@ -271,6 +369,12 @@ fn expr_smt_bad_hit_differential() {
         "a | b",
         "count & 2 == 2",
         "(4'sb1000 >>> 1) == 4'sb1100",
+        "{count[3:2], mask[1:0]} == 4'b1010",
+        "{2{count[1:0]}} == 4'b1010",
+        "count inside {1, [3:5], 9}",
+        "count inside {4'b10xx}",
+        "count ==? 4'b10??",
+        "count === 4'd3",
     ];
     for text in texts {
         let prop = parse(text);
@@ -333,6 +437,24 @@ fn expr_smt_bad_hit_differential() {
         let env = BTreeMap::from([("a@0".to_string(), a)]);
         assert_eq!(hit.eval(&env) != 0, a == 0, "~a SMT a={a}");
     }
+    // Leaf concat: evaluator undecided (no leaf width
+    // in trace rows), SMT exact at bound widths
+    // (count 4 bits, mask 0110).
+    let prop = parse("{count, mask} == 8'b10100110");
+    for count in 0..16u128 {
+        let rows = vec![row(0, 0, count, 0)];
+        assert_eq!(prop.eval(&rows, 0), None, "leaf concat evaluator");
+        let env: BTreeMap<String, u128> = rows[0]
+            .iter()
+            .map(|(k, v)| (format!("{k}@0"), *v))
+            .collect();
+        let hit = prop.compile_hit_at(&ts, 0, 1).unwrap();
+        assert_eq!(
+            hit.eval(&env) != 0,
+            count == 0b1010,
+            "leaf concat SMT count={count}"
+        );
+    }
     println!("expr SMT bad/hit differential exact");
 }
 
@@ -359,6 +481,10 @@ fn expr_monitor_native_verilator_differential() {
         e_bitnot: cover property (@(posedge clk) (~count & 4'hf) == 4'hf);
         e_reduce: assert property (@(posedge clk) &count |-> count == 4'hf);
         e_sized: assert property (@(posedge clk) count == (a ? 4'sd3 : 4'sd5));
+        e_concat: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+        e_inside: cover property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+        e_wild: cover property (@(posedge clk) count ==? 4'b10??);
+        e_repl: assert property (@(posedge clk) {2{a}} == {a, a});
     };
     // Rows of (a, b, count, i); mask is tied to 0110.
     let rows: Vec<[u128; 4]> = vec![

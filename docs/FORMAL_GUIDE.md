@@ -68,7 +68,8 @@ let props = ratchet::sva! {
 ```
 
 Bounded fragment: `|->` overlapping, `|=>` non-overlapping,
-`##n`, `##[lo:hi]`, sequences, `[*n]`, `$past`,
+`##n`, `##[lo:hi]`, sequences, `[*n]`/`[*m:n]`/`[*0]`,
+sequence `and`/`or`, `$past`,
 sampled-value system functions (below), `disable iff`,
 bounded until/eventually, in-block
 `spec name(params) = <prop>;` declarations, bounded
@@ -124,7 +125,8 @@ IEEE occurrence-range goto `a[->2:4]` (combinator
 `goto_range(p, lo, hi)`) ends at the 2nd, 3rd, or 4th
 `a` whenever they come; non-consecutive `a[=2:4]`
 (`nonconsecutive_range(p, lo, hi)`) may end on any cycle
-whose `a` count so far is 2..=4. The colon form is the
+after the 2nd `a` while the count through the end is
+at most 4 (end rule below). The colon form is the
 IEEE count range, never a cycle bound (the cycle-bounded
 form spells `[->n within bound]`, above). Ranges are
 liveness like unbounded goto: three-valued evaluator,
@@ -146,11 +148,74 @@ operand (a temporal operand refuses by name there; a
 pending attempt does not fail at `$finish` — an SVA
 sequence property is weak, matching the evaluator,
 while the ranking discharge proves the match ends).
-Unbounded non-consecutive `[=n]`/`[=n:$]` still refuses
-by name naming the range spelling, as do
-`intersect`/`throughout`/`within`/`first_match`/
-`.triggered` over an unbounded/range operand (they need
-a bounded match end).
+Unbounded non-consecutive `[=n]`/`[=n:$]` (combinators
+`nonconsecutive_unbounded(p, n)` /
+`nonconsecutive_at_least(p, n)`) is liveness like
+unbounded goto. `intersect`/`throughout`/`within`/
+`first_match`/`.triggered` over an unbounded/range
+operand refuse by name (they need a bounded match end).
+Non-consecutive repetition ends after the lo-th
+occurrence, never on its cycle: `a[=2]` with `a` at
+cycles 1 and 3 ends at cycle 4 or later (before a 3rd
+`a`), where `a[->2]` ends at 3 (IEEE 1800;
+Verilator-checked). The cycle-bounded
+`[=n within bound]` and occurrence-range `[=lo:hi]`
+forms share the same end rule.
+
+Repetition completion: consecutive repetition
+`p[*m:n]`, `p[*0]`, `p[*m:$]`, `p[*]`, `p[+]`
+(combinators `repeat(p, n)`, `repeat_range(p, lo, hi)`,
+`repeat_unbounded(p, lo)`; `[*]` is lo 0 unbounded,
+`[+]` lo 1), unbounded delay concatenation
+`a ##[*] b` / `a ##[+] b` / `a ##[m:$] b`
+(`concat(a, n, b)`, `concat_range(a, lo, hi, b)`,
+`concat_unbounded(a, lo, b)`), and sequence `and`/`or`
+(`seq_and(a, b)` / `seq_or(a, b)`: both/either match
+from a common start; `and` ends at the later operand
+end, unlike `intersect`'s common end and unlike
+boolean `&&`/`||`; `and`/`or` disambiguate by operand:
+sequence operands are sequence `and`/`or`, property
+operands are property `and`/`or`). Concatenation is left-associative with exact
+match ends (`a ##1 b ##1 c` ends `c` two cycles after
+`a`), repetition operands may be multi-cycle
+(`(a ##1 b)[*2]`), and an implication consequent starts
+at the antecedent match end (`(req ##1 ack) |-> grant`
+requires `grant` at the `ack` cycle). Empty matches:
+`p[*0]`/`p[*0:hi]` admit the empty match; `empty ##0 b`
+and `a ##0 empty` never match, `empty ##n b` (n>0) is
+`b` delayed n-1, `a ##n empty` (n>0) ends n-1 cycles
+after `a`'s end. An empty-admitting antecedent,
+`.triggered` operand, delay/`$past` operand, or
+repetition operand refuses by name. Bounded forms are
+exact in evaluator, SMT, monitor RTL, and native SVA
+(deciding-cycle expansion, truth-exact at
+attempt+window). Unbounded forms are liveness:
+three-valued evaluator (pending is undecided; `a[+]`
+with `a` false at the attempt decides false, `a[*]` is
+true by the empty match), monitor RTL / SMT refuse by
+name, native SVA spells `##[*]`/`##[+]`/`[=n]`/`[+]`
+natively over boolean/native-sequence operands
+(Verilator-differential; `[=n:$]` and `[*m:$]` spell
+IEEE natively but Verilator rejects the `$` bound,
+checked, and `[*]`/`[*0:hi]` have no native sequence
+spelling in this route -- bounded `[*0:hi]` expands,
+unbounded `[*]` refuses by name there), ranking
+discharge via `prove_nonconsecutive_ranked` for `[=n]`
+and the eventually legs for `##[*]`-shaped forms.
+Repetition counts cap at 64, empty ranges refuse by
+name.
+
+```rust
+let rep = ratchet::sva! {
+    census(req, ack, grant, busy, done);
+    opt: assert property (@(posedge clk) req ##1 ack[*0:1] ##1 done);
+    run: cover property (@(posedge clk) busy[*2:4]);
+    both: cover property (@(posedge clk) (req ##1 ack) and busy[*2]);
+    resp: assert property (@(posedge clk) (req ##1 ack) |-> grant);
+    eventually_done: assert property (@(posedge clk) req ##[*] done);
+    two_grants: cover property (@(posedge clk) grant[=2]);
+};
+```
 
 SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
 sequence `.triggered` (true in the cycle a match ends,
@@ -317,8 +382,25 @@ under `& const`, a select, or a cast for `~x`) while
 SMT/monitor/native are exact at the bound width; a
 signed sized literal compared against a leaf is likewise
 evaluator-undecided and exact on the bound routes.
-Concatenation/replication/streaming, `inside`, and
-case/wildcard equality stay refused by name.
+Concatenation `{a, b}` and replication `{n{a}}` are
+width-carrying: operand widths sum (leaf width at the
+binding, static width for sized literals/selects/casts),
+an unsized constant operand refuses by name (IEEE), and
+streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
+evaluator is exact when every operand width is static
+and undecided for a bare-leaf operand, SMT/monitor/
+native exact at the bound width. `e inside {v, [lo:hi]}`
+desugars to the equality/range disjunction (native
+emission spells the expansion; a pattern item
+`4'b10xx` matches don't-care bits). Case equality
+`===`/`!==` is `==`/`!=` in this 2-state model (named
+boundary, like `$isunknown`); wildcard equality
+`==?`/`!=?` takes a pattern literal with x/z/? digits
+on one side and desugars to the masked comparison — a
+known pattern MSB also pins the bits above the pattern
+width to zero, a wildcard MSB leaves them free. A
+pattern literal outside `==?`/`!=?`/`inside` refuses by
+name.
 
 ```rust
 let expr = ratchet::sva! {
@@ -327,6 +409,9 @@ let expr = ratchet::sva! {
     e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
     e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
     e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+    e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+    e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+    e7: cover property (@(posedge clk) count ==? 4'b10??);
 };
 ```
 
@@ -388,9 +473,8 @@ restrict action blocks, non-severity/multiple/format-arg
 action statements;
 clocking — omitted/default clock, non-`@(posedge clk)`
 edges, nested/multi-clock events, sequence event
-control `@(seq)`; sequence operators — `##[*]`/`##[+]`/
-`##[m:$]`, `[*0]`/`[+]`/`[*+]`/`[*m:n]`/`[*m:$]`,
-unbounded `[=n]`/`[=n:$]`, `.matched`/`.ended`,
+control `@(seq)`; sequence operators — `[*+]` (not IEEE;
+use `[*]`/`[+]`), `.matched`/`.ended`,
 constant-expression/parameter delay and repetition
 bounds (integer literals only); property operators —
 followed-by `#-#`/`#=#`, ranged `always [m:n]`/
@@ -402,8 +486,9 @@ system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-`inside {}`, case/wildcard equality `=== !== ==? !=?`,
-concatenation/replication/streaming `{..}`, bitwise
+streaming concatenation `{>>{..}}`, unsized constant
+concat operands, pattern literals outside
+`==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
 expression position only), function calls (in-block
 `spec` calls only), string literals, sized literals
@@ -433,7 +518,9 @@ property_spec form; evaluator/SMT/monitor support the
 nested combinator), and a disable over a deciding-cycle
 expansion body (bounded until with boolean sides, bounded
 goto/non-consecutive/intersect/throughout/within/
-first_match) refuses because that SVA attempt stays
+first_match, bounded repetition/concatenation/sequence
+and-or, bounded sequence implication) refuses because
+that SVA attempt stays
 pending until attempt+window — monitor/SMT/evaluator are
 exact for those bodies. SMT/monitor disable expansion
 caps the body window at 128, named; evaluator/native
@@ -457,7 +544,9 @@ finitely. Monitor RTL and SMT compilation refuse liveness
 by name, naming discharge routes: ranking proof
 (`prove_eventually_ranked`, `prove_strong_until_ranked`,
 `prove_weak_until`, `prove_goto_ranked` for unbounded
-goto `occurrence[->count]` — occurrence eventually from
+goto `occurrence[->count]`, `prove_nonconsecutive_ranked`
+for unbounded non-consecutive `occurrence[=count]` —
+occurrence eventually from
 every invariant state, invariant preserved, induction
 over occurrences, rank a per-occurrence countdown that
 may reset on occurrence ticks; one-tick obligations

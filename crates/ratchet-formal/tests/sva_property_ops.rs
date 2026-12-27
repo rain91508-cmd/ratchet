@@ -73,25 +73,41 @@ fn property_ops_surface_and_combinator_ast() {
     let got: Vec<Prop> = props.into_iter().map(|p| p.prop).collect();
     let want = vec![
         Prop::Not(Box::new(leaf("a"))),
-        Prop::And(vec![
-            Prop::And(vec![leaf("a"), Prop::Delay(1, Box::new(leaf("b")))]),
-            Prop::And(vec![leaf("c"), Prop::Delay(1, Box::new(leaf("a")))]),
-        ]),
+        // Sequence operands: sequence `and` over
+        // concatenation nodes (repetition completion).
+        Prop::SeqAnd(
+            Box::new(Prop::Concat(
+                Box::new(leaf("a")),
+                1,
+                Some(1),
+                Box::new(leaf("b")),
+            )),
+            Box::new(Prop::Concat(
+                Box::new(leaf("c")),
+                1,
+                Some(1),
+                Box::new(leaf("a")),
+            )),
+        ),
         Prop::Or(vec![leaf("a"), leaf("b")]),
         Prop::implies(leaf("a"), leaf("b")),
         Prop::iff(leaf("a"), leaf("b")),
         Prop::If(Box::new(leaf("a")), Box::new(leaf("b")), None),
         Prop::If(
             Box::new(leaf("a")),
-            // Leading ##1 seq_expr shape: And[true, Delay].
-            Box::new(Prop::And(vec![
-                Prop::And(vec![]),
-                Prop::Delay(1, Box::new(leaf("b"))),
-            ])),
-            Some(Box::new(Prop::And(vec![
-                Prop::And(vec![]),
-                Prop::Delay(1, Box::new(leaf("c"))),
-            ]))),
+            // Leading ##1 seq_expr shape: Concat[true, 1, b].
+            Box::new(Prop::Concat(
+                Box::new(Prop::And(vec![])),
+                1,
+                Some(1),
+                Box::new(leaf("b")),
+            )),
+            Some(Box::new(Prop::Concat(
+                Box::new(Prop::And(vec![])),
+                1,
+                Some(1),
+                Box::new(leaf("c")),
+            ))),
         ),
         Prop::Case(
             PropExpr::Leaf("mode".into()),

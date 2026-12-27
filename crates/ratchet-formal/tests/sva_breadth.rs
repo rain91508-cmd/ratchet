@@ -51,9 +51,11 @@ fn breadth_evaluator_match_ends() {
     let goto = Prop::Goto(Box::new(leaf("a")), 2, 4);
     assert_eq!(goto.eval(&trace, 0), Some(true));
     assert_eq!(goto.match_ends(&trace, 0).0, BTreeSet::from([3]));
-    // Non-consecutive may end at/after the 2nd a, before a 3rd.
+    // Non-consecutive ends after the 2nd a (never on its
+    // cycle; IEEE, Verilator-checked 2026-12-27), before
+    // a 3rd, within the bound.
     let noncons = Prop::NonConsecutive(Box::new(leaf("a")), 2, 4);
-    assert_eq!(noncons.match_ends(&trace, 0).0, BTreeSet::from([3, 4]));
+    assert_eq!(noncons.match_ends(&trace, 0).0, BTreeSet::from([4]));
     // Bound too small / count unmet: decided false.
     assert_eq!(
         Prop::Goto(Box::new(leaf("a")), 2, 2).eval(&trace, 0),
@@ -182,23 +184,23 @@ fn breadth_surface_and_refusals() {
     assert!(matches!(props[4].prop, Prop::Within(..)));
     assert!(matches!(props[5].prop, Prop::FirstMatch(..)));
 
-    // Unbounded non-consecutive refuses naming the
-    // bounded form; unbounded goto is liveness and
-    // parses (see sva_unbounded_goto.rs).
-    for (text, needle) in [
-        (
-            "census(a); assert property (@(posedge clk) a[=2]);",
-            "[=n:n]",
-        ),
-        (
-            "census(a); assert property (@(posedge clk) a[=2:$]);",
-            "[=n:n]",
-        ),
-    ] {
-        let err = ratchet_derive::expand_sva(text.parse().unwrap())
-            .expect_err("unbounded non-consecutive must refuse");
-        assert!(err.to_string().contains(needle), "{err}");
-    }
+    // Unbounded non-consecutive parses as liveness
+    // (2026-12-27 repetition completion; see
+    // sva_repetition.rs for the differential gate).
+    let props2 = ratchet::sva! {
+        census(a);
+        n1: cover property (@(posedge clk) a[=2]);
+        n2: cover property (@(posedge clk) a[=2:$]);
+    };
+    assert_eq!(
+        props2[0].prop,
+        Prop::NonConsecutiveUnbounded(Box::new(leaf("a")), 2, Some(2))
+    );
+    assert_eq!(
+        props2[1].prop,
+        Prop::NonConsecutiveUnbounded(Box::new(leaf("a")), 2, None)
+    );
+    assert!(props2[0].prop.is_liveness() && props2[1].prop.is_liveness());
 
     // Native emission expands bounded breadth to the
     // deciding-cycle $past formula (variable-length
