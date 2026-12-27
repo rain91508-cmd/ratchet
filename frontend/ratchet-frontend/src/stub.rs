@@ -7120,7 +7120,12 @@ fn emit_crate_with(
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
     let t2 = Instant::now();
-    let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir)?;
+    let source = codegen::ModelSource {
+        paths: model_paths.iter().map(|p| p.to_path_buf()).collect(),
+        tree,
+        tb: tb_mode,
+    };
+    let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir, Some(&source))?;
     if timing {
         eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
     }

@@ -454,7 +454,12 @@ fn store_fragment(
     }
     let checksum = fast_hash(&buf);
     put_u64(&mut buf, checksum);
-    let tmp = path.with_extension("frag.tmp");
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "frag.tmp{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&tmp, &buf).map_err(|e| format!("write parse fragment: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename parse fragment: {e}"))?;
     Ok(())

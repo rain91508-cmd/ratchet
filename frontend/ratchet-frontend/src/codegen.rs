@@ -21,13 +21,16 @@ use syn::visit::Visit;
 
 const LOCAL_STRIDE: usize = 256;
 const STACK_SIZE: usize = 65536;
-static STACK_SIZE_CUR: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(STACK_SIZE);
+// Per-thread: parallel codegen workers retry individual
+// jobs at larger stack-frame sizes.
+thread_local! {
+    static STACK_SIZE_CUR: std::cell::Cell<usize> = std::cell::Cell::new(STACK_SIZE);
+}
 fn stack_size() -> usize {
-    STACK_SIZE_CUR.load(std::sync::atomic::Ordering::Relaxed)
+    STACK_SIZE_CUR.with(|c| c.get())
 }
 fn set_stack_size(n: usize) {
-    STACK_SIZE_CUR.store(n, std::sync::atomic::Ordering::Relaxed);
+    STACK_SIZE_CUR.with(|c| c.set(n));
 }
 
 const FAULT_SET_VALID: i32 = 1;
@@ -13233,13 +13236,24 @@ fn compile_one_plain_method(
     Ok((bytes, out))
 }
 
-/// Returns the codegen output and whether any object file
-/// in out_dir was written or removed (for relink touching).
-pub fn emit_object(
-    model: &Model,
-    layouts: &LayoutPlan,
-    out_dir: &Path,
-) -> Result<(CodegenOutput, bool), String> {
+/// Where a worker thread can rebuild the model from.
+/// syn ASTs are neither Send nor Sync (proc-macro2's
+/// fallback TokenStream is Rc-based, and span-locations
+/// keeps a thread-local source map), so parallel codegen
+/// cannot share `&Model`. Each worker instead re-parses
+/// the model from source on its own thread (header/body
+/// fragment cache and instantiation cache are warm by
+/// then, main parsed first), which also sets every
+/// thread-local codegen depends on (type aliases,
+/// allow-opaque, enum paths; name map is set per job)
+/// exactly as on the main thread.
+pub struct ModelSource {
+    pub paths: Vec<std::path::PathBuf>,
+    pub tree: bool,
+    pub tb: bool,
+}
+
+fn make_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "none")
@@ -13248,196 +13262,913 @@ pub fn emit_object(
         .enable("is_pic")
         .map_err(|e| format!("cranelift is_pic: {e}"))?;
     let isa_builder = cranelift_native::builder().map_err(|e| format!("native isa: {e}"))?;
-    let isa = isa_builder
+    isa_builder
         .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| format!("isa finish: {e}"))?;
+        .map_err(|e| format!("isa finish: {e}"))
+}
 
+/// Parallel job count: RATCHET_FRONTEND_JOBS=N (0/1 =
+/// serial), RATCHET_FRONTEND_NO_PARALLEL=1 = serial.
+/// Default available_parallelism, capped at 8.
+fn frontend_jobs() -> usize {
+    if std::env::var_os("RATCHET_FRONTEND_NO_PARALLEL").is_some() {
+        return 1;
+    }
+    if let Ok(v) = std::env::var("RATCHET_FRONTEND_JOBS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.clamp(1, 16);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+}
+
+/// One compilable unit, identified by name so a worker
+/// can find it in its own model. All fields are owned
+/// Send data; no syn nodes cross threads.
+#[derive(Clone)]
+enum JobKind {
+    Action { comp: String, idx: usize },
+    Plain { cname: String, mname: String },
+    Helper {
+        module: Option<String>,
+        name: String,
+        line: usize,
+        col: usize,
+        fname: String,
+        args: Vec<(String, Ty)>,
+        ret: Ty,
+    },
+    Instance { inst: HelperInstance, fname: String },
+}
+
+#[derive(Clone)]
+struct Job {
+    kind: JobKind,
+    base_assert: i32,
+    base_oob: i32,
+    stack: usize,
+    retry_stack: bool,
+}
+
+type JobOutcome = (Result<(Vec<u8>, CodegenOutput), String>, usize);
+
+fn run_job_once(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    job: &Job,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    match &job.kind {
+        JobKind::Action { comp, idx } => {
+            let comp = model
+                .components
+                .get(comp)
+                .ok_or_else(|| format!("worker model: unknown component {comp}"))?;
+            let action = comp
+                .actions
+                .get(*idx)
+                .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
+            let mut fctx = FunctionBuilderContext::new();
+            compile_one_action(
+                isa, model, layouts, comp, action, &mut fctx, job.base_assert, job.base_oob,
+            )
+        }
+        JobKind::Plain { cname, mname } => {
+            let pm = model
+                .plain_methods
+                .get(&(cname.clone(), mname.clone()))
+                .ok_or_else(|| format!("worker model: unknown plain method {cname}::{mname}"))?;
+            let mut fctx = FunctionBuilderContext::new();
+            compile_one_plain_method(
+                isa, model, layouts, pm, &mut fctx, job.base_assert, job.base_oob,
+            )
+        }
+        JobKind::Helper { module, name, line, col, fname, args, ret } => {
+            let mut found: Option<&HelperDef> = None;
+            for v in model.helper_overloads.values() {
+                for h in v {
+                    if &h.module == module && &h.name == name && h.line == *line && h.col == *col {
+                        found = Some(h);
+                    }
+                }
+            }
+            if found.is_none() {
+                for h in model.helper_fns.values() {
+                    if &h.module == module && &h.name == name && h.line == *line && h.col == *col {
+                        found = Some(h);
+                    }
+                }
+            }
+            let h = found
+                .ok_or_else(|| format!("worker model: unknown helper {name} at {line}:{col}"))?;
+            compile_one_helper(
+                isa,
+                model,
+                layouts,
+                h,
+                fname,
+                args,
+                ret,
+                FastMap::default(),
+                FastMap::default(),
+                FastMap::default(),
+                job.base_assert,
+                job.base_oob,
+            )
+        }
+        JobKind::Instance { inst, fname } => {
+            let h = find_helper_def(model, inst)
+                .ok_or_else(|| format!("worker model: unknown helper instance {}", inst.name))?;
+            let type_subst: FastMap<String, Ty> = inst.type_args.iter().cloned().collect();
+            let const_values: FastMap<String, i128> =
+                inst.const_args.iter().map(|(n, _, v)| (n.clone(), *v)).collect();
+            let const_types: FastMap<String, Ty> = inst
+                .const_args
+                .iter()
+                .map(|(n, t, _)| (n.clone(), t.clone()))
+                .collect();
+            compile_one_helper(
+                isa,
+                model,
+                layouts,
+                h,
+                fname,
+                &inst.args,
+                &inst.ret,
+                type_subst,
+                const_values,
+                const_types,
+                job.base_assert,
+                job.base_oob,
+            )
+        }
+    }
+}
+
+fn run_job(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    job: &Job,
+) -> JobOutcome {
+    let mut attempt_stack = job.stack;
+    let compiled = loop {
+        set_stack_size(attempt_stack);
+        let r = run_job_once(isa, model, layouts, job);
+        match &r {
+            Err(e)
+                if job.retry_stack
+                    && e.contains("stack frame overflow")
+                    && attempt_stack < (1 << 20) =>
+            {
+                attempt_stack *= 4;
+            }
+            _ => break r,
+        }
+    };
+    set_stack_size(STACK_SIZE);
+    (compiled, attempt_stack)
+}
+
+/// Worker pool: jobs-1 spawned threads, each with its
+/// own parsed model; the main thread also pulls jobs
+/// from the queue (its model is already parsed), so a
+/// batch starts making progress while workers parse.
+/// A worker that fails to parse simply exits and the
+/// remaining threads (at worst main alone) cover the
+/// queue: output is identical either way.
+struct Pool {
+    queue: std::sync::Arc<(
+        std::sync::Mutex<std::collections::VecDeque<(usize, Job)>>,
+        std::sync::Condvar,
+    )>,
+    results: std::sync::mpsc::Receiver<(usize, JobOutcome)>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pool {
+    fn spawn(workers: usize, source: &ModelSource, cache_dir: &Path) -> Pool {
+        let queue = std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::new()),
+            std::sync::Condvar::new(),
+        ));
+        let (result_tx, results) = std::sync::mpsc::channel::<(usize, JobOutcome)>();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let result_tx = result_tx.clone();
+            let shutdown = shutdown.clone();
+            let paths = source.paths.clone();
+            let tree = source.tree;
+            let tb = source.tb;
+            let cache_dir = cache_dir.to_path_buf();
+            // Codegen recursion needs a main-thread-sized
+            // stack (default worker stack overflows).
+            let worker = std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+                let model = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let m = crate::model::parse_model_cached(&path_refs, tree, tb, &cache_dir)?;
+                    if m.body_lookup_failed {
+                        crate::model::parse_model_full_cached(&path_refs, tree, tb, &cache_dir)
+                    } else {
+                        Ok(m)
+                    }
+                }));
+                let model = match model {
+                    Ok(Ok(m)) => m,
+                    _ => return,
+                };
+                let layouts = LayoutPlan::build(&model);
+                let isa = match make_isa() {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                loop {
+                    let item = {
+                        let (lock, cvar) = &*queue;
+                        let mut q = lock.lock().unwrap();
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break Some(item);
+                            }
+                            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                                break None;
+                            }
+                            q = cvar.wait(q).unwrap();
+                        }
+                    };
+                    let Some((idx, job)) = item else { return };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_job(&isa, &model, &layouts, &job)
+                    }))
+                    .unwrap_or_else(|_| {
+                        set_stack_size(STACK_SIZE);
+                        (Err("codegen worker panicked".to_string()), job.stack)
+                    });
+                    if result_tx.send((idx, outcome)).is_err() {
+                        return;
+                    }
+                }
+                })
+                .expect("spawn codegen worker");
+            handles.push(worker);
+        }
+        Pool { queue, results, shutdown, handles }
+    }
+
+    /// Run a batch; results in job order regardless of
+    /// completion order.
+    fn run_batch(
+        &self,
+        jobs: Vec<Job>,
+        isa: &cranelift_codegen::isa::OwnedTargetIsa,
+        model: &Model,
+        layouts: &LayoutPlan,
+    ) -> Vec<JobOutcome> {
+        let n = jobs.len();
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap();
+            for (i, job) in jobs.into_iter().enumerate() {
+                q.push_back((i, job));
+            }
+            cvar.notify_all();
+        }
+        let mut out: Vec<Option<JobOutcome>> = (0..n).map(|_| None).collect();
+        let mut done = 0usize;
+        while done < n {
+            // Main thread pulls work too.
+            let item = {
+                let (lock, _) = &*self.queue;
+                lock.lock().unwrap().pop_front()
+            };
+            if let Some((idx, job)) = item {
+                out[idx] = Some(run_job(isa, model, layouts, &job));
+                done += 1;
+                continue;
+            }
+            match self.results.recv_timeout(std::time::Duration::from_millis(2)) {
+                Ok((idx, outcome)) => {
+                    out[idx] = Some(outcome);
+                    done += 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    // All workers gone and queue empty but
+                    // results missing: cannot happen (a
+                    // worker sends before pulling the next
+                    // job, and panics are caught), but do
+                    // not hang if it somehow does.
+                    for slot in out.iter_mut() {
+                        if slot.is_none() {
+                            *slot = Some((
+                                Err("codegen worker lost".to_string()),
+                                STACK_SIZE,
+                            ));
+                            done += 1;
+                        }
+                    }
+                }
+            }
+            while let Ok((idx, outcome)) = self.results.try_recv() {
+                if out[idx].is_none() {
+                    out[idx] = Some(outcome);
+                    done += 1;
+                }
+            }
+        }
+        out.into_iter().map(|o| o.unwrap()).collect()
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_, cvar) = &*self.queue;
+        cvar.notify_all();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// One section entry in exact serial order. Bookkeeping
+/// (cache keys, fault-code bases, merge order, fallback
+/// sets) is always done serially on the main thread in
+/// entry order; only the compile of cache misses may run
+/// in parallel.
+///
+/// Fault codes are allocated from running counters, so a
+/// parallel compile cannot know its serial base up front.
+/// Misses compile speculatively with the initial bases
+/// (4000/2000); the serial walk then computes each
+/// entry's true base from fault counts, and entries with
+/// faults whose base differs recompile (in parallel) with
+/// the true base. Entries without faults, or whose base
+/// already matches, keep the speculative object. The
+/// result is byte-identical to the serial compile.
+struct Entry {
+    fname: Option<String>,
+    key: Option<String>,
+    /// compiled_helpers insertion on success; also the
+    /// duplicate-skip identity within/across sections.
+    wrapper: Option<(String, usize)>,
+    /// (is_action, name) fallback-set insertion on failure.
+    fallback: Option<(bool, String)>,
+    warn_label: Option<String>,
+    /// Plain-method identity: cache key includes the
+    /// fault counters, so it is computed in the walk.
+    plain: Option<(String, String)>,
+    init: EntryInit,
+}
+
+enum EntryInit {
+    Cached(Option<Vec<u8>>, CodegenOutput),
+    FailedCache(String),
+    Miss(Job),
+    ForceFallback,
+    Skip,
+}
+
+enum Final {
+    Skip,
+    ForceFallback,
+    Cached(Option<Vec<u8>>, CodegenOutput),
+    Compiled(Vec<u8>, CodegenOutput),
+    Failed(String, bool),
+}
+
+struct EmitCtx<'a> {
+    model: &'a Model,
+    layouts: &'a LayoutPlan,
+    isa: cranelift_codegen::isa::OwnedTargetIsa,
+    index: CacheIndex,
+    cache_dir: std::path::PathBuf,
+    out_dir: &'a Path,
+    ctx: u64,
+    jobs: usize,
+    source: Option<&'a ModelSource>,
+    pool: Option<Pool>,
+    global: CodegenOutput,
+    next_assert: i32,
+    next_oob: i32,
+    expected_objects: FastSet<String>,
+    objects_changed: bool,
+}
+
+impl EmitCtx<'_> {
+    /// Parallel batch if worthwhile: pool already up and
+    /// at least 8 misses, or at least 1024 misses (worth
+    /// spawning workers that must re-parse the model;
+    /// Nova actions are 571 misses / 1.8s serial and do
+    /// not pay for worker parse, helpers are 1675 / 15s).
+    /// Warm/shim edits (a handful of misses) stay serial
+    /// and never spawn.
+    fn run_misses(&mut self, jobs: Vec<Job>) -> Vec<JobOutcome> {
+        let parallel = self.jobs > 1
+            && self.source.is_some()
+            && ((self.pool.is_some() && jobs.len() >= 8) || jobs.len() >= 128);
+        if parallel {
+            if self.pool.is_none() {
+                let source = self.source.unwrap();
+                self.pool = Some(Pool::spawn(self.jobs - 1, source, &self.cache_dir));
+            }
+            let pool = self.pool.as_ref().unwrap();
+            pool.run_batch(jobs, &self.isa, self.model, self.layouts)
+        } else {
+            jobs.iter()
+                .map(|job| run_job(&self.isa, self.model, self.layouts, job))
+                .collect()
+        }
+    }
+
+    fn process(&mut self, mut entries: Vec<Entry>, allow_spawn: bool) -> Result<(), String> {
+        let n = entries.len();
+        let miss_idx: Vec<usize> = (0..n)
+            .filter(|&i| matches!(entries[i].init, EntryInit::Miss(_)))
+            .collect();
+        let parallel = self.jobs > 1
+            && self.source.is_some()
+            && ((self.pool.is_some() && miss_idx.len() >= 8)
+                || (allow_spawn && miss_idx.len() >= 1024));
+        let mut finals: Vec<Option<Final>> = (0..n).map(|_| None).collect();
+        // Speculative results for misses (parallel path):
+        // (outcome, final stack size).
+        let mut spec: FastMap<usize, JobOutcome> = FastMap::default();
+        if parallel {
+            let jobs: Vec<Job> = miss_idx
+                .iter()
+                .map(|&i| match &entries[i].init {
+                    EntryInit::Miss(job) => {
+                        let mut job = job.clone();
+                        job.base_assert = 4000;
+                        job.base_oob = 2000;
+                        job
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+            let outcomes = self.run_misses(jobs);
+            for (&i, outcome) in miss_idx.iter().zip(outcomes) {
+                spec.insert(i, outcome);
+            }
+        }
+        // Serial walk: skip duplicates, assign fault bases,
+        // plain-method cache keys/checks, collect the
+        // correction list.
+        let mut compiled_set: FastSet<String> =
+            self.global.compiled_helpers.keys().cloned().collect();
+        let mut corrections: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if let Some((wrapper, _)) = &entries[i].wrapper {
+                if compiled_set.contains(wrapper) {
+                    finals[i] = Some(Final::Skip);
+                    continue;
+                }
+            }
+            match &entries[i].init {
+                EntryInit::Skip => finals[i] = Some(Final::Skip),
+                EntryInit::ForceFallback => finals[i] = Some(Final::ForceFallback),
+                EntryInit::FailedCache(e) => {
+                    finals[i] = Some(Final::Failed(e.clone(), true));
+                }
+                EntryInit::Cached(bytes, part) => {
+                    bump_counters(&mut self.next_assert, &mut self.next_oob, &part.faults);
+                    if let Some((wrapper, _)) = &entries[i].wrapper {
+                        compiled_set.insert(wrapper.clone());
+                    }
+                    finals[i] = Some(Final::Cached(bytes.clone(), part.clone()));
+                }
+                EntryInit::Miss(job) => {
+                    let job = job.clone();
+                    let base_assert = self.next_assert;
+                    let base_oob = self.next_oob;
+                    // Plain-method cache check under the
+                    // true key (serial: before compiling;
+                    // parallel: speculative result is
+                    // discarded on hit/failure).
+                    if let Some((cname, mname)) = entries[i].plain.clone() {
+                        let pm = &self.model.plain_methods[&(cname, mname)];
+                        let key =
+                            plain_method_cache_key(pm, self.ctx, base_assert, base_oob);
+                        let fname = entries[i].fname.clone().unwrap();
+                        match cache_load(
+                            &mut self.index,
+                            &self.cache_dir,
+                            self.out_dir,
+                            &key,
+                            &fname,
+                        )? {
+                            CacheLoad::Hit(bytes, part) => {
+                                entries[i].key = Some(key);
+                                bump_counters(
+                                    &mut self.next_assert,
+                                    &mut self.next_oob,
+                                    &part.faults,
+                                );
+                                finals[i] = Some(Final::Cached(Some(bytes), part));
+                                continue;
+                            }
+                            CacheLoad::InPlace(part) => {
+                                entries[i].key = Some(key);
+                                bump_counters(
+                                    &mut self.next_assert,
+                                    &mut self.next_oob,
+                                    &part.faults,
+                                );
+                                finals[i] = Some(Final::Cached(None, part));
+                                continue;
+                            }
+                            CacheLoad::Failed(e) => {
+                                entries[i].key = Some(key);
+                                finals[i] = Some(Final::Failed(e, true));
+                                continue;
+                            }
+                            CacheLoad::Miss => {
+                                entries[i].key = Some(key);
+                            }
+                        }
+                    }
+                    let outcome = if parallel {
+                        spec.remove(&i).unwrap()
+                    } else {
+                        let mut job = job;
+                        job.base_assert = base_assert;
+                        job.base_oob = base_oob;
+                        run_job(&self.isa, self.model, self.layouts, &job)
+                    };
+                    match outcome.0 {
+                        Ok((bytes, part)) => {
+                            // Advance counters by the faults
+                            // this entry allocates at its
+                            // serial base (speculative codes
+                            // are offset from 4000/2000).
+                            // Serial compiles already used
+                            // the true bases; speculative
+                            // parallel compiles used
+                            // 4000/2000 and need shifting.
+                            let shifted: Vec<(i32, String)> = if parallel {
+                                part.faults
+                                    .iter()
+                                    .map(|(c, m)| {
+                                        let actual = if *c >= 4000 {
+                                            base_assert + (*c - 4000)
+                                        } else if *c >= 2000 && *c < 3000 {
+                                            base_oob + (*c - 2000)
+                                        } else {
+                                            *c
+                                        };
+                                        (actual, m.clone())
+                                    })
+                                    .collect()
+                            } else {
+                                part.faults.clone()
+                            };
+                            bump_counters(
+                                &mut self.next_assert,
+                                &mut self.next_oob,
+                                &shifted,
+                            );
+                            if let Some((wrapper, _)) = &entries[i].wrapper {
+                                compiled_set.insert(wrapper.clone());
+                            }
+                            let needs_correction = parallel
+                                && part.faults.iter().any(|(c, _)| {
+                                    (*c >= 4000 && base_assert != 4000)
+                                        || (*c >= 2000 && *c < 3000 && base_oob != 2000)
+                                });
+                            if needs_correction {
+                                // Stash true bases + stack in
+                                // the job for the correction
+                                // batch; final filled below.
+                                if let EntryInit::Miss(job) = &mut entries[i].init {
+                                    job.base_assert = base_assert;
+                                    job.base_oob = base_oob;
+                                    job.stack = outcome.1;
+                                }
+                                corrections.push(i);
+                            } else {
+                                finals[i] = Some(Final::Compiled(bytes, part));
+                            }
+                        }
+                        Err(e) => {
+                            finals[i] = Some(Final::Failed(e, false));
+                        }
+                    }
+                }
+            }
+        }
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() && parallel {
+            eprintln!(
+                "timing codegen batch: {} misses, {} corrections",
+                miss_idx.len(),
+                corrections.len()
+            );
+        }
+        if !corrections.is_empty() {
+            let jobs: Vec<Job> = corrections
+                .iter()
+                .map(|&i| match &entries[i].init {
+                    EntryInit::Miss(job) => job.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let outcomes = self.run_misses(jobs);
+            for (&i, outcome) in corrections.iter().zip(outcomes) {
+                finals[i] = Some(match outcome.0 {
+                    Ok((bytes, part)) => Final::Compiled(bytes, part),
+                    Err(e) => Final::Failed(e, false),
+                });
+            }
+        }
+        // Merge walk, serial order.
+        for (entry, fin) in entries.into_iter().zip(finals) {
+            match fin.unwrap() {
+                Final::Skip => {}
+                Final::ForceFallback => {
+                    if let Some((is_action, name)) = entry.fallback {
+                        if is_action {
+                            self.global.fallback_actions.insert(name);
+                        } else {
+                            self.global.fallback_plain_methods.insert(name);
+                        }
+                    }
+                }
+                Final::Failed(e, from_cache) => {
+                    if !from_cache {
+                        if let Some(key) = &entry.key {
+                            cache_store_failure(&mut self.index, &self.cache_dir, key, &e);
+                        }
+                    }
+                    if let Some(label) = &entry.warn_label {
+                        if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
+                            eprintln!("{label}: {e}");
+                        }
+                    }
+                    if let Some((is_action, name)) = entry.fallback {
+                        if is_action {
+                            self.global.fallback_actions.insert(name);
+                        } else {
+                            self.global.fallback_plain_methods.insert(name);
+                        }
+                    }
+                }
+                Final::Cached(bytes, part) => {
+                    self.merge_success(&entry, bytes.as_deref(), part)?;
+                }
+                Final::Compiled(bytes, part) => {
+                    if let (Some(key), Some(fname)) = (&entry.key, &entry.fname) {
+                        cache_store(
+                            &mut self.index,
+                            &self.cache_dir,
+                            key,
+                            fname,
+                            &bytes,
+                            &part,
+                        )?;
+                    }
+                    self.merge_success(&entry, Some(&bytes), part)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_success(
+        &mut self,
+        entry: &Entry,
+        bytes: Option<&[u8]>,
+        part: CodegenOutput,
+    ) -> Result<(), String> {
+        merge_output(&mut self.global, part);
+        if let Some((wrapper, argc)) = &entry.wrapper {
+            self.global.compiled_helpers.insert(wrapper.clone(), *argc);
+        }
+        if let Some(fname) = &entry.fname {
+            self.expected_objects.insert(fname.clone());
+            if let Some(bytes) = bytes {
+                let out_path = self.out_dir.join(fname);
+                let unchanged =
+                    std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
+                if !unchanged {
+                    self.objects_changed = true;
+                    std::fs::write(&out_path, bytes)
+                        .map_err(|e| format!("write object: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the codegen output and whether any object file
+/// in out_dir was written or removed (for relink touching).
+pub fn emit_object(
+    model: &Model,
+    layouts: &LayoutPlan,
+    out_dir: &Path,
+    source: Option<&ModelSource>,
+) -> Result<(CodegenOutput, bool), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t_cg = std::time::Instant::now();
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
-    let mut index = CacheIndex::load(&cache_dir);
+    let index = CacheIndex::load(&cache_dir);
     let ctx = context_hash(model);
     if timing { eprintln!("timing codegen ctx-hash: {:.3}s", t_cg.elapsed().as_secs_f64()); }
-    let t_sec = std::time::Instant::now();
-    let mut global = CodegenOutput {
-        faults: Vec::new(),
-        bits_widths: BTreeSet::new(),
-        bits_slices: BTreeSet::new(),
-        bits_exts: BTreeSet::new(),
-        bits_concat: BTreeSet::new(),
-        struct_binops: BTreeSet::new(),
-        enum_makes: BTreeMap::new(),
-        enum_fields: BTreeMap::new(),
-        helper_instances: Vec::new(),
-        compiled_helpers: BTreeMap::new(),
-        std_shims: BTreeMap::new(),
-        option_helpers: BTreeMap::new(),
-        result_helpers: BTreeMap::new(),
-        format_shims: BTreeMap::new(),
-        sim_add_named: BTreeSet::new(),
-        bind_shims: BTreeMap::new(),
-        fallback_plain_methods: BTreeSet::new(),
-        fallback_actions: BTreeSet::new(),
-        cl_new_comps: BTreeSet::new(),
-        plain_call_shims: BTreeMap::new(),
+    let jobs = frontend_jobs();
+    if timing { eprintln!("timing codegen jobs: {jobs}"); }
+    let mut ec = EmitCtx {
+        model,
+        layouts,
+        isa: make_isa()?,
+        index,
+        cache_dir: cache_dir.clone(),
+        out_dir,
+        ctx,
+        jobs,
+        source,
+        pool: None,
+        global: CodegenOutput {
+            faults: Vec::new(),
+            bits_widths: BTreeSet::new(),
+            bits_slices: BTreeSet::new(),
+            bits_exts: BTreeSet::new(),
+            bits_concat: BTreeSet::new(),
+            struct_binops: BTreeSet::new(),
+            enum_makes: BTreeMap::new(),
+            enum_fields: BTreeMap::new(),
+            helper_instances: Vec::new(),
+            compiled_helpers: BTreeMap::new(),
+            std_shims: BTreeMap::new(),
+            option_helpers: BTreeMap::new(),
+            result_helpers: BTreeMap::new(),
+            format_shims: BTreeMap::new(),
+            sim_add_named: BTreeSet::new(),
+            bind_shims: BTreeMap::new(),
+            fallback_plain_methods: BTreeSet::new(),
+            fallback_actions: BTreeSet::new(),
+            cl_new_comps: BTreeSet::new(),
+            plain_call_shims: BTreeMap::new(),
+        },
+        next_assert: 4000,
+        next_oob: 2000,
+        expected_objects: FastSet::default(),
+        objects_changed: false,
     };
-    let mut next_assert = 4000;
-    let mut next_oob = 2000;
-    let mut fctx = FunctionBuilderContext::new();
-    let mut expected_objects: FastSet<String> = FastSet::default();
-    let mut objects_changed = false;
-
     let skip_component_actions = std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some();
     // Debug/bisect knob: comma-separated `Comp::name` entries
     // forced to the rustc fallback body.
     let force_fallback: FastSet<String> = std::env::var("RATCHET_FRONTEND_FORCE_FALLBACK")
         .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
+    let helper_filter: Option<Vec<String>> = std::env::var("RATCHET_FRONTEND_HELPER_FILTER")
+        .ok()
+        .filter(|f| !f.is_empty())
+        .map(|f| f.split(',').map(|s| s.to_string()).collect());
+
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
     for comp in model.components.values() {
         if comp.is_generic || skip_component_actions {
             continue;
         }
-        for action in &comp.actions {
-            if force_fallback.contains(&format!("{}::{}", comp.name, action.name)) {
-                global
-                    .fallback_actions
-                    .insert(format!("{}::{}", comp.name, action.name));
+        for (idx, action) in comp.actions.iter().enumerate() {
+            let name = format!("{}::{}", comp.name, action.name);
+            if force_fallback.contains(&name) {
+                entries.push(Entry {
+                    fname: None,
+                    key: None,
+                    wrapper: None,
+                    fallback: Some((true, name)),
+                    warn_label: None,
+                    plain: None,
+                    init: EntryInit::ForceFallback,
+                });
                 continue;
             }
             let key = action_cache_key(comp, action, ctx);
             let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
-            let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &fname)? {
-                CacheLoad::Hit(bytes, part) => (Some(bytes), part),
-                CacheLoad::InPlace(part) => (None, part),
-                CacheLoad::Failed(e) => {
-                    if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
-                        eprintln!("action fallback: {}::{}: {e}", comp.name, action.name);
-                    }
-                    global
-                        .fallback_actions
-                        .insert(format!("{}::{}", comp.name, action.name));
-                    continue;
-                }
-                CacheLoad::Miss => {
-                    let mut attempt_stack = STACK_SIZE;
-                    let compiled = loop {
-                        set_stack_size(attempt_stack);
-                        let r = compile_one_action(
-                            &isa, model, layouts, comp, action, &mut fctx, next_assert, next_oob,
-                        );
-                        match &r {
-                            Err(e) if e.contains("stack frame overflow") && attempt_stack < (1 << 20) => {
-                                attempt_stack *= 4;
-                                fctx = FunctionBuilderContext::new();
-                            }
-                            _ => break r,
-                        }
-                    };
-                    set_stack_size(STACK_SIZE);
-                    let (bytes, part) = match compiled {
-                    Ok(v) => v,
-                    Err(e) => {
-                        cache_store_failure(&mut index, &cache_dir, &key, &e);
-                        if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
-                            eprintln!("action fallback: {}::{}: {e}", comp.name, action.name);
-                        }
-                        global
-                            .fallback_actions
-                            .insert(format!("{}::{}", comp.name, action.name));
-                        fctx = FunctionBuilderContext::new();
-                        continue;
-                    }
-                };
-                cache_store(&mut index, &cache_dir, &key, &fname, &bytes, &part)?;
-                (Some(bytes), part)
-                }
+            let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(Job {
+                    kind: JobKind::Action { comp: comp.name.clone(), idx },
+                    base_assert: 4000,
+                    base_oob: 2000,
+                    stack: STACK_SIZE,
+                    retry_stack: true,
+                }),
             };
-            bump_counters(&mut next_assert, &mut next_oob, &part.faults);
-            merge_output(&mut global, part);
-            expected_objects.insert(fname.clone());
-            if let Some(bytes) = &bytes {
-                let out_path = out_dir.join(&fname);
-                let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
-                if !unchanged {
-                    objects_changed = true;
-                    std::fs::write(&out_path, bytes)
-                        .map_err(|e| format!("write object: {e}"))?;
-                }
-            }
+            entries.push(Entry {
+                fname: Some(fname),
+                key: Some(key),
+                wrapper: None,
+                fallback: Some((true, name.clone())),
+                warn_label: Some(format!("action fallback: {name}")),
+                plain: None,
+                init,
+            });
         }
     }
+    ec.process(entries, true)?;
     if timing { eprintln!("timing codegen actions: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
     let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    // Plain-method cache keys include the fault counters,
+    // so cache checks run in the serial walk. The scan
+    // here only finds where checking can stop being
+    // predictive (first miss); entries from there on are
+    // all treated as misses and checked in the walk under
+    // their true keys.
+    let mut scan_assert = ec.next_assert;
+    let mut scan_oob = ec.next_oob;
+    let mut tail = false;
     for ((cname, mname), pm) in &model.plain_methods {
         if let Some(comp) = model.components.get(cname) {
             if comp.is_generic {
                 continue;
             }
         }
-        if force_fallback.contains(&format!("{cname}::{mname}")) {
-            global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
+        let name = format!("{cname}::{mname}");
+        if force_fallback.contains(&name) {
+            entries.push(Entry {
+                fname: None,
+                key: None,
+                wrapper: None,
+                fallback: Some((false, name)),
+                warn_label: None,
+                plain: None,
+                init: EntryInit::ForceFallback,
+            });
             continue;
         }
-        let key = plain_method_cache_key(pm, ctx, next_assert, next_oob);
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
-        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &fname)? {
-            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
-            CacheLoad::InPlace(part) => (None, part),
-            CacheLoad::Failed(e) => {
-                if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
-                    eprintln!("tb fallback: {cname}::{mname}: {e}");
+        let init = if tail {
+            EntryInit::Miss(Job {
+                kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
+                base_assert: 4000,
+                base_oob: 2000,
+                stack: STACK_SIZE,
+                retry_stack: true,
+            })
+        } else {
+            let key = plain_method_cache_key(pm, ctx, scan_assert, scan_oob);
+            match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => {
+                    bump_counters(&mut scan_assert, &mut scan_oob, &part.faults);
+                    EntryInit::Cached(Some(bytes), part)
                 }
-                global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
-                continue;
-            }
-            CacheLoad::Miss => {
-        let mut attempt_stack = STACK_SIZE;
-        let compiled = loop {
-            set_stack_size(attempt_stack);
-            let r = compile_one_plain_method(
-                &isa, model, layouts, pm, &mut fctx, next_assert, next_oob,
-            );
-            match &r {
-                Err(e) if e.contains("stack frame overflow") && attempt_stack < (1 << 20) => {
-                    attempt_stack *= 4;
-                    fctx = FunctionBuilderContext::new();
+                CacheLoad::InPlace(part) => {
+                    bump_counters(&mut scan_assert, &mut scan_oob, &part.faults);
+                    EntryInit::Cached(None, part)
                 }
-                _ => break r,
+                CacheLoad::Failed(_) => {
+                    // Walk re-checks under the true key and
+                    // reproduces the failure exactly.
+                    tail = true;
+                    EntryInit::Miss(Job {
+                        kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
+                        base_assert: 4000,
+                        base_oob: 2000,
+                        stack: STACK_SIZE,
+                        retry_stack: true,
+                    })
+                }
+                CacheLoad::Miss => {
+                    tail = true;
+                    EntryInit::Miss(Job {
+                        kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
+                        base_assert: 4000,
+                        base_oob: 2000,
+                        stack: STACK_SIZE,
+                        retry_stack: true,
+                    })
+                }
             }
         };
-        set_stack_size(STACK_SIZE);
-        let (bytes, part) = match compiled {
-            Ok(v) => v,
-            Err(e) => {
-                cache_store_failure(&mut index, &cache_dir, &key, &e);
-                if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
-                    eprintln!("tb fallback: {cname}::{mname}: {e}");
-                }
-                global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
-                fctx = FunctionBuilderContext::new();
-                continue;
-            }
-        };
-        cache_store(&mut index, &cache_dir, &key, &fname, &bytes, &part)?;
-        (Some(bytes), part)
-            }
-        };
-        bump_counters(&mut next_assert, &mut next_oob, &part.faults);
-        merge_output(&mut global, part);
-        expected_objects.insert(fname.clone());
-        if let Some(bytes) = &bytes {
-            let out_path = out_dir.join(&fname);
-            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
-            if !unchanged {
-                objects_changed = true;
-                std::fs::write(&out_path, bytes)
-                    .map_err(|e| format!("write object: {e}"))?;
-            }
-        }
+        entries.push(Entry {
+            fname: Some(fname),
+            key: None,
+            wrapper: None,
+            fallback: Some((false, name.clone())),
+            warn_label: Some(format!("tb fallback: {name}")),
+            plain: Some((cname.clone(), mname.clone())),
+            init,
+        });
     }
-
+    ec.process(entries, false)?;
     if timing { eprintln!("timing codegen plain-methods: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
     let t_sec = std::time::Instant::now();
     let skip_helpers = std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some();
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
@@ -13451,6 +14182,7 @@ pub fn emit_object(
             all_helpers.push(h);
         }
     }
+    let mut entries: Vec<Entry> = Vec::new();
     for h in all_helpers {
         if skip_helpers {
             break;
@@ -13467,159 +14199,124 @@ pub fn emit_object(
         if force_fallback.contains(&wrapper) {
             continue;
         }
-        if let Ok(filter) = std::env::var("RATCHET_FRONTEND_HELPER_FILTER") {
-            if !filter.is_empty() && !filter.split(',').any(|f| wrapper.contains(f)) {
+        if let Some(filter) = &helper_filter {
+            if !filter.iter().any(|f| wrapper.contains(f.as_str())) {
                 continue;
             }
         }
-        if global.compiled_helpers.contains_key(&wrapper) {
+        if ec.global.compiled_helpers.contains_key(&wrapper) {
             continue;
         }
         let fname = pure_fn_name(&wrapper);
         let key = helper_cache_key(ctx, h, &h.args, &h.ret, &[], &[]);
         let obj_name = format!("model_helper_{}.o", safe_name(&wrapper));
-        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
-            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
-            CacheLoad::InPlace(part) => (None, part),
-            CacheLoad::Failed(_) => {
-                continue;
-            }
-            CacheLoad::Miss => {
-            let (bytes, part) = match compile_one_helper(
-                &isa,
-                model,
-                layouts,
-                h,
-                &fname,
-                &h.args,
-                &h.ret,
-                FastMap::default(),
-                FastMap::default(),
-                FastMap::default(),
-                next_assert,
-                next_oob,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    cache_store_failure(&mut index, &cache_dir, &key, &e);
-                    continue;
-                }
-            };
-            cache_store(&mut index, &cache_dir, &key, &obj_name, &bytes, &part)?;
-            (Some(bytes), part)
-            }
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(Job {
+                kind: JobKind::Helper {
+                    module: h.module.clone(),
+                    name: h.name.clone(),
+                    line: h.line,
+                    col: h.col,
+                    fname,
+                    args: h.args.clone(),
+                    ret: h.ret.clone(),
+                },
+                base_assert: 4000,
+                base_oob: 2000,
+                stack: STACK_SIZE,
+                retry_stack: false,
+            }),
         };
-        bump_counters(&mut next_assert, &mut next_oob, &part.faults);
-        merge_output(&mut global, part);
-        global.compiled_helpers.insert(wrapper.clone(), h.args.len());
-        expected_objects.insert(obj_name.clone());
-        if let Some(bytes) = &bytes {
-            let out_path = out_dir.join(&obj_name);
-            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
-            if !unchanged {
-                objects_changed = true;
-                std::fs::write(&out_path, bytes).map_err(|e| format!("write object: {e}"))?;
-            }
-        }
+        entries.push(Entry {
+            fname: Some(obj_name),
+            key: Some(key),
+            wrapper: Some((wrapper, h.args.len())),
+            fallback: None,
+            warn_label: None,
+            plain: None,
+            init,
+        });
     }
+    ec.process(entries, true)?;
     if timing { eprintln!("timing codegen helpers: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
     let t_sec = std::time::Instant::now();
-    let mut inst_idx = 0usize;
-    while !skip_helpers && inst_idx < global.helper_instances.len() {
-        let inst = global.helper_instances[inst_idx].clone();
-        inst_idx += 1;
-        if force_fallback.contains(&inst.wrapper_name) {
-            continue;
-        }
-        if let Ok(filter) = std::env::var("RATCHET_FRONTEND_HELPER_FILTER") {
-            if !filter.is_empty() && !filter.split(',').any(|f| inst.wrapper_name.contains(f)) {
+    let mut processed = 0usize;
+    while !skip_helpers && processed < ec.global.helper_instances.len() {
+        let snapshot: Vec<HelperInstance> =
+            ec.global.helper_instances[processed..].to_vec();
+        processed = ec.global.helper_instances.len();
+        let mut entries: Vec<Entry> = Vec::new();
+        for inst in &snapshot {
+            if force_fallback.contains(&inst.wrapper_name) {
                 continue;
             }
-        }
-        if global.compiled_helpers.contains_key(&inst.wrapper_name) {
-            continue;
-        }
-        let Some(h) = find_helper_def(model, &inst) else {
-            continue;
-        };
-        if !h.is_pure || h.body.is_none() {
-            continue;
-        }
-        if inst.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
-            || matches!(inst.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
-        {
-            continue;
-        }
-        let fname = pure_fn_name(&inst.wrapper_name);
-        let type_subst: FastMap<String, Ty> = inst.type_args.iter().cloned().collect();
-        let const_values: FastMap<String, i128> =
-            inst.const_args.iter().map(|(n, _, v)| (n.clone(), *v)).collect();
-        let const_types: FastMap<String, Ty> = inst
-            .const_args
-            .iter()
-            .map(|(n, t, _)| (n.clone(), t.clone()))
-            .collect();
-        let key = helper_cache_key(ctx, h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
-        let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
-        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
-            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
-            CacheLoad::InPlace(part) => (None, part),
-            CacheLoad::Failed(_) => {
-                continue;
-            }
-            CacheLoad::Miss => {
-            let (bytes, part) = match compile_one_helper(
-                &isa,
-                model,
-                layouts,
-                h,
-                &fname,
-                &inst.args,
-                &inst.ret,
-                type_subst,
-                const_values,
-                const_types,
-                next_assert,
-                next_oob,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    cache_store_failure(&mut index, &cache_dir, &key, &e);
+            if let Some(filter) = &helper_filter {
+                if !filter.iter().any(|f| inst.wrapper_name.contains(f.as_str())) {
                     continue;
                 }
+            }
+            if ec.global.compiled_helpers.contains_key(&inst.wrapper_name) {
+                continue;
+            }
+            let Some(h) = find_helper_def(model, inst) else {
+                continue;
             };
-            cache_store(&mut index, &cache_dir, &key, &obj_name, &bytes, &part)?;
-            (Some(bytes), part)
+            if !h.is_pure || h.body.is_none() {
+                continue;
             }
-        };
-        bump_counters(&mut next_assert, &mut next_oob, &part.faults);
-        merge_output(&mut global, part);
-        global
-            .compiled_helpers
-            .insert(inst.wrapper_name.clone(), inst.args.len());
-        expected_objects.insert(obj_name.clone());
-        if let Some(bytes) = &bytes {
-            let out_path = out_dir.join(&obj_name);
-            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
-            if !unchanged {
-                objects_changed = true;
-                std::fs::write(&out_path, bytes).map_err(|e| format!("write object: {e}"))?;
+            if inst.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
+                || matches!(inst.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
+            {
+                continue;
             }
+            let fname = pure_fn_name(&inst.wrapper_name);
+            let key = helper_cache_key(ctx, h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
+            let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
+            let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(Job {
+                    kind: JobKind::Instance { inst: inst.clone(), fname },
+                    base_assert: 4000,
+                    base_oob: 2000,
+                    stack: STACK_SIZE,
+                    retry_stack: false,
+                }),
+            };
+            entries.push(Entry {
+                fname: Some(obj_name),
+                key: Some(key),
+                wrapper: Some((inst.wrapper_name.clone(), inst.args.len())),
+                fallback: None,
+                warn_label: None,
+                plain: None,
+                init,
+            });
         }
+        ec.process(entries, false)?;
     }
     if timing { eprintln!("timing codegen helper-instances: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    // Shut the pool down before returning (workers hold
+    // parsed models; join explicitly rather than at drop
+    // of the whole context).
+    drop(ec.pool.take());
     if let Ok(rd) = std::fs::read_dir(out_dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("model_") && name.ends_with(".o") && !expected_objects.contains(&name) {
+            if name.starts_with("model_") && name.ends_with(".o") && !ec.expected_objects.contains(&name) {
                 if std::fs::remove_file(e.path()).is_ok() {
-                    objects_changed = true;
+                    ec.objects_changed = true;
                 }
             }
         }
     }
-    index.save(&cache_dir, &expected_objects);
-    Ok((global, objects_changed))
+    ec.index.save(&cache_dir, &ec.expected_objects);
+    Ok((ec.global, ec.objects_changed))
 }
 
 fn compile_action(
