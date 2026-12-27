@@ -4421,7 +4421,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 15;
+const STUB_SIGNATURE_VERSION: u64 = 16;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -4840,9 +4840,14 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 // cargo does not even re-fingerprint them.
 //
 // Layout:
-//   retire_m0_iface   Layouts type, extern __CL_LAYOUTS decl,
-//                     fault messages, extern decls for every
-//                     compiled action/method/helper. No deps.
+//   retire_m0_iface   Layouts type + extern __CL_LAYOUTS decl
+//                     only (stable unless layout count moves).
+//   retire_m0_iface_decl  extern decls for every compiled
+//                     action/method/helper. Depends on iface.
+//   retire_m0_fault   fault messages. No deps.
+//                     Splitting decl/fault out of iface keeps
+//                     layout/wrap chunks (Layouts-only users)
+//                     out of decl/fault-change rebuilds.
 //   retire_m0_<path>  one crate per module (SCC-merged when
 //                     modules reference each other cyclically),
 //                     contents nested at their original module
@@ -4867,6 +4872,8 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 // the split and the caller falls back to the monolith.
 
 const IFACE_CRATE: &str = "retire_m0_iface";
+const DECL_CRATE: &str = "retire_m0_iface_decl";
+const FAULT_CRATE: &str = "retire_m0_fault";
 const LAYOUTS_CRATE: &str = "retire_m0_layouts";
 const WRAP_CRATE: &str = "retire_m0_wrap";
 const ROOT_CRATE: &str = "retire_m0_root";
@@ -5696,12 +5703,18 @@ fn rewrite_refs(
                 segs.join("::")
             )));
         }
+        if first == "__cl_fault_message" {
+            return Ok(Some(format!("{FAULT_CRATE}::{}", segs.join("::"))));
+        }
         if first.starts_with("__cl_")
-            || matches!(
-                first,
-                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
-            )
+            && !matches!(first, "__cl_align_up" | "__cl_max")
         {
+            return Ok(Some(format!("{DECL_CRATE}::{}", segs.join("::"))));
+        }
+        if matches!(
+            first,
+            "__CL_LAYOUTS" | "Layouts" | "__cl_align_up" | "__cl_max"
+        ) {
             return Ok(Some(format!("{IFACE_CRATE}::{}", segs.join("::"))));
         }
         match ctx.resolve(segs) {
@@ -5853,8 +5866,15 @@ fn group_crate_name(group: &[Vec<String>]) -> String {
 /// chunks (wrappers/layout fields are already ordered by
 /// module/type locality) confine a shim edit to the chunk(s)
 /// referencing the edited module, compiled in parallel.
-const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 9;
+const SPLIT_CHUNK_TARGET: usize = 128 * 1024;
+/// Small signature groups are packed whole into bins of at
+/// most this size (instead of flattening all groups and
+/// chunking across signature boundaries, which unioned the
+/// dep sets of adjacent groups into every boundary chunk:
+/// a shim edit then recompiled ~300 KB layout/wrap chunks
+/// that referenced the edited module in only a few items).
+const SPLIT_CHUNK_SMALL_TARGET: usize = 16 * 1024;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 10;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -5966,22 +5986,65 @@ fn split_top_level_items(text: &str) -> Vec<String> {
     items
 }
 
-/// Group contiguous items into chunks of at least `target`
-/// bytes (last chunk may be smaller; a single oversized
-/// item forms its own chunk).
-fn chunk_contiguous(items: &[String], target: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut cur = String::new();
-    for it in items {
-        if !cur.is_empty() && cur.len() + it.len() > target {
-            chunks.push(std::mem::take(&mut cur));
+/// Pack dependency-signature groups into chunks without
+/// crossing a large group's boundary: groups of at least
+/// `SPLIT_CHUNK_SMALL_TARGET` bytes are chunked alone at
+/// `SPLIT_CHUNK_TARGET`; smaller groups are packed whole
+/// (in signature order, so lexically adjacent signatures
+/// share a bin) into bins of at most the small target.
+/// A chunk's dep set is therefore one signature (large) or
+/// a bounded union of small signatures, never the union of
+/// two large groups' tails/heads.
+fn pack_signature_groups<T>(
+    groups: std::collections::BTreeMap<String, Vec<T>>,
+    size: impl Fn(&T) -> usize,
+) -> Vec<Vec<T>> {
+    let mut chunks: Vec<Vec<T>> = Vec::new();
+    let mut bin: Vec<T> = Vec::new();
+    let mut bin_bytes = 0usize;
+    for (_sig, items) in groups {
+        let total: usize = items.iter().map(&size).sum();
+        if total >= SPLIT_CHUNK_SMALL_TARGET {
+            let mut cur: Vec<T> = Vec::new();
+            let mut cur_bytes = 0usize;
+            for it in items {
+                let n = size(&it);
+                if !cur.is_empty() && cur_bytes + n > SPLIT_CHUNK_TARGET {
+                    chunks.push(std::mem::take(&mut cur));
+                    cur_bytes = 0;
+                }
+                cur_bytes += n;
+                cur.push(it);
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+        } else {
+            if !bin.is_empty() && bin_bytes + total > SPLIT_CHUNK_SMALL_TARGET {
+                chunks.push(std::mem::take(&mut bin));
+                bin_bytes = 0;
+            }
+            bin_bytes += total;
+            bin.extend(items);
         }
-        cur.push_str(it);
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
+    if !bin.is_empty() {
+        chunks.push(bin);
     }
     chunks
+}
+
+/// Add decl/fault deps iff the final crate text actually
+/// references them (rewritten references are crate-qualified,
+/// so a substring check is exact up to string literals,
+/// which can only add a harmless extra dep).
+fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>) {
+    if text.contains(&format!("{DECL_CRATE}::")) {
+        deps.insert(DECL_CRATE.to_string());
+    }
+    if text.contains(&format!("{FAULT_CRATE}::")) {
+        deps.insert(FAULT_CRATE.to_string());
+    }
 }
 
 /// Per-crate split-render cache: final crate text + deps,
@@ -6047,9 +6110,21 @@ fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
     let _ = scan_refs(text, |kw, segs| {
         if kw == "crate" && !segs.is_empty() {
             let first = segs[0].as_str();
-            if !first.starts_with("__cl_")
-                && !matches!(first, "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message")
+            // Decl/fault users group apart from no-dep items,
+            // so a decl/fault change recompiles only chunks
+            // that actually reference them.
+            if first == "__cl_fault_message" {
+                if !groups.iter().any(|g| g == "@fault") {
+                    groups.push("@fault".to_string());
+                }
+            } else if first.starts_with("__cl_")
+                && !matches!(first, "__cl_align_up" | "__cl_max")
+                && !first.starts_with("__cl_lookup_")
             {
+                if !groups.iter().any(|g| g == "@decl") {
+                    groups.push("@decl".to_string());
+                }
+            } else if !matches!(first, "__CL_LAYOUTS" | "Layouts") {
                 if let Some((path, _)) = ctx.resolve(segs) {
                     let g = ctx.group_crates[ctx.group_of[&path]].clone();
                     if !groups.contains(&g) {
@@ -6102,8 +6177,8 @@ fn emit_split_crates(
         if !comps.is_empty() {
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
             let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
             root_text.push_str(&lookups);
         }
         texts.insert(Vec::new(), root_text);
@@ -6124,8 +6199,8 @@ fn emit_split_crates(
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
             // Bare extern names in lookup bodies -> iface.
             let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
             text.push_str(&lookups);
         }
         texts.insert(p.clone(), text);
@@ -6330,26 +6405,60 @@ fn emit_split_crates(
     };
     let t_groups = Instant::now();
     let mut crates: Vec<SplitCrate> = Vec::new();
-    // iface (render-cached: inputs are the signature prefix)
-    let iface_key = split_hash(&[render_key, header_hash, layouts.fields.len() as u64]);
+    // iface core: Layouts type only, so decl/fault edits do
+    // not invalidate every crate that names Layouts.
+    let iface_key = split_hash(&[header_hash, layouts.fields.len() as u64]);
     if let Some((text, deps)) = split_crate_cache_read(cache_dir, IFACE_CRATE, iface_key) {
         crates.push(SplitCrate { name: IFACE_CRATE.to_string(), text, deps });
     } else {
-    let mut iface_text = header.clone();
-    iface_text.push_str(&layout_struct_source(layouts));
-    iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
-    iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
-    iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
-    iface_text.push_str(&extern_decls_source(model));
-    iface_text.push_str(&plain_method_extern_decls_source(model, cg));
-    iface_text.push_str(&helper_extern_decls_source(cg));
-    iface_text.push_str(&fault_message_source(&cg.faults));
-    split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
-    crates.push(SplitCrate {
-        name: IFACE_CRATE.to_string(),
-        text: iface_text,
-        deps: Default::default(),
-    });
+        let mut iface_text = header.clone();
+        iface_text.push_str(&layout_struct_source(layouts));
+        iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
+        iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
+        iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
+        split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
+        crates.push(SplitCrate {
+            name: IFACE_CRATE.to_string(),
+            text: iface_text,
+            deps: Default::default(),
+        });
+    }
+    // extern decls (render-cached: inputs are the signature
+    // prefix, as the old combined iface was)
+    let decl_key = split_hash(&[render_key, header_hash]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, DECL_CRATE, decl_key) {
+        crates.push(SplitCrate { name: DECL_CRATE.to_string(), text, deps });
+    } else {
+        let mut decl_text = header.clone();
+        decl_text.push_str(&format!("use {IFACE_CRATE}::Layouts;\n\n"));
+        decl_text.push_str(&extern_decls_source(model));
+        decl_text.push_str(&plain_method_extern_decls_source(model, cg));
+        decl_text.push_str(&helper_extern_decls_source(cg));
+        let deps: std::collections::BTreeSet<String> =
+            [IFACE_CRATE.to_string()].into_iter().collect();
+        split_crate_cache_write(cache_dir, DECL_CRATE, decl_key, &decl_text, &deps);
+        crates.push(SplitCrate {
+            name: DECL_CRATE.to_string(),
+            text: decl_text,
+            deps,
+        });
+    }
+    // fault messages
+    let fault_src = fault_message_source(&cg.faults);
+    let fault_key = split_hash(&[
+        header_hash,
+        crate::hash::fast_hash(fault_src.as_bytes()),
+    ]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, FAULT_CRATE, fault_key) {
+        crates.push(SplitCrate { name: FAULT_CRATE.to_string(), text, deps });
+    } else {
+        let fault_text = format!("{header}{fault_src}");
+        split_crate_cache_write(cache_dir, FAULT_CRATE, fault_key, &fault_text, &Default::default());
+        crates.push(SplitCrate {
+            name: FAULT_CRATE.to_string(),
+            text: fault_text,
+            deps: Default::default(),
+        });
     }
     // module groups
     for (gi, g) in groups.iter().enumerate() {
@@ -6490,6 +6599,7 @@ fn emit_split_crates(
             Ok(out)
         }
         let body = emit_tree(&ctx, &texts, g, gi, &[], &mut cdeps)?;
+        add_decl_fault_deps(&body, &mut cdeps);
         let text = format!("{header}{body}");
         split_crate_cache_write(cache_dir, &ctx.group_crates[gi], group_key, &text, &cdeps);
         crates.push(SplitCrate {
@@ -6541,6 +6651,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
                 rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
             );
+            add_decl_fault_deps(&text, &mut lay_deps);
             split_crate_cache_write(cache_dir, LAYOUTS_CRATE, key, &text, &lay_deps);
             crates.push(SplitCrate {
                 name: LAYOUTS_CRATE.to_string(),
@@ -6558,22 +6669,7 @@ fn emit_split_crates(
         for (i, f) in layouts.fields.iter().enumerate() {
             by_sig.entry(ref_signature(&ctx, &f.expr)).or_default().push(i);
         }
-        let mut ranges: Vec<Vec<usize>> = Vec::new();
-        let mut cur: Vec<usize> = Vec::new();
-        let mut bytes = 0usize;
-        for (_sig, idxs) in by_sig {
-            for i in idxs {
-                bytes += layouts.fields[i].expr.len() + 16;
-                cur.push(i);
-                if bytes >= SPLIT_CHUNK_TARGET {
-                    ranges.push(std::mem::take(&mut cur));
-                    bytes = 0;
-                }
-            }
-        }
-        if !cur.is_empty() {
-            ranges.push(cur);
-        }
+        let ranges = pack_signature_groups(by_sig, |&i| layouts.fields[i].expr.len() + 16);
         let mut assembly_deps: std::collections::BTreeSet<String> = Default::default();
         assembly_deps.insert(IFACE_CRATE.to_string());
         let mut assembly = format!("{header}use {IFACE_CRATE}::Layouts;\n");
@@ -6625,6 +6721,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__layouts__".to_string()], None, &raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, &name, key, &text, &deps);
             crates.push(SplitCrate { name, text, deps });
         }
@@ -6699,6 +6796,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, WRAP_CRATE, key, &text, &deps);
             crates.push(SplitCrate {
                 name: WRAP_CRATE.to_string(),
@@ -6737,15 +6835,11 @@ fn emit_split_crates(
         for it in fn_items {
             by_sig.entry(ref_signature(&ctx, &it)).or_default().push(it);
         }
-        let mut grouped: Vec<String> = Vec::new();
-        for (_sig, items) in by_sig {
-            grouped.extend(items);
-        }
-        for (ci, chunk) in chunk_contiguous(&grouped, SPLIT_CHUNK_TARGET)
+        for (ci, items) in pack_signature_groups(by_sig, |it| it.len())
             .into_iter()
             .enumerate()
         {
-            chunks.push((format!("{WRAP_CRATE}_{ci}"), chunk, has_base));
+            chunks.push((format!("{WRAP_CRATE}_{ci}"), items.concat(), has_base));
         }
         for (name, raw, use_base) in chunks {
             wrap_crate_names.push(name.clone());
@@ -6780,6 +6874,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__wrap__".to_string()], None, &raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, &name, key, &text, &deps);
             crates.push(SplitCrate { name, text, deps });
         }
@@ -6789,9 +6884,8 @@ fn emit_split_crates(
     }
     // main crate: re-export tree preserving monolithic paths
     let mut main = header.clone();
-    main.push_str(&format!(
-        "pub use {IFACE_CRATE}::{{Layouts, __cl_fault_message}};\n"
-    ));
+    main.push_str(&format!("pub use {IFACE_CRATE}::Layouts;\n"));
+    main.push_str(&format!("pub use {FAULT_CRATE}::__cl_fault_message;\n"));
     main.push_str(&format!("pub use {LAYOUTS_CRATE}::__CL_LAYOUTS;\n"));
     for name in &wrap_crate_names {
         main.push_str(&format!("pub use {name}::*;\n"));
