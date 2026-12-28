@@ -2946,7 +2946,10 @@ fn copy_source() -> String {
     r#"#[no_mangle]
 pub extern "C" fn __cl_copy(dst: *mut u8, src: *const u8, len: usize) {
     unsafe {
-        std::ptr::copy_nonoverlapping(src, dst, len);
+        // memmove, not memcpy: scrutinee compaction copies a
+        // value down over its own evaluation temps, and
+        // destination-hint results may self-copy.
+        std::ptr::copy(src, dst, len);
     }
 }
 
@@ -5441,14 +5444,29 @@ fn format_shims_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
 fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for (tykey, op) in &cg.struct_binops {
-        let Some(Ty::Struct(name)) = model.structs.values().find(|sd| {
-            let t = Ty::Struct(sd.name.clone());
-            &t.key() == tykey
-        }).map(|sd| Ty::Struct(sd.name.clone())) else {
+        // Struct binops, plus large payload-enum equality
+        // shims (see lower_eq_at): both delegate to the
+        // type's own PartialEq in the stub.
+        let rt_owned: String;
+        let rt = if let Some(sd) = model
+            .structs
+            .values()
+            .find(|sd| &Ty::Struct(sd.name.clone()).key() == tykey)
+        {
+            &sd.rust_path
+        } else if let Some(ed) = model
+            .enums
+            .values()
+            .find(|ed| &Ty::Enum(ed.name.clone()).key() == tykey)
+        {
+            if op != "eq" && op != "ne" {
+                continue;
+            }
+            rt_owned = ed.rust_path.clone();
+            &rt_owned
+        } else {
             continue;
         };
-        let Some(sd) = model.structs.get(&name) else { continue; };
-        let rt = &sd.rust_path;
         let sym = match op.as_str() {
             "add" => "+",
             "sub" => "-",

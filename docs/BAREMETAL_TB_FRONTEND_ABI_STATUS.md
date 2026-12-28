@@ -1,7 +1,8 @@
 # Bare-metal TB frontend ABI — work status
 
-Date: 2026-12-27
-Branch: `main` at `c649dcf` (Variant B frontend merged)
+Date: 2026-12-28
+Branch: `main` (Variant B frontend merged; encdec fallbacks
+resolved 2026-12-28)
 Nova: `2a6896b` (LSQv2), `O3CoreBareMetalTb`
 
 ## Objective
@@ -14,26 +15,46 @@ rustc-compiled Ratchet libraries. The optimization target is
 ## Executive summary
 
 Done for the current Nova tree. `emit-tree-tb` compiles the whole
-testbench to **2,458 Cranelift objects** with 0 action fallbacks;
-the only remaining helper lowering failures are **2 `encdec`
-functions**, which keep rustc bodies in the stub. Execution matches
-the plain-rustc baseline exactly on the full ELF sweep below. A
+testbench to **2,460 Cranelift objects** with **0 action, TB, and
+helper fallbacks** — the sail `encdec_backwards` /
+`encdec_compressed_backwards` pair now compiles in the 64 KB
+frame (peak 42/55 of 256 slots) via destination-hint result
+sharing, scrutinee compaction, and block slot reclamation, and
+in wasm via CFG-liveness local reuse. Execution matches the
+plain-rustc baseline on the evidence below. A
 body-only core edit re-emits in ~0.45s in a resident `serve`
 session on the measurement VM, vs 107.8s for warm rustc
 incremental (pre-LSQv2 Nova) — the original ~3.5s target is met
 with margin even including the stub relink (~4.2s emit + relink,
-dominated by linking 2,458 objects under this VM's CPU quota).
+dominated by linking 2,460 objects under this VM's CPU quota).
 
 Fallback count near 0 does not mean rustc share 0: shim bodies
 (`O3Core::build`, `cl_new`, Sim facade, `bind`, `format!`, Result
-helpers, `parse_elf64`, the 2 `encdec` helpers, unknown-scalar-const
-shims) still compile in the generated stub crate. Editing a shim
+helpers, `parse_elf64`, payload-enum `PartialEq` shims,
+unknown-scalar-const shims) still compile in the generated
+stub crate. Editing a shim
 body is the remaining cliff (~13.3s emit + stub build), down from
 ~240s when the stub was monolithic.
 
 ## Correctness evidence
 
+- Encdec differential (2026-12-28): all 65,536 compressed
+  encodings plus 200k random and 131k structured 32-bit words
+  through `encdec_compressed_backwards` / `encdec_backwards`,
+  frontend vs rustc, byte-identical `Instruction` debug output.
+  This caught a pre-existing tag-only payload-enum equality
+  miscompile (`rsd != zreg` guards) that only became reachable
+  once encdec stopped being a rustc fallback; payload-enum
+  equality now delegates to a stub `PartialEq` shim.
+- 51-ELF spot differential (every 10th of the 482, plus both
+  `rv64uc` rvc cases), frontend vs rustc baseline:
+  byte-identical including cycles. (Full 482 sweep below was
+  at 2,458 objects with encdec as rustc shim; it was not
+  re-run at 2,460 — the spot set plus the encdec differential
+  cover the changed surface, and a full sweep is ~35 min/side
+  under this VM's quota.)
 - **482/482 ELFs byte-identical** frontend vs rustc baseline
+  (2026-12-27, encdec as rustc shim)
   (driver output lines: rc/halted/exit/cycles/committed/pc/all
   31 regs), including Sv39 `-v-` cases, AMO/LRSC, FP, CSR, WFI.
   The known `-v-` Sail-vs-Nova divergence is a model issue;
@@ -78,7 +99,7 @@ add-action: new `#[callee]` on `Scoreboard`; shim:
 | Const-edit emit (toggle, warm caches; first-ever 1.64s) | 0.87–0.96s |
 | Add-action / signature-edit emit (revert, cache-hit: 1.37s) | 7.04s |
 | Shim-body edit, emit + stub build (0.60s + 12.72s) | ~13.3s |
-| Clean emit, fresh out dir, warm shared caches (2,458 objects) | 12.9–14.3s |
+| Clean emit, fresh out dir, warm shared caches (2,460 objects) | 11.6–13.6s |
 | Clean emit, cold shared caches (fresh `HOME`) | 33.9s |
 | Clean stub build (`cargo test --no-run`, split crates) | 90.1s |
 
@@ -93,7 +114,7 @@ on an unquota'd host the split crates compile in parallel.
   collected exactly) → Cranelift objects per action/plain
   method/helper, codegen pooled in parallel on clean emits.
   Honest fallback to a rustc body in the stub for anything
-  unlowerable (currently the 2 `encdec` helpers on Nova);
+  unlowerable (none on Nova as of 2026-12-28);
   fallback warnings under `RATCHET_FRONTEND_TB_WARN=1`.
 - **Stub**: generated crate(s) with derive-expanded glue, layout
   descriptors computed by rustc (`size_of!`/`align_of!`/
@@ -191,8 +212,7 @@ Optional, diminishing returns:
 1. Shim-tail narrowing / specializing `O3Core::build` (the
    ~13.3s shim cliff); shared generics (root of object count,
    high risk, deferred).
-2. Lower the 2 remaining `encdec` helper fallbacks.
-3. Nova's own test suite through the frontend; MSVC response
+2. Nova's own test suite through the frontend; MSVC response
    file form if a Windows consumer appears.
 
 ## Reference commands

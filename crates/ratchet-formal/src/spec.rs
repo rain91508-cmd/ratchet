@@ -133,6 +133,153 @@ impl SpecParamTy {
     }
 }
 
+/// One use of a dependent (refinement) type in a spec
+/// signature: `Queue<n>`, `Queue<{n + 1}>`, `Queue<3>`, or
+/// a non-indexed `NonEmpty`. The index expression is over
+/// the spec's own parameters (substituted with call
+/// arguments at a call site).
+#[derive(Clone)]
+pub struct RefinedUse {
+    pub type_name: String,
+    pub index: Option<syn::Expr>,
+}
+
+/// Dependent (refinement) type definition:
+/// `#[spec(invariant = "len(self) == N")] pub struct
+/// Queue<const N: u32>(pub List);` — a base sort plus an
+/// invariant predicate over `self` (the base value) and,
+/// for an indexed type, the index binder `N`. A value of
+/// the refined type is represented by its base value; the
+/// invariant is a proof obligation at every position where
+/// a base value enters the refined type (spec argument,
+/// spec return), and an assumption inside a spec body
+/// whose parameter carries the type. Illegal states are
+/// therefore unrepresentable in a discharged contract:
+/// e.g. `pop(q: Queue<{n + 1}>) -> Queue<n>` can only be
+/// called with a queue proved to hold `n + 1` entries.
+#[derive(Clone)]
+pub struct RefinedTypeDef {
+    pub name: String,
+    pub base: SpecParamTy,
+    pub index_name: Option<String>,
+    pub index_ty: Option<SpecParamTy>,
+    pub invariant: syn::Expr,
+}
+
+impl std::fmt::Debug for RefinedUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefinedUse")
+            .field("type_name", &self.type_name)
+            .field("index", &self.index.as_ref().map(|_| "<expr>"))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RefinedTypeDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefinedTypeDef")
+            .field("name", &self.name)
+            .field("base", &self.base)
+            .field("index_name", &self.index_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Combinator form of a dependent (refinement) type: a
+/// base sort plus an invariant `Expr` over the variable
+/// `self` (and the optional index variable). `obligation`
+/// is the proof obligation for a value entering the type.
+#[derive(Clone, Debug)]
+pub struct InvariantType {
+    pub name: String,
+    pub base: Sort,
+    pub index: Option<(String, Sort)>,
+    pub invariant: Expr,
+}
+
+impl InvariantType {
+    pub fn new(
+        name: &str,
+        base: Sort,
+        index: Option<(String, Sort)>,
+        invariant: Expr,
+    ) -> Result<InvariantType, String> {
+        if invariant.sort() != Sort::Bool {
+            return Err(format!(
+                "invariant type `{name}`: invariant must be bool, got {:?} (named refusal)",
+                invariant.sort()
+            ));
+        }
+        let mut free = BTreeMap::new();
+        invariant.free_vars(&mut free);
+        for var in free.keys() {
+            if var != "self" && index.as_ref().is_none_or(|(n, _)| n != var) {
+                return Err(format!(
+                    "invariant type `{name}`: invariant references free variable `{var}` (only `self` and the index; named refusal)"
+                ));
+            }
+        }
+        if let Some(sort) = free.get("self") {
+            if *sort != base {
+                return Err(format!(
+                    "invariant type `{name}`: `self` sort {sort:?} does not match base sort {base:?} (named refusal)"
+                ));
+            }
+        }
+        Ok(InvariantType {
+            name: name.into(),
+            base,
+            index,
+            invariant,
+        })
+    }
+
+    /// Proof obligation for `value` (at `index`, when the
+    /// type is indexed) entering this type.
+    pub fn obligation(
+        &self,
+        value: Expr,
+        index: Option<Expr>,
+    ) -> Result<Expr, String> {
+        if value.sort() != self.base {
+            return Err(format!(
+                "invariant type `{}`: value sort {:?} does not match base sort {:?} (named refusal)",
+                self.name,
+                value.sort(),
+                self.base
+            ));
+        }
+        let mut subst = BTreeMap::new();
+        subst.insert("self".to_string(), value);
+        match (&self.index, index) {
+            (Some((iname, isort)), Some(ivalue)) => {
+                if ivalue.sort() != *isort {
+                    return Err(format!(
+                        "invariant type `{}`: index sort {:?} does not match index sort {isort:?} (named refusal)",
+                        self.name,
+                        ivalue.sort()
+                    ));
+                }
+                subst.insert(iname.clone(), ivalue);
+            }
+            (Some(_), None) => {
+                return Err(format!(
+                    "invariant type `{}`: indexed type used without an index (named refusal)",
+                    self.name
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "invariant type `{}`: non-indexed type used with an index (named refusal)",
+                    self.name
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(self.invariant.subst(&subst))
+    }
+}
+
 #[derive(Clone)]
 pub struct SpecDef {
     pub name: String,
@@ -142,10 +289,26 @@ pub struct SpecDef {
     /// `define-funs-rec`). Closed specs only.
     pub recursive: bool,
     pub params: Vec<(String, SpecParamTy)>,
+    /// Dependent-type refinement per parameter (parallel to
+    /// `params`); the parameter sort is the refined type's
+    /// base sort.
+    pub param_refinements: Vec<Option<RefinedUse>>,
     /// Return type: Bool for predicate specs, Int for value
     /// specs (Tier 2).
     pub ret: SpecParamTy,
+    /// Dependent-type refinement of the return value.
+    pub ret_refinement: Option<RefinedUse>,
     pub body: syn::Expr,
+}
+
+impl SpecDef {
+    /// Carries a dependent (refinement) type parameter or
+    /// return: invariant obligations discharge in contracts,
+    /// not on the property surface.
+    pub fn has_refinement(&self) -> bool {
+        self.ret_refinement.is_some()
+            || self.param_refinements.iter().any(|r| r.is_some())
+    }
 }
 
 impl std::fmt::Debug for SpecDef {
@@ -171,6 +334,9 @@ pub struct SpecRegistry {
     pub specs: BTreeMap<String, SpecDef>,
     /// `#[spec(datatype)]` enums by source name.
     pub datatypes: BTreeMap<String, DataTypeDef>,
+    /// Dependent (refinement) types by source name:
+    /// `#[spec(invariant = "..")]` tuple structs.
+    pub refined: BTreeMap<String, RefinedTypeDef>,
 }
 
 impl SpecRegistry {
@@ -178,7 +344,10 @@ impl SpecRegistry {
         self.specs.get(name)
     }
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty() && self.datatypes.is_empty()
+        self.specs.is_empty() && self.datatypes.is_empty() && self.refined.is_empty()
+    }
+    pub fn refined_type(&self, source: &str) -> Option<&RefinedTypeDef> {
+        self.refined.get(source)
     }
     /// Every datatype definition, for query registration.
     pub fn datatype_defs(&self) -> Vec<DataTypeDef> {
@@ -195,9 +364,89 @@ fn has_spec_attr(attrs: &[syn::Attribute]) -> bool {
         .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "spec"))
 }
 
+/// Parse a spec parameter/return type: a scalar, bool, a
+/// datatype, or a dependent (refinement) type use
+/// (`Queue<n>` / `Queue<{n + 1}>` / `NonEmpty`), which
+/// lowers to its base sort plus the refinement.
+fn parse_spec_type(
+    ty: &syn::Type,
+    ctx: &str,
+    datatypes: &BTreeMap<String, DataTypeDef>,
+    refined: &BTreeMap<String, RefinedTypeDef>,
+) -> Result<(SpecParamTy, Option<RefinedUse>), String> {
+    if let syn::Type::Path(p) = ty {
+        if p.qself.is_none() && p.path.segments.len() == 1 {
+            let seg = &p.path.segments[0];
+            let name = seg.ident.to_string();
+            if let Some(def) = refined.get(&name) {
+                let args: Vec<&syn::GenericArgument> = match &seg.arguments {
+                    syn::PathArguments::None => Vec::new(),
+                    syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+                    syn::PathArguments::Parenthesized(_) => {
+                        return Err(format!(
+                            "{ctx}: dependent type `{name}` with parenthesized arguments outside fragment (named refusal)"
+                        ));
+                    }
+                };
+                let index = match (&def.index_name, args.as_slice()) {
+                    (Some(_), [arg]) => Some(match arg {
+                        syn::GenericArgument::Const(e) => match e {
+                            syn::Expr::Block(b) => match b.block.stmts.as_slice() {
+                                [syn::Stmt::Expr(inner, None)] => inner.clone(),
+                                _ => {
+                                    return Err(format!(
+                                        "{ctx}: dependent type `{name}` index must be a single expression (named refusal)"
+                                    ));
+                                }
+                            },
+                            other => other.clone(),
+                        },
+                        // `Queue<n>`: syn spells a bare const
+                        // generic argument as a type path.
+                        syn::GenericArgument::Type(syn::Type::Path(tp))
+                            if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+                        {
+                            syn::Expr::Path(syn::ExprPath {
+                                attrs: Vec::new(),
+                                qself: None,
+                                path: tp.path.clone(),
+                            })
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: dependent type `{name}` index outside fragment (spell `Queue<n>`, `Queue<{{n + 1}}>`, or `Queue<3>`; named refusal)"
+                            ));
+                        }
+                    }),
+                    (Some(iname), _) => {
+                        return Err(format!(
+                            "{ctx}: dependent type `{name}` is indexed by `{iname}` and needs exactly one index argument (named refusal)"
+                        ));
+                    }
+                    (None, []) => None,
+                    (None, _) => {
+                        return Err(format!(
+                            "{ctx}: dependent type `{name}` is not indexed but was given an index argument (named refusal)"
+                        ));
+                    }
+                };
+                return Ok((
+                    def.base,
+                    Some(RefinedUse {
+                        type_name: name,
+                        index,
+                    }),
+                ));
+            }
+        }
+    }
+    Ok((SpecParamTy::parse_with(ty, ctx, datatypes)?, None))
+}
+
 fn parse_spec_fn(
     f: &syn::ItemFn,
     datatypes: &BTreeMap<String, DataTypeDef>,
+    refined: &BTreeMap<String, RefinedTypeDef>,
 ) -> Result<SpecDef, String> {
     let name = f.sig.ident.to_string();
     let mut recursive = false;
@@ -233,14 +482,17 @@ fn parse_spec_fn(
             "{ctx}: generic spec parameters are Tier 2 (named refusal)"
         ));
     }
-    let ret = match &f.sig.output {
-        syn::ReturnType::Type(_, ty) => {
-            SpecParamTy::parse_with(ty, &ctx, datatypes).map_err(|_| {
-                format!(
-                    "{ctx}: spec return type outside bool/integer/datatype fragment (named refusal)"
-            )
-            })?
-        }
+    let (ret, ret_refinement) = match &f.sig.output {
+        syn::ReturnType::Type(_, ty) => parse_spec_type(ty, &ctx, datatypes, refined)
+            .map_err(|e| {
+                if e.contains("dependent type") {
+                    e
+                } else {
+                    format!(
+                        "{ctx}: spec return type outside bool/integer/datatype/dependent fragment (named refusal)"
+                    )
+                }
+            })?,
         syn::ReturnType::Default => {
             return Err(format!(
                 "{ctx}: spec must return bool, a scalar integer, or a datatype (named refusal)"
@@ -248,6 +500,7 @@ fn parse_spec_fn(
         }
     };
     let mut params = Vec::new();
+    let mut param_refinements: Vec<Option<RefinedUse>> = Vec::new();
     for input in &f.sig.inputs {
         match input {
             syn::FnArg::Receiver(_) => {
@@ -279,7 +532,9 @@ fn parse_spec_fn(
                         "{ctx}: duplicate spec parameter `{pname}` (named refusal)"
                     ));
                 }
-                params.push((pname, SpecParamTy::parse_with(&t.ty, &ctx, datatypes)?));
+                let (pty, refinement) = parse_spec_type(&t.ty, &ctx, datatypes, refined)?;
+                params.push((pname, pty));
+                param_refinements.push(refinement);
             }
         }
     }
@@ -292,11 +547,38 @@ fn parse_spec_fn(
             ))
         }
     };
+    // Index expressions are over the spec's parameters.
+    for refinement in param_refinements.iter().chain([&ret_refinement]) {
+        if let Some(RefinedUse {
+            type_name,
+            index: Some(index),
+        }) = refinement
+        {
+            let mut roots = Vec::new();
+            expr_roots(index, &mut roots);
+            for root in &roots {
+                if !params.iter().any(|(n, _)| n == root) {
+                    return Err(format!(
+                        "{ctx}: dependent type `{type_name}` index references `{root}`, not a spec parameter (named refusal)"
+                    ));
+                }
+            }
+        }
+    }
+    if recursive
+        && (ret_refinement.is_some() || param_refinements.iter().any(|r| r.is_some()))
+    {
+        return Err(format!(
+            "{ctx}: recursive spec with a dependent (refinement) type parameter/return outside fragment (the invariant obligation at a recursive call is not generated; named refusal)"
+        ));
+    }
     Ok(SpecDef {
         name,
         recursive,
         params,
+        param_refinements,
         ret,
+        ret_refinement,
         body,
     })
 }
@@ -436,11 +718,128 @@ fn collect_datatypes(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), 
     Ok(())
 }
 
+fn refined_invariant_attr(attrs: &[syn::Attribute]) -> Option<Result<String, String>> {
+    for a in attrs {
+        if a.path()
+            .segments
+            .last()
+            .is_some_and(|sg| sg.ident == "spec")
+        {
+            if let syn::Meta::List(l) = &a.meta {
+                let toks = l.tokens.to_string();
+                if toks.trim_start().starts_with("invariant") {
+                    return Some(
+                        a.parse_args::<syn::MetaNameValue>()
+                            .map_err(|e| format!("dependent type invariant attribute: {e}"))
+                            .and_then(|nv| match nv.value {
+                                syn::Expr::Lit(lit) => match lit.lit {
+                                    syn::Lit::Str(text) => Ok(text.value()),
+                                    _ => Err(
+                                        "dependent type invariant must be a string literal (named refusal)"
+                                            .to_string(),
+                                    ),
+                                },
+                                _ => Err(
+                                    "dependent type invariant must be a string literal (named refusal)"
+                                        .to_string(),
+                                ),
+                            }),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse one dependent (refinement) type declaration:
+/// `#[spec(invariant = "<pred>")] pub struct
+/// Queue<const N: u32>(pub List);` Tuple struct with one
+/// field (the base value); at most one const index
+/// parameter. The invariant is a contract-fragment
+/// predicate over `self` and the index binder, calling
+/// `#[spec]` helpers / datatype constructors.
+fn parse_refined_struct(
+    st: &syn::ItemStruct,
+    datatypes: &BTreeMap<String, DataTypeDef>,
+    invariant_text: &str,
+) -> Result<RefinedTypeDef, String> {
+    let name = st.ident.to_string();
+    let ctx = format!("dependent type `{name}`");
+    let mut index_name = None;
+    let mut index_ty = None;
+    for param in &st.generics.params {
+        match param {
+            syn::GenericParam::Const(c) if index_name.is_none() => {
+                index_name = Some(c.ident.to_string());
+                index_ty = Some(SpecParamTy::parse_with(&c.ty, &ctx, datatypes)?);
+                if !matches!(index_ty, Some(SpecParamTy::Int { .. })) {
+                    return Err(format!(
+                        "{ctx}: index parameter must be an integer type (named refusal)"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{ctx}: only one const index parameter is supported (named refusal)"
+                ));
+            }
+        }
+    }
+    let base = match &st.fields {
+        syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+            SpecParamTy::parse_with(&u.unnamed[0].ty, &ctx, datatypes)?
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: dependent type must be a tuple struct with exactly one field, the base value (named refusal)"
+            ));
+        }
+    };
+    let invariant: syn::Expr = syn::parse_str(invariant_text).map_err(|e| {
+        format!("{ctx}: invariant `{invariant_text}` does not parse: {e} (named refusal)")
+    })?;
+    Ok(RefinedTypeDef {
+        name,
+        base,
+        index_name,
+        index_ty,
+        invariant,
+    })
+}
+
+fn collect_refined(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Struct(st) => {
+                if let Some(invariant) = refined_invariant_attr(&st.attrs) {
+                    let invariant = invariant?;
+                    let source = st.ident.to_string();
+                    if reg.refined.contains_key(&source) || reg.datatypes.contains_key(&source) {
+                        return Err(format!(
+                            "dependent type `{source}` defined twice in the source set (named refusal)"
+                        ));
+                    }
+                    let def = parse_refined_struct(st, &reg.datatypes, &invariant)?;
+                    reg.refined.insert(source, def);
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    collect_refined(items, reg)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
     for item in items {
         match item {
             syn::Item::Fn(f) if has_spec_attr(&f.attrs) => {
-                let def = parse_spec_fn(f, &reg.datatypes)?;
+                let def = parse_spec_fn(f, &reg.datatypes, &reg.refined)?;
                 if reg.specs.insert(def.name.clone(), def.clone()).is_some() {
                     return Err(format!(
                         "spec `{}` defined twice in the source set (named refusal)",
@@ -465,7 +864,7 @@ fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), Stri
                                 sig: m.sig.clone(),
                                 block: Box::new(m.block.clone()),
                             };
-                            let def = parse_spec_fn(&f, &reg.datatypes)?;
+                            let def = parse_spec_fn(&f, &reg.datatypes, &reg.refined)?;
                             if reg.specs.insert(def.name.clone(), def.clone()).is_some() {
                                 return Err(format!(
                                     "spec `{}` defined twice in the source set (named refusal)",
@@ -492,7 +891,37 @@ pub fn parse_specs(files: &[syn::File]) -> Result<SpecRegistry, String> {
         collect_datatypes(&file.items, &mut reg)?;
     }
     for file in files {
+        collect_refined(&file.items, &mut reg)?;
+    }
+    for file in files {
         collect_specs(&file.items, &mut reg)?;
+    }
+    // Invariant predicates are closed over `self`, the
+    // index binder, spec helpers, and datatype
+    // constructors: anything else would capture a call-site
+    // leaf, which a type invariant must not do.
+    for def in reg.refined.values() {
+        let mut roots = Vec::new();
+        expr_roots(&def.invariant, &mut roots);
+        for root in &roots {
+            let known = root == "self"
+                || root == "Box"
+                || Some(root) == def.index_name.as_ref()
+                || reg.specs.contains_key(root)
+                || reg.datatypes.contains_key(root);
+            if !known {
+                return Err(format!(
+                    "dependent type `{}`: invariant references `{root}` (only `self`, the index, #[spec] helpers, and datatype constructors; named refusal)",
+                    def.name
+                ));
+            }
+        }
+        if reg.specs.contains_key(&def.name) {
+            return Err(format!(
+                "dependent type `{}` collides with a spec of the same name (named refusal)",
+                def.name
+            ));
+        }
     }
     Ok(reg)
 }

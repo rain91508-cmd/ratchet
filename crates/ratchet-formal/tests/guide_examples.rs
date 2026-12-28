@@ -525,3 +525,151 @@ fn guide_reg_equiv_example() {
     assert!(miter.sv.contains("__reg_equiv_obs_count_q"));
     check_slice_coverage(&map, &["q", "ext", "io"]).unwrap();
 }
+
+#[test]
+fn guide_spec_refined_example() {
+    // docs/FORMAL_GUIDE.md "Dependent (refinement) types".
+    use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
+    use ratchet_formal::spec::parse_specs;
+    let src = r#"
+        #[spec(datatype)]
+        pub enum List { Nil, Cons(u32, Box<List>) }
+        #[spec(recursive)]
+        pub fn len(xs: List) -> u32 {
+            match xs {
+                List::Nil => 0,
+                List::Cons(_, t) => 1 + len(*t),
+            }
+        }
+        #[spec(invariant = "len(self) == N && N <= 1024")]
+        pub struct Queue<const N: u32>(pub List);
+        #[spec(invariant = "self < 1024")]
+        pub struct Small(pub u32);
+        #[spec]
+        pub fn empty() -> Queue<0> { List::Nil }
+        #[spec]
+        pub fn push(n: Small, x: u32, q: Queue<n>) -> Queue<{n + 1}> {
+            List::Cons(x, Box::new(q))
+        }
+        #[spec]
+        pub fn pop(n: Small, q: Queue<{n + 1}>) -> Queue<n> {
+            match q {
+                List::Nil => List::Nil,
+                List::Cons(_, t) => *t,
+            }
+        }
+    "#;
+    let file: syn::File = syn::parse_str(src).unwrap();
+    let specs = parse_specs(&[file]).unwrap();
+    assert!(specs.refined_type("Queue").is_some());
+    let census = ContractCensus { specs, ..Default::default() };
+    let expr: syn::Expr =
+        syn::parse_str("len(pop(0, push(0, 7, empty()))) == 0").unwrap();
+    let (_pred, _defs, _used, obligations, _dts) =
+        lower_contract_expr(&expr, &census, true, "guide").unwrap();
+    // Return well-typedness obligations plus Small index
+    // obligations; Queue arguments are by construction.
+    assert!(!obligations.is_empty());
+}
+
+#[test]
+fn guide_buchi_examples() {
+    // docs/FORMAL_GUIDE.md "Full LTL (liveness)":
+    // Büchi product snippet, over the gated reload
+    // counter (grant = count == 0, decrement/reload
+    // only on en ticks).
+    use ratchet_formal::buchi::{
+        buchi_automaton, find_lasso_counterexample, prove_ltl_buchi,
+        LassoVerdict, BUCHI_STATE_VAR,
+    };
+    use ratchet_formal::prop::Prop;
+    if !solver_gate("guide_buchi_examples") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let step = Expr::ite(
+        Expr::eq(count.clone(), Expr::int(0)),
+        Expr::int(3),
+        Expr::sub(count.clone(), Expr::int(1)),
+    );
+    let next = Expr::ite(
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        step,
+        count.clone(),
+    );
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(count.clone(), Expr::int(0)),
+    );
+    leaves.insert(
+        "en".to_string(),
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "gated-counter".into(),
+        state: vec![Var {
+            name: "count".into(),
+            sort: Sort::Int,
+        }],
+        inputs: vec![Var {
+            name: "en".into(),
+            sort: Sort::Int,
+        }],
+        init: vec![("count".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let gf = |name: &str| {
+        Prop::StrongAlways(Box::new(Prop::StrongEventually(Box::new(
+            Prop::leaf(name),
+        ))))
+    };
+    let prop = gf("grant");
+    let gf_en = gf("en");
+    let fairness = vec![("fair: GF en".to_string(), gf_en)];
+    let aut = buchi_automaton(&prop, &fairness).unwrap();
+    let inv = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+        Expr::uge(Expr::int_var(BUCHI_STATE_VAR), Expr::int(0)),
+        Expr::ult(
+            Expr::int_var(BUCHI_STATE_VAR),
+            Expr::int(aut.states.len() as i128),
+        ),
+    ]);
+    // Product potential: constant 4 before the automaton
+    // commits to G !grant, then the countdown.
+    let mut potential = Expr::int(4);
+    for (i, state) in aut.states.iter().enumerate() {
+        if state.formulas.iter().any(|f| f == "(false R !atom0)") {
+            potential = Expr::ite(
+                Expr::eq(
+                    Expr::int_var(BUCHI_STATE_VAR),
+                    Expr::int(i as i128),
+                ),
+                Expr::int_var("count"),
+                potential,
+            );
+        }
+    }
+    let ranks = vec![potential];
+    let proof =
+        prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks).unwrap();
+    assert!(proof.proven(), "{}", proof.summary());
+    let lasso =
+        find_lasso_counterexample(&ts, &prop, &fairness, 8).unwrap();
+    assert!(matches!(
+        lasso.verdict,
+        LassoVerdict::NoLassoWithinBound
+    ));
+}
