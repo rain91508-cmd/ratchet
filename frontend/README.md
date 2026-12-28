@@ -59,8 +59,9 @@ in [PERF.md](PERF.md).
   emitting; `emit`/`emit-tree` run the same checks first.
 - `emit-wasm <model.rs> <out.wasm> [extra.rs]` /
   `emit-tree-wasm <lib.rs> <out.wasm>` translate the captured CLIF to one
-  WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports,
-  layout keys in descriptor order, faults, fallbacks, op histogram).
+  WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports
+  with internal signatures, layout keys in descriptor order, faults,
+  fallbacks, op histogram).
   Dispatch-loop control flow (`br_table` on a pc local), i64-internal
   values with i32 wrap at load/store boundaries, i128 as i64 pairs,
   native floats, explicit stack frames in linear memory under the
@@ -72,8 +73,13 @@ in [PERF.md](PERF.md).
   the fault table are data segments from 1024). Layout descriptor
   values are host-supplied, as natively. A function the translator
   cannot handle becomes a shim import (re-exported under its name)
-  and is counted in the sidecar fallbacks. Differential harness
-  against the native objects: `scripts/wasm-differential/`.
+  and is counted in the sidecar fallbacks. Execution differential
+  against the native objects: `scripts/wasm-differential/run.py`
+  (pipeline harness plus generic cases — fifo, bits fifo, lfsr,
+  param regfile, arbiters, elastic registers, CRC, multiplier/
+  divider, and a synthetic i128/float arithmetic probe — driven
+  with identical stimulus and shim semantics on both sides,
+  comparing fault codes, out bytes, and the full memory image).
 - `serve <emit-cmd> <model.rs> <out_dir> [extra.rs]` is a resident
   session: it emits once, prints `ready ok <ms>` (or `ready error <msg>`),
   then serves line commands on stdin, one reply line each on stdout:

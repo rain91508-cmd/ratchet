@@ -6047,6 +6047,9 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), St
         "fault_table": report.fault_table,
         "fault_table_len": report.fault_table_len,
         "exports": report.exports,
+        "export_sigs": report.export_sigs.iter().map(|(n, p, r, fb)| {
+            serde_json::json!({"name": n, "params": p, "returns": r, "fallback": fb})
+        }).collect::<Vec<_>>(),
         "defined": report.defined,
         "imports": report.imports.iter().map(|(n, p, r)| {
             serde_json::json!({"name": n, "params": p, "returns": r})

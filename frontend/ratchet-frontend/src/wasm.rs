@@ -241,6 +241,12 @@ pub struct WasmReport {
     pub bytes: Vec<u8>,
     pub defined: Vec<String>,
     pub exports: Vec<String>,
+    /// (name, params, returns, is_fallback_import) per export;
+    /// types are the internal CLIF-mapped types (i64 pointer),
+    /// matching the native object ABI. Defined exports are
+    /// reached through an i32-pointer wasm wrapper; fallback
+    /// exports re-export the import directly (i64 params).
+    pub export_sigs: Vec<(String, Vec<String>, Vec<String>, bool)>,
     pub imports: Vec<(String, Vec<String>, Vec<String>)>,
     pub fallbacks: Vec<(String, String)>,
     pub data_end: u32,
@@ -528,10 +534,25 @@ pub fn translate(
             )
         })
         .collect();
+    let export_sigs = exports
+        .iter()
+        .map(|(n, idx)| {
+            let slot = &slots[*idx as usize];
+            let (p, r) = sig_tys(&slot.params, &slot.returns, import_tys)
+                .unwrap_or_default();
+            (
+                n.clone(),
+                p.iter().map(|t| t.name().to_string()).collect(),
+                r.iter().map(|t| t.name().to_string()).collect(),
+                matches!(slot.kind, SlotKind::Import),
+            )
+        })
+        .collect();
     Ok(WasmReport {
         bytes,
         defined,
         exports: exports.iter().map(|(n, _)| n.clone()).collect(),
+        export_sigs,
         imports: imports_report,
         fallbacks: fallbacks
             .into_iter()
@@ -2262,12 +2283,13 @@ impl Emitter<'_> {
                     // amt==0: lo>>64 in wasm masks to lo>>0,
                     // polluting hi; mask carry term by amt!=0
                     self.set_local(self.s[4]);
+                    // select(hi' amt<64, lo<<(amt-64), amt<64)
+                    self.get_local(self.s[4]);
                     self.get_comp(args[0], 0)?;
                     self.get_local(self.s[2]);
                     self.const_i64(64);
                     self.op(0x7d);
                     self.op(0x86);
-                    self.get_local(self.s[4]);
                     self.get_local(self.s[2]);
                     self.const_i64(64);
                     self.op(0x54);
