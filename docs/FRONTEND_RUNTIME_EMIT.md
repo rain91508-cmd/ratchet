@@ -670,6 +670,51 @@ copy plain-field args to their field offsets (sidecar
 struct export gained field `ty_key`; enum variant `tag`
 export is now the discriminant bits).
 
+### 4c: canonical containers + descriptor flip (implemented)
+
+No shim family removed yet; Nova imports unchanged at
+3,988, 0 fallbacks native + wasm. The descriptor flips:
+migrated types 779 -> 10,341 (every covered type),
+descriptor known values 6,449 -> 39,564 of 39,631 (the 67
+remaining fields contain the uncovered Sim/DTLBProbe
+types). Layout differential: **divergence 8,455 -> 0
+fields** — typed stub layout equals canonical layout for
+every covered type. Driver spot differential
+byte-identical.
+
+1. **Canonical type rewriting in the stub**: model
+   struct/enum/component fields, generics, trait and
+   cl_impl signatures, consts, type aliases, and pure
+   module type definitions rewrite `Option`/`Result`/
+   tuples to `ClOpt`/`ClRes`/`ClTupleN`. Derive canonical
+   mode encodes caller arg tuples as `ClTupleN`, accepts
+   canonical constructors in state defaults, and probes
+   embedded handles through `ClOpt`/`ClTupleN`.
+2. **Retained-body rewriting**: trait/plain impl bodies,
+   pure helpers, fallback actions, interface impls, and
+   driver plain fns touching model types get constructor/
+   pattern canonicalization (Some/None/Ok/Err, nested
+   tuple patterns, assert-macro tokens, `?` desugaring
+   for canonical-returning fns, `try_consume`/`try_call`/
+   `try_resp` renamed to the runtime `*_canon` ClOpt
+   variants). Std-sig boundaries (pure helpers, plain
+   methods, plaincall/helper shims, compiled pure/plain
+   wrappers) convert container args/returns with
+   `conv_expr`, including owned-Vec backing for slices of
+   canonical tuples. Heuristics are syntactic: local
+   std-typed annotations, tuple destructuring of std
+   tuples, and macro bodies other than assert-family can
+   still fail stub compilation honestly rather than
+   silently mismatch layout.
+3. **Migrated = canonical**: struct/enum/tuple/Option/
+   Result migrate when their fields do; CompHandle/
+   VecDeque/HashMap migrate at transition blob sizes.
+   Descriptor exprs stay typed `size_of!`/`offset_of!`
+   (now equal to canonical); the layout differential
+   hard-checks that equality, which caught pure-module
+   type definitions and the Option descriptor expr
+   lagging the flip.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

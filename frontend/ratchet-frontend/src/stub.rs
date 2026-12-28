@@ -109,8 +109,8 @@ fn touch_relink_sources(out_dir: &Path) {
     }
 }
 
-const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "14";
+const MANIFEST_VERSION: u32 = 8;
+const STUB_MODULE_CACHE_VERSION: &str = "43";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -938,7 +938,7 @@ fn write_module_cache(
 /// RATCHET_FRONTEND_NO_EXPAND_CACHE=1 (same pattern as
 /// NO_PARSE_CACHE). Concurrent writers merge on save
 /// (temp + rename, last wins; lost entries are just misses).
-const EXPAND_CACHE_VERSION: u32 = 1;
+const EXPAND_CACHE_VERSION: u32 = 5;
 const EXPAND_CACHE_MAX_BYTES: usize = 256 << 20;
 
 struct ExpandCache {
@@ -1369,6 +1369,18 @@ fn patch_cl_impl(
             continue;
         };
         if imp.trait_.is_some() {
+            // Interface trait impl: user callee bodies retained
+            // with canonical sig; canonicalize constructors /
+            // patterns (batch 4c). Derive-generated methods
+            // keep std constructors.
+            for ii in &mut imp.items {
+                if let syn::ImplItem::Fn(f) = ii {
+                    let name = f.sig.ident.to_string();
+                    if !name.starts_with("__cl_") && !name.ends_with("_ref") {
+                        rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+                    }
+                }
+            }
             continue;
         }
         let comp_name = match &*imp.self_ty {
@@ -1424,6 +1436,13 @@ fn patch_cl_impl(
                 }
             }
             let Some(action) = comp.actions.iter().find(|a| a.name == name) else {
+                // Pure helper retained with canonical sig:
+                // canonicalize constructors/patterns in the
+                // body (batch 4c). Derive-generated methods
+                // (__cl_*, *_ref) keep std constructors.
+                if !name.starts_with("__cl_") && !name.ends_with("_ref") {
+                    rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+                }
                 continue;
             };
             if matches!(action.kind, ActionKind::Latency | ActionKind::Probe) {
@@ -1431,7 +1450,36 @@ fn patch_cl_impl(
             }
             if !comp.is_generic {
                 if action_has_fallback(model, cg, comp, &action.name) {
-                    // Honest fallback: keep the rustc body.
+                    // Honest fallback: retain the rustc body
+                    // under a hidden name with canonical sig
+                    // and canonicalized constructors/patterns,
+                    // matching canonical field layout (batch
+                    // 4c); the method forwards directly.
+                    let mut copy = f.clone();
+                    copy.attrs.clear();
+                    copy.vis = syn::Visibility::Public(syn::token::Pub::default());
+                    copy.sig.ident = syn::Ident::new(
+                        &format!("__cl_rustc_{}", action.name),
+                        proc_macro2::Span::call_site(),
+                    );
+                    rewrite_canon_body_sig(&mut copy.block, Some(&copy.sig.clone()), Some(model));
+                    rustc_copies.push(syn::ImplItem::Fn(copy));
+                    let arg_names: Vec<&str> =
+                        action.args.iter().map(|(n, _)| n.as_str()).collect();
+                    let body_expr = match action.self_kind {
+                        SelfKind::None => format!(
+                            "Self::__cl_rustc_{}({})",
+                            action.name,
+                            arg_names.join(", ")
+                        ),
+                        _ => format!(
+                            "self.__cl_rustc_{}({})",
+                            action.name,
+                            arg_names.join(", ")
+                        ),
+                    };
+                    f.block = syn::parse_str(&format!("{{ {body_expr} }}"))
+                        .unwrap_or_else(|_| syn::parse_quote!({}));
                     continue;
                 }
             } else if action_has_fallback(model, cg, comp, &action.name) {
@@ -1447,6 +1495,7 @@ fn patch_cl_impl(
                     &format!("__cl_rustc_{}", action.name),
                     proc_macro2::Span::call_site(),
                 );
+                rewrite_canon_body_sig(&mut copy.block, Some(&copy.sig.clone()), Some(model));
                 rustc_copies.push(syn::ImplItem::Fn(copy));
             }
             if comp.is_generic {
@@ -1621,6 +1670,7 @@ fn dispatch_traits_source(model: &Model, comps: &[String]) -> Result<String, Str
         let mut methods: Vec<TokenStream> = Vec::new();
         for action in &comp.actions {
             let mut sig = trait_sig(&action.sig);
+            rewrite_canon_sig(&mut sig);
             sig.ident = syn::Ident::new(
                 &format!("__cl_dispatch_{}", action.name),
                 proc_macro2::Span::call_site(),
@@ -1787,6 +1837,7 @@ fn dispatch_blanket_impls_source(
                 proc_macro2::Span::call_site(),
             );
             let mut sig = action.sig.clone();
+            rewrite_canon_sig(&mut sig);
             sig.ident = dispatch_ident.clone();
             let self_expr: TokenStream = match action.self_kind {
                 SelfKind::Ref => quote!(self as *const Self as *const u8 as *mut u8),
@@ -1812,7 +1863,9 @@ fn dispatch_blanket_impls_source(
                     let arg_idents: Vec<syn::Ident> = action
                         .args
                         .iter()
-                        .map(|(n, _)| syn::Ident::new(n, proc_macro2::Span::call_site()))
+                        .map(|(n, _)| {
+                            syn::Ident::new(n, proc_macro2::Span::call_site())
+                        })
                         .collect();
                     let fallback_call: TokenStream = match action.self_kind {
                         SelfKind::None => {
@@ -2076,6 +2129,29 @@ fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
 /// frontend did not compile is defined here under that
 /// same pure name/signature (rustc body, desc ignored),
 /// keeping the call site uniform.
+/// Call arg for a std-sig shim: canonical->std conversion,
+/// with owned-Vec backing for slices of canonical
+/// tuples/containers.
+fn shim_call_arg(
+    i: usize,
+    ty: &Ty,
+    model: &Model,
+    lets: &mut Vec<String>,
+) -> String {
+    if let Ty::Ref(inner) = ty {
+        if let Ty::Slice(elem) = inner.as_ref() {
+            if ty_needs_conv(elem) {
+                let conv = conv_expr("(*__cl_e)", elem, false, model);
+                lets.push(format!(
+                    "let a{i}_owned: Vec<_> = a{i}.iter().map(|__cl_e| {conv}).collect();"
+                ));
+                return format!("&a{i}_owned[..]");
+            }
+        }
+    }
+    conv_expr(&format!("a{i}"), ty, false, model)
+}
+
 fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
@@ -2127,7 +2203,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                     lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
                 }
             }
-            call_args.push(format!("a{i}"));
+            call_args.push(shim_call_arg(i, ty, model, &mut lets));
         }
         params.push("out: *mut u8".to_string());
         let module_prefix = match &h.module {
@@ -2150,7 +2226,8 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&h.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+            let conv = conv_expr("r", &h.ret, true, model);
+            format!("let r = {call}; let r = {conv}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {pure}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -2189,7 +2266,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                     lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
                 }
             }
-            call_args.push(format!("a{i}"));
+            call_args.push(shim_call_arg(i, ty, model, &mut lets));
         }
         params.push("out: *mut u8".to_string());
         if cg.compiled_helpers.contains_key(&inst.wrapper_name) {
@@ -2212,7 +2289,8 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&inst.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+            let conv = conv_expr("r", &inst.ret, true, model);
+            format!("let r = {call}; let r = {conv}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -2866,6 +2944,713 @@ fn set_repr_c(attrs: &mut Vec<syn::Attribute>) {
     attrs.push(syn::parse_quote!(#[repr(C)]));
 }
 
+
+/// Canonical container rewriting (batch 4c): `Option<T>` /
+/// `Result<T, E>` / `(A, B)` type occurrences in stub
+/// signatures and fields become `::ratchet::ClOpt` /
+/// `ClRes` / `ClTupleN`, whose repr(C) layout is canonical.
+/// Retained rustc bodies keep std types; conversion happens
+/// at the shim/wrapper boundaries (`conv_expr`).
+struct CanonTypeRewrite;
+
+impl syn::visit_mut::VisitMut for CanonTypeRewrite {
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        match ty {
+            syn::Type::Tuple(t) if !t.elems.is_empty() && t.elems.len() <= 8 => {
+                let mut elems: Vec<syn::Type> = t.elems.iter().cloned().collect();
+                for e in &mut elems {
+                    self.visit_type_mut(e);
+                }
+                let name = syn::Ident::new(
+                    &format!("ClTuple{}", elems.len()),
+                    proc_macro2::Span::call_site(),
+                );
+                *ty = syn::parse_quote!(::ratchet::#name<#(#elems),*>);
+            }
+            syn::Type::Path(tp) if tp.qself.is_none() => {
+                let seg = tp.path.segments.last().cloned();
+                let canon = seg.as_ref().and_then(|seg| {
+                    let (name, arity) = match seg.ident.to_string().as_str() {
+                        "Option" => ("ClOpt", 1),
+                        "Result" => ("ClRes", 2),
+                        _ => return None,
+                    };
+                    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+                        return None;
+                    };
+                    let args: Vec<syn::Type> = ab
+                        .args
+                        .iter()
+                        .filter_map(|a| match a {
+                            syn::GenericArgument::Type(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if args.len() == arity && ab.args.len() == arity {
+                        Some((name, args))
+                    } else {
+                        None
+                    }
+                });
+                match canon {
+                    Some((name, mut args)) => {
+                        for a in &mut args {
+                            self.visit_type_mut(a);
+                        }
+                        let ident =
+                            syn::Ident::new(name, proc_macro2::Span::call_site());
+                        *ty = syn::parse_quote!(::ratchet::#ident<#(#args),*>);
+                    }
+                    None => syn::visit_mut::visit_type_mut(self, ty),
+                }
+            }
+            _ => syn::visit_mut::visit_type_mut(self, ty),
+        }
+    }
+}
+
+fn rewrite_canon_type(ty: &mut syn::Type) {
+    syn::visit_mut::VisitMut::visit_type_mut(&mut CanonTypeRewrite, ty);
+}
+
+fn rewrite_canon_generics(g: &mut syn::Generics) {
+    syn::visit_mut::VisitMut::visit_generics_mut(&mut CanonTypeRewrite, g);
+}
+
+fn rewrite_canon_sig(sig: &mut syn::Signature) {
+    for input in &mut sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            rewrite_canon_type(&mut pt.ty);
+        }
+    }
+    if let syn::ReturnType::Type(_, ty) = &mut sig.output {
+        rewrite_canon_type(ty);
+    }
+    rewrite_canon_generics(&mut sig.generics);
+}
+
+
+struct CanonExprRewrite;
+
+impl syn::visit_mut::VisitMut for CanonExprRewrite {
+    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
+        match expr {
+            syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                let replacement = match p.path.segments[0].ident.to_string().as_str() {
+                    "None" => Some(quote!(::ratchet::ClOpt::None)),
+                    "Some" => Some(quote!(::ratchet::ClOpt::Some)),
+                    "Ok" => Some(quote!(::ratchet::ClRes::Ok)),
+                    "Err" => Some(quote!(::ratchet::ClRes::Err)),
+                    _ => None,
+                };
+                if let Some(ts) = replacement {
+                    *expr = syn::parse_quote!(#ts);
+                    return;
+                }
+                syn::visit_mut::visit_expr_mut(self, expr);
+            }
+            syn::Expr::Tuple(t) if !t.elems.is_empty() && t.elems.len() <= 8 => {
+                let mut elems: Vec<syn::Expr> = t.elems.iter().cloned().collect();
+                for e in &mut elems {
+                    self.visit_expr_mut(e);
+                }
+                let name = syn::Ident::new(
+                    &format!("ClTuple{}", elems.len()),
+                    proc_macro2::Span::call_site(),
+                );
+                *expr = syn::parse_quote!(::ratchet::#name(#(#elems),*));
+            }
+            _ => syn::visit_mut::visit_expr_mut(self, expr),
+        }
+    }
+}
+
+
+/// Retained-body rewriting for trait/plain impls whose
+/// signatures/fields are canonical: constructors and
+/// patterns for Option/Result/tuple become canonical.
+/// Local std-typed annotations are not rewritten, so a body
+/// that mixes std locals with canonical fields can still
+/// fail to compile — honest stub error, never silent
+/// layout mismatch.
+#[derive(Clone, Copy, PartialEq)]
+enum TryResidual {
+    Opt,
+    Res,
+    Unknown,
+}
+
+struct CanonBodyRewrite<'m> {
+    residual: TryResidual,
+    pat_nested: bool,
+    suppress_pure_ret: bool,
+    tuple_literals: bool,
+    model: Option<&'m Model>,
+}
+
+impl CanonBodyRewrite<'_> {
+    fn visit_suppressed_tuple(&mut self, expr: &mut syn::Expr) {
+        match expr {
+            syn::Expr::Tuple(t) => {
+                for e in &mut t.elems {
+                    syn::visit_mut::VisitMut::visit_expr_mut(self, e);
+                }
+            }
+            syn::Expr::Block(b) => {
+                let n = b.block.stmts.len();
+                for i in 0..n {
+                    if i + 1 == n {
+                        if let syn::Stmt::Expr(e, None) = &mut b.block.stmts[i] {
+                            self.visit_suppressed_tuple(e);
+                            continue;
+                        }
+                    }
+                    syn::visit_mut::VisitMut::visit_stmt_mut(
+                        self,
+                        &mut b.block.stmts[i],
+                    );
+                }
+            }
+            syn::Expr::Match(m) => {
+                syn::visit_mut::VisitMut::visit_expr_mut(self, &mut m.expr);
+                for arm in &mut m.arms {
+                    syn::visit_mut::VisitMut::visit_pat_mut(self, &mut arm.pat);
+                    if let Some((_, guard)) = &mut arm.guard {
+                        syn::visit_mut::VisitMut::visit_expr_mut(self, guard);
+                    }
+                    self.visit_suppressed_tuple(&mut arm.body);
+                }
+            }
+            syn::Expr::If(i) => {
+                syn::visit_mut::VisitMut::visit_expr_mut(self, &mut i.cond);
+                let mut then_expr = syn::Expr::Block(syn::ExprBlock {
+                    attrs: Vec::new(),
+                    label: None,
+                    block: i.then_branch.clone(),
+                });
+                self.visit_suppressed_tuple(&mut then_expr);
+                if let syn::Expr::Block(b) = then_expr {
+                    i.then_branch = b.block;
+                }
+                if let Some((_, else_expr)) = &mut i.else_branch {
+                    self.visit_suppressed_tuple(else_expr);
+                }
+            }
+            syn::Expr::Paren(p) => self.visit_suppressed_tuple(&mut p.expr),
+            syn::Expr::Group(g) => self.visit_suppressed_tuple(&mut g.expr),
+            syn::Expr::Call(_) => {
+                let prev = self.suppress_pure_ret;
+                self.suppress_pure_ret = true;
+                syn::visit_mut::VisitMut::visit_expr_mut(self, expr);
+                self.suppress_pure_ret = prev;
+            }
+            _ => syn::visit_mut::VisitMut::visit_expr_mut(self, expr),
+        }
+    }
+}
+
+impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
+    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
+        let mut inner = CanonExprRewrite;
+        // Reuse constructor rewriting for this node, then
+        // recurse for patterns in nested bodies.
+        match expr {
+            syn::Expr::Tuple(t) if !self.tuple_literals => {
+                for e in &mut t.elems {
+                    syn::visit_mut::VisitMut::visit_expr_mut(self, e);
+                }
+            }
+            syn::Expr::Path(_) | syn::Expr::Tuple(_) => {
+                syn::visit_mut::VisitMut::visit_expr_mut(&mut inner, expr);
+            }
+            syn::Expr::Macro(m) => rewrite_canon_macro(&mut m.mac),
+            syn::Expr::Let(l) if matches!(&*l.pat, syn::Pat::Tuple(_)) => {
+                self.visit_pat_mut(&mut l.pat);
+                self.visit_suppressed_tuple(&mut l.expr);
+            }
+            syn::Expr::Call(c) if self.model.is_some() => {
+                // Direct pure-helper call from a retained
+                // canonical body: helper sig is std, so
+                // convert container args/ret at the boundary.
+                let converted = (|| -> Option<syn::Expr> {
+                    let syn::Expr::Path(p) = &*c.func else {
+                        return None;
+                    };
+                    let segs: Vec<String> = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    if segs.len() < 2
+                        || !segs[..segs.len() - 1].iter().any(|x| x == "pure")
+                    {
+                        return None;
+                    }
+                    let model = self.model?;
+                    let (arg_tys, ret_ty) =
+                        find_helper_any(model, segs.last()?, c.args.len())?;
+                    if !arg_tys.iter().any(ty_needs_conv)
+                        && !ty_needs_conv(&ret_ty)
+                    {
+                        return None;
+                    }
+                    let mut call = c.clone();
+                    for (arg, ty) in call.args.iter_mut().zip(&arg_tys) {
+                        syn::visit_mut::VisitMut::visit_expr_mut(self, arg);
+                        if ty_needs_conv(ty) && !matches!(ty, Ty::Ref(_) | Ty::RefMut(_)) {
+                            let src = arg.to_token_stream().to_string();
+                            *arg = syn::parse_str(&conv_expr(
+                                &format!("({src})"),
+                                ty,
+                                false,
+                                model,
+                            ))
+                            .ok()?;
+                        }
+                    }
+                    let call_ts = syn::Expr::Call(call).to_token_stream().to_string();
+                    if ty_needs_conv(&ret_ty)
+                        && !(self.suppress_pure_ret
+                            && matches!(ret_ty, Ty::Tuple(_)))
+                    {
+                        syn::parse_str(&conv_expr(
+                            &format!("({call_ts})"),
+                            &ret_ty,
+                            true,
+                            model,
+                        ))
+                        .ok()
+                    } else {
+                        syn::parse_str(&call_ts).ok()
+                    }
+                })();
+                match converted {
+                    Some(e) => *expr = e,
+                    None => syn::visit_mut::visit_expr_mut(self, expr),
+                }
+            }
+            syn::Expr::MethodCall(mc)
+                if matches!(
+                    mc.method.to_string().as_str(),
+                    "try_consume" | "try_call" | "try_resp"
+                ) =>
+            {
+                // Runtime slot/caller APIs return std Option;
+                // canonical stub bodies use the ClOpt variant.
+                mc.method = syn::Ident::new(
+                    &format!("{}_canon", mc.method),
+                    proc_macro2::Span::call_site(),
+                );
+                syn::visit_mut::visit_expr_mut(self, expr);
+            }
+            syn::Expr::Try(t) if self.residual != TryResidual::Unknown => {
+                let mut inner = (*t.expr).clone();
+                self.visit_expr_mut(&mut inner);
+                *expr = match self.residual {
+                    TryResidual::Opt => syn::parse_quote!(
+                        match #inner {
+                            ::ratchet::ClOpt::Some(__cl_v) => __cl_v,
+                            ::ratchet::ClOpt::None => {
+                                return ::ratchet::ClOpt::None
+                            }
+                        }
+                    ),
+                    _ => syn::parse_quote!(
+                        match #inner {
+                            ::ratchet::ClRes::Ok(__cl_v) => __cl_v,
+                            ::ratchet::ClRes::Err(__cl_e) => {
+                                return ::ratchet::ClRes::Err(__cl_e)
+                            }
+                        }
+                    ),
+                };
+            }
+            _ => syn::visit_mut::visit_expr_mut(self, expr),
+        }
+    }
+    fn visit_stmt_mut(&mut self, stmt: &mut syn::Stmt) {
+        if let syn::Stmt::Macro(m) = stmt {
+            rewrite_canon_macro(&mut m.mac);
+        }
+        // `let (a, b) = (x, y);` local destructuring: tuple
+        // patterns stay std (enumerate etc.), so the tuple
+        // literal feeding one stays std too.
+        if let syn::Stmt::Local(local) = stmt {
+            // `let (a, b): (T, U) = ...` annotation is
+            // canonicalized to ClTupleN; pattern follows.
+            if let syn::Pat::Type(pt) = &mut local.pat {
+                if let syn::Pat::Tuple(t) = &*pt.pat {
+                    if !t.elems.is_empty() && t.elems.len() <= 8 {
+                        let name = syn::Ident::new(
+                            &format!("ClTuple{}", t.elems.len()),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let elems: Vec<syn::Pat> =
+                            t.elems.iter().cloned().collect();
+                        pt.pat = Box::new(syn::parse_quote!(
+                            ::ratchet::#name(#(#elems),*)
+                        ));
+                    }
+                }
+                syn::visit_mut::visit_stmt_mut(self, stmt);
+                return;
+            }
+            if matches!(local.pat, syn::Pat::Tuple(_))
+                && matches!(
+                    local.init.as_ref().map(|i| &*i.expr),
+                    Some(syn::Expr::MethodCall(_))
+                )
+            {
+                // Method returning a canonical tuple
+                // destructured directly.
+                if let syn::Pat::Tuple(t) = &local.pat {
+                    if !t.elems.is_empty() && t.elems.len() <= 8 {
+                        let name = syn::Ident::new(
+                            &format!("ClTuple{}", t.elems.len()),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let elems: Vec<syn::Pat> =
+                            t.elems.iter().cloned().collect();
+                        local.pat =
+                            syn::parse_quote!(::ratchet::#name(#(#elems),*));
+                    }
+                }
+                syn::visit_mut::visit_stmt_mut(self, stmt);
+                return;
+            }
+            if matches!(local.pat, syn::Pat::Tuple(_)) {
+                if let Some(init) = &mut local.init {
+                    self.visit_suppressed_tuple(&mut init.expr);
+                    if let Some((_, diverge)) = &mut init.diverge {
+                        self.visit_expr_mut(diverge);
+                    }
+                    self.visit_pat_mut(&mut local.pat);
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_stmt_mut(self, stmt);
+    }
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        rewrite_canon_type(ty);
+    }
+    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
+        match pat {
+            syn::Pat::TupleStruct(ts)
+                if ts.qself.is_none() && ts.path.segments.len() == 1 =>
+            {
+                let replacement = match ts.path.segments[0].ident.to_string().as_str() {
+                    "Some" => Some(quote!(::ratchet::ClOpt::Some)),
+                    "Ok" => Some(quote!(::ratchet::ClRes::Ok)),
+                    "Err" => Some(quote!(::ratchet::ClRes::Err)),
+                    _ => None,
+                };
+                if let Some(path_ts) = replacement {
+                    ts.path = syn::parse_quote!(#path_ts);
+                }
+                let prev = self.pat_nested;
+                self.pat_nested = true;
+                for e in &mut ts.elems {
+                    self.visit_pat_mut(e);
+                }
+                self.pat_nested = prev;
+            }
+            syn::Pat::Tuple(t)
+                if self.pat_nested && !t.elems.is_empty() && t.elems.len() <= 8 =>
+            {
+                // Tuple nested in a constructor pattern is a
+                // canonical tuple field; top-level tuple
+                // patterns (enumerate, local destructuring)
+                // stay std.
+                let name = syn::Ident::new(
+                    &format!("ClTuple{}", t.elems.len()),
+                    proc_macro2::Span::call_site(),
+                );
+                let elems: Vec<syn::Pat> = t.elems.iter().cloned().collect();
+                *pat = syn::parse_quote!(::ratchet::#name(#(#elems),*));
+                if let syn::Pat::TupleStruct(ts) = pat {
+                    for e in &mut ts.elems {
+                        self.visit_pat_mut(e);
+                    }
+                }
+            }
+            syn::Pat::Struct(st) => {
+                let prev = self.pat_nested;
+                self.pat_nested = true;
+                for f in &mut st.fields {
+                    self.visit_pat_mut(&mut f.pat);
+                }
+                self.pat_nested = prev;
+            }
+            syn::Pat::Ident(id) if id.ident == "None" && id.subpat.is_none() => {
+                *pat = syn::parse_quote!(::ratchet::ClOpt::None);
+            }
+            syn::Pat::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                if p.path.segments[0].ident == "None" {
+                    p.path = syn::parse_quote!(::ratchet::ClOpt::None);
+                }
+            }
+            _ => syn::visit_mut::visit_pat_mut(self, pat),
+        }
+    }
+}
+
+
+/// Assert-family macro bodies are token streams the expr
+/// visitor cannot see; rewrite bare constructors at token
+/// level inside them.
+fn rewrite_canon_macro(mac: &mut syn::Macro) {
+    let name = mac
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    if !matches!(
+        name.as_str(),
+        "assert"
+            | "debug_assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+    ) {
+        return;
+    }
+    fn rw(ts: TokenStream) -> TokenStream {
+        let mut out = TokenStream::new();
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let rep = match id.to_string().as_str() {
+                        "Some" => Some(quote!(::ratchet::ClOpt::Some)),
+                        "None" => Some(quote!(::ratchet::ClOpt::None)),
+                        "Ok" => Some(quote!(::ratchet::ClRes::Ok)),
+                        "Err" => Some(quote!(::ratchet::ClRes::Err)),
+                        _ => None,
+                    };
+                    match rep {
+                        Some(ts) => out.extend(ts),
+                        None => out.extend([proc_macro2::TokenTree::Ident(id)]),
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    out.extend([proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(g.delimiter(), rw(g.stream())),
+                    )]);
+                }
+                other => out.extend([other]),
+            }
+        }
+        out
+    }
+    mac.tokens = rw(mac.tokens.clone());
+}
+
+fn sig_mentions_model(sig: &syn::Signature, model: &Model) -> bool {
+    let sig_ts = sig.to_token_stream().to_string();
+    model
+        .structs
+        .keys()
+        .chain(model.components.keys())
+        .any(|n| {
+            sig_ts
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|tok| tok == n)
+        })
+}
+
+fn rewrite_canon_body_sig(
+    block: &mut syn::Block,
+    sig: Option<&syn::Signature>,
+    model: Option<&Model>,
+) {
+    let residual = match sig.map(|s| &s.output) {
+        Some(syn::ReturnType::Type(_, ty)) => match &**ty {
+            syn::Type::Path(p) => match p
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .as_deref()
+            {
+                Some("ClOpt") => TryResidual::Opt,
+                Some("ClRes") => TryResidual::Res,
+                _ => TryResidual::Unknown,
+            },
+            _ => TryResidual::Unknown,
+        },
+        _ => TryResidual::Unknown,
+    };
+    // Std-sig retained body returning tuples: tuple
+    // literals are std tuples, not canonical fields.
+    fn ty_has_tuple(ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Tuple(t) => !t.elems.is_empty(),
+            syn::Type::Path(p) => p.path.segments.iter().any(|seg| {
+                matches!(&seg.arguments, syn::PathArguments::AngleBracketed(ab)
+                    if ab.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(t) if ty_has_tuple(t))))
+            }),
+            syn::Type::Reference(r) => ty_has_tuple(&r.elem),
+            syn::Type::Slice(sl) => ty_has_tuple(&sl.elem),
+            syn::Type::Array(a) => ty_has_tuple(&a.elem),
+            _ => false,
+        }
+    }
+    let tuple_literals = match sig.map(|s| &s.output) {
+        Some(syn::ReturnType::Type(_, ty)) => !ty_has_tuple(ty),
+        _ => true,
+    };
+    syn::visit_mut::VisitMut::visit_block_mut(
+        &mut CanonBodyRewrite {
+            residual,
+            pat_nested: false,
+            suppress_pure_ret: false,
+            tuple_literals,
+            model,
+        },
+        block,
+    );
+}
+
+fn rewrite_canon_expr(expr: &mut syn::Expr) {
+    syn::visit_mut::VisitMut::visit_expr_mut(&mut CanonExprRewrite, expr);
+}
+
+/// Field types + `default = ...` attribute expressions.
+fn rewrite_canon_fields(fields: &mut syn::Fields) {
+    let iter: Vec<&mut syn::Field> = match fields {
+        syn::Fields::Named(fs) => fs.named.iter_mut().collect(),
+        syn::Fields::Unnamed(fs) => fs.unnamed.iter_mut().collect(),
+        syn::Fields::Unit => Vec::new(),
+    };
+    for f in iter {
+        rewrite_canon_type(&mut f.ty);
+        for attr in &mut f.attrs {
+            rewrite_canon_attr_default(attr);
+        }
+    }
+}
+
+fn rewrite_canon_attr_default(attr: &mut syn::Attribute) {
+    let syn::Meta::List(list) = &attr.meta else {
+        return;
+    };
+    let Ok(metas) = list.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return;
+    };
+    let mut changed = false;
+    let mut out: Vec<TokenStream> = Vec::new();
+    for meta in metas {
+        match meta {
+            syn::Meta::NameValue(mut nv) if nv.path.is_ident("default") => {
+                rewrite_canon_expr(&mut nv.value);
+                changed = true;
+                out.push(nv.to_token_stream());
+            }
+            other => out.push(other.to_token_stream()),
+        }
+    }
+    if changed {
+        let path = attr.path().clone();
+        *attr = syn::parse_quote!(#[#path(#(#out),*)]);
+    }
+}
+
+/// Does this model type contain an Option/Result/tuple that
+/// needs std<->canonical conversion at a retained-body
+/// boundary? Struct/enum/slot payloads are already canonical
+/// inside the stub type, so they do not recurse.
+fn ty_needs_conv(ty: &Ty) -> bool {
+    match ty {
+        Ty::Option(_) | Ty::Result(_, _) | Ty::Tuple(_) => true,
+        Ty::Array(e, _)
+        | Ty::Vec(e)
+        | Ty::VecDeque(e)
+        | Ty::Box(e)
+        | Ty::Slice(e) => ty_needs_conv(e),
+        Ty::HashMap(k, v) => ty_needs_conv(k) || ty_needs_conv(v),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
+            ty_needs_conv(a) || ty_needs_conv(r)
+        }
+        Ty::Ref(e) | Ty::RefMut(e) => ty_needs_conv(e),
+        _ => false,
+    }
+}
+
+/// Conversion expression between the std form of `ty` and
+/// its canonical form. `to_canon` converts std -> canonical.
+/// Types whose conversion is not expressible by value
+/// (references to containers, slots of containers) pass
+/// through unchanged and surface as a stub type error —
+/// honest failure, never silent layout mismatch.
+fn conv_expr(expr: &str, ty: &Ty, to_canon: bool, model: &Model) -> String {
+    if !ty_needs_conv(ty) {
+        return expr.to_string();
+    }
+    match ty {
+        Ty::Option(e) => {
+            let inner = conv_expr("v", e, to_canon, model);
+            if to_canon {
+                format!("match {expr} {{ Some(v) => ::ratchet::ClOpt::Some({inner}), None => ::ratchet::ClOpt::None }}")
+            } else {
+                format!("match {expr} {{ ::ratchet::ClOpt::Some(v) => Some({inner}), ::ratchet::ClOpt::None => None }}")
+            }
+        }
+        Ty::Result(o, e) => {
+            let ok = conv_expr("v", o, to_canon, model);
+            let err = conv_expr("v", e, to_canon, model);
+            if to_canon {
+                format!("match {expr} {{ Ok(v) => ::ratchet::ClRes::Ok({ok}), Err(v) => ::ratchet::ClRes::Err({err}) }}")
+            } else {
+                format!("match {expr} {{ ::ratchet::ClRes::Ok(v) => Ok({ok}), ::ratchet::ClRes::Err(v) => Err({err}) }}")
+            }
+        }
+        Ty::Tuple(es) if !es.is_empty() && es.len() <= 8 => {
+            let parts: Vec<String> = es
+                .iter()
+                .enumerate()
+                .map(|(i, e)| conv_expr(&format!("__cl_v.{i}"), e, to_canon, model))
+                .collect();
+            if to_canon {
+                format!("{{ let __cl_v = {expr}; ::ratchet::ClTuple{}({}) }}", es.len(), parts.join(", "))
+            } else {
+                format!("{{ let __cl_v = {expr}; ({},) }}", parts.join(", "))
+            }
+        }
+        Ty::Vec(e) | Ty::VecDeque(e) => {
+            let inner = conv_expr("v", e, to_canon, model);
+            format!("{expr}.into_iter().map(|v| {inner}).collect()")
+        }
+        Ty::Box(e) => {
+            let inner = conv_expr("*__cl_v", e, to_canon, model);
+            format!("{{ let __cl_v = {expr}; ::std::boxed::Box::new({inner}) }}")
+        }
+        Ty::Array(e, _) => {
+            let inner = conv_expr("v", e, to_canon, model);
+            format!("{expr}.map(|v| {inner})")
+        }
+        Ty::HashMap(k, v) => {
+            let kk = conv_expr("k", k, to_canon, model);
+            let vv = conv_expr("v", v, to_canon, model);
+            format!("{expr}.into_iter().map(|(k, v)| ({kk}, {vv})).collect()")
+        }
+        Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => {
+            // Phantom arg/ret types only; layout identical.
+            let target = if to_canon {
+                rust_type(ty, &model.structs)
+            } else {
+                crate::layouts::rust_type_std(ty, &model.structs)
+            };
+            format!("unsafe {{ std::ptr::read(&({expr}) as *const _ as *const {target}) }}")
+        }
+        _ => expr.to_string(),
+    }
+}
+
 fn emit_source_item(
     item: &syn::Item,
     model: &Model,
@@ -2928,6 +3713,8 @@ fn emit_source_item(
                 .map(|(_, a)| a.clone())
                 .collect();
             set_repr_c(&mut s2.attrs);
+            rewrite_canon_fields(&mut s2.fields);
+            rewrite_canon_generics(&mut s2.generics);
             let item_ts = s2.to_token_stream();
             let expanded = ec.expand("component", &attr, &item_ts, || {
                 ratchet_derive::expand_component_item(attr.clone(), item_ts.clone())
@@ -2951,6 +3738,8 @@ fn emit_source_item(
             let mut s2 = s.clone();
             let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
             set_repr_c(&mut s2.attrs);
+            rewrite_canon_fields(&mut s2.fields);
+            rewrite_canon_generics(&mut s2.generics);
             push_tokens(out, &s2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
@@ -2969,6 +3758,10 @@ fn emit_source_item(
             let mut e2 = e.clone();
             let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
             set_repr_c(&mut e2.attrs);
+            for v in &mut e2.variants {
+                rewrite_canon_fields(&mut v.fields);
+            }
+            rewrite_canon_generics(&mut e2.generics);
             push_tokens(out, &e2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
@@ -2999,6 +3792,22 @@ fn emit_source_item(
                 .unwrap_or_default();
             let mut imp2 = imp.clone();
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false));
+            // Canonical sig types; bodies untouched (compiled
+            // bodies are replaced, fallback bodies get a
+            // conversion wrapper in patch_cl_impl).
+            rewrite_canon_type(&mut imp2.self_ty);
+            rewrite_canon_generics(&mut imp2.generics);
+            for ii in &mut imp2.items {
+                match ii {
+                    syn::ImplItem::Fn(f) => rewrite_canon_sig(&mut f.sig),
+                    syn::ImplItem::Const(c) => {
+                        rewrite_canon_type(&mut c.ty);
+                        rewrite_canon_expr(&mut c.expr);
+                    }
+                    syn::ImplItem::Type(t) => rewrite_canon_type(&mut t.ty),
+                    _ => {}
+                }
+            }
             let item_ts = imp2.to_token_stream();
             let expanded = ec.expand("impl", &attr, &item_ts, || {
                 ratchet_derive::expand_impl_item(attr.clone(), item_ts.clone())
@@ -3024,7 +3833,26 @@ fn emit_source_item(
                 let patched = patch_cl_impl(tokens_of(&expanded)?, model, cg)?;
                 push_tokens(out, &patched);
             } else {
-                out.push_str(&expanded);
+                // Generic component with no instantiation in
+                // this render: bodies retained with canonical
+                // sig; canonicalize constructors/patterns.
+                let mut file: syn::File = syn::parse2(tokens_of(&expanded)?)
+                    .map_err(|e| format!("parse expanded cl_impl: {e}"))?;
+                for item in &mut file.items {
+                    if let syn::Item::Impl(imp) = item {
+                        for ii in &mut imp.items {
+                            if let syn::ImplItem::Fn(f) = ii {
+                                let name = f.sig.ident.to_string();
+                                if !name.starts_with("__cl_")
+                                    && !name.ends_with("_ref")
+                                {
+                                    rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+                                }
+                            }
+                        }
+                    }
+                }
+                push_tokens(out, &file.to_token_stream());
             }
             out.push_str("\n\n");
         }
@@ -3044,13 +3872,45 @@ fn emit_source_item(
                 None
             };
             if let Some(tname) = tname {
-                patch_pure_impl(&mut em, &tname, cg);
+                patch_pure_impl(&mut em, &tname, model, cg);
             }
             push_tokens(out, &em.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) => {
             let mut patched = imp.clone();
+            for ii in &mut patched.items {
+                if let syn::ImplItem::Fn(f) = ii {
+                    rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+                }
+            }
+            if patched.trait_.is_some() {
+                // Trait sigs are canonical (below); impl sigs
+                // must match. Bodies untouched.
+                rewrite_canon_type(&mut patched.self_ty);
+                rewrite_canon_generics(&mut patched.generics);
+                if let Some((_, path, _)) = &mut patched.trait_ {
+                    let mut ty = syn::Type::Path(syn::TypePath {
+                        qself: None,
+                        path: path.clone(),
+                    });
+                    rewrite_canon_type(&mut ty);
+                    if let syn::Type::Path(tp) = ty {
+                        *path = tp.path;
+                    }
+                }
+                for ii in &mut patched.items {
+                    match ii {
+                        syn::ImplItem::Fn(f) => rewrite_canon_sig(&mut f.sig),
+                        syn::ImplItem::Const(c) => {
+                            rewrite_canon_type(&mut c.ty);
+                            rewrite_canon_expr(&mut c.expr);
+                        }
+                        syn::ImplItem::Type(t) => rewrite_canon_type(&mut t.ty),
+                        _ => {}
+                    }
+                }
+            }
             if imp.trait_.is_none() {
                 if let syn::Type::Path(tp) = &*imp.self_ty {
                     if let Some(seg) = tp.path.segments.last() {
@@ -3081,12 +3941,42 @@ fn emit_source_item(
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) => {
-            push_tokens(out, &f.to_token_stream());
+            let mut f2 = f.clone();
+            let is_helper = model.helper_fns.values().any(|h| h.is_pure && h.name == f.sig.ident.to_string())
+                || model
+                    .helper_overloads
+                    .values()
+                    .any(|v| v.iter().any(|h| h.is_pure && h.name == f.sig.ident.to_string()));
+            let sig_mentions_model = sig_mentions_model(&f.sig, model);
+            if !is_helper && sig_mentions_model {
+                // Driver/plain fn: sig stays std, body may
+                // touch canonical fields.
+                rewrite_canon_body_sig(
+                    &mut f2.block,
+                    Some(&f2.sig.clone()),
+                    Some(model),
+                );
+            }
+            push_tokens(out, &f2.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) if item_has_attr(item, "cl_interface") => {
             let mut t2 = t.clone();
             t2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_interface").unwrap_or(false));
+            rewrite_canon_generics(&mut t2.generics);
+            for ii in &mut t2.items {
+                match ii {
+                    syn::TraitItem::Fn(f) => rewrite_canon_sig(&mut f.sig),
+                    syn::TraitItem::Const(c) => rewrite_canon_type(&mut c.ty),
+                    syn::TraitItem::Type(t) => {
+                        rewrite_canon_generics(&mut t.generics);
+                        if let Some((_, ty)) = &mut t.default {
+                            rewrite_canon_type(ty);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let item_ts = t2.to_token_stream();
             let expanded = ec.expand("interface", &TokenStream::new(), &item_ts, || {
                 ratchet_derive::expand_interface_item(item_ts.clone())
@@ -3096,15 +3986,41 @@ fn emit_source_item(
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) => {
-            push_tokens(out, &t.to_token_stream());
+            let mut t2 = t.clone();
+            rewrite_canon_generics(&mut t2.generics);
+            for ii in &mut t2.items {
+                match ii {
+                    syn::TraitItem::Fn(f) => {
+                        rewrite_canon_sig(&mut f.sig);
+                        if let Some(block) = &mut f.default {
+                            rewrite_canon_body_sig(block, Some(&f.sig.clone()), Some(model));
+                        }
+                    }
+                    syn::TraitItem::Const(c) => rewrite_canon_type(&mut c.ty),
+                    syn::TraitItem::Type(t) => {
+                        rewrite_canon_generics(&mut t.generics);
+                        if let Some((_, ty)) = &mut t.default {
+                            rewrite_canon_type(ty);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            push_tokens(out, &t2.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Const(c) => {
-            push_tokens(out, &c.to_token_stream());
+            let mut c2 = c.clone();
+            rewrite_canon_type(&mut c2.ty);
+            rewrite_canon_expr(&mut c2.expr);
+            push_tokens(out, &c2.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Type(t) => {
-            push_tokens(out, &t.to_token_stream());
+            let mut t2 = t.clone();
+            rewrite_canon_type(&mut t2.ty);
+            rewrite_canon_generics(&mut t2.generics);
+            push_tokens(out, &t2.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Use(u) => {
@@ -3200,6 +4116,8 @@ fn patch_plain_impl(
             continue;
         };
         let mut arg_exprs: Vec<String> = Vec::new();
+        let mut prelude: Vec<String> = Vec::new();
+        let mut arg_idx = 0usize;
         let mut ok = true;
         for input in &f.sig.inputs {
             match input {
@@ -3220,14 +4138,41 @@ fn patch_plain_impl(
                         break;
                     };
                     let name = pi.ident.to_string();
+                    let aty = pm.args.get(arg_idx).map(|(_, t)| t.clone());
+                    arg_idx += 1;
                     match &*pt.ty {
                         syn::Type::Reference(r) if r.mutability.is_some() => {
+                            if aty.as_ref().map(ty_needs_conv).unwrap_or(false) {
+                                // &Option<T> etc: canonical bytes
+                                // cannot be produced through the
+                                // reference; keep the rustc body.
+                                ok = false;
+                                break;
+                            }
                             arg_exprs.push(ref_arg_expr(&name, true));
                         }
                         syn::Type::Reference(_) => {
+                            if aty.as_ref().map(ty_needs_conv).unwrap_or(false) {
+                                ok = false;
+                                break;
+                            }
                             arg_exprs.push(ref_arg_expr(&name, false));
                         }
                         _ => {
+                            if let Some(aty) = &aty {
+                                if ty_needs_conv(aty) {
+                                    // Std sig, canonical compiled
+                                    // bytes: convert into a local.
+                                    let conv = conv_expr(&name, aty, true, model);
+                                    prelude.push(format!(
+                                        "let __cl_conv_{name} = {conv};"
+                                    ));
+                                    arg_exprs.push(format!(
+                                        "std::ptr::addr_of!(__cl_conv_{name}) as *mut u8"
+                                    ));
+                                    continue;
+                                }
+                            }
                             arg_exprs.push(format!("std::ptr::addr_of!({name}) as *mut u8"));
                         }
                     }
@@ -3250,36 +4195,166 @@ fn patch_plain_impl(
             proc_macro2::Span::call_site(),
         );
         let desc = "&crate::__CL_LAYOUTS as *const crate::Layouts";
+        let prelude_ts: proc_macro2::TokenStream =
+            prelude.join("\n").parse().unwrap_or_default();
         let body: syn::Block = if pm.ret.is_unit() {
             arg_exprs.push(desc.to_string());
             let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
             syn::parse_quote!({
+                #prelude_ts
                 unsafe {
                     crate::#sym(#args_ts);
                 }
             })
         } else {
-            let syn::ReturnType::Type(_, rty) = &f.sig.output else {
-                continue;
-            };
+            let rty = parse_ty_str(&rust_type(&pm.ret, &model.structs))
+                .unwrap_or_else(|_| syn::parse_quote!(()));
             arg_exprs.push("out.as_mut_ptr() as *mut u8".to_string());
             arg_exprs.push(desc.to_string());
             let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
+            let conv_ret: proc_macro2::TokenStream =
+                conv_expr("__cl_ret", &pm.ret, false, model)
+                    .parse()
+                    .unwrap_or_else(|_| quote!(__cl_ret));
             syn::parse_quote!({
+                #prelude_ts
                 let mut out = std::mem::MaybeUninit::<#rty>::uninit();
                 unsafe {
                     crate::#sym(#args_ts);
                 }
-                unsafe { out.assume_init() }
+                let __cl_ret = unsafe { out.assume_init() };
+                #conv_ret
             })
         };
         f.block = body;
     }
 }
 
+
+fn find_helper_any(
+    model: &Model,
+    name: &str,
+    arity: usize,
+) -> Option<(Vec<Ty>, Ty)> {
+    let mut found: Vec<(Vec<Ty>, Ty)> = Vec::new();
+    for v in model.helper_overloads.values() {
+        for h in v {
+            if h.name == name && h.args.len() == arity {
+                found.push((
+                    h.args.iter().map(|(_, t)| t.clone()).collect(),
+                    h.ret.clone(),
+                ));
+            }
+        }
+    }
+    if found.is_empty() {
+        for h in model.helper_fns.values() {
+            if h.name == name && h.args.len() == arity {
+                found.push((
+                    h.args.iter().map(|(_, t)| t.clone()).collect(),
+                    h.ret.clone(),
+                ));
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn find_helper(
+    model: &Model,
+    module: Option<&str>,
+    name: &str,
+    arity: usize,
+) -> Option<(Vec<Ty>, Ty)> {
+    let mut all: Vec<&HelperDef> = Vec::new();
+    for v in model.helper_overloads.values() {
+        all.extend(v.iter());
+    }
+    if all.is_empty() {
+        all.extend(model.helper_fns.values());
+    }
+    all.into_iter()
+        .find(|h| {
+            h.name == name
+                && h.args.len() == arity
+                && h.module.as_deref() == module
+        })
+        .map(|h| {
+            (
+                h.args.iter().map(|(_, t)| t.clone()).collect(),
+                h.ret.clone(),
+            )
+        })
+}
+
+/// Arg pointer exprs + conversion prelude for a compiled
+/// helper call from a std-sig wrapper. `None` when a
+/// reference arg needs conversion (keep the rustc body).
+fn helper_arg_exprs(
+    sig: &syn::Signature,
+    arg_tys: &[Ty],
+    model: &Model,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut arg_exprs: Vec<String> = Vec::new();
+    let mut prelude: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    for input in &sig.inputs {
+        let syn::FnArg::Typed(pt) = input else {
+            return None;
+        };
+        let syn::Pat::Ident(pi) = &*pt.pat else {
+            return None;
+        };
+        let name = pi.ident.to_string();
+        let aty = arg_tys.get(idx);
+        idx += 1;
+        match &*pt.ty {
+            syn::Type::Reference(r) if r.mutability.is_some() => {
+                if aty.map(ty_needs_conv).unwrap_or(false) {
+                    return None;
+                }
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&name, true));
+                } else {
+                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                }
+            }
+            syn::Type::Reference(_) => {
+                if aty.map(ty_needs_conv).unwrap_or(false) {
+                    return None;
+                }
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&name, false));
+                } else {
+                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                }
+            }
+            _ => {
+                if let Some(aty) = aty {
+                    if ty_needs_conv(aty) {
+                        let conv = conv_expr(&name, aty, true, model);
+                        prelude.push(format!("let __cl_conv_{name} = {conv};"));
+                        arg_exprs.push(format!(
+                            "std::ptr::addr_of!(__cl_conv_{name}) as *const u8"
+                        ));
+                        continue;
+                    }
+                }
+                arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
+            }
+        }
+    }
+    Some((arg_exprs, prelude))
+}
+
 fn patch_pure_impl(
     imp: &mut syn::ItemImpl,
     tname: &str,
+    model: &Model,
     cg: &codegen::CodegenOutput,
 ) {
     if std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some() {
@@ -3290,6 +4365,11 @@ fn patch_pure_impl(
         let syn::ImplItem::Fn(f) = item else {
             continue;
         };
+        if sig_mentions_model(&f.sig, model) {
+            // Retained fallback body constructs canonical
+            // struct fields; compiled wrapper replaces it.
+            rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+        }
         if f.sig.constness.is_some() {
             continue;
         }
@@ -3308,41 +4388,19 @@ fn patch_pure_impl(
             &codegen::pure_fn_name(&wname),
             proc_macro2::Span::call_site(),
         );
-        let mut arg_exprs: Vec<String> = Vec::new();
-        let mut ok = true;
-        for input in &f.sig.inputs {
-            let syn::FnArg::Typed(pt) = input else {
-                ok = false;
-                break;
-            };
-            let syn::Pat::Ident(pi) = &*pt.pat else {
-                ok = false;
-                break;
-            };
-            let name = pi.ident.to_string();
-            match &*pt.ty {
-                syn::Type::Reference(r) if r.mutability.is_some() => {
-                    if is_slice_ref_ty(&pt.ty) {
-                        arg_exprs.push(slice_ref_arg_expr(&name, true));
-                    } else {
-                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
-                    }
-                }
-                syn::Type::Reference(_) => {
-                    if is_slice_ref_ty(&pt.ty) {
-                        arg_exprs.push(slice_ref_arg_expr(&name, false));
-                    } else {
-                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
-                    }
-                }
-                _ => {
-                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
-                }
-            }
-        }
-        if !ok {
+        let (arg_tys, ret_ty) = find_helper(
+            model,
+            Some(&format!("impl::{tname}")),
+            &f.sig.ident.to_string(),
+            arity,
+        )
+        .unwrap_or_else(|| (Vec::new(), Ty::Unit));
+        let Some((arg_exprs, prelude)) = helper_arg_exprs(&f.sig, &arg_tys, model)
+        else {
             continue;
-        }
+        };
+        let prelude_ts: proc_macro2::TokenStream =
+            prelude.join("\n").parse().unwrap_or_default();
         let args_str = if arg_exprs.is_empty() {
             String::new()
         } else {
@@ -3358,18 +4416,29 @@ fn patch_pure_impl(
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
                 #trace
+                #prelude_ts
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
-            syn::ReturnType::Type(_, ty) => syn::parse_quote!({
-                #trace
-                let mut out = std::mem::MaybeUninit::<#ty>::uninit();
-                unsafe {
-                    crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
-                }
-                unsafe { out.assume_init() }
-            }),
+            syn::ReturnType::Type(_, ty) => {
+                let canon_ty = parse_ty_str(&rust_type(&ret_ty, &model.structs))
+                    .unwrap_or_else(|_| (**ty).clone());
+                let conv_ret: proc_macro2::TokenStream =
+                    conv_expr("__cl_ret", &ret_ty, false, model)
+                        .parse()
+                        .unwrap_or_else(|_| quote!(__cl_ret));
+                syn::parse_quote!({
+                    #trace
+                    #prelude_ts
+                    let mut out = std::mem::MaybeUninit::<#canon_ty>::uninit();
+                    unsafe {
+                        crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                    }
+                    let __cl_ret = unsafe { out.assume_init() };
+                    #conv_ret
+                })
+            }
         };
         f.sig.constness = None;
         f.block = body;
@@ -3379,6 +4448,7 @@ fn patch_pure_impl(
 fn patch_generic_pure_fn(
     f: &mut syn::ItemFn,
     module_str: &str,
+    model: &Model,
     cg: &codegen::CodegenOutput,
 ) {
     if f.sig.constness.is_some() {
@@ -3396,41 +4466,6 @@ fn patch_generic_pure_fn(
     }
     let name = f.sig.ident.to_string();
     let arity = f.sig.inputs.len();
-    let mut arg_exprs: Vec<String> = Vec::new();
-    for input in &f.sig.inputs {
-        let syn::FnArg::Typed(pt) = input else {
-            return;
-        };
-        let syn::Pat::Ident(pi) = &*pt.pat else {
-            return;
-        };
-        let aname = pi.ident.to_string();
-        match &*pt.ty {
-            syn::Type::Reference(r) if r.mutability.is_some() => {
-                if is_slice_ref_ty(&pt.ty) {
-                    arg_exprs.push(slice_ref_arg_expr(&aname, true));
-                } else {
-                    arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
-                }
-            }
-            syn::Type::Reference(_) => {
-                if is_slice_ref_ty(&pt.ty) {
-                    arg_exprs.push(slice_ref_arg_expr(&aname, false));
-                } else {
-                    arg_exprs.push(format!("({aname} as *const _) as *const u8"));
-                }
-            }
-            _ => {
-                arg_exprs.push(format!("std::ptr::addr_of!({aname}) as *const u8"));
-            }
-        }
-    }
-    let args_str = if arg_exprs.is_empty() {
-        String::new()
-    } else {
-        format!("{}, ", arg_exprs.join(", "))
-    };
-    let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
     let orig = f.block.clone();
     let mut stmts: Vec<syn::Stmt> = Vec::new();
     for inst in cg.helper_instances.iter() {
@@ -3457,6 +4492,19 @@ fn patch_generic_pure_fn(
         if !ok {
             continue;
         }
+        let arg_tys: Vec<Ty> = inst.args.iter().map(|(_, t)| t.clone()).collect();
+        let Some((arg_exprs, prelude)) = helper_arg_exprs(&f.sig, &arg_tys, model)
+        else {
+            continue;
+        };
+        let prelude_ts: proc_macro2::TokenStream =
+            prelude.join("\n").parse().unwrap_or_default();
+        let args_str = if arg_exprs.is_empty() {
+            String::new()
+        } else {
+            format!("{}, ", arg_exprs.join(", "))
+        };
+        let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
         let cond_ts: proc_macro2::TokenStream = conds.join(" && ").parse().unwrap();
         let pure = syn::Ident::new(
             &codegen::pure_fn_name(&inst.wrapper_name),
@@ -3465,6 +4513,7 @@ fn patch_generic_pure_fn(
         let stmt: syn::Stmt = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!(
                 if #cond_ts {
+                    #prelude_ts
                     unsafe {
                         crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                     }
@@ -3472,14 +4521,26 @@ fn patch_generic_pure_fn(
                 }
             ),
             syn::ReturnType::Type(_, ty) => {
-                let ty = &**ty;
+                let canon_ty = parse_ty_str(&rust_type(&inst.ret, &model.structs))
+                    .unwrap_or_else(|_| (**ty).clone());
+                let conv_ret: proc_macro2::TokenStream =
+                    conv_expr("__cl_ret", &inst.ret, false, model)
+                        .parse()
+                        .unwrap_or_else(|_| quote!(__cl_ret));
                 syn::parse_quote!(
                     if #cond_ts {
-                        let mut out = std::mem::MaybeUninit::<#ty>::uninit();
+                        #prelude_ts
+                        let mut out = std::mem::MaybeUninit::<#canon_ty>::uninit();
                         unsafe {
                             crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
                         }
-                        return unsafe { out.assume_init() };
+                        let __cl_ret = unsafe { out.assume_init() };
+                        let __cl_conv = #conv_ret;
+                        return unsafe {
+                            std::mem::transmute_copy(
+                                &std::mem::ManuallyDrop::new(__cl_conv),
+                            )
+                        };
                     }
                 )
             }
@@ -3497,7 +4558,7 @@ fn patch_generic_pure_fn(
 fn patch_pure_module(
     m: &mut syn::ItemMod,
     path: &[String],
-    _model: &Model,
+    model: &Model,
     cg: &codegen::CodegenOutput,
 ) {
     let module_str = format!("crate::{}", path.join("::"));
@@ -3516,50 +4577,42 @@ fn patch_pure_module(
             continue;
         }
         if !f.sig.generics.params.is_empty() {
-            patch_generic_pure_fn(f, &module_str, cg);
+            if sig_mentions_model(&f.sig, model) {
+                rewrite_canon_body_sig(
+                    &mut f.block,
+                    Some(&f.sig.clone()),
+                    Some(model),
+                );
+            }
+            patch_generic_pure_fn(f, &module_str, model, cg);
             continue;
         }
         let arity = f.sig.inputs.len();
         let wname = format!("__cl_helper_{module_prefix}{}_{}", f.sig.ident, arity);
         if !cg.compiled_helpers.contains_key(&wname) {
+            if sig_mentions_model(&f.sig, model) {
+                rewrite_canon_body_sig(
+                    &mut f.block,
+                    Some(&f.sig.clone()),
+                    Some(model),
+                );
+            }
             continue;
         }
         let pure = syn::Ident::new(&codegen::pure_fn_name(&wname), proc_macro2::Span::call_site());
-        let mut arg_exprs: Vec<String> = Vec::new();
-        let mut ok = true;
-        for input in &f.sig.inputs {
-            let syn::FnArg::Typed(pt) = input else {
-                ok = false;
-                break;
-            };
-            let syn::Pat::Ident(pi) = &*pt.pat else {
-                ok = false;
-                break;
-            };
-            let name = pi.ident.to_string();
-            match &*pt.ty {
-                syn::Type::Reference(r) if r.mutability.is_some() => {
-                    if is_slice_ref_ty(&pt.ty) {
-                        arg_exprs.push(slice_ref_arg_expr(&name, true));
-                    } else {
-                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
-                    }
-                }
-                syn::Type::Reference(_) => {
-                    if is_slice_ref_ty(&pt.ty) {
-                        arg_exprs.push(slice_ref_arg_expr(&name, false));
-                    } else {
-                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
-                    }
-                }
-                _ => {
-                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
-                }
-            }
-        }
-        if !ok {
+        let (arg_tys, ret_ty) = find_helper(
+            model,
+            Some(&module_str),
+            &f.sig.ident.to_string(),
+            arity,
+        )
+        .unwrap_or_else(|| (Vec::new(), Ty::Unit));
+        let Some((arg_exprs, prelude)) = helper_arg_exprs(&f.sig, &arg_tys, model)
+        else {
             continue;
-        }
+        };
+        let prelude_ts: proc_macro2::TokenStream =
+            prelude.join("\n").parse().unwrap_or_default();
         let args_str = if arg_exprs.is_empty() {
             String::new()
         } else {
@@ -3575,18 +4628,29 @@ fn patch_pure_module(
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
                 #trace
+                #prelude_ts
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
-            syn::ReturnType::Type(_, ty) => syn::parse_quote!({
-                #trace
-                let mut out = std::mem::MaybeUninit::<#ty>::uninit();
-                unsafe {
-                    crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
-                }
-                unsafe { out.assume_init() }
-            }),
+            syn::ReturnType::Type(_, ty) => {
+                let canon_ty = parse_ty_str(&rust_type(&ret_ty, &model.structs))
+                    .unwrap_or_else(|_| (**ty).clone());
+                let conv_ret: proc_macro2::TokenStream =
+                    conv_expr("__cl_ret", &ret_ty, false, model)
+                        .parse()
+                        .unwrap_or_else(|_| quote!(__cl_ret));
+                syn::parse_quote!({
+                    #trace
+                    #prelude_ts
+                    let mut out = std::mem::MaybeUninit::<#canon_ty>::uninit();
+                    unsafe {
+                        crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                    }
+                    let __cl_ret = unsafe { out.assume_init() };
+                    #conv_ret
+                })
+            }
         };
         f.sig.constness = None;
         *f.block = body;
@@ -3862,6 +4926,97 @@ fn pure_module_text(
     let mut em: syn::ItemMod = syn::parse2(tokens_of(&expanded)?)
         .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
     patch_pure_module(&mut em, path, model, cg);
+    // Type definitions in pure modules are the same types
+    // component state holds: canonical layout applies
+    // (repr(C), ClOpt/ClRes/ClTuple fields), else descriptor
+    // canonical sizes disagree with typed shim bytes.
+    if let Some((_, items)) = &mut em.content {
+        for it in items.iter_mut() {
+            match it {
+                syn::Item::Struct(st) => {
+                    set_repr_c(&mut st.attrs);
+                    rewrite_canon_fields(&mut st.fields);
+                    rewrite_canon_generics(&mut st.generics);
+                }
+                syn::Item::Enum(e) => {
+                    set_repr_c(&mut e.attrs);
+                    for v in &mut e.variants {
+                        rewrite_canon_fields(&mut v.fields);
+                    }
+                    rewrite_canon_generics(&mut e.generics);
+                }
+                syn::Item::Const(c) => {
+                    rewrite_canon_type(&mut c.ty);
+                    rewrite_canon_expr(&mut c.expr);
+                }
+                syn::Item::Type(t) => {
+                    rewrite_canon_type(&mut t.ty);
+                    rewrite_canon_generics(&mut t.generics);
+                }
+                syn::Item::Impl(imp) if imp.trait_.is_some() => {
+                    rewrite_canon_type(&mut imp.self_ty);
+                    rewrite_canon_generics(&mut imp.generics);
+                    for ii in &mut imp.items {
+                        match ii {
+                            syn::ImplItem::Fn(f) => {
+                                rewrite_canon_sig(&mut f.sig);
+                                rewrite_canon_body_sig(
+                                    &mut f.block,
+                                    Some(&f.sig.clone()),
+                                    Some(model),
+                                );
+                            }
+                            syn::ImplItem::Const(c) => {
+                                rewrite_canon_type(&mut c.ty);
+                                rewrite_canon_expr(&mut c.expr);
+                            }
+                            syn::ImplItem::Type(t) => {
+                                rewrite_canon_type(&mut t.ty)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                syn::Item::Impl(imp) => {
+                    for ii in &mut imp.items {
+                        if let syn::ImplItem::Fn(f) = ii {
+                            if sig_mentions_model(&f.sig, model) {
+                                rewrite_canon_body_sig(
+                                    &mut f.block,
+                                    Some(&f.sig.clone()),
+                                    Some(model),
+                                );
+                            }
+                        }
+                    }
+                }
+                syn::Item::Mod(m) => {
+                    // Nested inline module: canonicalize one
+                    // level of type definitions.
+                    if let Some((_, inner)) = &mut m.content {
+                        for it in inner.iter_mut() {
+                            match it {
+                                syn::Item::Struct(st) => {
+                                    set_repr_c(&mut st.attrs);
+                                    rewrite_canon_fields(&mut st.fields);
+                                    rewrite_canon_generics(&mut st.generics);
+                                }
+                                syn::Item::Enum(e) => {
+                                    set_repr_c(&mut e.attrs);
+                                    for v in &mut e.variants {
+                                        rewrite_canon_fields(&mut v.fields);
+                                    }
+                                    rewrite_canon_generics(&mut e.generics);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     widen_module_vis(&mut em);
     let mut text = if inner {
         let mut t = String::new();
@@ -3918,6 +5073,8 @@ pub fn emit_stub(
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
 ) -> Result<String, String> {
+    // Canonical typed layout in the stub (batch 4c).
+    ratchet_derive::set_canonical_layout(true);
     let mut out = String::with_capacity(
         (model.module_items.len() * 4096).clamp(1 << 16, 32 << 20),
     );
@@ -4130,7 +5287,8 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
                     lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
                 }
             }
-            call_args.push(format!("a{i}"));
+            // Canonical compiled bytes -> std typed sig.
+            call_args.push(shim_call_arg(i, ty, model, &mut lets));
         }
         let is_unit = matches!(m.ret, Ty::Unit);
         if !is_unit {
@@ -4142,7 +5300,8 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             format!("    {call};")
         } else {
             let rt = rust_type(&m.ret, &model.structs);
-            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+            let conv = conv_expr("r", &m.ret, true, model);
+            format!("    let r = {call};\n    let r = {conv};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_method_{cname}_{mname}({}) {{\n{}\n{}\n}}\n\n",
@@ -4232,7 +5391,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                     ));
                 }
             }
-            call_args.push(format!("a{i}"));
+            call_args.push(shim_call_arg(i, ty, model, &mut lets));
         }
         let is_unit = matches!(shim.ret, Ty::Unit);
         if !is_unit {
@@ -4244,7 +5403,8 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
             format!("    {call};")
         } else {
             let rt = rust_type(&shim.ret, &model.structs);
-            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+            let conv = conv_expr("r", &shim.ret, true, model);
+            format!("    let r = {call};\n    let r = {conv};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {fname}({}) {{\n{}\n{}\n}}\n\n",
@@ -4917,7 +6077,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 // Option<&V> and Option<&mut V> share layout,
                 // so one shim serves get and get_mut.
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_{key}(map: *const u8, key: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{vrty}> = (*(map as *const {rty})).get(&*(key as *const {krty}));\n        std::ptr::write(out as *mut Option<&{vrty}>, v);\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_{key}(map: *const u8, key: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{vrty}> = (*(map as *const {rty})).get(&*(key as *const {krty}));\n        std::ptr::write(out as *mut ::ratchet::ClOpt<&{vrty}>, v.into());\n    }}\n}}\n\n"
                 ));
             }
             "hashmap_contains_key" => {
@@ -4937,7 +6097,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let krty = rust_type(k, &model.structs);
                 let vrty = rust_type(v, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_mut_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<&mut {vrty}> = (*(map as *mut {rty})).get_mut(&*(key as *const {krty})); std::ptr::write(out as *mut Option<&mut {vrty}>, v); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_mut_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<&mut {vrty}> = (*(map as *mut {rty})).get_mut(&*(key as *const {krty})); std::ptr::write(out as *mut ::ratchet::ClOpt<&mut {vrty}>, v.into()); }}\n}}\n\n"
                 ));
             }
             "hashmap_remove" => {
@@ -4945,7 +6105,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let krty = rust_type(k, &model.structs);
                 let vrty = rust_type(v, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_remove_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).remove(&*(key as *const {krty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_remove_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).remove(&*(key as *const {krty})); std::ptr::write(out as *mut ::ratchet::ClOpt<{vrty}>, v.into()); }}\n}}\n\n"
                 ));
             }
             "hashmap_insert" => {
@@ -4953,7 +6113,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let krty = rust_type(k, &model.structs);
                 let vrty = rust_type(v, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_insert_{key}(map: *mut u8, key: *const u8, value: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).insert(std::ptr::read(key as *const {krty}), std::ptr::read(value as *const {vrty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_insert_{key}(map: *mut u8, key: *const u8, value: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).insert(std::ptr::read(key as *const {krty}), std::ptr::read(value as *const {vrty})); std::ptr::write(out as *mut ::ratchet::ClOpt<{vrty}>, v.into()); }}\n}}\n\n"
                 ));
             }
             "hashmap_clear" => {
@@ -4979,13 +6139,15 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 ));
             }
             "sim_elaborate" => {
+                let conv = conv_expr("v", ty, true, model);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_elaborate_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string())); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_elaborate_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ let v = (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string()); let v = {conv}; std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n"
                 ));
             }
             "sim_trace_finish" => {
+                let conv = conv_expr("v", ty, true, model);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_trace_finish_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).trace_finish()); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_trace_finish_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ let v = (*(sim as *mut Sim)).trace_finish(); let v = {conv}; std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n"
                 ));
             }
             "vec_remove" => {
@@ -5073,14 +6235,14 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let Ty::VecDeque(elem) = ty else { continue };
                 let erty = rust_type(elem, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<{erty}> = (*(vd as *mut {rty})).pop_front();\n        std::ptr::write(out as *mut Option<{erty}>, v);\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<{erty}> = (*(vd as *mut {rty})).pop_front();\n        std::ptr::write(out as *mut ::ratchet::ClOpt<{erty}>, v.into());\n    }}\n}}\n\n"
                 ));
             }
             "vecdeque_front" => {
                 let Ty::VecDeque(elem) = ty else { continue };
                 let erty = rust_type(elem, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{erty}> = (*(vd as *const {rty})).front();\n        std::ptr::write(out as *mut Option<&{erty}>, v);\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{erty}> = (*(vd as *const {rty})).front();\n        std::ptr::write(out as *mut ::ratchet::ClOpt<&{erty}>, v.into());\n    }}\n}}\n\n"
                 ));
             }
             "hashmap_entry_or_insert_with" => {
@@ -5101,17 +6263,17 @@ fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
     let mut s = String::new();
     for (key, elem) in &cg.option_helpers {
         let erty = rust_type(elem, &model.structs);
-        let opt_ty = format!("Option<{erty}>");
+        let opt_ty = format!("::ratchet::ClOpt<{erty}>");
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_opt_none_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, None); }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_none_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::None); }}\n}}\n\n"
         ));
         if matches!(elem, Ty::Unit) {
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(_payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, Some(())); }}\n}}\n\n"
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(_payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::Some(())); }}\n}}\n\n"
             ));
         } else {
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ let v = std::ptr::read(payload as *const {erty}); std::ptr::write(out as *mut {opt_ty}, Some(v)); }}\n}}\n\n"
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ let v = std::ptr::read(payload as *const {erty}); std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::Some(v)); }}\n}}\n\n"
             ));
         }
         s.push_str(&format!(
@@ -5119,7 +6281,7 @@ fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
         ));
         if !matches!(elem, Ty::Unit) {
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_payload_{key}(opt: *const u8, out: *mut u8) {{\n    unsafe {{ let o = std::ptr::read(opt as *const {opt_ty}); if let Some(v) = o {{ std::ptr::write(out as *mut {erty}, v); }} }}\n}}\n\n"
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_payload_{key}(opt: *const u8, out: *mut u8) {{\n    unsafe {{ let o = std::ptr::read(opt as *const {opt_ty}); if let ::ratchet::ClOpt::Some(v) = o {{ std::ptr::write(out as *mut {erty}, v); }} }}\n}}\n\n"
             ));
         }
         s.push_str(&format!(
@@ -5157,22 +6319,22 @@ fn result_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
         let ok_read = if matches!(**ok, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {okty})") };
         let err_read = if matches!(**err, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {errty})") };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_res_ok_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Ok({ok_read})); }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_ok_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::ratchet::ClRes::Ok({ok_read})); }}\n}}\n\n"
         ));
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_res_err_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Err({err_read})); }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_err_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::ratchet::ClRes::Err({err_read})); }}\n}}\n\n"
         ));
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_res_is_ok_{key}(res: *const u8) -> i32 {{\n    unsafe {{ if (*(res as *const {rty})).is_ok() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
         ));
         if !matches!(**ok, Ty::Unit) {
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_ok_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Ok(v) = r {{ std::ptr::write(out as *mut {okty}, v); }} }}\n}}\n\n"
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_ok_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let ::ratchet::ClRes::Ok(v) = r {{ std::ptr::write(out as *mut {okty}, v); }} }}\n}}\n\n"
             ));
         }
         if !matches!(**err, Ty::Unit) {
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_err_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Err(v) = r {{ std::ptr::write(out as *mut {errty}, v); }} }}\n}}\n\n"
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_err_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let ::ratchet::ClRes::Err(v) = r {{ std::ptr::write(out as *mut {errty}, v); }} }}\n}}\n\n"
             ));
         }
     }
@@ -5265,7 +6427,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 26;
+const STUB_SIGNATURE_VERSION: u64 = 27;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6048,7 +7210,14 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
                 "key": key,
                 "kind": layout_field_kind(key),
                 "expr": f.expr,
-                "known_value": layout_known_value(&f.expr),
+                // Batch 4c: migrated fields are known at
+                // their canonical value; others only when
+                // the expr is a literal.
+                "known_value": if f.migrated {
+                    f.canonical_value
+                } else {
+                    layout_known_value(&f.expr)
+                },
                 // Batch 3: frontend-computed canonical value
                 // (null when the type is uncovered) and
                 // whether the descriptor expr is that value
@@ -6106,7 +7275,8 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
         "rustc_types": layouts.canonical.values().filter(|l| !l.migrated).count(),
         "descriptor_fields": layouts.fields.len(),
         "known_values": layouts.fields.iter()
-            .filter(|f| layout_known_value(&f.expr).is_some()).count(),
+            .filter(|f| (f.migrated && f.canonical_value.is_some())
+                || layout_known_value(&f.expr).is_some()).count(),
         "canonical_values": layouts.fields.iter()
             .filter(|f| f.canonical_value.is_some()).count(),
         "migrated_fields": layouts.fields.iter().filter(|f| f.migrated).count(),
@@ -7387,7 +8557,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 19;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 48;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -8738,6 +9908,8 @@ fn emit_crate_with(
     tb_mode: bool,
     force_render: bool,
 ) -> Result<(), String> {
+    // Canonical typed layout in the stub (batch 4c).
+    ratchet_derive::set_canonical_layout(true);
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();

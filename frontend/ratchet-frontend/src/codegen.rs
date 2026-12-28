@@ -14697,7 +14697,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "38";
+pub(crate) const CACHE_VERSION: &str = "40";
 
 
 
