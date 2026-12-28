@@ -23,7 +23,7 @@ use quote::ToTokens;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub const PARSE_CACHE_VERSION: u32 = 2;
+pub const PARSE_CACHE_VERSION: u32 = 3;
 
 /// Where a lazy body text lives.
 #[derive(Clone, Debug)]
@@ -94,6 +94,12 @@ pub struct BodyEntry {
 #[derive(Clone)]
 pub struct FileFragment {
     pub header_src: String,
+    /// Token hash of the header items, computed once at
+    /// fragment build and persisted with the fragment, so
+    /// header_hash is body-length-insensitive in one-shot
+    /// emits too (not just resident sessions) without
+    /// re-tokenizing every header on every emit.
+    pub header_token_hash: u64,
     pub bodies: Vec<(BodyKey, BodyEntry)>,
 }
 
@@ -135,34 +141,15 @@ pub fn note_fragment(cache_dir: &Path, canon: &Path, file_hash: u64, frag: &File
     }
 }
 
-thread_local! {
-    static HEADER_TOKEN_HASH_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, u64), u64>> =
-        std::cell::RefCell::new(crate::hash::FastMap::default());
-}
-
 /// Token hash of header items: whitespace-insensitive, so
 /// a body edit that only changes blanked-body length keeps
 /// the same header hash (header_src itself does not).
-/// Memoized per (canon, header_src hash) in resident mode;
-/// only the edited file recomputes.
-pub fn header_token_hash(canon: &Path, header_src: &str, items: &[syn::Item]) -> u64 {
-    let src_key = (canon.to_path_buf(), fast_hash(header_src.as_bytes()));
-    if crate::resident::enabled() {
-        if let Some(h) = HEADER_TOKEN_HASH_MEMO.with(|m| m.borrow().get(&src_key).copied()) {
-            return h;
-        }
-    }
+pub fn compute_header_token_hash(items: &[syn::Item]) -> u64 {
     let mut h = FastHasher::new();
     for item in items {
         h.write_str(&item.to_token_stream().to_string());
     }
-    let v = h.finish();
-    if crate::resident::enabled() {
-        HEADER_TOKEN_HASH_MEMO.with(|m| {
-            m.borrow_mut().insert(src_key, v);
-        });
-    }
-    v
+    h.finish()
 }
 
 /// Parsed header items for (canon, header_src), memoized
@@ -187,7 +174,18 @@ pub fn cache_enabled() -> bool {
     std::env::var_os("RATCHET_FRONTEND_NO_PARSE_CACHE").is_none()
 }
 
-fn fragment_path(cache_dir: &Path, canon: &Path) -> PathBuf {
+fn fragment_path(cache_dir: &Path, canon: &Path, file_hash: u64) -> PathBuf {
+    let mut h = FastHasher::new();
+    h.write_str(&canon.to_string_lossy());
+    // Per-content files: a toggle edit (A->B->A) hits the
+    // retained fragment instead of re-splitting/re-parsing
+    // the file after a session restart.
+    cache_dir
+        .join("parse")
+        .join(format!("{:016x}_{file_hash:016x}.frag", h.finish()))
+}
+
+fn legacy_fragment_path(cache_dir: &Path, canon: &Path) -> PathBuf {
     let mut h = FastHasher::new();
     h.write_str(&canon.to_string_lossy());
     cache_dir
@@ -197,9 +195,15 @@ fn fragment_path(cache_dir: &Path, canon: &Path) -> PathBuf {
 
 /// Load a fragment for `canon` if it matches `file_hash`.
 pub fn load_fragment(cache_dir: &Path, canon: &Path, file_hash: u64) -> Option<FileFragment> {
-    let path = fragment_path(cache_dir, canon);
-    let data = std::fs::read(&path).ok()?;
-    decode_fragment(&data, file_hash, &path)
+    let path = fragment_path(cache_dir, canon, file_hash);
+    if let Ok(data) = std::fs::read(&path) {
+        if let Some(frag) = decode_fragment(&data, file_hash, &path) {
+            return Some(frag);
+        }
+    }
+    let legacy = legacy_fragment_path(cache_dir, canon);
+    let data = std::fs::read(&legacy).ok()?;
+    decode_fragment(&data, file_hash, &legacy)
 }
 
 /// Build (and store) a fragment for a file that was just
@@ -282,6 +286,7 @@ pub fn build_fragment(
         eprintln!("timing fragment {} split {:.3} header {:.3} match {:.3} bodies {:.3}", canon.display(), t_split.as_secs_f64(), (t_header-t_split).as_secs_f64(), (t_match-t_header).as_secs_f64(), (t0.elapsed()-t_match).as_secs_f64());
     }
     let frag = FileFragment {
+        header_token_hash: compute_header_token_hash(&header_file.items),
         header_src: split.header_src,
         bodies,
     };
@@ -511,7 +516,7 @@ fn store_fragment(
     file_hash: u64,
     frag: &FileFragment,
 ) -> Result<(), String> {
-    let path = fragment_path(cache_dir, canon);
+    let path = fragment_path(cache_dir, canon, file_hash);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir parse cache: {e}"))?;
     }
@@ -520,6 +525,7 @@ fn store_fragment(
     put_u32(&mut buf, PARSE_CACHE_VERSION);
     put_u64(&mut buf, file_hash);
     put_str(&mut buf, &frag.header_src);
+    put_u64(&mut buf, frag.header_token_hash);
     put_u64(&mut buf, frag.bodies.len() as u64);
     for ((name, line, col), entry) in &frag.bodies {
         put_str(&mut buf, name);
@@ -549,6 +555,32 @@ fn store_fragment(
     ));
     std::fs::write(&tmp, &buf).map_err(|e| format!("write parse fragment: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename parse fragment: {e}"))?;
+    // Bound growth from retained per-content fragments.
+    if let Some(parent) = path.parent() {
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let md = e.metadata().ok()?;
+                    if md.is_file() {
+                        Some((
+                            md.modified()
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                            e.path(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if files.len() > 2048 {
+                files.sort_by_key(|(t, _)| *t);
+                for (_, p) in &files[..files.len() - 2048] {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -602,6 +634,7 @@ fn decode_fragment(data: &[u8], file_hash: u64, path: &Path) -> Option<FileFragm
         return None;
     }
     let header_src = r.str()?;
+    let header_token_hash = r.u64()?;
     let n = r.u64()? as usize;
     let mut bodies = Vec::with_capacity(n);
     for _ in 0..n {
@@ -643,7 +676,7 @@ fn decode_fragment(data: &[u8], file_hash: u64, path: &Path) -> Option<FileFragm
     if r.pos != payload.len() {
         return None;
     }
-    Some(FileFragment { header_src, bodies })
+    Some(FileFragment { header_src, header_token_hash, bodies })
 }
 
 // ---------- lexer / splitter ----------

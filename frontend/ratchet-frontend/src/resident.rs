@@ -46,6 +46,22 @@ pub fn enabled() -> bool {
     ENABLED.with(|e| e.get())
 }
 
+thread_local! {
+    /// Last emit took the manifest fast path (no model
+    /// built, memos cold): serve/watch warm the session
+    /// before printing ready so the first edit does not
+    /// pay collect/model/layouts/module-cache fill.
+    static LAST_MANIFEST_HIT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn note_manifest_hit() {
+    LAST_MANIFEST_HIT.with(|e| e.set(true));
+}
+
+pub fn take_manifest_hit() -> bool {
+    LAST_MANIFEST_HIT.with(|e| e.replace(false))
+}
+
 /// Drop stat-validated memos (`emit force`): next emit
 /// re-reads and re-hashes everything, like a one-shot.
 pub fn clear_stat_caches() {

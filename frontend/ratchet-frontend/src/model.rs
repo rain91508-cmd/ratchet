@@ -245,6 +245,11 @@ pub struct Model {
     /// dep-ctx are identical, which the resident session
     /// memoizes across body-only edits.
     pub header_hash: u64,
+    /// Hash of the foreign ratchet-stdlib helpers source
+    /// folded into helper_fns during model build (0 when
+    /// none found). Not covered by header_hash; resident
+    /// model reuse and the dep-ctx cache key include it.
+    pub foreign_hash: u64,
     pub source_files: Vec<(String, u64)>,
 }
 
@@ -1046,7 +1051,14 @@ fn load_instantiations_cache(cache_dir: &Path, key: u64) -> Option<Vec<Instantia
     if std::env::var_os("RATCHET_FRONTEND_NO_MODEL_CACHE").is_some() {
         return None;
     }
-    let text = std::fs::read_to_string(cache_dir.join("model_instantiations.json")).ok()?;
+    // Per-key files: a const toggle (A->B->A) hits instead
+    // of re-collecting (~0.34s on Nova); legacy single-slot
+    // file is read as a fallback.
+    let text = std::fs::read_to_string(
+        cache_dir.join(format!("model_instantiations_{key:016x}.json")),
+    )
+    .or_else(|_| std::fs::read_to_string(cache_dir.join("model_instantiations.json")))
+    .ok()?;
     let (k, entries): (u64, Vec<InstCacheEntry>) = serde_json::from_str(&text).ok()?;
     if k != key {
         return None;
@@ -1088,7 +1100,10 @@ fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, cache_dir.join("model_instantiations.json"));
+            let _ = std::fs::rename(
+                &tmp,
+                cache_dir.join(format!("model_instantiations_{key:016x}.json")),
+            );
         }
     }
 }
@@ -1361,15 +1376,10 @@ fn collect_items(
         if let Some(dir) = &ctx.cache_dir {
             if let Some(frag) = crate::parse_cache::load_fragment_memo(dir, &canon, file_hash) {
                 if let Some(items) = crate::parse_cache::header_items(&canon, &frag.header_src) {
-                    if crate::resident::enabled() {
-                        header_hash.write_u64(crate::parse_cache::header_token_hash(
-                            &canon,
-                            &frag.header_src,
-                            &items,
-                        ));
-                    } else {
-                        header_hash.write_bytes(frag.header_src.as_bytes());
-                    }
+                    // Persisted header token hash: equal for
+                    // body-only edits in both resident and
+                    // one-shot modes.
+                    header_hash.write_u64(frag.header_token_hash);
                     ctx.register(frag);
                     ctx.lazy_bodies = true;
                     ctx.hits += 1;
@@ -1392,20 +1402,7 @@ fn collect_items(
                     file_hash,
                     &file.items,
                 ) {
-                    if crate::resident::enabled() {
-                        match crate::parse_cache::header_items(&canon, &frag.header_src) {
-                            Some(hitems) => header_hash.write_u64(
-                                crate::parse_cache::header_token_hash(
-                                    &canon,
-                                    &frag.header_src,
-                                    &hitems,
-                                ),
-                            ),
-                            None => header_hash.write_bytes(frag.header_src.as_bytes()),
-                        }
-                    } else {
-                        header_hash.write_bytes(frag.header_src.as_bytes());
-                    }
+                    header_hash.write_u64(frag.header_token_hash);
                     hashed_header = true;
                     if let Some(dir) = &ctx.cache_dir {
                         crate::parse_cache::note_fragment(dir, &canon, file_hash, &frag);
@@ -2202,6 +2199,386 @@ pub fn parse_model_full_cached(
     parse_model_inner(paths, tree, compile_plain_methods, None, Some(cache_dir))
 }
 
+/// Locate the foreign ratchet-stdlib helpers source folded
+/// into the model (pure helpers callable from CL bodies).
+fn foreign_helpers_file(paths: &[&Path]) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let mut cur = p.parent().map(|x| x.to_path_buf());
+        while let Some(c) = cur {
+            roots.push(c.clone());
+            cur = c.parent().map(|x| x.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd);
+        while let Some(c) = cur {
+            roots.push(c.clone());
+            cur = c.parent().map(|x| x.to_path_buf());
+        }
+    }
+    for r in roots {
+        let cand = r.join("crates/ratchet-stdlib/src/helpers.rs");
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Content hash of the foreign helpers source (0 when
+/// none): model-build input not covered by header_hash.
+fn foreign_helpers_hash(paths: &[&Path]) -> u64 {
+    match foreign_helpers_file(paths) {
+        Some(hp) => std::fs::read(&hp)
+            .map(|b| crate::hash::fast_hash(&b))
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Resident model reuse across body-only edits.
+///
+/// Model build (~0.14s of a warm Nova session emit) derives
+/// everything from header tokens, the foreign helpers
+/// source, and one body-derived input: generic-const
+/// turbofish exprs in helper/action bodies, which feed
+/// concrete-const specialization. So when a resident
+/// session re-emits with an identical header_hash,
+/// identical foreign_hash, identical body identity set
+/// (name+position+container per body), and identical
+/// turbofish exprs per body, the previous Model is exact
+/// after refreshing its body references (bodies map, body
+/// hashes, per-def body_info, source hash/files) and
+/// blanking any real bodies it retained from a
+/// fragment-miss parse (materialization then serves the
+/// new body text, exactly as a fragment-hit parse does).
+/// Anything else — header edit, span shift (body identity
+/// change), turbofish change, ambiguous lookup, config
+/// change — falls back to a full model build.
+/// Disable with RATCHET_FRONTEND_NO_MODEL_REUSE=1.
+#[derive(Clone, PartialEq, Eq)]
+struct ResidentModelKey {
+    roots: Vec<PathBuf>,
+    recurse_mods: bool,
+    compile_plain_methods: bool,
+    cache_dir: PathBuf,
+    header_hash: u64,
+    foreign_hash: u64,
+}
+
+thread_local! {
+    /// (key, model) for the last resident emit; the model
+    /// is taken out while an emit owns it and stashed back
+    /// by `stash_resident_model` on success.
+    static RESIDENT_MODEL: std::cell::RefCell<Option<(ResidentModelKey, Option<Model>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Return a model to the resident memo after a successful
+/// emit. Rejected (dropped) when it is not the lazy model
+/// the memo slot is waiting for (e.g. a full reparse).
+pub fn stash_resident_model(model: Model) {
+    if !crate::resident::enabled() || !model.lazy_bodies || model.body_lookup_failed {
+        return;
+    }
+    RESIDENT_MODEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((key, held)) = slot.as_mut() {
+            if held.is_none()
+                && key.header_hash == model.header_hash
+                && key.foreign_hash == model.foreign_hash
+            {
+                *held = Some(model);
+            }
+        }
+    });
+}
+
+fn lookup_new_body(
+    bodies: &FastMap<BodyKey, Vec<BodyEntry>>,
+    container: &str,
+    name: &str,
+    line: usize,
+    col: usize,
+) -> Option<BodyInfo> {
+    let entries = bodies.get(&(name.to_string(), line, col))?;
+    let mut matching = entries.iter().filter(|e| e.container == container);
+    if let Some(e) = matching.next() {
+        if matching.next().is_none() {
+            return Some(e.info.clone());
+        }
+        return None;
+    }
+    if entries.len() == 1 {
+        return Some(entries[0].info.clone());
+    }
+    None
+}
+
+/// Body identity + turbofish equivalence between the
+/// previous model's bodies and the new collect's. Hashes
+/// and idents may differ (that is the edit); identities,
+/// containers, and turbofish exprs may not.
+fn bodies_equivalent(
+    old: &FastMap<BodyKey, Vec<BodyEntry>>,
+    new: &FastMap<BodyKey, Vec<BodyEntry>>,
+) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    for (key, old_entries) in old {
+        let Some(new_entries) = new.get(key) else {
+            return false;
+        };
+        if old_entries.len() != new_entries.len() {
+            return false;
+        }
+        for oe in old_entries {
+            match new_entries.iter().find(|e| e.container == oe.container) {
+                Some(ne) if ne.info.turbo == oe.info.turbo => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn blank_one_body(
+    container: &str,
+    sig: &syn::Signature,
+    block: &mut syn::Block,
+    bodies: &FastMap<BodyKey, Vec<BodyEntry>>,
+) {
+    if block.stmts.is_empty() {
+        return;
+    }
+    let pos = sig.ident.span().start();
+    if lookup_new_body(bodies, container, &sig.ident.to_string(), pos.line, pos.column)
+        .is_some()
+    {
+        block.stmts.clear();
+    }
+}
+
+fn blank_impl_bodies(imp: &mut syn::ItemImpl, bodies: &FastMap<BodyKey, Vec<BodyEntry>>) {
+    let container = impl_container(imp);
+    for ii in &mut imp.items {
+        if let syn::ImplItem::Fn(f) = ii {
+            blank_one_body(&container, &f.sig, &mut f.block, bodies);
+        }
+    }
+}
+
+fn blank_trait_bodies(tr: &mut syn::ItemTrait, bodies: &FastMap<BodyKey, Vec<BodyEntry>>) {
+    let container = tr.ident.to_string();
+    for ti in &mut tr.items {
+        if let syn::TraitItem::Fn(f) = ti {
+            if let Some(b) = &mut f.default {
+                blank_one_body(&container, &f.sig, b, bodies);
+            }
+        }
+    }
+}
+
+fn blank_registered_bodies(
+    item: &mut syn::Item,
+    bodies: &FastMap<BodyKey, Vec<BodyEntry>>,
+) {
+    match item {
+        syn::Item::Fn(f) => blank_one_body("", &f.sig, &mut f.block, bodies),
+        syn::Item::Impl(imp) => blank_impl_bodies(imp, bodies),
+        syn::Item::Trait(tr) => blank_trait_bodies(tr, bodies),
+        syn::Item::Mod(m) => {
+            if let Some((_, items)) = &mut m.content {
+                for it in items {
+                    blank_registered_bodies(it, bodies);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_param_let(stmt: &syn::Stmt) -> bool {
+    match stmt {
+        syn::Stmt::Local(local) => match &local.init {
+            Some(init) => match &*init.expr {
+                syn::Expr::Path(p) => {
+                    p.path.segments.len() == 1
+                        && p.path.segments[0]
+                            .ident
+                            .to_string()
+                            .starts_with("__arg")
+                }
+                _ => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Validate that every per-def body_info in `model` can be
+/// refreshed from `new_bodies`, then refresh in place and
+/// blank retained real bodies. Returns false (model
+/// unmutated in any way that matters: validation runs
+/// before mutation) when a refresh lookup fails.
+fn refresh_model_bodies(
+    model: &mut Model,
+    new_bodies: &FastMap<BodyKey, Vec<BodyEntry>>,
+) -> bool {
+    let base_of: FastMap<String, String> = model
+        .instantiations
+        .iter()
+        .map(|i| (i.mangled.clone(), i.comp_name.clone()))
+        .collect();
+    let container_of = |comp: &str| -> String {
+        base_of.get(comp).cloned().unwrap_or_else(|| comp.to_string())
+    };
+    // Validation pass.
+    for comp in model.components.values() {
+        let container = container_of(&comp.name);
+        for a in &comp.actions {
+            if a.body_info.is_some() {
+                let pos = a.sig.ident.span().start();
+                if lookup_new_body(
+                    new_bodies,
+                    &container,
+                    &a.sig.ident.to_string(),
+                    pos.line,
+                    pos.column,
+                )
+                .is_none()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    for pm in model
+        .plain_methods
+        .values()
+        .chain(model.generic_plain_methods.values())
+    {
+        if pm.body_info.is_some() {
+            let pos = pm.sig.ident.span().start();
+            if lookup_new_body(
+                new_bodies,
+                &container_of(&pm.comp),
+                &pm.sig.ident.to_string(),
+                pos.line,
+                pos.column,
+            )
+            .is_none()
+            {
+                return false;
+            }
+        }
+    }
+    let helper_container = |h: &HelperDef| -> String {
+        match &h.module {
+            Some(m) if m.starts_with("impl::") => m["impl::".len()..].to_string(),
+            _ => String::new(),
+        }
+    };
+    for h in model
+        .helper_fns
+        .values()
+        .chain(model.helper_overloads.values().flatten())
+    {
+        if h.body_info.is_some()
+            && lookup_new_body(
+                new_bodies,
+                &helper_container(h),
+                &h.name,
+                h.line,
+                h.col.saturating_sub(1),
+            )
+            .is_none()
+        {
+            return false;
+        }
+    }
+    // Mutation pass.
+    for comp in model.components.values_mut() {
+        let container = container_of(&comp.name);
+        for a in &mut comp.actions {
+            if a.body_info.is_some() {
+                let pos = a.sig.ident.span().start();
+                a.body_info = lookup_new_body(
+                    new_bodies,
+                    &container,
+                    &a.sig.ident.to_string(),
+                    pos.line,
+                    pos.column,
+                );
+                a.body.stmts.clear();
+            }
+        }
+    }
+    for pm in model
+        .plain_methods
+        .values_mut()
+        .chain(model.generic_plain_methods.values_mut())
+    {
+        if pm.body_info.is_some() {
+            let pos = pm.sig.ident.span().start();
+            pm.body_info = lookup_new_body(
+                new_bodies,
+                &container_of(&pm.comp),
+                &pm.sig.ident.to_string(),
+                pos.line,
+                pos.column,
+            );
+            pm.body.stmts.clear();
+        }
+    }
+    for h in model
+        .helper_fns
+        .values_mut()
+        .chain(model.helper_overloads.values_mut().flatten())
+    {
+        if h.body_info.is_some() {
+            h.body_info = lookup_new_body(
+                new_bodies,
+                &helper_container(h),
+                &h.name,
+                h.line,
+                h.col.saturating_sub(1),
+            );
+            if let Some(body) = &mut h.body {
+                // Keep only the synthesized param-pattern
+                // prologue; codegen prepends it to the
+                // materialized body.
+                body.stmts.retain(|s| is_param_let(s));
+            }
+        }
+    }
+    for (_, item) in &mut model.module_items {
+        blank_registered_bodies(item, new_bodies);
+    }
+    for imp in model
+        .inherent_impls
+        .iter_mut()
+        .chain(model.trait_impls.iter_mut())
+        .chain(model.cl_impls.iter_mut())
+    {
+        blank_impl_bodies(imp, new_bodies);
+    }
+    for tr in model
+        .interface_traits
+        .iter_mut()
+        .chain(model.plain_traits.iter_mut())
+    {
+        blank_trait_bodies(tr, new_bodies);
+    }
+    for f in &mut model.spec_fns {
+        blank_one_body("", &f.sig, &mut f.block, new_bodies);
+    }
+    true
+}
+
 fn parse_model_inner(
     paths: &[&Path],
     recurse_mods: bool,
@@ -2274,6 +2651,80 @@ fn parse_model_inner(
             body_ctx.misses,
             body_ctx.lazy_bodies
         );
+    }
+    let foreign_hash = foreign_helpers_hash(paths);
+    // Resident model reuse (see ResidentModelKey): exact
+    // when headers, foreign helpers, body identities, and
+    // turbofish exprs are unchanged; refresh body refs and
+    // skip model build entirely.
+    let resident_key = if crate::resident::enabled()
+        && cache_dir.is_some()
+        && crate::parse_cache::cache_enabled()
+        && std::env::var_os("RATCHET_FRONTEND_NO_MODEL_REUSE").is_none()
+    {
+        let roots: Option<Vec<PathBuf>> =
+            paths.iter().map(|p| p.canonicalize().ok()).collect();
+        roots.map(|roots| ResidentModelKey {
+            roots,
+            recurse_mods,
+            compile_plain_methods,
+            cache_dir: cache_dir.unwrap().to_path_buf(),
+            header_hash: header_hash.finish(),
+            foreign_hash,
+        })
+    } else {
+        None
+    };
+    if let Some(key) = &resident_key {
+        if body_ctx.lazy_bodies && !body_ctx.ambiguous && !body_ctx.lookup_failed {
+            let held = RESIDENT_MODEL.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                match slot.as_mut() {
+                    Some((k, held)) if k == key => held.take(),
+                    _ => None,
+                }
+            });
+            if let Some(mut model) = held {
+                let same_files = model.source_files.len() == source_files.len()
+                    && model
+                        .source_files
+                        .iter()
+                        .zip(source_files.iter())
+                        .all(|(a, b)| a.0 == b.0);
+                if model.lazy_bodies
+                    && !model.body_lookup_failed
+                    && same_files
+                    && bodies_equivalent(&model.bodies, &body_ctx.bodies)
+                    && refresh_model_bodies(&mut model, &body_ctx.bodies)
+                {
+                    model.body_hashes = body_ctx
+                        .bodies
+                        .iter()
+                        .map(|(k, es)| {
+                            (
+                                k.clone(),
+                                es.iter()
+                                    .map(|e| (e.container.clone(), e.info.hash))
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    model.bodies = body_ctx.bodies;
+                    model.source_hash = source_hash.finish();
+                    model.source_files = source_files;
+                    crate::types::set_type_aliases(&model.type_items);
+                    RESIDENT_MODEL.with(|slot| {
+                        *slot.borrow_mut() = Some((key.clone(), None));
+                    });
+                    if timing {
+                        eprintln!("timing parse model-build: 0.000s (reused)");
+                    }
+                    return Ok(model);
+                }
+                // Not reusable for this state; drop it. The
+                // fresh build below re-registers the slot.
+            }
+        }
     }
     let t_model = std::time::Instant::now();
     #[allow(unused_assignments)]
@@ -3794,30 +4245,7 @@ fn parse_model_inner(
 
     let mut foreign_helpers: Vec<(Option<String>, syn::ItemFn)> = Vec::new();
     {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for p in paths {
-            let mut cur = p.parent().map(|x| x.to_path_buf());
-            while let Some(c) = cur {
-                roots.push(c.clone());
-                cur = c.parent().map(|x| x.to_path_buf());
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let mut cur = Some(cwd);
-            while let Some(c) = cur {
-                roots.push(c.clone());
-                cur = c.parent().map(|x| x.to_path_buf());
-            }
-        }
-        let mut found: Option<PathBuf> = None;
-        for r in roots {
-            let cand = r.join("crates/ratchet-stdlib/src/helpers.rs");
-            if cand.exists() {
-                found = Some(cand);
-                break;
-            }
-        }
-        if let Some(hp) = found {
+        if let Some(hp) = foreign_helpers_file(paths) {
             if let Ok(src) = std::fs::read_to_string(&hp) {
                 if let Ok(file) = syn::parse_file(&src) {
                     for it in file.items {
@@ -4369,7 +4797,7 @@ fn parse_model_inner(
     if timing {
         eprintln!("timing parse model-build: {:.3}s", t_model.elapsed().as_secs_f64());
     }
-    Ok(Model {
+    let model = Model {
         structs,
         enums,
         consts,
@@ -4427,8 +4855,15 @@ fn parse_model_inner(
         body_lookup_failed: body_ctx.lookup_failed,
         source_hash: source_hash.finish(),
         header_hash: header_hash.finish(),
+        foreign_hash,
         source_files,
-    })
+    };
+    if let Some(key) = resident_key {
+        RESIDENT_MODEL.with(|slot| {
+            *slot.borrow_mut() = Some((key, None));
+        });
+    }
+    Ok(model)
 }
 
 fn s_has_synth(items: &[syn::ItemStruct], name: &str) -> bool {

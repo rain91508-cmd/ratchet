@@ -13728,35 +13728,249 @@ fn dep_closure_hashes(
         .collect()
 }
 
+const DEP_CTX_CACHE_VERSION: u64 = 1;
+
 impl DepCtx {
-    /// Resident-session memo: dep-ctx derives from header
-    /// text + instantiation sets (layouts derive from the
-    /// same), so a body-only edit reuses it instead of
-    /// paying the ~0.2s closure build. Disabled-narrowing
-    /// mode (global hash includes bodies) never memoizes.
-    fn build_memo(model: &Model, layouts: &LayoutPlan) -> DepCtx {
-        if crate::resident::enabled()
-            && std::env::var_os("RATCHET_FRONTEND_NO_CTX_NARROW").is_none()
-        {
+    /// Dep-ctx cache: resident memo + per-key disk cache.
+    ///
+    /// Dep-ctx derives from header text, instantiation
+    /// sets, the foreign helpers source, and the layout
+    /// plan (itself derived from headers + instantiations);
+    /// the disk key hashes all of those plus the emit mode
+    /// (tree/tb changes plain-method collection), so a
+    /// body-only edit — resident or one-shot — loads the
+    /// closure maps (~10ms) instead of paying the ~0.2s
+    /// build. Per-key files under `.ratchet-cache/dep_ctx/`
+    /// retain toggle states. Corrupt/stale = miss.
+    /// Disabled-narrowing mode (global hash includes
+    /// bodies) never caches; disable the disk cache with
+    /// RATCHET_FRONTEND_NO_DEP_CTX_CACHE=1.
+    fn build_memo(
+        model: &Model,
+        layouts: &LayoutPlan,
+        cache_dir: &Path,
+        mode: Option<(bool, bool)>,
+    ) -> DepCtx {
+        if std::env::var_os("RATCHET_FRONTEND_NO_CTX_NARROW").is_some() {
+            return DepCtx::build(model, layouts);
+        }
+        if crate::resident::enabled() {
             thread_local! {
-                static MEMO: std::cell::RefCell<Option<(u64, u64, DepCtx)>> =
-                    const { std::cell::RefCell::new(None) };
+                static MEMO: std::cell::RefCell<
+                    Option<((u64, u64, u64, Option<(bool, bool)>), DepCtx)>,
+                > = const { std::cell::RefCell::new(None) };
             }
-            let key = (model.header_hash, model.instantiation_hash());
+            let memo_key = (
+                model.header_hash,
+                model.instantiation_hash(),
+                model.foreign_hash,
+                mode,
+            );
             let hit = MEMO.with(|m| {
                 m.borrow()
                     .as_ref()
-                    .filter(|(h, i, _)| (*h, *i) == key)
-                    .map(|(_, _, d)| d.clone())
+                    .filter(|(k, _)| *k == memo_key)
+                    .map(|(_, d)| d.clone())
             });
             if let Some(d) = hit {
                 return d;
             }
+            let key = Self::cache_key(model, layouts, mode);
+            let d = Self::load_or_build(model, layouts, cache_dir, key);
+            MEMO.with(|m| *m.borrow_mut() = Some((memo_key, d.clone())));
+            return d;
+        }
+        let key = Self::cache_key(model, layouts, mode);
+        Self::load_or_build(model, layouts, cache_dir, key)
+    }
+
+    fn cache_key(model: &Model, layouts: &LayoutPlan, mode: Option<(bool, bool)>) -> u64 {
+        let mut h = crate::hash::FastHasher::new();
+        h.write_u64(DEP_CTX_CACHE_VERSION);
+        h.write_u64(model.header_hash);
+        h.write_u64(model.instantiation_hash());
+        h.write_u64(model.foreign_hash);
+        match mode {
+            Some((tree, tb)) => {
+                h.write_u64(1);
+                h.write_u64(tree as u64);
+                h.write_u64(tb as u64);
+            }
+            None => h.write_u64(0),
+        }
+        // Layout plan derives from headers + instantiations
+        // (the resident memo already trusts that); field /
+        // index counts guard against a plan-shape change.
+        // Hashing every expr cost ~20ms, defeating the cache.
+        h.write_u64(layouts.fields.len() as u64);
+        h.write_u64(layouts.index.len() as u64);
+        h.finish()
+    }
+
+    fn load_or_build(
+        model: &Model,
+        layouts: &LayoutPlan,
+        cache_dir: &Path,
+        key: u64,
+    ) -> DepCtx {
+        if std::env::var_os("RATCHET_FRONTEND_NO_DEP_CTX_CACHE").is_none() {
+            let path = cache_dir
+                .join("dep_ctx")
+                .join(format!("{key:016x}.bin"));
+            if let Some(d) = Self::load_disk(&path, key) {
+                if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+                    eprintln!("timing dep-ctx disk hit");
+                }
+                return d;
+            }
             let d = DepCtx::build(model, layouts);
-            MEMO.with(|m| *m.borrow_mut() = Some((key.0, key.1, d.clone())));
+            Self::store_disk(&path, key, &d);
             return d;
         }
         DepCtx::build(model, layouts)
+    }
+
+    fn load_disk(path: &Path, key: u64) -> Option<DepCtx> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 32 || bytes.len() > (64 << 20) {
+            return None;
+        }
+        let (body, tail) = bytes.split_at(bytes.len() - 8);
+        if crate::hash::fast_hash(body) != u64::from_le_bytes(tail.try_into().ok()?) {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = body.get(pos..pos + n)?;
+            pos += n;
+            Some(s)
+        };
+        if take(8)? != b"RTDEPCTX" {
+            return None;
+        }
+        if u32::from_le_bytes(take(4)?.try_into().ok()?) != DEP_CTX_CACHE_VERSION as u32 {
+            return None;
+        }
+        if u64::from_le_bytes(take(8)?.try_into().ok()?) != key {
+            return None;
+        }
+        fn read_map(
+            body: &[u8],
+            pos: &mut usize,
+        ) -> Option<FastMap<String, u64>> {
+            let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+                let s = body.get(*pos..*pos + n)?;
+                *pos += n;
+                Some(s)
+            };
+            let count = u32::from_le_bytes(take(pos, 4)?.try_into().ok()?) as usize;
+            if count > body.len() / 12 + 1 {
+                return None;
+            }
+            let mut map = FastMap::default();
+            map.reserve(count);
+            for _ in 0..count {
+                let len = u32::from_le_bytes(take(pos, 4)?.try_into().ok()?) as usize;
+                let name = std::str::from_utf8(take(pos, len)?).ok()?.to_string();
+                let v = u64::from_le_bytes(take(pos, 8)?.try_into().ok()?);
+                map.insert(name, v);
+            }
+            Some(map)
+        }
+        let closure = read_map(body, &mut pos)?;
+        let layout_token = read_map(body, &mut pos)?;
+        let layout_prefix = read_map(body, &mut pos)?;
+        let module_map_entries = read_map(body, &mut pos)?;
+        if pos != body.len() {
+            return None;
+        }
+        let module_maps = module_map_entries
+            .into_iter()
+            .map(|(k, v)| {
+                let path = if k.is_empty() {
+                    Vec::new()
+                } else {
+                    k.split("::").map(|s| s.to_string()).collect()
+                };
+                (path, v)
+            })
+            .collect();
+        Some(DepCtx {
+            closure,
+            layout_token,
+            layout_prefix,
+            module_maps,
+            global: 0,
+            disabled: false,
+        })
+    }
+
+    fn store_disk(path: &Path, key: u64, d: &DepCtx) {
+        let Some(parent) = path.parent() else { return };
+        if std::fs::create_dir_all(parent).is_err() || path.exists() {
+            return;
+        }
+        fn write_map(buf: &mut Vec<u8>, map: &FastMap<String, u64>) {
+            let mut entries: Vec<(&String, &u64)> = map.iter().collect();
+            entries.sort();
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (k, v) in entries {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut buf = Vec::with_capacity(1 << 19);
+        buf.extend_from_slice(b"RTDEPCTX");
+        buf.extend_from_slice(&(DEP_CTX_CACHE_VERSION as u32).to_le_bytes());
+        buf.extend_from_slice(&key.to_le_bytes());
+        write_map(&mut buf, &d.closure);
+        write_map(&mut buf, &d.layout_token);
+        write_map(&mut buf, &d.layout_prefix);
+        let module_maps: FastMap<String, u64> = d
+            .module_maps
+            .iter()
+            .map(|(p, v)| (p.join("::"), *v))
+            .collect();
+        write_map(&mut buf, &module_maps);
+        let sum = crate::hash::fast_hash(&buf);
+        buf.extend_from_slice(&sum.to_le_bytes());
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let tmp = parent.join(format!(
+            ".tmp{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        // Bound growth: keep the newest 64 state files.
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let md = e.metadata().ok()?;
+                    if md.is_file()
+                        && e.path().extension().map(|x| x == "bin").unwrap_or(false)
+                    {
+                        Some((
+                            md.modified()
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                            e.path(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if files.len() > 64 {
+                files.sort_by_key(|(t, _)| *t);
+                for (_, p) in &files[..files.len() - 64] {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
     }
 
     fn build(model: &Model, layouts: &LayoutPlan) -> DepCtx {
@@ -15449,7 +15663,12 @@ pub fn emit_object(
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
     let index = CacheIndex::load(&cache_dir);
-    let dep = DepCtx::build_memo(model, layouts);
+    let dep = DepCtx::build_memo(
+        model,
+        layouts,
+        &cache_dir,
+        source.map(|s| (s.tree, s.tb)),
+    );
     if timing { eprintln!("timing codegen dep-ctx: {:.3}s", t_cg.elapsed().as_secs_f64()); }
     let jobs = frontend_jobs();
     if timing { eprintln!("timing codegen jobs: {jobs}"); }
