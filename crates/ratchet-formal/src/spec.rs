@@ -38,7 +38,7 @@
 //! are the Tier 2 ghost/value component: callable wherever
 //! an integer expression is, same closed/captured split.
 
-use crate::smt::{Expr, FunDef, Sort};
+use crate::smt::{DataTypeDef, Expr, FunDef, Sort};
 use std::collections::BTreeMap;
 
 /// Maximum nested spec-expansion depth (named cap).
@@ -47,7 +47,17 @@ pub const MAX_SPEC_DEPTH: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecParamTy {
     Bool,
-    Int { width: u32, signed: bool },
+    Int {
+        width: u32,
+        signed: bool,
+    },
+    /// Inductive datatype (`#[spec(datatype)]` enum): `sort`
+    /// is the mangled SMT sort name (definition hash in the
+    /// name), `source` the enum name as written.
+    Data {
+        sort: &'static str,
+        source: &'static str,
+    },
 }
 
 impl SpecParamTy {
@@ -55,25 +65,53 @@ impl SpecParamTy {
         match self {
             SpecParamTy::Bool => Sort::Bool,
             SpecParamTy::Int { width, .. } => Sort::Bv(*width),
+            SpecParamTy::Data { sort, .. } => Sort::Data(sort),
         }
     }
     pub fn signed(&self) -> bool {
         match self {
-            SpecParamTy::Bool => false,
+            SpecParamTy::Bool | SpecParamTy::Data { .. } => false,
             SpecParamTy::Int { signed, .. } => *signed,
         }
     }
-    pub(crate) fn parse(ty: &syn::Type, ctx: &str) -> Result<SpecParamTy, String> {
+    pub(crate) fn parse_with(
+        ty: &syn::Type,
+        ctx: &str,
+        datatypes: &BTreeMap<String, DataTypeDef>,
+    ) -> Result<SpecParamTy, String> {
+        // `Box<T>` is transparent: recursive Rust enums need
+        // the indirection, the datatype sort does not.
+        if let syn::Type::Path(p) = ty {
+            if p.qself.is_none() && p.path.segments.len() == 1 && p.path.segments[0].ident == "Box"
+            {
+                if let syn::PathArguments::AngleBracketed(ab) = &p.path.segments[0].arguments {
+                    if ab.args.len() == 1 {
+                        if let syn::GenericArgument::Type(inner) = &ab.args[0] {
+                            return Self::parse_with(inner, ctx, datatypes);
+                        }
+                    }
+                }
+                return Err(format!(
+                    "{ctx}: spec parameter type `Box<..>` outside fragment (only Box<Datatype>; named refusal)"
+                ));
+            }
+        }
         let name = match ty {
             syn::Type::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
                 p.path.segments[0].ident.to_string()
             }
             _ => {
                 return Err(format!(
-                    "{ctx}: spec parameter type outside scalar/bool fragment (named refusal)"
-                ))
+                "{ctx}: spec parameter type outside scalar/bool/datatype fragment (named refusal)"
+            ))
             }
         };
+        if let Some(dt) = datatypes.get(&name) {
+            return Ok(SpecParamTy::Data {
+                sort: dt.name,
+                source: intern(&name),
+            });
+        }
         Ok(match name.as_str() {
             "bool" => SpecParamTy::Bool,
             "u8" => SpecParamTy::Int { width: 8, signed: false },
@@ -88,7 +126,7 @@ impl SpecParamTy {
             "i128" => SpecParamTy::Int { width: 128, signed: true },
             other => {
                 return Err(format!(
-                    "{ctx}: spec parameter type `{other}` outside scalar/bool fragment (named refusal)"
+                    "{ctx}: spec parameter type `{other}` outside scalar/bool/datatype fragment (declare it #[spec(datatype)] first; named refusal)"
                 ))
             }
         })
@@ -120,9 +158,19 @@ impl std::fmt::Debug for SpecDef {
     }
 }
 
+/// Intern a source name to `&'static str` (datatype sort
+/// names ride in the `Copy` `Sort`). Bounded by the source
+/// set: one small leak per distinct datatype/field name per
+/// registry parse.
+pub(crate) fn intern(name: &str) -> &'static str {
+    Box::leak(name.to_string().into_boxed_str())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SpecRegistry {
     pub specs: BTreeMap<String, SpecDef>,
+    /// `#[spec(datatype)]` enums by source name.
+    pub datatypes: BTreeMap<String, DataTypeDef>,
 }
 
 impl SpecRegistry {
@@ -130,24 +178,35 @@ impl SpecRegistry {
         self.specs.get(name)
     }
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty()
+        self.specs.is_empty() && self.datatypes.is_empty()
+    }
+    /// Every datatype definition, for query registration.
+    pub fn datatype_defs(&self) -> Vec<DataTypeDef> {
+        self.datatypes.values().cloned().collect()
+    }
+    pub fn datatype(&self, source: &str) -> Option<&DataTypeDef> {
+        self.datatypes.get(source)
     }
 }
 
 fn has_spec_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path()
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "spec")
-    })
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "spec"))
 }
 
-fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
+fn parse_spec_fn(
+    f: &syn::ItemFn,
+    datatypes: &BTreeMap<String, DataTypeDef>,
+) -> Result<SpecDef, String> {
     let name = f.sig.ident.to_string();
     let mut recursive = false;
     for a in &f.attrs {
-        if a.path().segments.last().is_some_and(|sg| sg.ident == "spec") {
+        if a.path()
+            .segments
+            .last()
+            .is_some_and(|sg| sg.ident == "spec")
+        {
             match &a.meta {
                 syn::Meta::Path(_) => {}
                 syn::Meta::List(l) => {
@@ -175,14 +234,16 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
         ));
     }
     let ret = match &f.sig.output {
-        syn::ReturnType::Type(_, ty) => SpecParamTy::parse(ty, &ctx).map_err(|_| {
-            format!(
-                "{ctx}: spec return type outside bool/integer fragment (value specs return a scalar integer; named refusal)"
+        syn::ReturnType::Type(_, ty) => {
+            SpecParamTy::parse_with(ty, &ctx, datatypes).map_err(|_| {
+                format!(
+                    "{ctx}: spec return type outside bool/integer/datatype fragment (named refusal)"
             )
-        })?,
+            })?
+        }
         syn::ReturnType::Default => {
             return Err(format!(
-                "{ctx}: spec must return bool or a scalar integer (named refusal)"
+                "{ctx}: spec must return bool, a scalar integer, or a datatype (named refusal)"
             ))
         }
     };
@@ -205,7 +266,10 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
                         ))
                     }
                 };
-                if matches!(pname.as_str(), "self" | "ok" | "ret" | "result" | "old" | "post") {
+                if matches!(
+                    pname.as_str(),
+                    "self" | "ok" | "ret" | "result" | "old" | "post"
+                ) {
                     return Err(format!(
                         "{ctx}: spec parameter `{pname}` shadows a contract leaf (named refusal)"
                     ));
@@ -215,7 +279,7 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
                         "{ctx}: duplicate spec parameter `{pname}` (named refusal)"
                     ));
                 }
-                params.push((pname, SpecParamTy::parse(&t.ty, &ctx)?));
+                params.push((pname, SpecParamTy::parse_with(&t.ty, &ctx, datatypes)?));
             }
         }
     }
@@ -228,14 +292,155 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
             ))
         }
     };
-    Ok(SpecDef { name, recursive, params, ret, body })
+    Ok(SpecDef {
+        name,
+        recursive,
+        params,
+        ret,
+        body,
+    })
+}
+
+fn has_datatype_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_some_and(|sg| sg.ident == "spec")
+            && matches!(&a.meta, syn::Meta::List(l) if l.tokens.to_string().trim() == "datatype")
+    })
+}
+
+/// Parse one `#[spec(datatype)]` enum into a datatype
+/// definition. Tuple variants only (unit or tuple fields);
+/// field types scalar/bool/declared datatype/`Box<..>`.
+/// Constructor and selector SMT names are mangled
+/// `Type_Ctor` / `Type_Ctor_<i>` (group uniqueness), and the
+/// sort name carries a definition hash so two same-named
+/// enums with different shapes never collide in one query.
+/// Self-reference hashes over the placeholder `Self`.
+fn parse_datatype_enum(
+    e: &syn::ItemEnum,
+    known: &BTreeMap<String, DataTypeDef>,
+) -> Result<DataTypeDef, String> {
+    let name = e.ident.to_string();
+    let ctx = format!("datatype `{name}`");
+    if !e.generics.params.is_empty() {
+        return Err(format!(
+            "{ctx}: generic datatype parameters outside fragment (named refusal)"
+        ));
+    }
+    if e.variants.is_empty() {
+        return Err(format!(
+            "{ctx}: datatype has no constructors (named refusal)"
+        ));
+    }
+    // Field sorts need the sort name for self-reference;
+    // resolve in two steps: shape first (self as placeholder
+    // sort), hash, then rewrite placeholder to mangled name.
+    let placeholder: &'static str = intern(&format!("{name}__self_placeholder"));
+    let mut with_self = known.clone();
+    with_self.insert(
+        name.clone(),
+        DataTypeDef {
+            name: placeholder,
+            ctors: Vec::new(),
+        },
+    );
+    let mut ctors: Vec<(String, Vec<(String, Sort)>)> = Vec::new();
+    for v in &e.variants {
+        let ctor = v.ident.to_string();
+        if v.discriminant.is_some() {
+            return Err(format!(
+                "{ctx}: constructor `{ctor}` has an explicit discriminant (named refusal)"
+            ));
+        }
+        let fields = match &v.fields {
+            syn::Fields::Unit => Vec::new(),
+            syn::Fields::Unnamed(u) => {
+                let mut fs = Vec::new();
+                for (i, f) in u.unnamed.iter().enumerate() {
+                    let ty = SpecParamTy::parse_with(&f.ty, &ctx, &with_self)?;
+                    fs.push((format!("{name}_{ctor}_{i}"), ty.sort()));
+                }
+                fs
+            }
+            syn::Fields::Named(_) => {
+                return Err(format!(
+                "{ctx}: constructor `{ctor}` has named fields (tuple variants only; named refusal)"
+            ))
+            }
+        };
+        ctors.push((format!("{name}_{ctor}"), fields));
+    }
+    // Definition hash over the shape with self-reference
+    // spelled `Self` (a hash fixed point is impossible).
+    let shape = format!(
+        "{:?}",
+        ctors
+            .iter()
+            .map(|(c, fs)| (
+                c.clone(),
+                fs.iter()
+                    .map(|(sel, sort)| (
+                        sel.clone(),
+                        match sort {
+                            Sort::Data(n) if *n == placeholder => "Self".to_string(),
+                            other => format!("{other:?}"),
+                        },
+                    ))
+                    .collect::<Vec<_>>(),
+            ))
+            .collect::<Vec<_>>()
+    );
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in shape.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let sort_name: &'static str = intern(&format!("{name}__{h:016x}"));
+    for (_, fields) in &mut ctors {
+        for (_, sort) in fields.iter_mut() {
+            if *sort == Sort::Data(placeholder) {
+                *sort = Sort::Data(sort_name);
+            }
+        }
+    }
+    DataTypeDef::new(sort_name, ctors).map_err(|e| format!("{ctx}: {e}"))
+}
+
+fn collect_datatypes(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Enum(e) if has_datatype_attr(&e.attrs) => {
+                let source = e.ident.to_string();
+                if reg.datatypes.contains_key(&source) {
+                    return Err(format!(
+                        "datatype `{source}` defined twice in the source set (named refusal)"
+                    ));
+                }
+                // Field types may name datatypes declared
+                // earlier in the source set (mutual datatypes
+                // via the combinator form / one query group).
+                let def = parse_datatype_enum(e, &reg.datatypes)?;
+                reg.datatypes.insert(source, def);
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    collect_datatypes(items, reg)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
     for item in items {
         match item {
             syn::Item::Fn(f) if has_spec_attr(&f.attrs) => {
-                let def = parse_spec_fn(f)?;
+                let def = parse_spec_fn(f, &reg.datatypes)?;
                 if reg.specs.insert(def.name.clone(), def.clone()).is_some() {
                     return Err(format!(
                         "spec `{}` defined twice in the source set (named refusal)",
@@ -260,7 +465,7 @@ fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), Stri
                                 sig: m.sig.clone(),
                                 block: Box::new(m.block.clone()),
                             };
-                            let def = parse_spec_fn(&f)?;
+                            let def = parse_spec_fn(&f, &reg.datatypes)?;
                             if reg.specs.insert(def.name.clone(), def.clone()).is_some() {
                                 return Err(format!(
                                     "spec `{}` defined twice in the source set (named refusal)",
@@ -277,10 +482,15 @@ fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), Stri
     Ok(())
 }
 
-/// Collect every `#[spec]` definition in the parsed source
-/// set (top level, inline modules, impl blocks).
+/// Collect every `#[spec]` definition and `#[spec(datatype)]`
+/// enum in the parsed source set (top level, inline modules,
+/// impl blocks). Datatypes collect first so spec signatures
+/// can name them regardless of declaration order.
 pub fn parse_specs(files: &[syn::File]) -> Result<SpecRegistry, String> {
     let mut reg = SpecRegistry::default();
+    for file in files {
+        collect_datatypes(&file.items, &mut reg)?;
+    }
     for file in files {
         collect_specs(&file.items, &mut reg)?;
     }
@@ -331,12 +541,53 @@ pub fn expr_roots(e: &syn::Expr, out: &mut Vec<String>) {
         syn::Expr::Match(m) => {
             expr_roots(&m.expr, out);
             for arm in &m.arms {
-                if let Some((_, guard)) = &arm.guard {
-                    expr_roots(guard, out);
+                // Pattern binders are local roots, not
+                // captures; constructor path roots (the
+                // datatype name) are.
+                if let syn::Pat::TupleStruct(t) = &arm.pat {
+                    if let Some(seg) = t.path.segments.first() {
+                        out.push(seg.ident.to_string());
+                    }
                 }
-                expr_roots(&arm.body, out);
+                if let syn::Pat::Path(p) = &arm.pat {
+                    if let Some(seg) = p.path.segments.first() {
+                        out.push(seg.ident.to_string());
+                    }
+                }
+                let mut bound: Vec<String> = Vec::new();
+                fn pat_idents(p: &syn::Pat, out: &mut Vec<String>) {
+                    match p {
+                        syn::Pat::Ident(i) => out.push(i.ident.to_string()),
+                        syn::Pat::TupleStruct(t) => {
+                            for e in &t.elems {
+                                pat_idents(e, out);
+                            }
+                        }
+                        syn::Pat::Tuple(t) => {
+                            for e in &t.elems {
+                                pat_idents(e, out);
+                            }
+                        }
+                        syn::Pat::Reference(r) => pat_idents(&r.pat, out),
+                        syn::Pat::Paren(p) => pat_idents(&p.pat, out),
+                        syn::Pat::Or(o) => {
+                            for c in &o.cases {
+                                pat_idents(c, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pat_idents(&arm.pat, &mut bound);
+                let mut inner = Vec::new();
+                if let Some((_, guard)) = &arm.guard {
+                    expr_roots(guard, &mut inner);
+                }
+                expr_roots(&arm.body, &mut inner);
+                out.extend(inner.into_iter().filter(|r| !bound.contains(r)));
             }
         }
+        syn::Expr::Reference(r) => expr_roots(&r.expr, out),
         syn::Expr::If(i) => {
             expr_roots(&i.cond, out);
             for stmt in &i.then_branch.stmts {
@@ -356,10 +607,7 @@ pub fn expr_roots(e: &syn::Expr, out: &mut Vec<String>) {
 /// (property-surface expansion path). Inserted argument
 /// expressions are not re-substituted, so an argument naming
 /// another parameter cannot be captured.
-pub fn substitute_params(
-    body: &syn::Expr,
-    args: &BTreeMap<String, syn::Expr>,
-) -> syn::Expr {
+pub fn substitute_params(body: &syn::Expr, args: &BTreeMap<String, syn::Expr>) -> syn::Expr {
     match body {
         syn::Expr::Path(p) if p.path.segments.len() == 1 => {
             let name = p.path.segments[0].ident.to_string();
@@ -389,8 +637,7 @@ pub fn substitute_params(
         }
         syn::Expr::Call(c) => {
             let func = substitute_params(&c.func, args);
-            let cargs: Vec<syn::Expr> =
-                c.args.iter().map(|a| substitute_params(a, args)).collect();
+            let cargs: Vec<syn::Expr> = c.args.iter().map(|a| substitute_params(a, args)).collect();
             syn::parse_quote!(#func(#(#cargs),*))
         }
         syn::Expr::MethodCall(mc) => {
@@ -415,6 +662,59 @@ pub fn substitute_params(
             let ty = &c.ty;
             syn::parse_quote!((#inner) as #ty)
         }
+        syn::Expr::Reference(r) => {
+            let inner = substitute_params(&r.expr, args);
+            syn::parse_quote!(&(#inner))
+        }
+        syn::Expr::Match(m) => {
+            // Datatype match: scrutinee substitutes; arm
+            // patterns bind fresh names (not parameters), arm
+            // bodies substitute with binders shadowed out.
+            let scrut = substitute_params(&m.expr, args);
+            let arms: Vec<syn::Arm> = m
+                .arms
+                .iter()
+                .map(|arm| {
+                    let mut bound: Vec<String> = Vec::new();
+                    fn pat_idents(p: &syn::Pat, out: &mut Vec<String>) {
+                        match p {
+                            syn::Pat::Ident(i) => out.push(i.ident.to_string()),
+                            syn::Pat::TupleStruct(t) => {
+                                for e in &t.elems {
+                                    pat_idents(e, out);
+                                }
+                            }
+                            syn::Pat::Tuple(t) => {
+                                for e in &t.elems {
+                                    pat_idents(e, out);
+                                }
+                            }
+                            syn::Pat::Reference(r) => pat_idents(&r.pat, out),
+                            syn::Pat::Paren(p) => pat_idents(&p.pat, out),
+                            syn::Pat::Or(o) => {
+                                for c in &o.cases {
+                                    pat_idents(c, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    pat_idents(&arm.pat, &mut bound);
+                    let inner: BTreeMap<String, syn::Expr> = args
+                        .iter()
+                        .filter(|(k, _)| !bound.contains(k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let mut arm = arm.clone();
+                    if let Some((_, guard)) = &mut arm.guard {
+                        **guard = substitute_params(guard, &inner);
+                    }
+                    *arm.body = substitute_params(&arm.body, &inner);
+                    arm
+                })
+                .collect();
+            syn::parse_quote!(match #scrut { #(#arms),* })
+        }
         other => other.clone(),
     }
 }
@@ -432,6 +732,10 @@ pub fn substitute_params(
 pub struct SpecPredicate {
     pub name: String,
     pub recursive: bool,
+    /// Inductive datatypes the body/params reference;
+    /// carried onto the `FunDef` so query registration
+    /// declares them.
+    pub datatypes: Vec<DataTypeDef>,
     /// (parameter name, sort, signed)
     pub params: Vec<(String, Sort, bool)>,
     /// Body over `Expr::var(param_name, sort)` leaves.
@@ -449,6 +753,7 @@ impl SpecPredicate {
         Ok(SpecPredicate {
             name: name.into(),
             recursive: false,
+            datatypes: Vec::new(),
             params,
             body,
         })
@@ -461,7 +766,19 @@ impl SpecPredicate {
         params: Vec<(String, Sort, bool)>,
         body: Expr,
     ) -> Result<SpecPredicate, String> {
-        Ok(SpecPredicate { name: name.into(), recursive: true, params, body })
+        Ok(SpecPredicate {
+            name: name.into(),
+            recursive: true,
+            datatypes: Vec::new(),
+            params,
+            body,
+        })
+    }
+    /// Attach the inductive datatypes this spec references
+    /// (combinator form of `#[spec(datatype)]`).
+    pub fn with_datatypes(mut self, datatypes: Vec<DataTypeDef>) -> SpecPredicate {
+        self.datatypes = datatypes;
+        self
     }
     /// Self-application node for a recursive spec body.
     /// The name is the placeholder the definition lowering
@@ -518,15 +835,17 @@ impl SpecPredicate {
         // collision-safe in the same sense as define-fun).
         let name = FunDef::mangled_name(&self.name, &params, &self.body);
         let body = if self.recursive {
-            rewrite_app_name(
-                &self.body,
-                &format!("spec__{}__self", self.name),
-                &name,
-            )
+            rewrite_app_name(&self.body, &format!("spec__{}__self", self.name), &name)
         } else {
             self.body.clone()
         };
-        FunDef { name, params, body, recursive: self.recursive }
+        FunDef {
+            name,
+            params,
+            body,
+            recursive: self.recursive,
+            datatypes: self.datatypes.clone(),
+        }
     }
 
     /// Spec-reference node: named application of this spec
@@ -602,7 +921,10 @@ impl SpecPredicate {
             }
         }
         let params_of = |s: &SpecPredicate| -> Vec<(String, Sort)> {
-            s.params.iter().map(|(n, sort, _)| (n.clone(), *sort)).collect()
+            s.params
+                .iter()
+                .map(|(n, sort, _)| (n.clone(), *sort))
+                .collect()
         };
         let mut canonical: Vec<&SpecPredicate> = specs.iter().collect();
         canonical.sort_by(|a, b| a.name.cmp(&b.name));
@@ -631,6 +953,7 @@ impl SpecPredicate {
                     params: params_of(s),
                     body,
                     recursive: true,
+                    datatypes: s.datatypes.clone(),
                 }
             })
             .collect())
@@ -640,11 +963,7 @@ impl SpecPredicate {
     /// recursive group (see `fun_defs_group`): the named
     /// application carries the group-mangled name. Register
     /// `fun_defs_group(specs)` on the query alongside it.
-    pub fn group_call(
-        &self,
-        specs: &[SpecPredicate],
-        args: Vec<Expr>,
-    ) -> Result<Expr, String> {
+    pub fn group_call(&self, specs: &[SpecPredicate], args: Vec<Expr>) -> Result<Expr, String> {
         self.check_args(&args)?;
         let defs = Self::fun_defs_group(specs)?;
         let idx = specs
@@ -671,17 +990,25 @@ pub type SpecValue = SpecPredicate;
 pub(crate) fn rewrite_app_name(e: &Expr, from: &str, to: &str) -> Expr {
     match e {
         Expr::App(name, args, sort) => Expr::App(
-            if name == from { to.to_string() } else { name.clone() },
+            if name == from {
+                to.to_string()
+            } else {
+                name.clone()
+            },
+            args.iter().map(|a| rewrite_app_name(a, from, to)).collect(),
+            *sort,
+        ),
+        Expr::DataApp(name, args, sort) => Expr::DataApp(
+            name.clone(),
             args.iter().map(|a| rewrite_app_name(a, from, to)).collect(),
             *sort,
         ),
         Expr::Not(a) => rewrite_app_name(a, from, to).not(),
         Expr::And(v) => Expr::and(v.iter().map(|x| rewrite_app_name(x, from, to)).collect()),
         Expr::Or(v) => Expr::or(v.iter().map(|x| rewrite_app_name(x, from, to)).collect()),
-        Expr::Implies(a, b) => Expr::implies(
-            rewrite_app_name(a, from, to),
-            rewrite_app_name(b, from, to),
-        ),
+        Expr::Implies(a, b) => {
+            Expr::implies(rewrite_app_name(a, from, to), rewrite_app_name(b, from, to))
+        }
         Expr::Eq(a, b) => Expr::eq(rewrite_app_name(a, from, to), rewrite_app_name(b, from, to)),
         Expr::Ite(c, a, b) => Expr::ite(
             rewrite_app_name(c, from, to),

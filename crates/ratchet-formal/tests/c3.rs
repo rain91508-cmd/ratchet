@@ -1181,11 +1181,15 @@ fn packed_differential(name: &str, cycles: usize, seed: u64, plant_swap: bool) -
         let mut inputs: BTreeMap<String, u128> = BTreeMap::new();
         for (i, v) in ts.inputs.iter().enumerate() {
             let w = match v.sort {
-                ratchet_formal::Sort::Bool => 1,
+                                ratchet_formal::Sort::Bool => 1,
                 ratchet_formal::Sort::Bv(w) => w,
                 ratchet_formal::Sort::Int => 8,
+                ratchet_formal::Sort::Data(name) => {
+                    panic!("datatype input leaf {name} in C3 stimulus (named refusal)")
+                }
             };
-            let mask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+            let mask = if w >= 128 {
+                u128::MAX } else { (1u128 << w) - 1 };
             let mut val = if v.name.ends_with("_called") || v.name.ends_with("_ok") {
                 rng.below(2) as u128
             } else if cyc < 4 {

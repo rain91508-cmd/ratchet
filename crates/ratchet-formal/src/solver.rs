@@ -120,8 +120,8 @@ impl EngineConfig {
     /// Engine at its default program name, with the path-env
     /// override applied when set.
     pub fn new(kind: EngineKind) -> EngineConfig {
-        let program = std::env::var(kind.path_env())
-            .unwrap_or_else(|_| kind.default_program().to_string());
+        let program =
+            std::env::var(kind.path_env()).unwrap_or_else(|_| kind.default_program().to_string());
         EngineConfig {
             kind,
             program,
@@ -193,6 +193,9 @@ pub struct QueryNeeds {
     /// some engines accept define-fun-rec but refuse the
     /// mutual form, so this is probed separately.
     pub mutual_rec: bool,
+    /// Inductive datatypes (`declare-datatypes`): probed
+    /// separately; some engines refuse datatype sorts.
+    pub datatypes: bool,
 }
 
 impl QueryNeeds {
@@ -209,6 +212,7 @@ impl QueryNeeds {
                     .iter()
                     .any(|d| d.recursive || d.body.has_quantifier()),
             mutual_rec: q.has_mutual_recursion(),
+            datatypes: !q.datatypes.is_empty(),
         }
     }
     /// Needs for an SMT-LIB logic name (translator queries
@@ -217,20 +221,40 @@ impl QueryNeeds {
     /// named refusal, never a guess.
     pub fn from_logic_name(logic: &str) -> Result<QueryNeeds, String> {
         match logic {
-            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true, quantified: false, mutual_rec: false }),
-            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false, quantified: false, mutual_rec: false }),
-            "QF_AUFBVLIA" | "QF_AUFBVNIA" => {
-                Ok(QueryNeeds { lia: true, bv: true, quantified: false, mutual_rec: false })
-            }
-            "ALL" => Ok(QueryNeeds { lia: true, bv: true, quantified: true, mutual_rec: false }),
-            other => Err(format!(
-                "unknown SMT logic `{other}` (named refusal)"
-            )),
+            "QF_BV" => Ok(QueryNeeds {
+                lia: false,
+                bv: true,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+            }),
+            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds {
+                lia: true,
+                bv: false,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+            }),
+            "QF_AUFBVLIA" | "QF_AUFBVNIA" => Ok(QueryNeeds {
+                lia: true,
+                bv: true,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+            }),
+            "ALL" => Ok(QueryNeeds {
+                lia: true,
+                bv: true,
+                quantified: true,
+                mutual_rec: false,
+                datatypes: false,
+            }),
+            other => Err(format!("unknown SMT logic `{other}` (named refusal)")),
         }
     }
 
     pub fn logic_name(self) -> &'static str {
-        if self.quantified {
+        if self.datatypes || self.quantified {
             return "ALL";
         }
         match (self.lia, self.bv) {
@@ -240,6 +264,9 @@ impl QueryNeeds {
         }
     }
     fn describe(self) -> String {
+        if self.datatypes {
+            return "inductive datatype (declare-datatypes, ALL)".into();
+        }
         if self.mutual_rec {
             return "mutually recursive (define-funs-rec, ALL)".into();
         }
@@ -267,11 +294,15 @@ pub struct EngineCapabilities {
     pub mixed: bool,
     pub quantified: bool,
     pub mutual_rec: bool,
+    pub datatypes: bool,
     pub detail: String,
 }
 
 impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
+        if needs.datatypes {
+            return self.datatypes;
+        }
         if needs.mutual_rec {
             return self.mutual_rec;
         }
@@ -341,9 +372,7 @@ impl SolverConfig {
     /// [`SolverConfig::from_env`] over an explicit lookup, so
     /// config parsing is testable without mutating the
     /// process environment.
-    pub fn from_env_map(
-        get: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<SolverConfig, String> {
+    pub fn from_env_map(get: &dyn Fn(&str) -> Option<String>) -> Result<SolverConfig, String> {
         let mut cfg = SolverConfig::default_pair();
         // Path overrides first (compat: these alone never
         // change selection or policy).
@@ -359,10 +388,7 @@ impl SolverConfig {
                     continue;
                 }
                 let kind = EngineKind::parse(part)?;
-                if engines
-                    .iter()
-                    .any(|e: &EngineConfig| e.kind == kind)
-                {
+                if engines.iter().any(|e: &EngineConfig| e.kind == kind) {
                     return Err(format!(
                         "RATCHET_FORMAL_SOLVERS lists {} twice (named refusal)",
                         kind.name()
@@ -375,9 +401,7 @@ impl SolverConfig {
                 engines.push(e);
             }
             if engines.is_empty() {
-                return Err(
-                    "RATCHET_FORMAL_SOLVERS is empty (named refusal)".into(),
-                );
+                return Err("RATCHET_FORMAL_SOLVERS is empty (named refusal)".into());
             }
             cfg.engines = engines;
             // Selecting exactly one engine without naming a
@@ -522,6 +546,7 @@ impl SolverConfig {
                 mixed: false,
                 quantified: false,
                 mutual_rec: false,
+                datatypes: false,
                 detail: format!(
                     "{} not found (set {} or PATH)",
                     e.kind.name(),
@@ -557,11 +582,48 @@ impl SolverConfig {
             }
             true
         };
-        let qf_bv = run(QueryNeeds { lia: false, bv: true, quantified: false, mutual_rec: false });
-        let qf_lia = run(QueryNeeds { lia: true, bv: false, quantified: false, mutual_rec: false });
-        let mixed = run(QueryNeeds { lia: true, bv: true, quantified: false, mutual_rec: false });
-        let quantified = run(QueryNeeds { lia: false, bv: false, quantified: true, mutual_rec: false });
-        let mutual_rec = run(QueryNeeds { lia: false, bv: false, quantified: true, mutual_rec: true });
+        let qf_bv = run(QueryNeeds {
+            lia: false,
+            bv: true,
+            quantified: false,
+            mutual_rec: false,
+            datatypes: false,
+        });
+        let qf_lia = run(QueryNeeds {
+            lia: true,
+            bv: false,
+            quantified: false,
+            mutual_rec: false,
+            datatypes: false,
+        });
+        let mixed = run(QueryNeeds {
+            lia: true,
+            bv: true,
+            quantified: false,
+            mutual_rec: false,
+            datatypes: false,
+        });
+        let quantified = run(QueryNeeds {
+            lia: false,
+            bv: false,
+            quantified: true,
+            mutual_rec: false,
+            datatypes: false,
+        });
+        let mutual_rec = run(QueryNeeds {
+            lia: false,
+            bv: false,
+            quantified: true,
+            mutual_rec: true,
+            datatypes: false,
+        });
+        let datatypes = run(QueryNeeds {
+            lia: false,
+            bv: false,
+            quantified: true,
+            mutual_rec: false,
+            datatypes: true,
+        });
         EngineCapabilities {
             kind: e.kind,
             program: e.program.clone(),
@@ -571,6 +633,7 @@ impl SolverConfig {
             mixed,
             quantified,
             mutual_rec,
+            datatypes,
             detail,
         }
     }
@@ -623,11 +686,7 @@ impl SolverConfig {
     /// identical. The verdict class is the caller's to name
     /// (translator queries are `lean+smt`: Lean-stated spec,
     /// SMT-trusted discharge, no reconstruction claimed).
-    pub fn check_smtlib(
-        &self,
-        text: &str,
-        needs: QueryNeeds,
-    ) -> Result<Vec<SolverResult>, String> {
+    pub fn check_smtlib(&self, text: &str, needs: QueryNeeds) -> Result<Vec<SolverResult>, String> {
         self.discharge(needs, |solver| solver.check_smtlib(text))
     }
 
@@ -750,6 +809,7 @@ fn representative_queries(needs: QueryNeeds) -> Vec<(Query, bool)> {
                 Expr::App("probe_is_odd".into(), vec![dec.clone()], Sort::Bool),
             ),
             recursive: true,
+            datatypes: Vec::new(),
         };
         let odd = crate::smt::FunDef {
             name: "probe_is_odd".into(),
@@ -760,6 +820,7 @@ fn representative_queries(needs: QueryNeeds) -> Vec<(Query, bool)> {
                 Expr::App("probe_is_even".into(), vec![dec], Sort::Bool),
             ),
             recursive: true,
+            datatypes: Vec::new(),
         };
         sat.define(even.clone());
         sat.define(odd.clone());
@@ -770,10 +831,39 @@ fn representative_queries(needs: QueryNeeds) -> Vec<(Query, bool)> {
         ));
         unsat.define(even);
         unsat.define(odd);
-        unsat.assert(
-            Expr::App("probe_is_even".into(), vec![Expr::bv(4, 8)], Sort::Bool).not(),
-        );
+        unsat.assert(Expr::App("probe_is_even".into(), vec![Expr::bv(4, 8)], Sort::Bool).not());
         return vec![(sat, false), (unsat, false)];
+    }
+    if needs.datatypes {
+        // Datatype probe: recursive list, constructor
+        // distinctness + selector projection. UNSAT-form
+        // legs (discharge asserts negations).
+        let dt = crate::smt::DataTypeDef::new(
+            "ProbeList",
+            vec![
+                ("ProbeList_Nil".into(), Vec::new()),
+                (
+                    "ProbeList_Cons".into(),
+                    vec![
+                        ("ProbeList_Cons_0".into(), Sort::Bv(8)),
+                        ("ProbeList_Cons_1".into(), Sort::Data("ProbeList")),
+                    ],
+                ),
+            ],
+        )
+        .expect("probe datatype");
+        let nil = dt.construct("ProbeList_Nil", Vec::new()).unwrap();
+        let cons = dt
+            .construct("ProbeList_Cons", vec![Expr::bv(7, 8), nil.clone()])
+            .unwrap();
+        sat.define_datatype(dt.clone());
+        sat.assert(Expr::eq(cons.clone(), nil.clone()).not());
+        unsat.define_datatype(dt.clone());
+        unsat.assert(Expr::eq(
+            dt.select("ProbeList_Cons", 0, cons).unwrap(),
+            Expr::bv(8, 8),
+        ));
+        return vec![(sat, true), (unsat, false)];
     }
     if needs.quantified {
         let j = Expr::int_var("probe_j");

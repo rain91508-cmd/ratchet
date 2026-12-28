@@ -2297,7 +2297,7 @@ fn unknowns_c3_signdiv_census() {
             Expr::ZExt(a, _) | Expr::SExt(a, _) | Expr::Extract(a, ..) => {
                 count(a, under_ite, out)
             }
-            Expr::App(_, args, _) => {
+                        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
                 for x in args {
                     count(x, under_ite, out);
                 }

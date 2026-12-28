@@ -963,6 +963,41 @@ unbounded `forall(i, u32, pred)` / `exists(i, u32, pred)`
 lower to real SMT quantifiers (`ALL` logic,
 capability-probed) and Lean ∀/∃ in VC generation.
 
+Spec inductive datatypes: `#[spec(datatype)]` on a tuple/unit
+enum declares an SMT-LIB inductive datatype
+(`declare-datatypes`, `ALL` logic, capability-probed per
+engine; the sort name carries a definition hash so
+same-named enums of different shape never collide).
+`Box<T>` fields are transparent. Spec parameters/returns
+may be datatype-typed, recursive specs may recurse over
+datatypes (`define-fun-rec`), constructor expressions
+(`List::Cons(h, Box::new(t))`), datatype equality, flat
+constructor `match` (binder/wildcard fields, guards;
+non-exhaustive, duplicate, and nested patterns refuse by
+name), and unbounded quantification over a datatype
+binder (`forall(xs, List, pred)`) are supported in
+contracts. Selectors are total; match arms are
+tester-guarded, so selector values outside their
+constructor are never observed. Combinator form:
+`DataTypeDef::construct/is_ctor/select` (sort-checked,
+named refusals) plus `SpecPredicate::with_datatypes` /
+`Contract::with_datatypes`; a query-level
+`declare-datatypes` group may declare mutually recursive
+datatypes (source enums declare in order: a field type
+must be the enum itself or an earlier datatype). Lean
+route: VC generation emits a Lean `inductive` with total
+selector definitions ahead of the statement
+(`vcgen::datatype_to_lean`, `VcConfig::datatype`;
+`generate_vc` merges the contract's datatypes).
+Boundaries: datatypes live in specs/contracts only —
+transition state, property leaves/arithmetic, native SVA,
+monitor, CRG, coverage bins, and counterexample FST
+refuse datatype sorts by name; generic enums and
+named-field variants refuse by name. SMT discharge does
+not do induction: quantified recursive equations unfold
+one step, and full inductive theorems (e.g. append/length
+homomorphism) are stated/proved on the Lean route.
+
 Ghost state: `#[ghost(default = 0)]` field, updates only via
 `ghost!(self.hist = ...)`; excluded from SV/FST/KDB
 (byte-identical asserted); model read/write outside

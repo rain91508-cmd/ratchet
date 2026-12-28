@@ -199,6 +199,9 @@ impl RandVar {
             Sort::Bool => Expr::Bool(v != 0),
             Sort::Bv(w) => Expr::bv(v, w),
             Sort::Int => Expr::int(v as i128),
+            Sort::Data(name) => {
+                panic!("rand variable of datatype sort `{name}` (named refusal; rand is scalar)")
+            }
         }
     }
     fn var_expr(&self) -> Expr {
@@ -407,14 +410,11 @@ impl Session {
             s.push_str(&format!("(set-option :timeout {})\n", secs * 1000));
         }
         for (name, sort) in vars {
-            match sort {
-                Sort::Bool => s.push_str(&format!("(declare-const {} Bool)\n", smt_name(name))),
-                Sort::Bv(w) => s.push_str(&format!(
-                    "(declare-const {} (_ BitVec {w}))\n",
-                    smt_name(name)
-                )),
-                Sort::Int => s.push_str(&format!("(declare-const {} Int)\n", smt_name(name))),
-            }
+            s.push_str(&format!(
+                "(declare-const {} {})\n",
+                smt_name(name),
+                sort.smt()
+            ));
         }
         self.send(&s)
     }
@@ -731,6 +731,12 @@ impl Randomizer {
                     }
                 }
                 Sort::Bool => {}
+                Sort::Data(name) => {
+                    return Err(CrgError::Refused(format!(
+                        "rand variable {} of datatype sort `{name}` (named refusal; rand is scalar)",
+                        v.name
+                    )));
+                }
             }
             if v.lo > v.hi {
                 return Err(CrgError::Refused(format!(
@@ -871,6 +877,7 @@ impl Randomizer {
                 bv: declared.values().any(|s| matches!(s, Sort::Bv(_))),
                 quantified: false,
                 mutual_rec: false,
+                datatypes: declared.values().any(|s| s.is_data()),
             };
             let caps = config.probe();
             let chosen = config
@@ -1295,6 +1302,12 @@ fn input_rand_var(
             let hi = int_bound(ts, &v.name, overrides)?;
             RandVar::int_range(&name, 0, hi)
         }
+        Sort::Data(name) => {
+            return Err(CrgError::Refused(format!(
+                "rand variable {} of datatype sort `{name}` (named refusal; rand is scalar)",
+                v.name
+            )))
+        }
     })
 }
 
@@ -1440,10 +1453,8 @@ impl Campaign {
         seed: u64,
         int_bounds: &BTreeMap<String, u128>,
     ) -> Res<Campaign> {
-        let assume_props: Vec<Prop> =
-            enc.assumes.iter().map(|(_, p)| p.clone()).collect();
-        let mut campaign =
-            Campaign::new(enc.ts.clone(), seed, assume_props, int_bounds)?;
+        let assume_props: Vec<Prop> = enc.assumes.iter().map(|(_, p)| p.clone()).collect();
+        let mut campaign = Campaign::new(enc.ts.clone(), seed, assume_props, int_bounds)?;
         for (_, p) in &enc.covers {
             campaign.add_cover_prop(p.clone())?;
         }
@@ -1481,19 +1492,14 @@ impl Campaign {
                     contract.requires.free_vars(&mut fv);
                     for name in fv.keys() {
                         if let Some(rest) = name.strip_prefix("arg:") {
-                            let is_arg =
-                                summary.arg_inputs.iter().any(|(n, _)| n == rest);
+                            let is_arg = summary.arg_inputs.iter().any(|(n, _)| n == rest);
                             if !is_arg && !rest.contains(".") && !rest.contains("[") {
-                                subst.insert(
-                                    name.clone(),
-                                    Expr::bv(idx as u128, 64),
-                                );
+                                subst.insert(name.clone(), Expr::bv(idx as u128, 64));
                             }
                         }
                         if let Some(leaf) = name.strip_prefix("pre:") {
                             if leaf.contains("[idx]") {
-                                let resolved =
-                                    leaf.replace("[idx]", &format!("[{idx}]"));
+                                let resolved = leaf.replace("[idx]", &format!("[{idx}]"));
                                 if let Some(e) = summary.pre.get(&resolved) {
                                     subst.insert(name.clone(), e.clone());
                                 }
@@ -1513,10 +1519,7 @@ impl Campaign {
                     .iter()
                     .map(|d| (d.name.clone(), d.clone()))
                     .collect();
-                let requires = contract
-                    .requires
-                    .expand_apps(&defs)
-                    .subst(&subst);
+                let requires = contract.requires.expand_apps(&defs).subst(&subst);
                 // Census: every abstract leaf must resolve.
                 let mut fv = BTreeMap::new();
                 requires.free_vars(&mut fv);
@@ -1533,10 +1536,8 @@ impl Campaign {
                         sort: fv[name],
                     });
                 }
-                let constraint = Expr::implies(
-                    Expr::bool_var(summary.called_input.clone()),
-                    requires,
-                );
+                let constraint =
+                    Expr::implies(Expr::bool_var(summary.called_input.clone()), requires);
                 campaign
                     .randomizer
                     .add_base(&format!("requires:{}", contract.name()), constraint);
@@ -1562,6 +1563,11 @@ impl Campaign {
                 Sort::Bool => Expr::Bool(val != 0),
                 Sort::Bv(w) => Expr::bv(val, w),
                 Sort::Int => Expr::int(val as i128),
+                Sort::Data(name) => {
+                    panic!(
+                        "CRG state leaf of datatype sort `{name}` (named refusal; state is scalar)"
+                    )
+                }
             };
             context.push(Expr::eq(Expr::var(v.name.clone(), v.sort), lit));
         }

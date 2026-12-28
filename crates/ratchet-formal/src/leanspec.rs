@@ -115,10 +115,7 @@ impl LeanSpecDef {
     /// is a leaf class (`Nat`/`Int`/`Bool`/`Prop`/
     /// `BitVec w`); other types are `Custom`.
     pub fn param_tys(&self) -> Vec<LeanTy> {
-        self.params
-            .iter()
-            .map(|(_, ty)| lean_ty_of(ty))
-            .collect()
+        self.params.iter().map(|(_, ty)| lean_ty_of(ty)).collect()
     }
     pub fn return_lean_ty(&self) -> LeanTy {
         lean_ty_of(&self.return_ty)
@@ -364,7 +361,11 @@ fn parse_def_header(
         .find(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':')
         .unwrap_or(header.len());
     let name = &header[..name_end];
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'') {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'')
+    {
         return None;
     }
     let rest = &header[name_end..];
@@ -514,6 +515,7 @@ pub fn lean_spec_smt_form(def: &LeanSpecDef) -> Result<FunDef, String> {
         params,
         body,
         recursive: false,
+        datatypes: Vec::new(),
     })
 }
 
@@ -622,9 +624,7 @@ impl BodyParser<'_> {
         }
     }
     fn parse_atom(&mut self) -> Result<Expr, String> {
-        let tok = self
-            .bump()
-            .ok_or_else(|| self.refuse("<end of body>"))?;
+        let tok = self.bump().ok_or_else(|| self.refuse("<end of body>"))?;
         match tok.as_str() {
             "(" => {
                 // `(n : Nat)` / `(n : Int)` literal cast, or
@@ -676,15 +676,22 @@ pub fn lean_spec_refs(e: &Expr) -> Vec<String> {
                     walk(a, out);
                 }
             }
-            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _)
-            | Expr::SExt(a, _) | Expr::Extract(a, _, _) => walk(a, out),
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, _, _) => walk(a, out),
             Expr::And(v) | Expr::Or(v) => {
                 for c in v {
                     walk(c, out);
                 }
             }
-            Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvBin(_, a, b)
-            | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => {
                 walk(a, out);
                 walk(b, out);
             }
@@ -694,6 +701,11 @@ pub fn lean_spec_refs(e: &Expr) -> Vec<String> {
                 walk(b, out);
             }
             Expr::Forall(_, body) | Expr::Exists(_, body) => walk(body, out),
+            Expr::DataApp(_, args, _) => {
+                for a in args {
+                    walk(a, out);
+                }
+            }
             Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => {}
         }
     }
@@ -779,17 +791,11 @@ pub fn coerce_lean_spec_args(e: &Expr, forms: &[FunDef]) -> Result<Expr, String>
         ),
         Expr::BvNot(a) => Expr::BvNot(Box::new(coerce_lean_spec_args(a, forms)?)),
         Expr::BvNeg(a) => Expr::BvNeg(Box::new(coerce_lean_spec_args(a, forms)?)),
-        Expr::ZExt(a, w) => {
-            Expr::ZExt(Box::new(coerce_lean_spec_args(a, forms)?), *w)
+        Expr::ZExt(a, w) => Expr::ZExt(Box::new(coerce_lean_spec_args(a, forms)?), *w),
+        Expr::SExt(a, w) => Expr::SExt(Box::new(coerce_lean_spec_args(a, forms)?), *w),
+        Expr::Extract(a, hi, lo) => {
+            Expr::Extract(Box::new(coerce_lean_spec_args(a, forms)?), *hi, *lo)
         }
-        Expr::SExt(a, w) => {
-            Expr::SExt(Box::new(coerce_lean_spec_args(a, forms)?), *w)
-        }
-        Expr::Extract(a, hi, lo) => Expr::Extract(
-            Box::new(coerce_lean_spec_args(a, forms)?),
-            *hi,
-            *lo,
-        ),
         Expr::Concat(a, b) => Expr::Concat(
             Box::new(coerce_lean_spec_args(a, forms)?),
             Box::new(coerce_lean_spec_args(b, forms)?),
@@ -801,6 +807,13 @@ pub fn coerce_lean_spec_args(e: &Expr, forms: &[FunDef]) -> Result<Expr, String>
         Expr::Exists(binders, body) => Expr::Exists(
             binders.clone(),
             Box::new(coerce_lean_spec_args(body, forms)?),
+        ),
+        Expr::DataApp(name, args, sort) => Expr::DataApp(
+            name.clone(),
+            args.iter()
+                .map(|a| coerce_lean_spec_args(a, forms))
+                .collect::<Result<_, _>>()?,
+            *sort,
         ),
         Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => e.clone(),
     })

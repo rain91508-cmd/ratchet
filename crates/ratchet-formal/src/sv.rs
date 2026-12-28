@@ -144,10 +144,10 @@ fn width_adjust(expr: &str, from: u32, to: u32) -> String {
 }
 
 fn sort_width(sort: Sort) -> Option<u32> {
-    match sort {
+        match sort {
         Sort::Bool => Some(1),
         Sort::Bv(w) => Some(w),
-        Sort::Int => None,
+        Sort::Int | Sort::Data(_) => None,
     }
 }
 
@@ -1543,10 +1543,10 @@ fn lit(v: u128, w: u32) -> String {
 fn binding_widths(bindings: &[BoundLeaf]) -> crate::prop::LeafWidths {
     bindings
         .iter()
-        .filter_map(|b| match b.sort {
+                .filter_map(|b| match b.sort {
             Sort::Bool => Some((b.leaf.clone(), (false, 1))),
             Sort::Bv(w) => Some((b.leaf.clone(), (false, w))),
-            Sort::Int => None,
+            Sort::Int | Sort::Data(_) => None,
         })
         .collect()
 }
@@ -7318,8 +7318,11 @@ pub fn expr_to_sv(
                 ))
             }
         }
-        Expr::App(name, _, _) => Err(format!(
+                Expr::App(name, _, _) => Err(format!(
             "spec application `{name}` in SV emission (refused by name; expand_apps first)"
+        )),
+        Expr::DataApp(name, _, _) => Err(format!(
+            "datatype application `{name}` in SV emission (refused by name; spec datatypes have no SV form, SMT/Lean discharge only)"
         )),
         Expr::Forall(..) | Expr::Exists(..) => Err(
             "unbounded quantifier in SV emission (refused by name; no SV form, SMT/Lean discharge only)"
@@ -7350,6 +7353,7 @@ fn expect_width_of(
     match e.sort() {
         Sort::Bool => Some(1),
         Sort::Bv(w) => Some(w),
+        Sort::Data(_) => None,
         Sort::Int => match e {
             Expr::Var(name, sort) => vars(name, *sort).ok().map(|(_, w)| w),
             Expr::Ite(_, a, b) => expect_width_of(a, vars).or_else(|| expect_width_of(b, vars)),

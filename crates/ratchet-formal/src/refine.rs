@@ -891,10 +891,10 @@ fn arg_leaf_wire(ok_input: &str, suffix: &str) -> String {
 }
 
 fn sort_width(sort: Sort) -> Option<u32> {
-    match sort {
+        match sort {
         Sort::Bool => Some(1),
         Sort::Bv(w) => Some(w),
-        Sort::Int => None,
+        Sort::Int | Sort::Data(_) => None,
     }
 }
 

@@ -151,8 +151,7 @@ impl CexTrace {
         let mut scope_stack: Vec<String> = Vec::new();
         for &i in &order {
             let def = &self.signals[i];
-            let (var_name, scope_path) =
-                def.path.split_last().expect("signal path non-empty");
+            let (var_name, scope_path) = def.path.split_last().expect("signal path non-empty");
             let mut common = 0;
             while common < scope_stack.len()
                 && common < scope_path.len()
@@ -251,6 +250,9 @@ fn sort_width(sort: Sort, values: &[u128]) -> u32 {
     match sort {
         Sort::Bool => 1,
         Sort::Bv(w) => w.max(1),
+        Sort::Data(name) => {
+            panic!("counterexample FST: datatype sort `{name}` has no waveform width (named refusal)")
+        }
         Sort::Int => {
             // Count-like projections: nonnegative and small in
             // practice. A negative model value arrives as
@@ -352,7 +354,11 @@ impl TransitionSystem {
             slots.push(Slot { path: p, sort });
         };
         add_slot(&mut slots, vec![top.clone(), "clk".into()], Sort::Bool);
-        add_slot(&mut slots, vec![top.clone(), "violation".into()], Sort::Bool);
+        add_slot(
+            &mut slots,
+            vec![top.clone(), "violation".into()],
+            Sort::Bool,
+        );
         add_slot(&mut slots, vec![top.clone(), "legal".into()], Sort::Bool);
         let state_base = slots.len();
         for v in &self.state {
@@ -392,8 +398,7 @@ impl TransitionSystem {
         let mut held: Vec<u128> = vec![0; slots.len()];
         for t in 0..depth {
             let inputs = &witness[t];
-            let (env, next, outputs, tick_legal, tick_violated) =
-                self.eval_tick(&state, inputs);
+            let (env, next, outputs, tick_legal, tick_violated) = self.eval_tick(&state, inputs);
             let fired = match bad {
                 Some(b) => b.eval(&env) != 0,
                 None => !tick_violated.is_empty(),
@@ -539,15 +544,10 @@ impl TransitionSystem {
         let mut out = Vec::new();
         let mut check = |class: &str, name: &str, t: usize| {
             if let Some(&want) = model.get(&format!("{name}@{t}")) {
-                let dotted = format!(
-                    "{top}.{class}.{}",
-                    path_segments(name).join(".")
-                );
+                let dotted = format!("{top}.{class}.{}", path_segments(name).join("."));
                 match trace.value(&dotted, t) {
                     Some(got) if got == want => {}
-                    Some(got) => out.push(format!(
-                        "{name}@{t}: model {want} != replay {got}"
-                    )),
+                    Some(got) => out.push(format!("{name}@{t}: model {want} != replay {got}")),
                     None => out.push(format!("{name}@{t}: no trace signal {dotted}")),
                 }
             }

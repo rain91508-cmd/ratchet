@@ -45,7 +45,7 @@ fn census(specs: SpecRegistry) -> ContractCensus {
 
 fn lower(text: &str, specs: SpecRegistry) -> Result<(Expr, Vec<ratchet_formal::FunDef>), String> {
     let expr: syn::Expr = syn::parse_str(text).expect("parse contract text");
-    let (pred, defs, _used, _guards) =
+    let (pred, defs, _used, _guards, _dts) =
         lower_contract_expr(&expr, &census(specs), true, "recspec test")?;
     Ok((pred, defs))
 }

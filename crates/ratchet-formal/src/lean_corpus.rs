@@ -56,9 +56,12 @@ impl Ctx {
     fn var(&self, name: &str, sort: Sort) -> String {
         if let Some((i, s)) = self.global_cse.get(name) {
             return match s {
-                Sort::Bool => format!("(cseEnv[{i}]! != 0)"),
+                                Sort::Bool => format!("(cseEnv[{i}]! != 0)"),
                 Sort::Bv(w) => format!("(cseEnv[{i}]! % {})", pow2(*w)),
                 Sort::Int => format!("(toSigned128 cseEnv[{i}]!)"),
+                Sort::Data(name) => {
+                    panic!("Lean corpus variable of datatype sort `{name}` (named refusal; tick state is scalar)")
+                }
             };
         }
         if name.starts_with("cse") || name.starts_with("gcse") {
@@ -69,23 +72,32 @@ impl Ctx {
         }
         if let Some(pos) = self.action_env.get(name) {
             return match sort {
-                Sort::Bool => format!("(env[{pos}]! != 0)"),
+                                Sort::Bool => format!("(env[{pos}]! != 0)"),
                 Sort::Bv(w) => format!("(env[{pos}]! % {})", pow2(w)),
                 Sort::Int => format!("(toSigned128 env[{pos}]!)"),
+                Sort::Data(name) => {
+                    panic!("Lean corpus variable of datatype sort `{name}` (named refusal; tick state is scalar)")
+                }
             };
         }
         if let Some(pos) = self.action_reads.get(name) {
             return match sort {
-                Sort::Bool => format!("(reads[{pos}]! != 0)"),
+                                Sort::Bool => format!("(reads[{pos}]! != 0)"),
                 Sort::Bv(w) => format!("(reads[{pos}]! % {})", pow2(w)),
                 Sort::Int => format!("(toSigned128 reads[{pos}]!)"),
+                Sort::Data(name) => {
+                    panic!("Lean corpus variable of datatype sort `{name}` (named refusal; tick state is scalar)")
+                }
             };
         }
         let i = self.index[name];
         match sort {
-            Sort::Bool => format!("(env[{i}]! != 0)"),
+                        Sort::Bool => format!("(env[{i}]! != 0)"),
             Sort::Bv(w) => format!("(env[{i}]! % {})", pow2(w)),
             Sort::Int => format!("(toSigned128 env[{i}]!)"),
+            Sort::Data(name) => {
+                panic!("Lean corpus variable of datatype sort `{name}` (named refusal; tick state is scalar)")
+            }
         }
     }
 
@@ -230,7 +242,12 @@ impl Ctx {
             }
             Expr::App(name, _, _) => {
                 return Err(format!(
-                    "spec application `{name}` in tick step outside Lean corpus fragment (expand first)"
+                                        "spec application `{name}` in tick step outside Lean corpus fragment (expand first)"
+                ))
+            }
+            Expr::DataApp(name, _, _) => {
+                return Err(format!(
+                    "datatype application `{name}` in tick step outside Lean corpus fragment (named refusal; spec datatypes live in contracts/specs, not the transition encoding)"
                 ))
             }
             Expr::Forall(..) | Expr::Exists(..) => {
@@ -245,9 +262,14 @@ impl Ctx {
     fn to_nat(&self, e: &Expr) -> Result<String, String> {
         let x = self.expr(e)?;
         Ok(match e.sort() {
-            Sort::Bool => format!("(if {x} then 1 else 0)"),
+                        Sort::Bool => format!("(if {x} then 1 else 0)"),
             Sort::Bv(_) => x,
             Sort::Int => format!("(Int.emod {x} {}).toNat", pow2(128)),
+            Sort::Data(name) => {
+                return Err(format!(
+                    "datatype sort `{name}` to Nat in Lean corpus (named refusal)"
+                ))
+            }
         })
     }
 }
@@ -269,9 +291,13 @@ fn expr_hash(e: &Expr) -> (u64, usize) {
         Expr::Bv(v, w) => (mix(3, *v as u64) ^ mix(4, *w as u64) ^ (*v >> 64) as u64, vec![]),
         Expr::Var(n, s) => {
             let mut h = 5u64;
-            for b in n.bytes() { h = mix(h, b as u64); }
+            for b in n.bytes() { h = mix(h, b as u64);             }
             (mix(h, format!("{s:?}").len() as u64), vec![])
         }
+        Expr::DataApp(name, args, _) => (
+            name.bytes().fold(20u64, |h, b| mix(h, b as u64)),
+            args.iter().collect(),
+        ),
         Expr::Not(a) => (6, vec![a]),
         Expr::And(v) => (7, v.iter().collect()),
         Expr::Or(v) => (8, v.iter().collect()),
@@ -833,8 +859,11 @@ fn gen_body(
                 let conv = match a.sort {
                     Sort::Bool => format!("(if x{idx} then 1 else 0)"),
                     Sort::Bv(_) => format!("x{idx}"),
-                    Sort::Int => {
+                                        Sort::Int => {
                         format!("(Int.emod x{idx} {}).toNat", pow2(128))
+                    }
+                    Sort::Data(name) => {
+                        panic!("Lean corpus leaf of datatype sort `{name}` (named refusal; tick state is scalar)")
                     }
                 };
                 prelude.push_str(&format!(" |>.push {conv}"));
@@ -1282,6 +1311,9 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
         Sort::Bool => format!("(if {n} then 1 else 0)"),
         Sort::Bv(_) => n.clone(),
         Sort::Int => format!("(Int.emod {n} {}).toNat", pow2(128)),
+        Sort::Data(name) => {
+            panic!("Lean corpus leaf of datatype sort `{name}` (named refusal; tick state is scalar)")
+        }
     }).collect();
     writeln!(out, "  #[{}]", convs.join(", ")).unwrap();
     for (i, (n, sort)) in global_names.iter().enumerate() {
@@ -1306,9 +1338,12 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
             // Push the typed local converted back to Nat env form.
             let idx = ctx.index[&a.target];
             let conv = match a.sort {
-                Sort::Bool => format!("(if x{idx} then 1 else 0)"),
+                                Sort::Bool => format!("(if x{idx} then 1 else 0)"),
                 Sort::Bv(_) => format!("x{idx}"),
                 Sort::Int => format!("(Int.emod x{idx} {}).toNat", pow2(128)),
+                Sort::Data(name) => {
+                    panic!("Lean corpus leaf of datatype sort `{name}` (named refusal; tick state is scalar)")
+                }
             };
             write!(out, " |>.push {conv}").unwrap();
         }

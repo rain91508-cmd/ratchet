@@ -74,7 +74,7 @@ fn empty_census() -> ContractCensus {
 /// encoder census does for `#[ensures(..)]`.
 fn lower_ensures(text: &str) -> (ratchet_formal::Expr, Vec<String>) {
     let expr: syn::Expr = syn::parse_str(text).expect("parse ensures");
-    let (pred, _defs, used, _guards) =
+    let (pred, _defs, used, _guards, _dts) =
         lower_contract_expr(&expr, &empty_census(), true, "specsurface test")
             .expect("lower ensures");
     (pred, used)

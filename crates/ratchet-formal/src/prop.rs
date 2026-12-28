@@ -5051,10 +5051,10 @@ impl Prop {
     pub fn ts_leaf_widths(ts: &TransitionSystem) -> LeafWidths {
         ts.leaves
             .iter()
-            .filter_map(|(name, e)| match e.sort() {
+                        .filter_map(|(name, e)| match e.sort() {
                 crate::smt::Sort::Bool => Some((name.clone(), (false, 1))),
                 crate::smt::Sort::Bv(w) => Some((name.clone(), (false, w))),
-                crate::smt::Sort::Int => None,
+                crate::smt::Sort::Int | crate::smt::Sort::Data(_) => None,
             })
             .collect()
     }
@@ -7065,8 +7065,11 @@ impl Prop {
                         "<=" => Expr::ule(e, c),
                         ">" => Expr::ugt(e, c),
                         ">=" => Expr::uge(e, c),
-                        _ => unreachable!(),
+                                                _ => unreachable!(),
                     }
+                }
+                crate::smt::Sort::Data(name) => {
+                    panic!("property leaf `{name}` is datatype-sorted (named refusal; property leaves are scalar)")
                 }
             }
         };
@@ -7160,8 +7163,13 @@ impl Prop {
                         Sort::Bool => {
                             return Err(
                                 "negation of bool leaf in property arithmetic (named refusal)"
-                                    .to_string(),
+                                                                        .to_string(),
                             )
+                        }
+                        Sort::Data(name) => {
+                            return Err(format!(
+                                "bitwise ~ on datatype `{name}` leaf (named refusal; bit operations need a Bool/BV leaf)"
+                            ))
                         }
                     };
                     Ok((expr, c))
@@ -7253,8 +7261,13 @@ impl Prop {
                         Sort::Int => {
                             return Err(
                                 "$countones on an Int-sorted operand has no width (named refusal; bit functions need a Bool/BV operand)"
-                                    .to_string(),
+                                                                        .to_string(),
                             )
+                        }
+                        Sort::Data(name) => {
+                            return Err(format!(
+                                "$countones on datatype `{name}` operand (named refusal; bit functions need a Bool/BV operand)"
+                            ))
                         }
                     };
                     Ok((sum, ctx.or(Some((false, rw)))))
@@ -7291,8 +7304,13 @@ impl Prop {
                         Sort::Int => {
                             return Err(
                                 "bitwise ~ on an Int-sorted leaf has no width (named refusal; bit operations need a Bool/BV leaf)"
-                                    .to_string(),
+                                                                        .to_string(),
                             )
+                        }
+                        Sort::Data(name) => {
+                            return Err(format!(
+                                "negation of datatype `{name}` in property arithmetic (named refusal)"
+                            ))
                         }
                     };
                     Ok((expr, c))
@@ -7350,7 +7368,12 @@ impl Prop {
                         }
                         Sort::Int => {
                             return Err(format!(
-                                "reduction {op} on an Int-sorted leaf has no width (named refusal; bit operations need a Bool/BV leaf)"
+                                                                "reduction {op} on an Int-sorted leaf has no width (named refusal; bit operations need a Bool/BV leaf)"
+                            ))
+                        }
+                        Sort::Data(name) => {
+                            return Err(format!(
+                                "reduction {op} on datatype `{name}` leaf (named refusal; bit operations need a Bool/BV leaf)"
                             ))
                         }
                     };
@@ -7491,8 +7514,11 @@ impl Prop {
                                 match leaf.sort() {
                                     Sort::Bool => Ok(1),
                                     Sort::Bv(w) => Ok(w),
-                                    Sort::Int => Err(format!(
+                                                                        Sort::Int => Err(format!(
                                         "concatenation operand leaf `{name}` is Int-sorted and has no width (named refusal; concat needs Bool/BV leaves)"
+                                    )),
+                                    Sort::Data(dt) => Err(format!(
+                                        "concatenation operand leaf `{name}` is datatype `{dt}`-sorted (named refusal; concat needs Bool/BV leaves)"
                                     )),
                                 }
                             }
@@ -8099,8 +8125,11 @@ impl Prop {
                         ),
                         // Int leaves are nonnegative count
                         // projections; Euclidean mod 2 is the LSB.
-                        crate::smt::Sort::Int => {
+                                                crate::smt::Sort::Int => {
                             Expr::eq(Expr::urem(e.clone(), Expr::int(2)), Expr::int(1))
+                        }
+                        crate::smt::Sort::Data(name) => {
+                            panic!("system function on datatype `{name}` operand (named refusal; bit functions need a Bool/BV operand)")
                         }
                     }
                 };
@@ -8136,6 +8165,12 @@ impl Prop {
                         crate::smt::Sort::Int => {
                             return Err(format!(
                                 "{} on an Int-sorted operand has no width (named refusal; bit functions need a Bool/BV operand)",
+                                                                kind.name()
+                            ))
+                        }
+                        crate::smt::Sort::Data(name) => {
+                            return Err(format!(
+                                "{} on datatype `{name}` operand (named refusal; bit functions need a Bool/BV operand)",
                                 kind.name()
                             ))
                         }
@@ -11730,13 +11765,16 @@ impl SvExprParser<'_> {
                 .map(|p| SvVal::Prop(subst_prop(&p, &subst)))
         } else {
             parse_prop_expr(&def.body, self.specs, &mut self.spec_stack, &[])
-                .map(|e| {
+                .and_then(|e| {
                     let inner = subst_prop_expr(&e, &subst);
                     match def.ret {
-                        SpecParamTy::Int { width, signed } => SvVal::Expr(
+                        SpecParamTy::Int { width, signed } => Ok(SvVal::Expr(
                             PropExpr::Typed(Box::new(inner), signed, width),
-                        ),
+                        )),
                         SpecParamTy::Bool => unreachable!(),
+                        SpecParamTy::Data { source, .. } => Err(format!(
+                            "datatype spec returning `{source}` in property arithmetic (named refusal; datatype specs discharge in contracts)"
+                        )),
                     }
                 })
         };
@@ -12246,9 +12284,12 @@ fn parse_prop_expr(
             let inner = inner?;
             match def.ret {
                 SpecParamTy::Int { width, signed } => {
-                    Ok(PropExpr::Typed(Box::new(inner), signed, width))
+                                        Ok(PropExpr::Typed(Box::new(inner), signed, width))
                 }
                 SpecParamTy::Bool => unreachable!(),
+                SpecParamTy::Data { source, .. } => Err(format!(
+                    "datatype spec returning `{source}` in property arithmetic (named refusal; datatype specs discharge in contracts)"
+                )),
             }
         }
         other => Err(format!(

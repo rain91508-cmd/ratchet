@@ -228,7 +228,8 @@ fn tier3_translator_gates() {
             ("cap".into(), Sort::Int),
         ],
         body: Expr::BvCmp("<", Box::new(count()), Box::new(cap())),
-        recursive: false,
+                recursive: false,
+        datatypes: Vec::new(),
     };
     let room = FunDef {
         name: "enc_queue_room".into(),
@@ -241,7 +242,8 @@ fn tier3_translator_gates() {
             Expr::BvBin("-", Box::new(cap()), Box::new(count())),
             Expr::int(0),
         ),
-        recursive: false,
+                recursive: false,
+        datatypes: Vec::new(),
     };
     let enc_goal = |bound: i128| {
         Expr::implies(
@@ -264,25 +266,12 @@ fn tier3_translator_gates() {
     let xor_query = |prelude: &str, defs: &[FunDef], goal: &Expr| {
         let mut s = prelude.to_string();
         for d in defs {
-            let params: Vec<String> = d
+                        let params: Vec<String> = d
                 .params
                 .iter()
-                .map(|(n, sort)| {
-                    format!(
-                        "({n} {})",
-                        match sort {
-                            Sort::Bool => "Bool".to_string(),
-                            Sort::Int => "Int".to_string(),
-                            Sort::Bv(w) => format!("(_ BitVec {w})"),
-                        }
-                    )
-                })
+                .map(|(n, sort)| format!("({n} {})", sort.smt()))
                 .collect();
-            let ret = match d.body.sort() {
-                Sort::Bool => "Bool".to_string(),
-                Sort::Int => "Int".to_string(),
-                Sort::Bv(w) => format!("(_ BitVec {w})"),
-            };
+            let ret = d.body.sort().smt();
             s.push_str(&format!(
                 "\n(define-fun {} ({}) {ret} {})",
                 d.name,

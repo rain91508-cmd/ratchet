@@ -87,7 +87,7 @@ fn walk(e: &Expr, ctx: &mut Vec<String>, out: &mut Vec<(String, String)>) {
             walk(b, ctx, out);
             ctx.pop();
         }
-        Expr::App(_, args, _) => {
+        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
             ctx.push("app".into());
             for x in args {
                 walk(x, ctx, out);

@@ -824,6 +824,9 @@ impl Covergroup {
             crate::smt::Sort::Bool => Expr::Bool(v != 0),
             crate::smt::Sort::Bv(w) => Expr::bv(v, w),
             crate::smt::Sort::Int => Expr::int(v as i128),
+            crate::smt::Sort::Data(name) => {
+                panic!("coverage bin over datatype sort `{name}` (named refusal; bins are scalar)")
+            }
         };
         if bin.lo == bin.hi {
             Expr::eq(leaf, lit(bin.lo))

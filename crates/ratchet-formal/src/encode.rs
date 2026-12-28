@@ -1308,9 +1308,14 @@ fn coerce_val_width(val: &Val, ty: &Ty) -> Val {
 
 fn zero_expr(sort: Sort) -> Expr {
     match sort {
-        Sort::Bool => Expr::Bool(false),
+                Sort::Bool => Expr::Bool(false),
         Sort::Bv(w) => Expr::bv(0, w),
         Sort::Int => Expr::int(0),
+        Sort::Data(name) => {
+            panic!(
+                "zero_expr of datatype sort `{name}` (named refusal; transition state is scalar)"
+            )
+        }
     }
 }
 
@@ -8373,9 +8378,12 @@ impl<'a> Lower<'a> {
             .filter_map(|(k, (v, _))| match self.env.cur.get(k) {
                 Some(Expr::Var(n, sort)) => {
                     let lit = match sort {
-                        Sort::Bool => Expr::Bool(*v != 0),
+                                                Sort::Bool => Expr::Bool(*v != 0),
                         Sort::Bv(w) => Expr::bv(*v as u128, *w),
                         Sort::Int => Expr::int(*v),
+                        Sort::Data(name) => {
+                            panic!("concrete local of datatype sort `{name}` (named refusal; transition state is scalar)")
+                        }
                     };
                     Some((n.clone(), lit))
                 }
@@ -8519,31 +8527,43 @@ impl<'a> Lower<'a> {
             }
             e
         };
-        let a_expr = adapt(a_expr, &b_expr);
+                let a_expr = adapt(a_expr, &b_expr);
         let b_expr = adapt(b_expr, &a_expr);
         let (x, y) = unify_signed(a_expr, b_expr, signed);
-        let width = match x.sort() {
-            Sort::Bv(w) => w,
-            Sort::Bool => {
-                return Ok(Val::bool_v(match op {
-                    Eq(_) => Expr::eq(x, y),
-                    Ne(_) => Expr::eq(x, y).not(),
-                    _ => return err("bool binary op outside formal subset"),
-                }))
-            }
-            Sort::Int => {
-                return Ok(Val::bool_v(match op {
-                    Eq(_) => Expr::eq(x, y),
-                    Ne(_) => Expr::eq(x, y).not(),
-                    Lt(_) => Expr::ult(x, y),
-                    Le(_) => Expr::ule(x, y),
-                    Gt(_) => Expr::ugt(x, y),
-                    Ge(_) => Expr::uge(x, y),
-                    _ => return err("Int binary op outside formal subset"),
-                }))
-            }
-        };
-        let result_ty = Ty::Int { width, signed, bits };
+        let width =
+            match x.sort() {
+                Sort::Bv(w) => w,
+                Sort::Bool => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        _ => return err("bool binary op outside formal subset"),
+                    }))
+                }
+                Sort::Data(_) => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        _ => return err(
+                            "datatype binary op outside formal subset (only ==/!=; named refusal)",
+                        ),
+                    }))
+                }
+                Sort::Int => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        Lt(_) => Expr::ult(x, y),
+                        Le(_) => Expr::ule(x, y),
+                        Gt(_) => Expr::ugt(x, y),
+                        Ge(_) => Expr::uge(x, y),
+                        _ => return err("Int binary op outside formal subset"),
+                    }))
+                }
+            };
+        let result_ty = Ty::Int {
+            width,
+            signed, bits };
         let cmp = |e: Expr| Ok(Val::bool_v(e));
         Ok(match op {
             Add(_) => {
@@ -12607,9 +12627,12 @@ impl<'a> Lower<'a> {
                 if let Some(cur) = self.env.cur.get(name) {
                     if let Expr::Var(var_name, sort) = cur {
                         let lit = match sort {
-                            Sort::Bool => Expr::Bool(v != 0),
+                                                        Sort::Bool => Expr::Bool(v != 0),
                             Sort::Bv(w) => Expr::bv(v as u128, *w),
                             Sort::Int => Expr::int(v),
+                            Sort::Data(name) => {
+                                panic!("concrete local of datatype sort `{name}` (named refusal; transition state is scalar)")
+                            }
                         };
                         map.insert(var_name.clone(), lit);
                     }
@@ -13813,19 +13836,36 @@ fn build_contracts(
                 for (k, v) in &subst.consts {
                     census.consts.insert(k.clone(), *v);
                 }
-            }
+                        }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let (mut requires, mut spec_defs, mut specs_used, mut requires_div_guards) =
+        let (mut requires, mut spec_defs, mut specs_used, mut requires_div_guards, mut datatypes) =
             match &m.requires {
                 Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
-                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+                None => (
+                    Expr::Bool(true),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
-        let (mut ensures, ens_defs, ens_used, mut ensures_div_guards) =
+        let (mut ensures, ens_defs, ens_used, mut ensures_div_guards, ens_datatypes) =
             match &m.ensures {
                 Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+                None => (
+                    Expr::Bool(true),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
+        for dt in ens_datatypes {
+            if !datatypes.iter().any(|d| d.name == dt.name) {
+                datatypes.push(dt);
+            }
+        }
         // Probe-in-assertion: substitute derived probe
         // variables with the probe expression lowered at
         // that phase (probe-of-probe iterates to fixpoint).
@@ -13843,7 +13883,7 @@ fn build_contracts(
                     if !in_req && !in_ens {
                         continue;
                     }
-                    let (val, defs, used, guards) = lower_probe_expr(
+                                        let (val, defs, used, guards, _dts) = lower_probe_expr(
                         pexpr,
                         &census,
                         phase,
@@ -13913,9 +13953,10 @@ fn build_contracts(
             method: m.name.clone(),
             requires,
             ensures,
-            arg_shape: Some(arg_shape),
+                        arg_shape: Some(arg_shape),
             ret_shape: Some(ret_shape),
             spec_defs,
+            datatypes,
             specs_used,
             ghost_leaves: census.ghost_leaves.clone(),
             requires_div_guards,
@@ -14384,13 +14425,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         if let Some(c) = fold_const(&coerce(leaf.clone(), sort)) {
                             let name = format!("{}{suffix}", f.name);
                             let init = match sort {
-                                Sort::Bool => Expr::Bool(c != 0),
+                                                                Sort::Bool => Expr::Bool(c != 0),
                                 Sort::Bv(w) => Expr::bv(c as u128, w),
                                 Sort::Int => Expr::int(c),
+                                Sort::Data(name) => {
+                                    panic!("state leaf of datatype sort `{name}` (named refusal; transition state is scalar)")
+                                }
                             };
-                            if let Some(slot) =
-                                ts.init.iter_mut().find(|(n, _)| *n == name)
-                            {
+                            if let Some(slot) = ts.init.iter_mut().find(|(n, _)| *n == name) {
                                 slot.1 = init;
                             }
                         }
@@ -15544,8 +15586,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 let expr = expr.as_ref().ok_or_else(|| {
                     format!("probe {}: read probe without expr", f.name)
                 })?;
-                let rewritten = rewrite_probe_self(&comp, &f.name, expr);
-                let (val, _defs, _used, _guards) = lower_probe_expr(
+                                let rewritten = rewrite_probe_self(&comp, &f.name, expr);
+                let (val, _defs, _used, _guards, _dts) = lower_probe_expr(
                     &rewritten,
                     &census,
                     "pre:",

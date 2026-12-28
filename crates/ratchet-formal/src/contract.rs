@@ -59,8 +59,8 @@
 //! name.
 
 use crate::encode::{ActionFaults, CallerSite, Encoded, MethodSummary};
+use crate::smt::{check_both, DataTypeDef, Expr, FunDef, Query, SolverResult, Sort, Verdict};
 use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
-use crate::smt::{check_both, Expr, FunDef, Query, SolverResult, Sort, Verdict};
 use std::collections::BTreeMap;
 
 /// One callee contract, as parsed from source attributes or
@@ -82,6 +82,10 @@ pub struct Contract {
     /// use no specs, and for captured-leaf specs, which keep
     /// the Tier 1 expansion form.
     pub spec_defs: Vec<FunDef>,
+    /// Inductive datatype definitions referenced by the
+    /// predicates (spec datatypes), declared on every
+    /// discharge query.
+    pub datatypes: Vec<DataTypeDef>,
     /// Source `#[spec]` names used by the predicates, in
     /// first-use order (spec identity in verdicts).
     pub specs_used: Vec<String>,
@@ -153,6 +157,7 @@ impl Contract {
             arg_shape: None,
             ret_shape: None,
             spec_defs: Vec::new(),
+            datatypes: Vec::new(),
             specs_used: Vec::new(),
             ghost_leaves: Vec::new(),
             requires_div_guards: Vec::new(),
@@ -205,6 +210,16 @@ impl Contract {
     /// or supplied as a Tier 2 equivalent. The form's name
     /// must be the reference's application name; without
     /// it, SMT discharge refuses by name.
+    /// Register inductive datatype definitions the
+    /// predicates reference (combinator form).
+    pub fn with_datatypes(mut self, datatypes: Vec<DataTypeDef>) -> Contract {
+        for dt in datatypes {
+            if !self.datatypes.iter().any(|d| d.name == dt.name) {
+                self.datatypes.push(dt);
+            }
+        }
+        self
+    }
     pub fn with_lean_spec_smt_form(mut self, form: FunDef) -> Contract {
         if !self.spec_defs.iter().any(|d| d.name == form.name) {
             self.spec_defs.push(form);
@@ -487,10 +502,7 @@ impl ContractProof {
             && !self.ensures_assumed
             && (self.ensures_proven()
                 || (self.ensures_legs.is_empty() && self.never_panics_proven()))
-            && self
-                .never_panics_legs
-                .iter()
-                .all(|(_, l)| leg_unsat(l))
+            && self.never_panics_legs.iter().all(|(_, l)| leg_unsat(l))
             && self.variant_proven()
             && self.loop_invariant_proven()
             && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
@@ -719,10 +731,8 @@ pub fn discharge_contract_with_sites(
         contract
     } else {
         let mut c = contract.clone();
-        c.requires =
-            crate::leanspec::coerce_lean_spec_args(&c.requires, &c.spec_defs)?;
-        c.ensures =
-            crate::leanspec::coerce_lean_spec_args(&c.ensures, &c.spec_defs)?;
+        c.requires = crate::leanspec::coerce_lean_spec_args(&c.requires, &c.spec_defs)?;
+        c.ensures = crate::leanspec::coerce_lean_spec_args(&c.ensures, &c.spec_defs)?;
         contract_owned = c;
         &contract_owned
     };
@@ -775,9 +785,9 @@ pub fn discharge_contract_with_sites(
     // div-guard legs additionally require no sites, so a
     // cut proved using a site contract never imports that
     // dependency into the ensures leg.
-    let has_loop_inv = records.iter().any(|r| {
-        r.faults.iter().any(|(c, _)| c == "loop-invariant")
-    });
+    let has_loop_inv = records
+        .iter()
+        .any(|r| r.faults.iter().any(|(c, _)| c == "loop-invariant"));
     let mut loop_invariant_legs: Vec<(String, Leg)> = Vec::new();
     let mut loop_census: Vec<String> = Vec::new();
     let mut leg_records: Vec<&ActionFaults> = Vec::new();
@@ -828,8 +838,10 @@ pub fn discharge_contract_with_sites(
                 continue;
             }
             let mut q = Query::new();
+            q.define_datatypes(&contract.datatypes);
             q.define_all(&contract.spec_defs);
             for site in sites {
+                q.define_datatypes(&site.datatypes);
                 q.define_all(&site.spec_defs);
             }
             unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
@@ -839,9 +851,7 @@ pub fn discharge_contract_with_sites(
                 q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
                 for other in &enc.methods {
                     if other.called_input != summary.called_input {
-                        q.assert(
-                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
-                        );
+                        q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
                     }
                 }
                 if contract.has_contract_predicate {
@@ -859,10 +869,7 @@ pub fn discharge_contract_with_sites(
             if leg_unsat(&leg) && !rec.loop_inv_cuts.is_empty() {
                 cut_proven_bases.push(rec.base.clone());
             }
-            loop_invariant_legs.push((
-                format!("{} loop-invariant", rec.base),
-                leg,
-            ));
+            loop_invariant_legs.push((format!("{} loop-invariant", rec.base), leg));
         }
     }
     // Ensures legs: discharged, unless this is an axiom
@@ -875,13 +882,12 @@ pub fn discharge_contract_with_sites(
             contract.axiom.as_deref().unwrap_or("?")
         ));
     } else if !contract.has_contract_predicate {
-        not_run.push(
-            "ensures: action-only totality marker, no contract predicate".to_string(),
-        );
+        not_run.push("ensures: action-only totality marker, no contract predicate".to_string());
     } else {
         for summary in &summaries {
             let subst = callee_subst(summary, contract)?;
             let mut q = Query::new();
+            q.define_datatypes(&contract.datatypes);
             q.define_all(&contract.spec_defs);
             ts.unroll_tick(&mut q, 0);
             inv_at(&mut q, 0);
@@ -927,15 +933,14 @@ pub fn discharge_contract_with_sites(
             let subst = callee_subst(summary, contract)?;
             for (gi, g) in contract.ensures_div_guards.iter().enumerate() {
                 let mut q = Query::new();
+                q.define_datatypes(&contract.datatypes);
                 q.define_all(&contract.spec_defs);
                 ts.unroll_tick(&mut q, 0);
                 inv_at(&mut q, 0);
                 q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
                 for other in &enc.methods {
                     if other.called_input != summary.called_input {
-                        q.assert(
-                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
-                        );
+                        q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
                     }
                 }
                 q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
@@ -951,10 +956,7 @@ pub fn discharge_contract_with_sites(
                     }
                 }
                 q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
-                div_guard_legs.push((
-                    format!("{} guard{gi} {g}", summary.base),
-                    check_both(&q),
-                ));
+                div_guard_legs.push((format!("{} guard{gi} {g}", summary.base), check_both(&q)));
             }
         }
     }
@@ -972,8 +974,10 @@ pub fn discharge_contract_with_sites(
     if contract.never_panics || contract.total || has_loop_inv {
         for rec in &leg_records {
             let mut q = Query::new();
+            q.define_datatypes(&contract.datatypes);
             q.define_all(&contract.spec_defs);
             for site in sites {
+                q.define_datatypes(&site.datatypes);
                 q.define_all(&site.spec_defs);
             }
             unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
@@ -983,9 +987,7 @@ pub fn discharge_contract_with_sites(
                 q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
                 for other in &enc.methods {
                     if other.called_input != summary.called_input {
-                        q.assert(
-                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
-                        );
+                        q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
                     }
                 }
                 if contract.has_contract_predicate {
@@ -1020,10 +1022,7 @@ pub fn discharge_contract_with_sites(
             if !variant_bad.is_empty() {
                 let mut vq = q.clone();
                 vq.assert(ts.at_cycle(&Expr::or(variant_bad), 0));
-                variant_legs.push((
-                    format!("{} termination-variant", rec.base),
-                    check_both(&vq),
-                ));
+                variant_legs.push((format!("{} termination-variant", rec.base), check_both(&vq)));
             }
             // Variant obligations discharge in their own
             // leg above; never-panics keeps every other
@@ -1081,81 +1080,80 @@ pub fn discharge_contract_with_sites(
         };
         (mk(), mk())
     };
-    let (cover, requires_violable, ensures_nontrivial) =
-        if contract.has_contract_predicate {
-            let summary = summaries[0];
-            let subst = callee_subst(summary, contract)?;
-            // Adaptive cover depth: most preconditions are
-            // reachable in 1-2 ticks; the full 4-tick unroll
-            // is only needed when shallower covers are
-            // definitely UNSAT.
-            let mut cover = None;
-            for depth in [1usize, 2, 4] {
-                let mut q = Query::new();
-                q.define_all(&contract.spec_defs);
-                ts.unroll(&mut q, depth);
-                let mut covers = Vec::new();
-                for t in 0..depth {
-                    covers.push(Expr::and(vec![
-                        Expr::bool_var(format!("{}@{t}", summary.called_input)),
-                        ts.at_cycle(&contract.requires.subst(&subst), t),
-                    ]));
-                }
-                q.assert(Expr::or(covers));
-                let leg = check_both(&q);
-                let definite_unsat = leg_unsat(&leg);
-                cover = Some(leg);
-                if !definite_unsat {
-                    break;
-                }
-            }
-            let cover = cover.unwrap();
-            let abstract_inv = invariant.map(|inv| {
-                let map: BTreeMap<String, Expr> = ts
-                    .state
-                    .iter()
-                    .map(|v| {
-                        (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort))
-                    })
-                    .collect();
-                inv.subst(&map)
-            });
+    let (cover, requires_violable, ensures_nontrivial) = if contract.has_contract_predicate {
+        let summary = summaries[0];
+        let subst = callee_subst(summary, contract)?;
+        // Adaptive cover depth: most preconditions are
+        // reachable in 1-2 ticks; the full 4-tick unroll
+        // is only needed when shallower covers are
+        // definitely UNSAT.
+        let mut cover = None;
+        for depth in [1usize, 2, 4] {
             let mut q = Query::new();
+            q.define_datatypes(&contract.datatypes);
             q.define_all(&contract.spec_defs);
-            if let Some(inv) = &abstract_inv {
-                q.assert(inv.clone());
+            ts.unroll(&mut q, depth);
+            let mut covers = Vec::new();
+            for t in 0..depth {
+                covers.push(Expr::and(vec![
+                    Expr::bool_var(format!("{}@{t}", summary.called_input)),
+                    ts.at_cycle(&contract.requires.subst(&subst), t),
+                ]));
             }
-            q.assert(contract.requires.clone().not());
-            let requires_violable = check_both(&q);
-            let mut q = Query::new();
-            q.define_all(&contract.spec_defs);
-            if let Some(inv) = &abstract_inv {
-                q.assert(inv.clone());
+            q.assert(Expr::or(covers));
+            let leg = check_both(&q);
+            let definite_unsat = leg_unsat(&leg);
+            cover = Some(leg);
+            if !definite_unsat {
+                break;
             }
-            q.assert(contract.requires.clone());
-            q.assert(contract.ensures.clone().not());
-            let ensures_nontrivial = check_both(&q);
-            (cover, requires_violable, ensures_nontrivial)
-        } else {
-            let mut q = Query::new();
-            q.define_all(&contract.spec_defs);
-            ts.unroll_tick(&mut q, 0);
-            inv_at(&mut q, 0);
-            let cover = check_both(&q);
-            not_run.push(
-                "requires-violable: action-only totality marker, no requires predicate"
-                    .to_string(),
-            );
-            not_run.push(
-                "ensures-nontrivial: action-only totality marker, no ensures predicate"
-                    .to_string(),
-            );
-            (
-                cover,
-                not_run_leg("action-only totality marker"),
-                not_run_leg("action-only totality marker"),
-            )
-        };
+        }
+        let cover = cover.unwrap();
+        let abstract_inv = invariant.map(|inv| {
+            let map: BTreeMap<String, Expr> = ts
+                .state
+                .iter()
+                .map(|v| (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort)))
+                .collect();
+            inv.subst(&map)
+        });
+        let mut q = Query::new();
+        q.define_datatypes(&contract.datatypes);
+        q.define_all(&contract.spec_defs);
+        if let Some(inv) = &abstract_inv {
+            q.assert(inv.clone());
+        }
+        q.assert(contract.requires.clone().not());
+        let requires_violable = check_both(&q);
+        let mut q = Query::new();
+        q.define_datatypes(&contract.datatypes);
+        q.define_all(&contract.spec_defs);
+        if let Some(inv) = &abstract_inv {
+            q.assert(inv.clone());
+        }
+        q.assert(contract.requires.clone());
+        q.assert(contract.ensures.clone().not());
+        let ensures_nontrivial = check_both(&q);
+        (cover, requires_violable, ensures_nontrivial)
+    } else {
+        let mut q = Query::new();
+        q.define_datatypes(&contract.datatypes);
+        q.define_all(&contract.spec_defs);
+        ts.unroll_tick(&mut q, 0);
+        inv_at(&mut q, 0);
+        let cover = check_both(&q);
+        not_run.push(
+            "requires-violable: action-only totality marker, no requires predicate".to_string(),
+        );
+        not_run.push(
+            "ensures-nontrivial: action-only totality marker, no ensures predicate".to_string(),
+        );
+        (
+            cover,
+            not_run_leg("action-only totality marker"),
+            not_run_leg("action-only totality marker"),
+        )
+    };
     // Axiom / residue / assumption listing: own axiom plus
     // every site dependency the never-panics legs assumed.
     let mut axioms_used: Vec<String> = Vec::new();
@@ -1232,11 +1230,7 @@ pub fn discharge_contract_with_sites(
 /// excluded (one occurrence each): the never-panics query
 /// shape, where the action's own `attempt => ok` call
 /// constraints must not assume the readiness being proved.
-fn unroll_tick_excluding(
-    ts: &crate::ts::TransitionSystem,
-    q: &mut Query,
-    exclude: &[Expr],
-) {
+fn unroll_tick_excluding(ts: &crate::ts::TransitionSystem, q: &mut Query, exclude: &[Expr]) {
     for a in &ts.step {
         let lhs = Expr::var(format!("{}@0", a.target), a.sort);
         q.assert(Expr::eq(lhs, ts.at_cycle(&a.expr, 0)));
@@ -1250,10 +1244,7 @@ fn unroll_tick_excluding(
         q.assert(ts.at_cycle(c, 0));
     }
     for (name, expr) in &ts.next_state {
-        let lhs = Expr::var(
-            format!("{name}@1"),
-            ts.state_sort(name).expect("next var"),
-        );
+        let lhs = Expr::var(format!("{name}@1"), ts.state_sort(name).expect("next var"));
         q.assert(Expr::eq(lhs, ts.at_cycle(expr, 0)));
     }
 }
@@ -1281,6 +1272,7 @@ pub struct SiteContract {
     /// Tier 2 spec definitions the projected predicates
     /// reference; registered on the caller query.
     pub spec_defs: Vec<FunDef>,
+    pub datatypes: Vec<DataTypeDef>,
     /// Source spec names used by the contract.
     pub specs_used: Vec<String>,
     /// Contract identity (`Component.method`) assumed at
@@ -1389,17 +1381,17 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
             .iter()
             .map(|(suffix, e)| (suffix.clone(), e.sort()))
             .collect();
-        site_arg.sort_by(|a,b| a.0.cmp(&b.0));
+        site_arg.sort_by(|a, b| a.0.cmp(&b.0));
         let mut site_ret: Vec<(String, Sort)> = site
             .ret_inputs
             .iter()
             .map(|(suffix, _, sort)| (suffix.clone(), *sort))
             .collect();
-        site_ret.sort_by(|a,b| a.0.cmp(&b.0));
+        site_ret.sort_by(|a, b| a.0.cmp(&b.0));
         let mut arg_shape = arg_shape.clone();
-        arg_shape.sort_by(|a,b| a.0.cmp(&b.0));
+        arg_shape.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ret_shape = ret_shape.clone();
-        ret_shape.sort_by(|a,b| a.0.cmp(&b.0));
+        ret_shape.sort_by(|a, b| a.0.cmp(&b.0));
         let (arg_shape, ret_shape) = (&arg_shape, &ret_shape);
         if &site_arg != arg_shape || &site_ret != ret_shape {
             return Err(format!(
@@ -1489,6 +1481,7 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
         requires_residue: residue,
         ensures_dropped: dropped,
         spec_defs: contract.spec_defs.clone(),
+        datatypes: contract.datatypes.clone(),
         specs_used: contract.specs_used.clone(),
         contract_name: contract.name(),
         axioms_used: contract.axiom.iter().cloned().collect(),
@@ -1519,6 +1512,7 @@ pub fn caller_discharge_bad(
     let ts = &enc.ts;
     let mut q = Query::new();
     for s in sites {
+        q.define_datatypes(&s.datatypes);
         q.define_all(&s.spec_defs);
     }
     ts.unroll_tick(&mut q, 0);
@@ -1786,25 +1780,23 @@ pub fn lower_contract_expr(
     census: &ContractCensus,
     allow_ok: bool,
     ctx: &str,
-) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>, Vec<DataTypeDef>), String> {
     let mut state = LowerState::default();
     collect_guards(e, census, allow_ok, ctx, None, &BTreeMap::new(), &mut state);
-    let out = lower_expr(
-        e,
-        census,
-        allow_ok,
-        ctx,
-        None,
-        &BTreeMap::new(),
-        &mut state,
-    )?;
+    let out = lower_expr(e, census, allow_ok, ctx, None, &BTreeMap::new(), &mut state)?;
     if out.expr.sort() != Sort::Bool {
         return Err(format!(
             "{ctx}: contract predicate must be bool, got {:?} (named refusal)",
             out.expr.sort()
         ));
     }
-    Ok((out.expr, state.defs, state.used, state.obligations))
+    Ok((
+        out.expr,
+        state.defs,
+        state.used,
+        state.obligations,
+        census.specs.datatype_defs(),
+    ))
 }
 
 /// Lower a probe `expr = ...` value at one phase
@@ -1818,13 +1810,21 @@ pub fn lower_probe_expr(
     census: &ContractCensus,
     phase: &str,
     ctx: &str,
-) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>, Vec<DataTypeDef>), String> {
     let mut census = census.clone();
     census.args.clear();
     census.ret.clear();
     census.family_param = None;
     let mut state = LowerState::default();
-    collect_guards(e, &census, false, ctx, Some(phase), &BTreeMap::new(), &mut state);
+    collect_guards(
+        e,
+        &census,
+        false,
+        ctx,
+        Some(phase),
+        &BTreeMap::new(),
+        &mut state,
+    );
     let out = lower_expr(
         e,
         &census,
@@ -1834,7 +1834,13 @@ pub fn lower_probe_expr(
         &BTreeMap::new(),
         &mut state,
     )?;
-    Ok((out.expr, state.defs, state.used, state.obligations))
+    Ok((
+        out.expr,
+        state.defs,
+        state.used,
+        state.obligations,
+        census.specs.datatype_defs(),
+    ))
 }
 
 /// Lower `lean_spec("Qualified.Name", args..)` (Tier 3
@@ -2007,15 +2013,9 @@ fn collect_guards(
         }
     }
     match e {
-        syn::Expr::Paren(p) => {
-            collect_guards(&p.expr, census, allow_ok, ctx, phase, env, state)
-        }
-        syn::Expr::Group(g) => {
-            collect_guards(&g.expr, census, allow_ok, ctx, phase, env, state)
-        }
-        syn::Expr::Unary(u) => {
-            collect_guards(&u.expr, census, allow_ok, ctx, phase, env, state)
-        }
+        syn::Expr::Paren(p) => collect_guards(&p.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Group(g) => collect_guards(&g.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Unary(u) => collect_guards(&u.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Binary(b) => {
             let nonzero = match b.op {
                 syn::BinOp::And(_) => Some(true),
@@ -2077,7 +2077,7 @@ fn lower_expr(
     census: &ContractCensus,
     allow_ok: bool,
     ctx: &str,
-    phase: Option<&str>, // "pre:" / "post:" for self leaves
+    phase: Option<&str>,             // "pre:" / "post:" for self leaves
     env: &BTreeMap<String, Lowered>, // spec parameters
     state: &mut LowerState,
 ) -> Result<Lowered, String> {
@@ -2085,9 +2085,7 @@ fn lower_expr(
         syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Block(b) => match b.block.stmts.as_slice() {
-            [syn::Stmt::Expr(e, None)] => {
-                lower_expr(e, census, allow_ok, ctx, phase, env, state)
-            }
+            [syn::Stmt::Expr(e, None)] => lower_expr(e, census, allow_ok, ctx, phase, env, state),
             _ => Err(format!(
                 "{ctx}: block must be a single expression (named refusal)"
             )),
@@ -2133,6 +2131,19 @@ fn lower_expr(
                 .last()
                 .map(|s| s.ident.to_string())
                 .unwrap_or_default();
+            if p.path.segments.len() == 2 {
+                let ty = p.path.segments[0].ident.to_string();
+                if let Some(dt) = census.specs.datatype(&ty) {
+                    let ctor = format!("{ty}_{name}");
+                    return dt
+                        .construct(&ctor, Vec::new())
+                        .map(|expr| Lowered {
+                            expr,
+                            signed: false,
+                        })
+                        .map_err(|e| format!("{ctx}: {e}"));
+                }
+            }
             if p.path.segments.len() != 1 {
                 return Err(format!(
                     "{ctx}: path `{name}` outside contract fragment (named refusal)"
@@ -2173,14 +2184,18 @@ fn lower_expr(
                 )),
             }
         }
-        syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase, env),
+        syn::Expr::Field(_) | syn::Expr::Index(_) => {
+            lower_place(e, census, allow_ok, ctx, phase, env)
+        }
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
             // wrapping_add/sub/mul: BV arithmetic already
             // wraps; no overflow obligation (probe exprs
             // commonly spell these).
-            if matches!(mname.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul")
-                && mc.args.len() == 1
+            if matches!(
+                mname.as_str(),
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            ) && mc.args.len() == 1
             {
                 let l = lower_expr(&mc.receiver, census, allow_ok, ctx, phase, env, state)?;
                 let r = lower_expr(&mc.args[0], census, allow_ok, ctx, phase, env, state)?;
@@ -2252,6 +2267,53 @@ fn lower_expr(
                     .unwrap_or_default(),
                 _ => String::new(),
             };
+            // Datatype constructor `List::Cons(..)` and the
+            // transparent `Box::new(..)` indirection.
+            if let syn::Expr::Path(p) = &*c.func {
+                if p.path.segments.len() == 2 {
+                    let ty = p.path.segments[0].ident.to_string();
+                    if ty == "Box" && fname == "new" && c.args.len() == 1 {
+                        return lower_expr(&c.args[0], census, allow_ok, ctx, phase, env, state);
+                    }
+                    if let Some(dt) = census.specs.datatype(&ty).cloned() {
+                        let ctor = format!("{ty}_{fname}");
+                        let fields = dt
+                            .ctors
+                            .iter()
+                            .find(|(n, _)| n == &ctor)
+                            .map(|(_, f)| f.clone());
+                        let Some(fields) = fields else {
+                            return Err(format!(
+                                "{ctx}: datatype `{ty}` has no constructor `{fname}` (named refusal)"
+                            ));
+                        };
+                        if c.args.len() != fields.len() {
+                            return Err(format!(
+                                "{ctx}: constructor `{ty}::{fname}` takes {} field(s), got {} (named refusal)",
+                                fields.len(),
+                                c.args.len()
+                            ));
+                        }
+                        let mut arg_exprs = Vec::new();
+                        for ((_, fsort), arg) in fields.iter().zip(c.args.iter()) {
+                            let lowered =
+                                lower_expr(arg, census, allow_ok, ctx, phase, env, state)?;
+                            let expr = match (&lowered.expr, fsort) {
+                                (Expr::Bv(v, 64), Sort::Bv(w)) if *w != 64 => Expr::bv(*v, *w),
+                                _ => lowered.expr,
+                            };
+                            arg_exprs.push(expr);
+                        }
+                        return dt
+                            .construct(&ctor, arg_exprs)
+                            .map(|expr| Lowered {
+                                expr,
+                                signed: false,
+                            })
+                            .map_err(|e| format!("{ctx}: {e}"));
+                    }
+                }
+            }
             match fname.as_str() {
                 "old" | "post" if c.args.len() == 1 => {
                     let ph = if fname == "old" { "pre:" } else { "post:" };
@@ -2274,6 +2336,7 @@ fn lower_expr(
         syn::Expr::Unary(u) => {
             let v = lower_expr(&u.expr, census, allow_ok, ctx, phase, env, state)?;
             match u.op {
+                syn::UnOp::Deref(_) => Ok(v),
                 syn::UnOp::Not(_) => {
                     if v.expr.sort() != Sort::Bool {
                         return Err(format!("{ctx}: `!` on non-bool (named refusal)"));
@@ -2311,10 +2374,7 @@ fn lower_expr(
             // bool position, or a predicate spec in an
             // arithmetic position, refuses here rather than
             // panicking in an Expr constructor).
-            let bool_op = matches!(
-                b.op,
-                And(_) | Or(_)
-            );
+            let bool_op = matches!(b.op, And(_) | Or(_));
             if bool_op && (l.expr.sort() != Sort::Bool || r.expr.sort() != Sort::Bool) {
                 return Err(format!(
                     "{ctx}: boolean operator on non-bool operand(s) {:?}/{:?} (a value spec is not a predicate; named refusal)",
@@ -2324,8 +2384,17 @@ fn lower_expr(
             }
             let arith_op = matches!(
                 b.op,
-                Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_)
-                | Lt(_) | Le(_) | Gt(_) | Ge(_) | Eq(_) | Ne(_)
+                Add(_)
+                    | Sub(_)
+                    | Mul(_)
+                    | Div(_)
+                    | Rem(_)
+                    | Lt(_)
+                    | Le(_)
+                    | Gt(_)
+                    | Ge(_)
+                    | Eq(_)
+                    | Ne(_)
             );
             if arith_op
                 && !matches!(b.op, Eq(_) | Ne(_))
@@ -2335,7 +2404,24 @@ fn lower_expr(
                     "{ctx}: arithmetic/comparison operator on bool operand(s) (a predicate spec is not a value; named refusal)"
                 ));
             }
+            if arith_op
+                && !matches!(b.op, Eq(_) | Ne(_))
+                && (l.expr.sort().is_data() || r.expr.sort().is_data())
+            {
+                return Err(format!(
+                    "{ctx}: arithmetic/comparison operator on datatype operand(s) {:?}/{:?} (only ==/!=; named refusal)",
+                    l.expr.sort(),
+                    r.expr.sort()
+                ));
+            }
             if matches!(b.op, Eq(_) | Ne(_)) && l.expr.sort() != r.expr.sort() {
+                if l.expr.sort().is_data() || r.expr.sort().is_data() {
+                    return Err(format!(
+                        "{ctx}: equality between datatype and non-datatype operand(s) {:?}/{:?} (named refusal)",
+                        l.expr.sort(),
+                        r.expr.sort()
+                    ));
+                }
                 // Literal-width repair is coerce_pair's job
                 // inside Expr::eq; a Bool vs integer equality
                 // is a sort error by name.
@@ -2407,14 +2493,13 @@ fn lower_expr(
                         e.free_vars(&mut vars);
                         let mut apps = Vec::new();
                         e.app_names(&mut apps);
-                        if vars.is_empty() && apps.is_empty() {
+                        if vars.is_empty() && apps.is_empty() && !e.has_data_app() {
                             Some(e.eval(&BTreeMap::new()))
                         } else {
                             None
                         }
                     };
-                    let denom_const: Option<i128> =
-                        closed_const(&r.expr).map(|v| v as i128);
+                    let denom_const: Option<i128> = closed_const(&r.expr).map(|v| v as i128);
                     if denom_const == Some(0) {
                         return Err(format!(
                             "{ctx}: division by const zero in contract/spec predicate (named refusal)"
@@ -2427,6 +2512,11 @@ fn lower_expr(
                             Sort::Bool => {
                                 return Err(format!(
                                     "{ctx}: division by bool operand (named refusal)"
+                                ))
+                            }
+                            Sort::Data(name) => {
+                                return Err(format!(
+                                    "{ctx}: division by datatype `{name}` operand (named refusal)"
                                 ))
                             }
                         };
@@ -2449,11 +2539,8 @@ fn lower_expr(
                                 // Only obligate when the
                                 // numerator is not a const
                                 // other than INT_MIN.
-                                let numer_const = closed_const(&l.expr)
-                                    .map(|v| v & mask);
-                                if numer_const != Some(1u128 << (w - 1))
-                                    && numer_const.is_none()
-                                {
+                                let numer_const = closed_const(&l.expr).map(|v| v & mask);
+                                if numer_const != Some(1u128 << (w - 1)) && numer_const.is_none() {
                                     state.obligate(
                                         Expr::and(vec![
                                             Expr::eq(l.expr.clone(), min),
@@ -2491,9 +2578,7 @@ fn lower_expr(
             // expression per branch, else required.
             let cond = lower_expr(&i.cond, census, allow_ok, ctx, phase, env, state)?;
             if cond.expr.sort() != Sort::Bool {
-                return Err(format!(
-                    "{ctx}: if condition must be bool (named refusal)"
-                ));
+                return Err(format!("{ctx}: if condition must be bool (named refusal)"));
             }
             fn tail<'a>(block: &'a syn::Block, ctx: &str) -> Result<&'a syn::Expr, String> {
                 match block.stmts.as_slice() {
@@ -2503,7 +2588,15 @@ fn lower_expr(
                     )),
                 }
             };
-            let then = lower_expr(tail(&i.then_branch, ctx)?, census, allow_ok, ctx, phase, env, state)?;
+            let then = lower_expr(
+                tail(&i.then_branch, ctx)?,
+                census,
+                allow_ok,
+                ctx,
+                phase,
+                env,
+                state,
+            )?;
             let else_expr = match &i.else_branch {
                 Some((_, e)) => e,
                 None => {
@@ -2520,7 +2613,10 @@ fn lower_expr(
             let resize_lit = |a: Lowered, b: &Lowered| -> Lowered {
                 if let (Expr::Bv(v, 64), Sort::Bv(w)) = (&a.expr, b.expr.sort()) {
                     if w != 64 {
-                        return Lowered { expr: Expr::bv(*v, w), signed: a.signed };
+                        return Lowered {
+                            expr: Expr::bv(*v, w),
+                            signed: a.signed,
+                        };
                     }
                 }
                 a
@@ -2539,6 +2635,8 @@ fn lower_expr(
                 expr: Expr::ite(cond.expr, then.expr, els.expr),
             })
         }
+        syn::Expr::Reference(r) => lower_expr(&r.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Match(m) => lower_match(m, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Cast(c) => {
             let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, state)?;
             let ty = match &*c.ty {
@@ -2666,9 +2764,7 @@ fn self_field_place(
                     let id = p.path.segments.last()?.ident.to_string();
                     if Some(&id) == census.family_param.as_ref() {
                         "[idx]".to_string()
-                    } else if let Some(Expr::Bv(v, 64)) =
-                        env.get(&id).map(|l| &l.expr)
-                    {
+                    } else if let Some(Expr::Bv(v, 64)) = env.get(&id).map(|l| &l.expr) {
                         // Bound quantification variable (or a
                         // spec parameter bound to a literal):
                         // the index is this unrolled element.
@@ -2740,9 +2836,7 @@ fn lower_place(
                             .unwrap_or_default();
                         if Some(&id) == census.family_param.as_ref() {
                             "[idx]".to_string()
-                        } else if let Some(Expr::Bv(v, 64)) =
-                            env.get(&id).map(|l| &l.expr)
-                        {
+                        } else if let Some(Expr::Bv(v, 64)) = env.get(&id).map(|l| &l.expr) {
                             format!("[{v}]")
                         } else {
                             return Err(format!(
@@ -2867,6 +2961,216 @@ fn const_bound(e: &syn::Expr, census: &ContractCensus, ctx: &str) -> Result<i128
 /// contract leaf root (`self`/`ok`/`ret`/`result`/`old`/
 /// `post`); shadowing refuses by name. An empty range is
 /// `true` for forall, `false` for exists.
+
+/// Lower a datatype `match`: scrutinee of datatype sort,
+/// flat constructor patterns with binder/wildcard fields
+/// (nested patterns refuse by name), optional guards, and
+/// a wildcard arm. Exhaustiveness is checked: every
+/// constructor covered or a wildcard present, duplicates
+/// refuse. Semantics: ite chain over constructor testers,
+/// binders bound to selector applications (selectors are
+/// total in SMT-LIB; the tester guard makes the taken arm
+/// the only one whose selectors are meaningful).
+#[allow(clippy::too_many_arguments)]
+fn lower_match(
+    m: &syn::ExprMatch,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    let scrut = lower_expr(&m.expr, census, allow_ok, ctx, phase, env, state)?;
+    let Sort::Data(sort_name) = scrut.expr.sort() else {
+        return Err(format!(
+            "{ctx}: match scrutinee sort {:?} is not a datatype (named refusal)",
+            scrut.expr.sort()
+        ));
+    };
+    let dt = census
+        .specs
+        .datatypes
+        .values()
+        .find(|d| d.name == sort_name)
+        .cloned()
+        .ok_or_else(|| {
+            format!("{ctx}: datatype sort `{sort_name}` not in census (named refusal)")
+        })?;
+    // Source type name: constructor SMT names are
+    // `Type_Ctor`; recover Type from any constructor.
+    let mut covered: Vec<String> = Vec::new();
+    let mut has_wildcard = false;
+    let mut arms: Vec<(Option<Expr>, Lowered)> = Vec::new();
+    for arm in &m.arms {
+        let mut arm_env = env.clone();
+        let cond: Option<Expr> = match &arm.pat {
+            syn::Pat::Wild(_) => {
+                has_wildcard = true;
+                None
+            }
+            syn::Pat::Ident(p) if p.subpat.is_none() => {
+                // Bare binder: binds the whole scrutinee.
+                has_wildcard = true;
+                arm_env.insert(p.ident.to_string(), scrut.clone());
+                None
+            }
+            syn::Pat::Path(p) if p.path.segments.len() == 2 => {
+                let ty = p.path.segments[0].ident.to_string();
+                let ctor_src = p.path.segments[1].ident.to_string();
+                let ctor = format!("{ty}_{ctor_src}");
+                if covered.contains(&ctor) {
+                    return Err(format!(
+                        "{ctx}: duplicate match arm for constructor `{ty}::{ctor_src}` (named refusal)"
+                    ));
+                }
+                covered.push(ctor.clone());
+                Some(
+                    dt.is_ctor(&ctor, scrut.expr.clone())
+                        .map_err(|e| format!("{ctx}: {e}"))?,
+                )
+            }
+            syn::Pat::TupleStruct(t) if t.path.segments.len() == 2 => {
+                let ty = t.path.segments[0].ident.to_string();
+                let ctor_src = t.path.segments[1].ident.to_string();
+                let ctor = format!("{ty}_{ctor_src}");
+                if covered.contains(&ctor) {
+                    return Err(format!(
+                        "{ctx}: duplicate match arm for constructor `{ty}::{ctor_src}` (named refusal)"
+                    ));
+                }
+                covered.push(ctor.clone());
+                let fields = dt
+                    .ctors
+                    .iter()
+                    .find(|(n, _)| n == &ctor)
+                    .map(|(_, f)| f.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "{ctx}: datatype `{ty}` has no constructor `{ctor_src}` (named refusal)"
+                        )
+                    })?;
+                if t.elems.len() != fields.len() {
+                    return Err(format!(
+                        "{ctx}: match pattern `{ty}::{ctor_src}` binds {} field(s), constructor has {} (named refusal)",
+                        t.elems.len(),
+                        fields.len()
+                    ));
+                }
+                for (i, elem) in t.elems.iter().enumerate() {
+                    match elem {
+                        syn::Pat::Wild(_) => {}
+                        syn::Pat::Ident(p) if p.subpat.is_none() => {
+                            let sel = dt
+                                .select(&ctor, i, scrut.expr.clone())
+                                .map_err(|e| format!("{ctx}: {e}"))?;
+                            arm_env.insert(
+                                p.ident.to_string(),
+                                Lowered { expr: sel, signed: false },
+                            );
+                        }
+                        syn::Pat::Reference(r) => match &*r.pat {
+                            syn::Pat::Ident(p) if p.subpat.is_none() => {
+                                let sel = dt
+                                    .select(&ctor, i, scrut.expr.clone())
+                                    .map_err(|e| format!("{ctx}: {e}"))?;
+                                arm_env.insert(
+                                    p.ident.to_string(),
+                                    Lowered { expr: sel, signed: false },
+                                );
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{ctx}: nested match pattern field (flat binder/wildcard only; named refusal)"
+                                ))
+                            }
+                        },
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: nested match pattern field (flat binder/wildcard only; named refusal)"
+                            ))
+                        }
+                    }
+                }
+                Some(
+                    dt.is_ctor(&ctor, scrut.expr.clone())
+                        .map_err(|e| format!("{ctx}: {e}"))?,
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "{ctx}: match pattern outside datatype fragment (constructor/wildcard/binder only; named refusal)"
+                ))
+            }
+        };
+        let cond = match (&arm.guard, cond) {
+            (Some((_, guard)), Some(c)) => {
+                let g = lower_expr(guard, census, allow_ok, ctx, phase, &arm_env, state)?;
+                if g.expr.sort() != Sort::Bool {
+                    return Err(format!("{ctx}: match guard must be bool (named refusal)"));
+                }
+                Some(Expr::and(vec![c, g.expr]))
+            }
+            (Some((_, guard)), None) => {
+                let g = lower_expr(guard, census, allow_ok, ctx, phase, &arm_env, state)?;
+                if g.expr.sort() != Sort::Bool {
+                    return Err(format!("{ctx}: match guard must be bool (named refusal)"));
+                }
+                Some(g.expr)
+            }
+            (None, c) => c,
+        };
+        let body = lower_expr(&arm.body, census, allow_ok, ctx, phase, &arm_env, state)?;
+        arms.push((cond, body));
+    }
+    if !has_wildcard {
+        for (ctor, _) in &dt.ctors {
+            if !covered.contains(ctor) {
+                return Err(format!(
+                    "{ctx}: non-exhaustive datatype match: constructor `{ctor}` not covered and no wildcard arm (named refusal)"
+                ));
+            }
+        }
+    }
+    if arms.is_empty() {
+        return Err(format!("{ctx}: empty datatype match (named refusal)"));
+    }
+    // Ite chain from the last arm; a conditional last arm
+    // (exhaustive constructors, no wildcard) still needs a
+    // fallback value: reuse its body (unreachable when the
+    // earlier testers are all false, by exhaustiveness).
+    let mut iter = arms.into_iter().rev();
+    let (_, mut acc) = iter.next().unwrap();
+    for (cond, body) in iter {
+        let cond = cond.unwrap_or(Expr::Bool(true));
+        let resize = |a: Lowered, b: &Lowered| -> Lowered {
+            if let (Expr::Bv(v, 64), Sort::Bv(w)) = (&a.expr, b.expr.sort()) {
+                if w != 64 {
+                    return Lowered {
+                        expr: Expr::bv(*v, w),
+                        signed: a.signed,
+                    };
+                }
+            }
+            a
+        };
+        let body = resize(body, &acc);
+        let acc_r = resize(acc.clone(), &body);
+        if body.expr.sort() != acc_r.expr.sort() {
+            return Err(format!(
+                "{ctx}: match arm sorts {:?} vs {:?} (named refusal)",
+                body.expr.sort(),
+                acc_r.expr.sort()
+            ));
+        }
+        acc = Lowered {
+            signed: body.signed || acc_r.signed,
+            expr: Expr::ite(cond, body.expr, acc_r.expr),
+        };
+    }
+    Ok(acc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_quantifier(
     kind: &str,
@@ -2882,35 +3186,46 @@ fn lower_quantifier(
     // `exists(i, u32, pred)` — a typed binder with no range.
     // Lowers to a real SMT quantifier (non-QF logic); the
     // bounded form below stays QF by unrolling.
-    let unbounded: Option<(String, crate::spec::SpecParamTy, &syn::Expr)> =
-        if c.args.len() == 3 {
-            match (&c.args[0], &c.args[1]) {
-                (syn::Expr::Path(v), syn::Expr::Path(t))
-                    if v.path.segments.len() == 1 && t.path.segments.len() == 1 =>
+    let unbounded: Option<(String, crate::spec::SpecParamTy, &syn::Expr)> = if c.args.len() == 3 {
+        match (&c.args[0], &c.args[1]) {
+            (syn::Expr::Path(v), syn::Expr::Path(t))
+                if v.path.segments.len() == 1 && t.path.segments.len() == 1 =>
+            {
+                let ty_name = t.path.segments[0].ident.to_string();
+                if matches!(
+                    ty_name.as_str(),
+                    "bool"
+                        | "u8"
+                        | "i8"
+                        | "u16"
+                        | "i16"
+                        | "u32"
+                        | "i32"
+                        | "u64"
+                        | "i64"
+                        | "usize"
+                        | "isize"
+                        | "u128"
+                        | "i128"
+                ) || census.specs.datatype(&ty_name).is_some()
                 {
-                    let ty_name = t.path.segments[0].ident.to_string();
-                    if matches!(
-                        ty_name.as_str(),
-                        "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32"
-                            | "u64" | "i64" | "usize" | "isize" | "u128" | "i128"
-                    ) {
-                        let ty: syn::Type = syn::parse_str(&ty_name).map_err(|_| {
-                            format!("{ctx}: {kind} binder type `{ty_name}` (named refusal)")
-                        })?;
-                        Some((
-                            v.path.segments[0].ident.to_string(),
-                            crate::spec::SpecParamTy::parse(&ty, ctx)?,
-                            &c.args[2],
-                        ))
-                    } else {
-                        None
-                    }
+                    let ty: syn::Type = syn::parse_str(&ty_name).map_err(|_| {
+                        format!("{ctx}: {kind} binder type `{ty_name}` (named refusal)")
+                    })?;
+                    Some((
+                        v.path.segments[0].ident.to_string(),
+                        crate::spec::SpecParamTy::parse_with(&ty, ctx, &census.specs.datatypes)?,
+                        &c.args[2],
+                    ))
+                } else {
+                    None
                 }
-                _ => None,
             }
-        } else {
-            None
-        };
+            _ => None,
+        }
+    } else {
+        None
+    };
     if let Some((var, ty, pred)) = unbounded {
         let shadowed = env.contains_key(&var)
             || state.bound.contains(&var)
@@ -2931,7 +3246,10 @@ fn lower_quantifier(
         let mut body_env = env.clone();
         body_env.insert(
             var.clone(),
-            Lowered { expr: Expr::var(var.clone(), sort), signed: ty.signed() },
+            Lowered {
+                expr: Expr::var(var.clone(), sort),
+                signed: ty.signed(),
+            },
         );
         let oblig_snapshot = state.obligations.len();
         collect_guards(pred, census, allow_ok, ctx, phase, &body_env, state);
@@ -2978,9 +3296,7 @@ fn lower_quantifier(
         ));
     }
     let var = match &c.args[0] {
-        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
-            p.path.segments[0].ident.to_string()
-        }
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => p.path.segments[0].ident.to_string(),
         _ => {
             return Err(format!(
                 "{ctx}: {kind} bound variable must be an identifier (named refusal)"
@@ -3080,6 +3396,13 @@ fn spec_ret_sort(def_ret: SpecParamTy, body: &Expr) -> Option<Sort> {
             Sort::Bv(64) if matches!(body, Expr::Bv(..)) => Some(Sort::Bv(width)),
             _ => None,
         },
+        SpecParamTy::Data { sort, .. } => {
+            if body.sort() == Sort::Data(sort) {
+                Some(Sort::Data(sort))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -3115,9 +3438,7 @@ fn retain_unguarded(obligations: Vec<Expr>, guards: &[Expr]) -> Vec<Expr> {
         .into_iter()
         .filter(|o| match o {
             Expr::Not(inner) => match &**inner {
-                Expr::Eq(denom, zero)
-                    if matches!(&**zero, Expr::Bv(0, _)) =>
-                {
+                Expr::Eq(denom, zero) if matches!(&**zero, Expr::Bv(0, _)) => {
                     !guards.contains(denom)
                 }
                 _ => true,
@@ -3238,6 +3559,8 @@ fn lower_mutual_group(
         let closed = roots.iter().all(|root| {
             mdef.params.iter().any(|(n, _)| n == root)
                 || census.specs.get(root).is_some()
+                || census.specs.datatype(root).is_some()
+                || root == "Box"
                 || census.consts.contains_key(root)
         });
         if !closed {
@@ -3280,16 +3603,12 @@ fn lower_mutual_group(
             })
             .collect();
         let body_ctx = format!("{ctx} (in spec `{member}`)");
-        collect_guards(&mdef.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+        collect_guards(
+            &mdef.body, census, allow_ok, &body_ctx, phase, &body_env, state,
+        );
         state.stack.push(member.clone());
         let out = lower_expr(
-            &mdef.body,
-            census,
-            allow_ok,
-            &body_ctx,
-            phase,
-            &body_env,
-            state,
+            &mdef.body, census, allow_ok, &body_ctx, phase, &body_env, state,
         );
         state.stack.pop();
         state.guards = outer_guards.clone();
@@ -3342,6 +3661,7 @@ fn lower_mutual_group(
             params: params.clone(),
             body,
             recursive: true,
+            datatypes: census.specs.datatype_defs(),
         });
         state
             .rec_done
@@ -3374,8 +3694,12 @@ fn lower_spec_call(
         && (state.stack.last().is_some_and(|n| n == fname)
             || state.rec_group.iter().any(|n| n == fname))
     {
-        if let Some((_, placeholder, ret_sort)) =
-            state.rec_self.iter().rev().find(|(n, _, _)| n == fname).cloned()
+        if let Some((_, placeholder, ret_sort)) = state
+            .rec_self
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n == fname)
+            .cloned()
         {
             if c.args.len() != def.params.len() {
                 return Err(format!(
@@ -3440,6 +3764,8 @@ fn lower_spec_call(
     let closed = roots.iter().all(|root| {
         def.params.iter().any(|(n, _)| n == root)
             || census.specs.get(root).is_some()
+            || census.specs.datatype(root).is_some()
+            || root == "Box"
             || census.consts.contains_key(root)
     });
     if def.recursive && !closed {
@@ -3451,14 +3777,7 @@ fn lower_spec_call(
         let group = mutual_group(census, fname);
         if group.len() > 1 {
             return lower_mutual_group(
-                fname,
-                &group,
-                arg_exprs,
-                census,
-                allow_ok,
-                ctx,
-                phase,
-                state,
+                fname, &group, arg_exprs, census, allow_ok, ctx, phase, state,
             );
         }
     }
@@ -3497,27 +3816,18 @@ fn lower_spec_call(
             .collect();
         let outer_guards = state.guards.clone();
         let oblig_snapshot = state.obligations.len();
-        collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+        collect_guards(
+            &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
+        );
         state.stack.push(fname.to_string());
         if def.recursive {
-            let ret_sort = match def.ret {
-                crate::spec::SpecParamTy::Bool => Sort::Bool,
-                crate::spec::SpecParamTy::Int { width, .. } => Sort::Bv(width),
-            };
-            state.rec_self.push((
-                fname.to_string(),
-                format!("spec__{fname}__self"),
-                ret_sort,
-            ));
+            let ret_sort = def.ret.sort();
+            state
+                .rec_self
+                .push((fname.to_string(), format!("spec__{fname}__self"), ret_sort));
         }
         let out = lower_expr(
-            &def.body,
-            census,
-            allow_ok,
-            &body_ctx,
-            phase,
-            &body_env,
-            state,
+            &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
         );
         if def.recursive {
             state.rec_self.pop();
@@ -3528,8 +3838,7 @@ fn lower_spec_call(
         // Division obligations raised in the body are over
         // parameter variables; substitute the call arguments
         // and drop any the call-site predicate guards.
-        let body_obligations: Vec<Expr> =
-            state.obligations.drain(oblig_snapshot..).collect();
+        let body_obligations: Vec<Expr> = state.obligations.drain(oblig_snapshot..).collect();
         let subst: BTreeMap<String, Expr> = def
             .params
             .iter()
@@ -3542,11 +3851,7 @@ fn lower_spec_call(
             &outer_guards,
         ) {
             let o = if def.recursive {
-                crate::spec::rewrite_app_name(
-                    &o,
-                    &format!("spec__{fname}__self"),
-                    &mangled_early,
-                )
+                crate::spec::rewrite_app_name(&o, &format!("spec__{fname}__self"), &mangled_early)
             } else {
                 o
             };
@@ -3570,11 +3875,7 @@ fn lower_spec_call(
         let mangled = FunDef::mangled_name(fname, &params, &out.expr);
         let ret_sort = out.expr.sort();
         let body = if def.recursive {
-            crate::spec::rewrite_app_name(
-                &out.expr,
-                &format!("spec__{fname}__self"),
-                &mangled,
-            )
+            crate::spec::rewrite_app_name(&out.expr, &format!("spec__{fname}__self"), &mangled)
         } else {
             out.expr
         };
@@ -3583,6 +3884,7 @@ fn lower_spec_call(
             params,
             body,
             recursive: def.recursive,
+            datatypes: census.specs.datatype_defs(),
         });
         return Ok(Lowered {
             expr: Expr::App(mangled, arg_exprs, ret_sort),
@@ -3598,22 +3900,17 @@ fn lower_spec_call(
         .collect();
     let outer_guards = state.guards.clone();
     let oblig_snapshot = state.obligations.len();
-    collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+    collect_guards(
+        &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
+    );
     state.stack.push(fname.to_string());
     let out = lower_expr(
-        &def.body,
-        census,
-        allow_ok,
-        &body_ctx,
-        phase,
-        &body_env,
-        state,
+        &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
     );
     state.stack.pop();
     state.guards = outer_guards.clone();
     let out = check_spec_body_sort(&body_ctx, def, out?)?;
-    let body_obligations: Vec<Expr> =
-        state.obligations.drain(oblig_snapshot..).collect();
+    let body_obligations: Vec<Expr> = state.obligations.drain(oblig_snapshot..).collect();
     for o in retain_unguarded(body_obligations, &outer_guards) {
         state.obligate(o);
     }
@@ -3635,6 +3932,7 @@ fn check_spec_arg(
         // Int-sorted leaves (batch occupancy) bind to 64-bit
         // integer parameters.
         (SpecParamTy::Int { width: 64, .. }, Sort::Int) => true,
+        (SpecParamTy::Data { sort, .. }, Sort::Data(s)) => sort == s,
         _ => false,
     };
     if !ok {
@@ -3648,12 +3946,8 @@ fn check_spec_arg(
     // non-literal 64-bit argument to a narrower parameter
     // was accepted above only when literal; guard here.
     let expr = match (pty, &arg.expr) {
-        (SpecParamTy::Int { width, .. }, Expr::Bv(v, 64)) if width != 64 => {
-            Expr::bv(*v, width)
-        }
-        (SpecParamTy::Int { width, .. }, e)
-            if width != 64 && e.sort() == Sort::Bv(64) =>
-        {
+        (SpecParamTy::Int { width, .. }, Expr::Bv(v, 64)) if width != 64 => Expr::bv(*v, width),
+        (SpecParamTy::Int { width, .. }, e) if width != 64 && e.sort() == Sort::Bv(64) => {
             return Err(format!(
                 "{ctx}: spec `{fname}` parameter `{pname}`: 64-bit argument does not match parameter width {width} (named refusal)"
             ));

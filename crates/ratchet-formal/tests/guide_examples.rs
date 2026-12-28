@@ -406,3 +406,36 @@ fn guide_followed_by_examples() {
         ratchet_formal::prop::Prop::FollowedBy(false, ..)
     ));
 }
+
+#[test]
+fn guide_spec_datatype_example() {
+    // docs/FORMAL_GUIDE.md "Spec inductive datatypes".
+    use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
+    use ratchet_formal::smt::Query;
+    use ratchet_formal::spec::parse_specs;
+    let src = r#"
+        #[spec(datatype)]
+        pub enum List { Nil, Cons(u32, Box<List>) }
+        #[spec(recursive)]
+        pub fn len(xs: List) -> u32 {
+            match xs {
+                List::Nil => 0,
+                List::Cons(_, t) => 1 + len(*t),
+            }
+        }
+    "#;
+    let file: syn::File = syn::parse_str(src).unwrap();
+    let specs = parse_specs(&[file]).unwrap();
+    let census = ContractCensus { specs, ..Default::default() };
+    let expr: syn::Expr =
+        syn::parse_str("len(List::Cons(1, Box::new(List::Nil))) == 1").unwrap();
+    let (pred, defs, _used, _guards, dts) =
+        lower_contract_expr(&expr, &census, true, "guide").unwrap();
+    let mut q = Query::new();
+    q.define_datatypes(&dts);
+    q.define_all(&defs);
+    q.assert(pred.not());
+    let text = q.to_smtlib();
+    assert!(text.contains("declare-datatypes"), "{text}");
+    assert!(text.contains("define-fun-rec"), "{text}");
+}

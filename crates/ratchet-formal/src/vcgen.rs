@@ -57,7 +57,7 @@
 //! `docs/FORMAL_TIER3_VCGEN.md`.
 
 use crate::contract::{conjuncts, Contract};
-use crate::smt::{Expr, FunDef, Sort};
+use crate::smt::{DataTypeDef, Expr, FunDef, Sort};
 use std::collections::BTreeMap;
 
 /// Lean type class of a bound leaf / spec result. This is
@@ -203,6 +203,12 @@ pub struct VcConfig {
     pub specs: BTreeMap<String, SpecBinding>,
     /// Lean spec bindings by qualified name (step 4).
     pub lean_specs: BTreeMap<String, LeanSpecBinding>,
+    /// Inductive datatype definitions referenced by the
+    /// predicates (spec datatypes): emitted as Lean
+    /// `inductive` declarations ahead of the VC, with
+    /// total selector definitions. `generate_vc` also
+    /// merges the contract's own datatype definitions.
+    pub datatypes: Vec<DataTypeDef>,
     /// Proof script (tactic block, without `by`) for
     /// `VcForm::Theorem`.
     pub proof: Option<String>,
@@ -221,6 +227,7 @@ impl VcConfig {
             bindings: BTreeMap::new(),
             specs: BTreeMap::new(),
             lean_specs: BTreeMap::new(),
+            datatypes: Vec::new(),
             proof: None,
         }
     }
@@ -230,6 +237,12 @@ impl VcConfig {
     }
     pub fn spec(mut self, source: &str, binding: SpecBinding) -> VcConfig {
         self.specs.insert(source.to_string(), binding);
+        self
+    }
+    pub fn datatype(mut self, dt: DataTypeDef) -> VcConfig {
+        if !self.datatypes.iter().any(|d| d.name == dt.name) {
+            self.datatypes.push(dt);
+        }
         self
     }
     pub fn lean_spec(mut self, qualified: &str, binding: LeanSpecBinding) -> VcConfig {
@@ -298,6 +311,66 @@ fn spec_source_name(mangled: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Lean type for a datatype field / binder sort.
+fn sort_lean_ty(sort: Sort) -> LeanTy {
+    match sort {
+        Sort::Bool => LeanTy::Bool,
+        Sort::Int => LeanTy::Int,
+        Sort::Bv(w) => LeanTy::BitVec(w),
+        Sort::Data(name) => LeanTy::Custom(name.to_string()),
+    }
+}
+
+/// Lean `inductive` declaration for one spec datatype,
+/// plus total selector definitions (SMT-LIB selectors are
+/// total; the Lean form matches the constructor and falls
+/// back to `default` elsewhere, which the tester-guarded
+/// match lowering never observes). Constructors keep
+/// their SMT names (`List_Cons`), so one name serves both
+/// discharge routes.
+pub fn datatype_to_lean(dt: &DataTypeDef) -> String {
+    let mut out = format!("inductive {} where\n", dt.name);
+    for (ctor, fields) in &dt.ctors {
+        if fields.is_empty() {
+            out.push_str(&format!("  | {ctor}\n"));
+        } else {
+            let tys: Vec<String> = fields
+                .iter()
+                .map(|(_, sort)| sort_lean_ty(*sort).lean_name())
+                .collect();
+            out.push_str(&format!("  | {ctor} : {} → {}\n", tys.join(" → "), dt.name));
+        }
+    }
+    out.push_str("deriving DecidableEq, Inhabited\n");
+    // Constructors live in the inductive's namespace in
+    // Lean; export them so SMT constructor names work
+    // unqualified in generated statements/selectors.
+    let ctor_names: Vec<&str> = dt.ctors.iter().map(|(c, _)| c.as_str()).collect();
+    out.push_str(&format!("export {} ({})\n", dt.name, ctor_names.join(" ")));
+    for (ctor, fields) in &dt.ctors {
+        for (i, (sel, sort)) in fields.iter().enumerate() {
+            let pats: Vec<String> = fields
+                .iter()
+                .enumerate()
+                .map(|(j, _)| {
+                    if j == i {
+                        "x".to_string()
+                    } else {
+                        "_".to_string()
+                    }
+                })
+                .collect();
+            out.push_str(&format!(
+                "def {sel} : {} → {} := fun v => match v with | {ctor} {} => x | _ => default\n",
+                dt.name,
+                sort_lean_ty(*sort).lean_name(),
+                pats.join(" ")
+            ));
+        }
+    }
+    out
 }
 
 struct Emitter<'a> {
@@ -372,6 +445,7 @@ impl<'a> Emitter<'a> {
                     (Sort::Bool, LeanTy::Bool | LeanTy::Prop)
                         | (Sort::Int, LeanTy::Int | LeanTy::Nat | LeanTy::Custom(_))
                         | (Sort::Bv(_), LeanTy::Nat | LeanTy::Int | LeanTy::BitVec(_))
+                        | (Sort::Data(_), LeanTy::Custom(_))
                 );
                 if !ok {
                     return Err(format!(
@@ -497,19 +571,25 @@ impl<'a> Emitter<'a> {
                 let mut locals = self.locals.clone();
                 let mut binder_text = Vec::new();
                 for (name, sort) in binders {
-                    let ty = match sort {
-                        Sort::Bool => LeanTy::Bool,
-                        Sort::Int => LeanTy::Int,
-                        Sort::Bv(w) => LeanTy::BitVec(*w),
-                    };
+                    let ty = sort_lean_ty(*sort);
                     binder_text.push(format!("({name} : {})", ty.lean_name()));
                     locals.insert(
                         name.clone(),
-                        LeafBinding { term: name.clone(), ty },
+                        LeafBinding {
+                            term: name.clone(),
+                            ty,
+                        },
                     );
                 }
-                let inner = Emitter { cfg: self.cfg, locals };
-                let symbol = if matches!(e, Expr::Forall(..)) { "\u{2200}" } else { "\u{2203}" };
+                let inner = Emitter {
+                    cfg: self.cfg,
+                    locals,
+                };
+                let symbol = if matches!(e, Expr::Forall(..)) {
+                    "\u{2200}"
+                } else {
+                    "\u{2203}"
+                };
                 Ok((
                     format!(
                         "({symbol} {}, {})",
@@ -517,6 +597,82 @@ impl<'a> Emitter<'a> {
                         inner.prop(body)?
                     ),
                     LeanTy::Prop,
+                ))
+            }
+            Expr::DataApp(name, args, sort) => {
+                // Constructor / selector / tester of a spec
+                // datatype declared on the config.
+                if let Some(ctor) = name
+                    .strip_prefix("(_ is ")
+                    .and_then(|r| r.strip_suffix(')'))
+                {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "vcgen: datatype tester `{name}` arity {} (named refusal)",
+                            args.len()
+                        ));
+                    }
+                    let (ta, _) = self.emit(&args[0], None)?;
+                    let dt = self
+                        .cfg
+                        .datatypes
+                        .iter()
+                        .find(|d| d.ctors.iter().any(|(c, _)| c == ctor))
+                        .ok_or_else(|| {
+                            format!(
+                                "vcgen: datatype constructor `{ctor}` not declared on VcConfig (named refusal; add cfg.datatype(..))"
+                            )
+                        })?;
+                    let pats: Vec<&str> = dt
+                        .ctors
+                        .iter()
+                        .find(|(c, _)| c == ctor)
+                        .map(|(_, f)| f.iter().map(|_| "_").collect())
+                        .unwrap_or_default();
+                    let pat = if pats.is_empty() {
+                        ctor.to_string()
+                    } else {
+                        format!("{ctor} {}", pats.join(" "))
+                    };
+                    return Ok((
+                        format!("(match {ta} with | {pat} => true | _ => false)"),
+                        LeanTy::Bool,
+                    ));
+                }
+                for dt in &self.cfg.datatypes {
+                    if let Some((_, fields)) = dt.ctors.iter().find(|(c, _)| c == name) {
+                        if args.len() != fields.len() {
+                            return Err(format!(
+                                "vcgen: constructor `{name}` arity {} vs {} (named refusal)",
+                                args.len(),
+                                fields.len()
+                            ));
+                        }
+                        let mut parts = vec![name.clone()];
+                        for (arg, (_, fsort)) in args.iter().zip(fields.iter()) {
+                            let (ta, _) = self.emit(arg, Some(sort_lean_ty(*fsort)))?;
+                            parts.push(ta);
+                        }
+                        return Ok((
+                            format!("({})", parts.join(" ")),
+                            LeanTy::Custom(dt.name.to_string()),
+                        ));
+                    }
+                    for (_, fields) in &dt.ctors {
+                        if let Some((_, fsort)) = fields.iter().find(|(sel, _)| sel == name) {
+                            if args.len() != 1 {
+                                return Err(format!(
+                                    "vcgen: selector `{name}` arity {} (named refusal)",
+                                    args.len()
+                                ));
+                            }
+                            let (ta, _) = self.emit(&args[0], None)?;
+                            return Ok((format!("({name} {ta})"), sort_lean_ty(*fsort)));
+                        }
+                    }
+                }
+                Err(format!(
+                    "vcgen: datatype application `{name}` (sort {sort:?}) not declared on VcConfig (named refusal; add cfg.datatype(..))"
                 ))
             }
             Expr::App(name, args, _sort) => {
@@ -549,10 +705,7 @@ impl<'a> Emitter<'a> {
                         }
                         parts.push(text);
                     }
-                    return Ok((
-                        format!("({})", parts.join(" ")),
-                        binding.return_ty.clone(),
-                    ));
+                    return Ok((format!("({})", parts.join(" ")), binding.return_ty.clone()));
                 }
                 let spec = self.lookup_spec(name).ok_or_else(|| {
                     format!(
@@ -669,7 +822,9 @@ impl<'a> Emitter<'a> {
             (LeanTy::BitVec(_), "bvand") => infix("&&&"),
             (LeanTy::BitVec(_), "bvor") => infix("|||"),
             (LeanTy::BitVec(_), "bvxor") => infix("^^^"),
-            (LeanTy::BitVec(_), "bvshl") => Ok((format!("(BitVec.shiftLeft {ta} {tb}.toNat)"), ty.clone())),
+            (LeanTy::BitVec(_), "bvshl") => {
+                Ok((format!("(BitVec.shiftLeft {ta} {tb}.toNat)"), ty.clone()))
+            }
             (LeanTy::BitVec(_), "bvlshr") => {
                 Ok((format!("(BitVec.ushiftRight {ta} {tb}.toNat)"), ty.clone()))
             }
@@ -783,7 +938,16 @@ pub fn spec_def_to_lean(
         locals.insert(pname.clone(), LeafBinding::new(pname.clone(), ty.clone()));
         binders.push(format!("({pname} : {})", ty.lean_name()));
     }
-    let em = Emitter { cfg, locals };
+    let mut cfg_owned = cfg.clone();
+    for dt in &def.datatypes {
+        if !cfg_owned.datatypes.iter().any(|d| d.name == dt.name) {
+            cfg_owned.datatypes.push(dt.clone());
+        }
+    }
+    let em = Emitter {
+        cfg: &cfg_owned,
+        locals,
+    };
     let body = match return_ty {
         LeanTy::Prop => em.prop(&def.body)?,
         _ => {
@@ -799,11 +963,23 @@ pub fn spec_def_to_lean(
             text
         }
     };
-    Ok(format!(
+    let decls: String = def
+        .datatypes
+        .iter()
+        .filter(|dt| !cfg.datatypes.iter().any(|d| d.name == dt.name))
+        .map(datatype_to_lean)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let def_text = format!(
         "def {lean_name} {} : {} :=\n  {body}",
         binders.join(" "),
         return_ty.lean_name()
-    ))
+    );
+    Ok(if decls.is_empty() {
+        def_text
+    } else {
+        format!("{decls}\n{def_text}")
+    })
 }
 
 fn conjunct_lean(parts: &[Expr], cfg: &VcConfig) -> Result<String, String> {
@@ -814,11 +990,7 @@ fn conjunct_lean(parts: &[Expr], cfg: &VcConfig) -> Result<String, String> {
     Ok(format!("({})", texts?.join(" ∧ ")))
 }
 
-fn collect_lean_specs(
-    e: &Expr,
-    cfg: &VcConfig,
-    out: &mut Vec<String>,
-) -> Result<(), String> {
+fn collect_lean_specs(e: &Expr, cfg: &VcConfig, out: &mut Vec<String>) -> Result<(), String> {
     match e {
         Expr::App(name, args, _) => {
             if let Some(qualified) = crate::leanspec::lean_spec_qualified(name) {
@@ -837,16 +1009,23 @@ fn collect_lean_specs(
             }
             Ok(())
         }
-        Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _)
-        | Expr::SExt(a, _) | Expr::Extract(a, _, _) => collect_lean_specs(a, cfg, out),
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, _, _) => collect_lean_specs(a, cfg, out),
         Expr::And(v) | Expr::Or(v) => {
             for c in v {
                 collect_lean_specs(c, cfg, out)?;
             }
             Ok(())
         }
-        Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvBin(_, a, b)
-        | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::BvBin(_, a, b)
+        | Expr::BvCmp(_, a, b)
+        | Expr::Concat(a, b) => {
             collect_lean_specs(a, cfg, out)?;
             collect_lean_specs(b, cfg, out)
         }
@@ -855,8 +1034,12 @@ fn collect_lean_specs(
             collect_lean_specs(a, cfg, out)?;
             collect_lean_specs(b, cfg, out)
         }
-        Expr::Forall(_, body) | Expr::Exists(_, body) => {
-            collect_lean_specs(body, cfg, out)
+        Expr::Forall(_, body) | Expr::Exists(_, body) => collect_lean_specs(body, cfg, out),
+        Expr::DataApp(_, args, _) => {
+            for a in args {
+                collect_lean_specs(a, cfg, out)?;
+            }
+            Ok(())
         }
         Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => Ok(()),
     }
@@ -881,6 +1064,13 @@ pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, S
             contract.name()
         ));
     }
+    let mut cfg_owned = cfg.clone();
+    for dt in &contract.datatypes {
+        if !cfg_owned.datatypes.iter().any(|d| d.name == dt.name) {
+            cfg_owned.datatypes.push(dt.clone());
+        }
+    }
+    let cfg = &cfg_owned;
     let requires_lean = expr_to_lean(&contract.requires, cfg)?;
     let ensures_lean = expr_to_lean(&contract.ensures, cfg)?;
 
@@ -939,6 +1129,12 @@ pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, S
         None => ensures_lean.clone(),
     };
     let statement = format!("{} → {conclusion}", hyps.join(" → "));
+    let datatype_decls: String = cfg
+        .datatypes
+        .iter()
+        .map(datatype_to_lean)
+        .collect::<Vec<_>>()
+        .join("\n");
     let lean = match cfg.form {
         VcForm::PropDef => format!("def {} {} : Prop :=\n  {statement}", cfg.name, cfg.binders),
         VcForm::Theorem => {
@@ -955,6 +1151,11 @@ pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, S
         }
     };
 
+    let lean = if datatype_decls.is_empty() {
+        lean
+    } else {
+        format!("{datatype_decls}\n{lean}")
+    };
     let mut lean_specs_used: Vec<String> = Vec::new();
     for e in [&contract.requires, &contract.ensures] {
         collect_lean_specs(e, cfg, &mut lean_specs_used)?;
