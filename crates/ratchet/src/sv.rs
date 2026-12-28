@@ -321,6 +321,13 @@ impl<T: SvLayout> SvLayout for Option<T> {
         T::sv_layout().map(TypeLayout::option_of)
     }
 }
+/// Canonical `Option<T>` (frontend stub representation) has
+/// the same SV layout as `Option<T>`.
+impl<T: SvLayout> SvLayout for crate::ClOpt<T> {
+    fn sv_layout() -> Option<TypeLayout> {
+        T::sv_layout().map(TypeLayout::option_of)
+    }
+}
 impl<T: SvLayout, const N: usize> SvLayout for [T; N] {
     fn sv_layout() -> Option<TypeLayout> {
         T::sv_layout().map(|e| TypeLayout::array_of(e, N))
@@ -359,6 +366,25 @@ sv_tuple!(A);
 sv_tuple!(A, B);
 sv_tuple!(A, B, C);
 sv_tuple!(A, B, C, D);
+
+/// Canonical tuples have the same SV layout as std tuples.
+macro_rules! sv_cl_tuple {
+    ($name:ident, $($t:ident),+) => {
+        impl<$($t: SvLayout),+> SvLayout for crate::$name<$($t),+> {
+            fn sv_layout() -> Option<TypeLayout> {
+                Some(TypeLayout::tuple_of(vec![$($t::sv_layout()?),+]))
+            }
+        }
+    };
+}
+sv_cl_tuple!(ClTuple1, A);
+sv_cl_tuple!(ClTuple2, A, B);
+sv_cl_tuple!(ClTuple3, A, B, C);
+sv_cl_tuple!(ClTuple4, A, B, C, D);
+sv_cl_tuple!(ClTuple5, A, B, C, D, E);
+sv_cl_tuple!(ClTuple6, A, B, C, D, E, F);
+sv_cl_tuple!(ClTuple7, A, B, C, D, E, F, G);
+sv_cl_tuple!(ClTuple8, A, B, C, D, E, F, G, H);
 
 /// Autoref dispatch for layout probing, mirroring the trace /
 /// embedded dispatch: generated code writes

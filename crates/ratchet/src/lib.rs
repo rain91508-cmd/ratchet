@@ -19,6 +19,7 @@ pub use ratchet_macros::{
 };
 
 mod bits;
+pub mod canon;
 pub mod latency;
 mod const_val;
 pub mod interface;
@@ -32,6 +33,9 @@ mod summary;
 pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
+pub use canon::{
+    ClOpt, ClRes, ClTuple1, ClTuple2, ClTuple3, ClTuple4, ClTuple5, ClTuple6, ClTuple7, ClTuple8,
+};
 pub use latency::{
     bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,
 };
@@ -104,33 +108,47 @@ use std::rc::Rc;
 /// The payload of the last set is retained after invalidation (stale)
 /// so waveform tracing can show it alongside the valid bit (§9.1);
 /// only reset drops it.
+///
+/// Layout is the frontend canonical ABI layout
+/// (docs/FRONTEND_RUNTIME_EMIT.md): payload at offset 0 (always
+/// materialized, stale value retained), then the `valid` byte
+/// at `size_of::<T>()` and the `consumed` byte after it. The
+/// valid byte is 1 when valid, 0 when invalid with a stale
+/// payload retained for tracing, and 2 when invalid with no
+/// payload to trace (fresh / after reset: payload traces as
+/// x). Compiled code and typed code read the same bytes.
+#[repr(C)]
 pub struct Pending<T: Copy> {
-    payload: Option<T>,
-    valid: bool,
+    payload: std::mem::MaybeUninit<T>,
+    valid: u8,
     consumed: bool,
 }
 
 impl<T: Copy> Pending<T> {
     pub fn new() -> Self {
-        Pending { payload: None, valid: false, consumed: false }
+        Pending {
+            payload: std::mem::MaybeUninit::uninit(),
+            valid: 2,
+            consumed: false,
+        }
     }
 
     /// Requires `!valid() || consumed()`. Set on a valid unconsumed slot
     /// is a hard error (the R20 lost-request class).
     pub fn set(&mut self, v: T) {
-        if self.valid && !self.consumed {
+        if self.valid == 1 && !self.consumed {
             panic!(
                 "CL hard error: set() on a valid unconsumed Pending slot \
                  (request would be silently overwritten)"
             );
         }
-        self.payload = Some(v);
-        self.valid = true;
+        self.payload.write(v);
+        self.valid = 1;
         self.consumed = false;
     }
 
     pub fn valid(&self) -> bool {
-        self.valid
+        self.valid == 1
     }
 
     pub fn consumed(&self) -> bool {
@@ -140,8 +158,9 @@ impl<T: Copy> Pending<T> {
     /// Read the value. Any number of readers, before or after consume.
     /// Peek on an invalid slot is a hard error.
     pub fn peek(&self) -> T {
-        if self.valid {
-            self.payload.unwrap()
+        if self.valid == 1 {
+            // SAFETY: valid == 1 means set() materialized the payload.
+            unsafe { self.payload.assume_init_read() }
         } else {
             panic!("CL hard error: peek() on an invalid Pending slot")
         }
@@ -149,20 +168,21 @@ impl<T: Copy> Pending<T> {
 
     /// Payload update: requires valid and not consumed; preserves both bits.
     pub fn peek_mut(&mut self) -> &mut T {
-        if !self.valid {
+        if self.valid != 1 {
             panic!("CL hard error: peek_mut() on an invalid Pending slot");
         }
         if self.consumed {
             panic!("CL hard error: peek_mut() on a consumed Pending slot");
         }
-        self.payload.as_mut().unwrap()
+        // SAFETY: valid == 1 means set() materialized the payload.
+        unsafe { self.payload.assume_init_mut() }
     }
 
     /// Claim the value; sets consumed, does NOT clear valid.
     /// A second consume of the same lifecycle, or consume on invalid,
     /// is a hard error.
     pub fn consume(&mut self) -> T {
-        if !self.valid {
+        if self.valid != 1 {
             panic!("CL hard error: consume() on an invalid Pending slot");
         }
         if self.consumed {
@@ -172,13 +192,14 @@ impl<T: Copy> Pending<T> {
             );
         }
         self.consumed = true;
-        self.payload.unwrap()
+        // SAFETY: valid == 1 means set() materialized the payload.
+        unsafe { self.payload.assume_init_read() }
     }
 
     /// Consume iff valid; on an invalid slot, no-op returning `None`.
     /// After it, the slot is invalid-or-consumed on every path (§3).
     pub fn try_consume(&mut self) -> Option<T> {
-        if !self.valid {
+        if self.valid != 1 {
             None
         } else if self.consumed {
             panic!(
@@ -187,7 +208,8 @@ impl<T: Copy> Pending<T> {
             );
         } else {
             self.consumed = true;
-            self.payload
+            // SAFETY: valid == 1 means set() materialized the payload.
+            Some(unsafe { self.payload.assume_init_read() })
         }
     }
 
@@ -196,7 +218,8 @@ impl<T: Copy> Pending<T> {
     #[doc(hidden)]
     pub fn __cl_clear_consumed(&mut self) {
         if self.consumed {
-            self.valid = false;
+            // Invalid, stale payload retained for tracing.
+            self.valid = 0;
             self.consumed = false;
         }
     }
@@ -205,8 +228,8 @@ impl<T: Copy> Pending<T> {
     /// reset cycle traces payload as x. Model code never calls this.
     #[doc(hidden)]
     pub fn __cl_invalidate(&mut self) {
-        self.payload = None;
-        self.valid = false;
+        // Invalid with no payload to trace (traces as x).
+        self.valid = 2;
         self.consumed = false;
     }
 
@@ -214,7 +237,13 @@ impl<T: Copy> Pending<T> {
     /// invalid; `None` only before the first set / after reset.
     #[doc(hidden)]
     pub fn __cl_trace_payload(&self) -> Option<&T> {
-        self.payload.as_ref()
+        if self.valid == 2 {
+            None
+        } else {
+            // SAFETY: valid != 2 means set() materialized the
+            // payload (stale retention included).
+            Some(unsafe { self.payload.assume_init_ref() })
+        }
     }
 
     /// Probe force (spec probe layers Q7): overwrite payload, set
@@ -224,8 +253,8 @@ impl<T: Copy> Pending<T> {
     /// probe-apply code calls this.
     #[doc(hidden)]
     pub fn __cl_force_set(&mut self, v: T) {
-        self.payload = Some(v);
-        self.valid = true;
+        self.payload.write(v);
+        self.valid = 1;
         self.consumed = false;
     }
 }
@@ -254,6 +283,10 @@ impl<T: Copy> Default for Pending<T> {
 /// not a second lifecycle rule. Reset empties the batch and drops the
 /// stale entries (they trace as x, §9.1); drain/clear retain the last
 /// entries stale for tracing, beyond the new `len()`.
+/// Layout is the frontend canonical ABI layout: entries at
+/// offset 0, then `len` and `written` as u64 words at
+/// `align_up(N * size_of::<T>(), 8)` and +8.
+#[repr(C)]
 pub struct PendingBatch<T: Copy, const N: usize> {
     entries: [std::mem::MaybeUninit<T>; N],
     len: usize,
@@ -410,6 +443,7 @@ impl<T: Copy, const N: usize> std::ops::Index<usize> for PendingBatch<T, N> {
 
 /// Owning iterator over a drained batch's entries, oldest first.
 /// Fixed-size plain data (a temporary a checked body may hold, §2).
+#[repr(C)]
 pub struct BatchDrain<T: Copy, const N: usize> {
     entries: [std::mem::MaybeUninit<T>; N],
     pos: usize,
@@ -440,30 +474,37 @@ impl<T: Copy, const N: usize> ExactSizeIterator for BatchDrain<T, N> {}
 /// paired `#[state]` field at the edge iff valid. The last written
 /// value is retained after the valid bit clears (stale, for tracing
 /// §9.1); only reset drops it.
+///
+/// Layout is the frontend canonical ABI layout: payload at
+/// offset 0, valid byte at `size_of::<T>()` (1 = valid, 0 =
+/// invalid with stale payload retained, 2 = invalid with no
+/// payload to trace, as on `Pending`).
+#[repr(C)]
 pub struct Next<T: Copy> {
-    payload: Option<T>,
-    valid: bool,
+    payload: std::mem::MaybeUninit<T>,
+    valid: u8,
 }
 
 impl<T: Copy> Next<T> {
     pub fn new() -> Self {
-        Next { payload: None, valid: false }
+        Next { payload: std::mem::MaybeUninit::uninit(), valid: 2 }
     }
 
     /// Write: sets the value and the valid bit. (Spec sugar `x_next = v`
     /// is not expressible in Rust; `set` is the encoding.)
     pub fn set(&mut self, v: T) {
-        self.payload = Some(v);
-        self.valid = true;
+        self.payload.write(v);
+        self.valid = 1;
     }
 
     pub fn valid(&self) -> bool {
-        self.valid
+        self.valid == 1
     }
 
     pub fn peek(&self) -> T {
-        if self.valid {
-            self.payload.unwrap()
+        if self.valid == 1 {
+            // SAFETY: valid == 1 means set() materialized the payload.
+            unsafe { self.payload.assume_init_read() }
         } else {
             panic!("CL hard error: peek() on an invalid Next field")
         }
@@ -472,9 +513,10 @@ impl<T: Copy> Next<T> {
     /// The value, and clear the valid bit (suppresses auto-commit).
     /// On an invalid field it is a hard error, as peek() is.
     pub fn take(&mut self) -> T {
-        if self.valid {
-            self.valid = false;
-            self.payload.unwrap()
+        if self.valid == 1 {
+            self.valid = 0;
+            // SAFETY: valid was 1, payload materialized.
+            unsafe { self.payload.assume_init_read() }
         } else {
             panic!("CL hard error: take() on an invalid Next field")
         }
@@ -483,20 +525,27 @@ impl<T: Copy> Next<T> {
     /// End-of-COMMIT valid-bit clearing; value retained stale.
     #[doc(hidden)]
     pub fn __cl_clear(&mut self) {
-        self.valid = false;
+        if self.valid == 1 {
+            self.valid = 0;
+        }
     }
 
     /// Generated-reset clearing: value dropped (traces as x).
     #[doc(hidden)]
     pub fn __cl_invalidate(&mut self) {
-        self.payload = None;
-        self.valid = false;
+        self.valid = 2;
     }
 
-    /// Raw value for tracing: last written, stale when invalid.
+    /// Raw value for tracing: last written, stale when invalid;
+    /// `None` only before the first set / after reset.
     #[doc(hidden)]
     pub fn __cl_trace_payload(&self) -> Option<&T> {
-        self.payload.as_ref()
+        if self.valid == 2 {
+            None
+        } else {
+            // SAFETY: valid != 2 means set() materialized the payload.
+            Some(unsafe { self.payload.assume_init_ref() })
+        }
     }
 }
 
@@ -509,24 +558,29 @@ impl<T: Copy> Default for Next<T> {
 /// Poison cell for `#[state] .. = uninit` storage (§1): reading before a
 /// write is a simulation error. The value domain stays two-valued
 /// (ruled: poison, not X-propagation).
+///
+/// Layout is the frontend canonical ABI layout: payload at
+/// offset 0, init byte at `size_of::<T>()`.
+#[repr(C)]
 pub struct Poison<T: Copy> {
-    payload: Option<T>,
+    payload: std::mem::MaybeUninit<T>,
     init: bool,
 }
 
 impl<T: Copy> Poison<T> {
     pub fn uninit() -> Self {
-        Poison { payload: None, init: false }
+        Poison { payload: std::mem::MaybeUninit::uninit(), init: false }
     }
 
     pub fn set(&mut self, v: T) {
-        self.payload = Some(v);
+        self.payload.write(v);
         self.init = true;
     }
 
     pub fn get(&self) -> T {
         if self.init {
-            self.payload.unwrap()
+            // SAFETY: init means set() materialized the payload.
+            unsafe { self.payload.assume_init_read() }
         } else {
             panic!("CL hard error: read of uninit state before any write (poison)")
         }
@@ -538,7 +592,6 @@ impl<T: Copy> Poison<T> {
 
     #[doc(hidden)]
     pub fn __cl_clear(&mut self) {
-        self.payload = None;
         self.init = false;
     }
 
@@ -547,7 +600,8 @@ impl<T: Copy> Poison<T> {
     #[doc(hidden)]
     pub fn __cl_trace_payload(&self) -> Option<&T> {
         if self.init {
-            self.payload.as_ref()
+            // SAFETY: init means set() materialized the payload.
+            Some(unsafe { self.payload.assume_init_ref() })
         } else {
             None
         }
@@ -706,20 +760,37 @@ pub struct CallerInner<A, R> {
     /// call path unchanged. Installed by `Sim::tap`, removed when
     /// the `TapReceiver` drops.
     pub taps: Vec<TapRecorder<A, R>>,
+    /// Latency response state for a bound `LatencyCaller<A, R>`
+    /// (type-erased: the inner caller is `Caller<A, ()>`, which
+    /// does not name the response type). Installed by
+    /// `bind_latency`; `None` for ordinary callers.
+    pub latency_resp_state: Option<Rc<dyn std::any::Any>>,
+    /// Latency binding info for a bound `LatencyCaller`;
+    /// installed by `bind_latency`, `None` otherwise.
+    pub latency_info: Option<Rc<RefCell<Option<crate::latency::LatencyInfo>>>>,
 }
 
 /// A caller interface field (§3): holds the callee interface of another
 /// component, connected with `bind`. Cloneable: a clone is the same
 /// interface (forwarding / testbench exposure); clones share binding
 /// state. `A` is the argument type (`()` for none), `R` the return type.
+///
+/// Layout is the frontend canonical ABI layout: the binding
+/// handle at offset 0 and an epoch word at offset 8 (16 bytes
+/// total). The epoch is reserved for the runtime-emit batches
+/// (binding generation); typed code carries it through clones
+/// unchanged.
+#[repr(C)]
 pub struct Caller<A, R> {
     #[doc(hidden)]
     pub inner: Rc<RefCell<CallerInner<A, R>>>,
+    #[doc(hidden)]
+    pub epoch: u64,
 }
 
 impl<A, R> Clone for Caller<A, R> {
     fn clone(&self) -> Self {
-        Caller { inner: self.inner.clone() }
+        Caller { inner: self.inner.clone(), epoch: self.epoch }
     }
 }
 
@@ -737,7 +808,10 @@ impl<A, R> Caller<A, R> {
                 latency_trace: None,
                 trace_orig_call_fn: None,
                 taps: Vec::new(),
+                latency_resp_state: None,
+                latency_info: None,
             })),
+            epoch: 0,
         }
     }
 
@@ -864,3 +938,66 @@ pub trait ClActions {
 /// Convenience alias for borrowing a component handle.
 pub type CompRef<'a, T> = Ref<'a, T>;
 pub type CompRefMut<'a, T> = RefMut<'a, T>;
+
+#[cfg(test)]
+mod canonical_layout_tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    /// The frontend canonical ABI layout
+    /// (docs/FRONTEND_RUNTIME_EMIT.md): slot payload at 0,
+    /// flags after it; caller/handle words as documented.
+    #[test]
+    fn slot_layouts() {
+        assert_eq!(size_of::<Pending<u64>>(), 16);
+        assert_eq!(offset_of!(Pending<u64>, valid), 8);
+        assert_eq!(offset_of!(Pending<u64>, consumed), 9);
+        assert_eq!(size_of::<Pending<u8>>(), 3);
+        assert_eq!(align_of::<Pending<u8>>(), 1);
+        assert_eq!(offset_of!(Pending<u8>, valid), 1);
+        assert_eq!(size_of::<Next<u64>>(), 16);
+        assert_eq!(offset_of!(Next<u64>, valid), 8);
+        assert_eq!(size_of::<Poison<u32>>(), 8);
+        assert_eq!(offset_of!(Poison<u32>, init), 4);
+        // Batch: entries, then len/written at align_up(end, 8).
+        assert_eq!(size_of::<PendingBatch<u8, 3>>(), 24);
+        assert_eq!(offset_of!(PendingBatch<u8, 3>, len), 8);
+        assert_eq!(offset_of!(PendingBatch<u8, 3>, written), 16);
+        assert_eq!(size_of::<PendingBatch<u64, 4>>(), 48);
+        assert_eq!(offset_of!(PendingBatch<u64, 4>, len), 32);
+        assert_eq!(align_of::<PendingBatch<u8, 3>>(), 8);
+    }
+
+    #[test]
+    fn handle_layouts() {
+        assert_eq!(size_of::<Caller<u64, u64>>(), 16);
+        assert_eq!(offset_of!(Caller<u64, u64>, epoch), 8);
+        assert_eq!(size_of::<crate::latency::LatencyCaller<u64, u64>>(), 16);
+        assert_eq!(size_of::<crate::probe::Probe<u64>>(), 16);
+    }
+
+    #[test]
+    fn slot_valid_byte_encoding() {
+        // 2 = invalid, no payload to trace; 0 = invalid with
+        // stale payload; 1 = valid.
+        let mut p = Pending::<u64>::new();
+        assert!(!p.valid());
+        assert!(p.__cl_trace_payload().is_none());
+        p.set(7);
+        assert!(p.valid());
+        assert_eq!(p.consume(), 7);
+        p.__cl_clear_consumed();
+        assert!(!p.valid());
+        assert_eq!(p.__cl_trace_payload(), Some(&7));
+        p.__cl_invalidate();
+        assert!(p.__cl_trace_payload().is_none());
+        let mut n = Next::<u64>::new();
+        assert!(n.__cl_trace_payload().is_none());
+        n.set(3);
+        n.__cl_clear();
+        assert!(!n.valid());
+        assert_eq!(n.__cl_trace_payload(), Some(&3));
+        n.__cl_invalidate();
+        assert!(n.__cl_trace_payload().is_none());
+    }
+}

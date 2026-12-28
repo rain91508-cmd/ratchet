@@ -154,6 +154,9 @@ pub fn check_contract(
 /// `Caller<A, R>`; the marker fixes Arg/Ret and the summary bound,
 /// so binding an impl whose method exceeds the bound is an error
 /// naming the contract, not a silent schedule change.
+/// Layout is the frontend canonical ABI layout: exactly the
+/// inner `Caller` (16 bytes); the marker is zero-sized.
+#[repr(C)]
 pub struct ContractCaller<M: MethodContract> {
     #[doc(hidden)]
     pub inner: Caller<M::Arg, M::Ret>,

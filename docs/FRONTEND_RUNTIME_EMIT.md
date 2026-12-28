@@ -216,17 +216,30 @@ definitions alone:
   (always materialized, stale value retained as today),
   then flag bytes — Pending: `valid` at `size(T)`,
   `consumed` at `size(T)+1`; Next: `valid`; Poison:
-  `init`. Size `align_up(size(T)+flags, align(T))`.
-- `PendingBatch<T, N>`: entries `[T; N]` at 0, `len` u64,
-  `written` u64 after them; align `max(align(T), 8)`.
+  `init`. Size `align_up(size(T)+flags, align(T))`. The
+  Pending/Next `valid` byte is 1 = valid, 0 = invalid with
+  the stale payload retained (tracing shows it), 2 =
+  invalid with no payload to trace (fresh / after reset;
+  tracing shows x) — batch 4a, so the typed slot and the
+  canonical bytes carry the trace distinction the old
+  `Option` payload carried. Poison `init` is 0/1.
+- `PendingBatch<T, N>`: entries `[T; N]` at 0, `len` u64
+  at `align_up(N * size(T), 8)`, `written` u64 after it;
+  align `max(align(T), 8)`.
 - `Caller<A, R>` / `LatencyCaller<A, R>` /
   `CompHandle<T>`: 16/8 runtime handle —
   `{id: u64, epoch: u64}`, id 0 = unbound. No `Rc`, no
   function pointers in stored state; the runtime arena
   (below) maps id → binding (component instance, action
   index, rdy index). Clone copies the handle (shared
-  binding, as today). `Probe<T>`: payload + valid byte,
-  like `Next`.
+  binding, as today). Transition (batch 4): the typed
+  Caller/LatencyCaller are already 16/8 repr(C)
+  {binding handle, epoch}; CompHandle is a 24/8
+  transition blob {sim, id, rc} until the construction
+  batch, and `Probe<T>` is a 16/8 transition blob (the
+  two shared sampled/forced cells) until the probe
+  runtime batch — descriptor canonical values use the
+  transition sizes so typed and compiled bytes agree.
 - Fat pair (`&[T]`, `&str`, `&mut` forms): 16/8,
   `{ptr: u64 at 0, len: u64 at 8}` — the current slot
   layout, with both words fixed u64 on wasm32 too. Thin
@@ -239,7 +252,11 @@ definitions alone:
   (String = Vec<u8> with UTF-8 invariant), Box is a single
   u64 pointer, VecDeque/HashMap are a single u64 arena id
   (their internals are runtime-owned; model code only
-  reaches them through the alloc family). This deliberately
+  reaches them through the alloc family). Transition
+  (batch 4): VecDeque/HashMap are blobs at their typed
+  std sizes (32/8, 48/8) until the alloc batch; the
+  descriptor canonical values use those sizes. This
+  deliberately
   does **not** match std's layout; it matches only the
   frontend runtime allocator.
 
@@ -542,6 +559,76 @@ with byte-generic copy/construction shims (or a
 canonical-bytes boundary) for the still-typed families,
 or it must pull the relevant parts of batches 5–6
 forward; that choice is the batch-4 design decision.
+
+## Batch 4 slice (layout family inline + closure flip)
+
+Design decision (batch-3 scope note): a conversion boundary
+at shim signatures cannot flip the containing-type closure,
+because typed stub/runtime code accesses component state
+directly at rustc offsets (derive reset/auto-commit/clear
+hooks, derived `rdy`, snapshot/trace/register closures,
+`cl_new`, wiring, Sim tick/elaborate). So batch 4 makes the
+**typed stub/runtime layout itself canonical**: model
+structs/enums become `repr(C)` in the emitted stub,
+`Option`/`Result`/tuples become canonical runtime types,
+and the runtime slot/handle types take their canonical
+layout. Typed bytes then equal canonical bytes, remaining
+typed shims keep working with no per-type conversion, the
+descriptor flips to canonical values for the whole covered
+closure, and the layout shims inline against the same
+bytes. Sub-batches: 4a runtime canonical types/slots,
+4b stub repr(C) + discriminant tracking, 4c canonical
+container rewriting + descriptor flip, 4d enum/op_eq
+inline, 4e Option/Result inline.
+
+### 4a: runtime canonical slot/handle layout (implemented)
+
+No shim family removed; Nova imports unchanged at 3,988,
+0 fallbacks native + wasm.
+
+1. **Canonical container types** (`crates/ratchet/src/
+   canon.rs`): `ClOpt<T>` / `ClRes<T, E>` repr(C) tagged
+   unions (tag u32 at 0, payload at
+   `align_up(4, payload_align)`), `ClTuple1..8` repr(C)
+   declaration-order tuples, with std-mirroring APIs and
+   conversions. `TraceValue`/`SvLayout` for `ClOpt` and
+   `ClTuple*` mirror `Option`/tuple exactly, so FST/SV
+   naming is unchanged when the stub rewrites to them
+   (4c). Model source never names them.
+2. **Slot types repr(C) canonical**: `Pending`/`Next`/
+   `Poison` payload `MaybeUninit<T>` at 0 + flag bytes
+   (valid-byte encoding 1/0/2 per the ABI above, preserving
+   stale-payload tracing); `PendingBatch` entries + len/
+   written u64s at the 8-aligned offset. Semantics
+   unchanged (faults, consume claim, drain/clear stale
+   retention); unit tests pin sizes/offsets/encoding.
+3. **Handles 16/8**: `Caller` gains the epoch word
+   (repr(C) {binding handle, epoch}); `LatencyCaller` is
+   exactly its inner `Caller<A, ()>` — response state and
+   info move into `CallerInner` (type-erased; clones share
+   them as they shared the old cells, pre-bind clones
+   observe the binding); `ContractCaller` repr(C) over its
+   inner caller; `Probe` repr(C) two cells, 16/8.
+4. **Canon transition sizes**: Caller/LatencyCaller/
+   Probe migrate (typed = canonical); Pending/Next/
+   Poison/PendingBatch migrate when their payload/elem
+   does; CompHandle (24/8), VecDeque (32/8), HashMap
+   (48/8) canonical values become the transition blob
+   sizes, not yet migrated (descriptor keeps the typed
+   expr). PendingBatch len offset corrected to
+   `align_up(N * size(T), 8)`.
+5. **Codegen local sizing** (`approx_size`/`approx_align`)
+   uses the canonical formulas (tagged unions, slots,
+   batch, 16-byte callers, struct-inst align), so local
+   slots cannot under-size canonical values once the
+   descriptor flips. Codegen cache version 38.
+
+Nova: migrated types 500 -> 779, descriptor known values
+5,863 -> 6,449 of 39,631; layout differential: all
+migrated/known literals match, divergence 18,748 ->
+18,338 fields (VecDeque/HashMap/CompHandle transition
+sizes now agree with typed). Driver spot differential
+byte-identical to the pre-batch baseline.
 
 ## Phased plan
 

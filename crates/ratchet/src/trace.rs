@@ -254,6 +254,35 @@ impl<T: TraceValue> TraceValue for Option<T> {
     }
 }
 
+/// Canonical `Option<T>` (frontend stub representation) traces
+/// exactly as `Option<T>`: valid bit + value leaves, x-filled
+/// when `None`, so FST naming/widths are unchanged by the
+/// layout flip.
+impl<T: TraceValue> TraceValue for crate::ClOpt<T> {
+    fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        path.push("valid".to_string());
+        leaf_def(path, 1, TraceKind::Bit, out);
+        path.pop();
+        path.push("value".to_string());
+        T::trace_describe(path, out);
+        path.pop();
+    }
+    fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+        out.push(leaf_bool(self.is_some()));
+        match self {
+            crate::ClOpt::Some(v) => v.trace_sample(out),
+            crate::ClOpt::None => {
+                let mut defs = Vec::new();
+                let mut p = vec!["value".to_string()];
+                T::trace_describe(&mut p, &mut defs);
+                for d in defs {
+                    out.push(leaf_x(d.width));
+                }
+            }
+        }
+    }
+}
+
 macro_rules! trace_tuple {
     ($($t:ident $i:tt),*) => {
         impl<$($t: TraceValue),*> TraceValue for ($($t,)*) {
@@ -269,6 +298,29 @@ macro_rules! trace_tuple {
 trace_tuple!(A 0, B 1);
 trace_tuple!(A 0, B 1, C 2);
 trace_tuple!(A 0, B 1, C 2, D 3);
+
+/// Canonical tuples trace exactly as std tuples (index
+/// segments), so FST naming is unchanged by the layout flip.
+macro_rules! trace_cl_tuple {
+    ($name:ident, $($t:ident $i:tt),*) => {
+        impl<$($t: TraceValue),*> TraceValue for crate::$name<$($t),*> {
+            fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+                $(path.push($i.to_string()); $t::trace_describe(path, out); path.pop();)*
+            }
+            fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+                $(self.$i.trace_sample(out);)*
+            }
+        }
+    };
+}
+trace_cl_tuple!(ClTuple1, A 0);
+trace_cl_tuple!(ClTuple2, A 0, B 1);
+trace_cl_tuple!(ClTuple3, A 0, B 1, C 2);
+trace_cl_tuple!(ClTuple4, A 0, B 1, C 2, D 3);
+trace_cl_tuple!(ClTuple5, A 0, B 1, C 2, D 3, E 4);
+trace_cl_tuple!(ClTuple6, A 0, B 1, C 2, D 3, E 4, F 5);
+trace_cl_tuple!(ClTuple7, A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+trace_cl_tuple!(ClTuple8, A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 // ---------- autoref dispatch with opaque fallback ----------
 //
