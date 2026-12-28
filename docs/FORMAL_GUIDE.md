@@ -47,6 +47,25 @@ skips with lines naming the found and minimum versions,
 or fails under `_REQUIRE_TOOLS=1`; point
 `RATCHET_FORMAL_VERILATOR` at a newer binary to run them.
 
+CI runs this suite with solvers in the `formal-solvers`
+job (`.github/workflows/ci.yml`): pinned OSS CAD Suite
+2026-12-18 (SHA-256 verified, cached archive) provides
+z3/cvc5/bitwuzla/boolector/yices, yosys + sby + the slang
+plugin, Verilator 5.055, iverilog/vvp, and fst2vcd;
+`scripts/check-formal-tools.sh` verifies the set by name
+before the run. The job sets
+`RATCHET_FORMAL_REQUIRE_SOLVERS=1` and
+`RATCHET_FORMAL_REQUIRE_TOOLS=1`, points every
+`RATCHET_FORMAL_*` tool path at the pinned suite, installs
+the pinned nightly for the syn-parse differential, and
+runs `cargo test --locked --release -p ratchet-formal --
+--test-threads=2`. The plain `stable` job has no solvers,
+so its formal legs are skip-with-lines and prove nothing
+about discharge; `formal-solvers` is the CI evidence for
+solver-gated verdicts. Env-gated heavy sweeps
+(`RATCHET_FORMAL_UNKNOWNS_SWEEP`, `RATCHET_FORMAL_C3_SWEEP`,
+and kin) stay opt-in and are not part of either job.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
