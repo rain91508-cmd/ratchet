@@ -14997,7 +14997,7 @@ impl DepCtx {
             std::sync::atomic::AtomicU64::new(0);
         let tmp = parent.join(format!(
             ".tmp{}-{}",
-            std::process::id(),
+            crate::hash::process_id(),
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         if std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, path).is_err() {
@@ -16166,6 +16166,14 @@ fn make_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flag_builder
         .enable("is_pic")
         .map_err(|e| format!("cranelift is_pic: {e}"))?;
+    // On wasm the frontend itself runs in a browser/WASI
+    // host with no native ISA to detect; cross-emit x86_64
+    // objects (the object target is independent of the
+    // host running the frontend).
+    #[cfg(target_arch = "wasm32")]
+    let isa_builder = cranelift_codegen::isa::lookup_by_name("x86_64")
+        .map_err(|e| format!("x86_64 isa lookup: {e:?}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
     let isa_builder = cranelift_native::builder().map_err(|e| format!("native isa: {e}"))?;
     isa_builder
         .finish(settings::Flags::new(flag_builder))
@@ -16174,8 +16182,12 @@ fn make_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
 
 /// Parallel job count: RATCHET_FRONTEND_JOBS=N (0/1 =
 /// serial), RATCHET_FRONTEND_NO_PARALLEL=1 = serial.
-/// Default available_parallelism, capped at 8.
+/// Default available_parallelism, capped at 8. Wasm hosts
+/// have no threads to spawn, so always serial there.
 fn frontend_jobs() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
     if std::env::var_os("RATCHET_FRONTEND_NO_PARALLEL").is_some() {
         return 1;
     }

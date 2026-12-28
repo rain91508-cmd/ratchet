@@ -11,6 +11,21 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
+/// Process id for temp-file uniqueness. Wasm targets have
+/// no pids (`std::process::id` panics there); a constant is
+/// fine because the temp names also carry atomic counters
+/// and a wasm instance is single-process by construction.
+pub fn process_id() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct FastHasher {
     hash: u64,

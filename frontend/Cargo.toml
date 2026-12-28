@@ -1,3 +1,15 @@
 [workspace]
 members = ["ratchet-frontend"]
 resolver = "2"
+
+# Size-optimized profile for the wasm-hosted frontend
+# (browser/WASI download size matters; native release
+# builds keep the default release profile untouched):
+#   cargo build --profile wasm --target wasm32-wasip1 \
+#     -p ratchet-frontend
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

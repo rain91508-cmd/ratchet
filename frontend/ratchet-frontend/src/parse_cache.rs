@@ -599,7 +599,7 @@ fn store_fragment(
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "frag.tmp{}-{}",
-        std::process::id(),
+        crate::hash::process_id(),
         TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&tmp, &buf).map_err(|e| format!("write parse fragment: {e}"))?;
