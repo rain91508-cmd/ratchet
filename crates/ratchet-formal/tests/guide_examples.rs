@@ -502,3 +502,105 @@ fn guide_spec_refined_example() {
     // obligations; Queue arguments are by construction.
     assert!(!obligations.is_empty());
 }
+
+#[test]
+fn guide_buchi_examples() {
+    // docs/FORMAL_GUIDE.md "Full LTL (liveness)":
+    // Büchi product snippet, over the gated reload
+    // counter (grant = count == 0, decrement/reload
+    // only on en ticks).
+    use ratchet_formal::buchi::{
+        buchi_automaton, find_lasso_counterexample, prove_ltl_buchi,
+        LassoVerdict, BUCHI_STATE_VAR,
+    };
+    use ratchet_formal::prop::Prop;
+    if !solver_gate("guide_buchi_examples") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let step = Expr::ite(
+        Expr::eq(count.clone(), Expr::int(0)),
+        Expr::int(3),
+        Expr::sub(count.clone(), Expr::int(1)),
+    );
+    let next = Expr::ite(
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        step,
+        count.clone(),
+    );
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(count.clone(), Expr::int(0)),
+    );
+    leaves.insert(
+        "en".to_string(),
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "gated-counter".into(),
+        state: vec![Var {
+            name: "count".into(),
+            sort: Sort::Int,
+        }],
+        inputs: vec![Var {
+            name: "en".into(),
+            sort: Sort::Int,
+        }],
+        init: vec![("count".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let gf = |name: &str| {
+        Prop::StrongAlways(Box::new(Prop::StrongEventually(Box::new(
+            Prop::leaf(name),
+        ))))
+    };
+    let prop = gf("grant");
+    let gf_en = gf("en");
+    let fairness = vec![("fair: GF en".to_string(), gf_en)];
+    let aut = buchi_automaton(&prop, &fairness).unwrap();
+    let inv = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+        Expr::uge(Expr::int_var(BUCHI_STATE_VAR), Expr::int(0)),
+        Expr::ult(
+            Expr::int_var(BUCHI_STATE_VAR),
+            Expr::int(aut.states.len() as i128),
+        ),
+    ]);
+    // Product potential: constant 4 before the automaton
+    // commits to G !grant, then the countdown.
+    let mut potential = Expr::int(4);
+    for (i, state) in aut.states.iter().enumerate() {
+        if state.formulas.iter().any(|f| f == "(false R !atom0)") {
+            potential = Expr::ite(
+                Expr::eq(
+                    Expr::int_var(BUCHI_STATE_VAR),
+                    Expr::int(i as i128),
+                ),
+                Expr::int_var("count"),
+                potential,
+            );
+        }
+    }
+    let ranks = vec![potential];
+    let proof =
+        prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks).unwrap();
+    assert!(proof.proven(), "{}", proof.summary());
+    let lasso =
+        find_lasso_counterexample(&ts, &prop, &fairness, 8).unwrap();
+    assert!(matches!(
+        lasso.verdict,
+        LassoVerdict::NoLassoWithinBound
+    ));
+}

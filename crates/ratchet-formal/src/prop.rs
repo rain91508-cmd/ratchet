@@ -5138,7 +5138,7 @@ impl Prop {
             _ => {}
         }
         let w = bound.window().ok_or_else(|| {
-            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite cover-hit window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite cover-hit window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                 .to_string()
         })?;
         Ok(bound.compile_decided(ts, t, t + w as usize, depth)?.0)
@@ -5246,7 +5246,7 @@ impl Prop {
                     // Consequent starts at each antecedent
                     // match end (IEEE 1800), not at t.
                     let w = a.window().ok_or_else(|| {
-                        "sequence implication antecedent is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                        "sequence implication antecedent is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                             .to_string()
                     })?;
                     if w > 128 {
@@ -5295,7 +5295,7 @@ impl Prop {
                 let shift = if *overlap { 0 } else { 1 };
                 let w = a.window().ok_or_else(|| {
                     format!(
-                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                     )
                 })?;
                 if w > 128 {
@@ -5446,7 +5446,7 @@ impl Prop {
                     None => {
                         if !matches!(p.as_ref(), Prop::Always(_)) {
                             return Err(
-                                "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                                "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                                     .to_string(),
                             );
                         }
@@ -5490,7 +5490,7 @@ impl Prop {
                 // decides at its first decision cycle d
                 // only if c is false on every cycle t..=d.
                 let w = p.window().ok_or_else(|| {
-                    "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                         .to_string()
                 })?;
                 if w > 128 {
@@ -5555,7 +5555,7 @@ impl Prop {
                 ),
                 None => {
                     return Err(
-                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string(),
                     )
                 }
@@ -5570,7 +5570,7 @@ impl Prop {
                 ),
                 None => {
                     return Err(
-                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string(),
                     )
                 }
@@ -5619,7 +5619,7 @@ impl Prop {
             | Prop::Repeat(_, _, None)
             | Prop::Concat(_, _, None, _) => {
                 return Err(
-                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                         .to_string(),
                 )
             }
@@ -5634,7 +5634,7 @@ impl Prop {
             | Prop::Within(..)
             | Prop::FirstMatch(_) => {
                 let w = self.window().ok_or_else(|| {
-                    "sequence is liveness (unbounded repetition/delay/goto/non-consecutive operand) with no finite monitor/SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    "sequence is liveness (unbounded repetition/delay/goto/non-consecutive operand) with no finite monitor/SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                         .to_string()
                 })?;
                 if w > 128 {
@@ -6976,7 +6976,7 @@ impl Prop {
                         return Err(e);
                     }
                     let w = self.window().ok_or_else(|| {
-                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string()
                     })?;
                     let (_, false_e) =
@@ -7007,7 +7007,7 @@ impl Prop {
                         return Err(e);
                     }
                     let w = self.window().ok_or_else(|| {
-                        "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string()
                     })?;
                     let (_, false_e) =
@@ -7019,7 +7019,7 @@ impl Prop {
                         return Err(e);
                     }
                     let w = self.window().ok_or_else(|| {
-                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string()
                     })?;
                     let (_, false_e) =
@@ -7946,7 +7946,7 @@ impl Prop {
                         );
                     }
                     let w = a.window().ok_or_else(|| {
-                        "sequence implication antecedent is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                        "sequence implication antecedent is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                             .to_string()
                     })?;
                     if w > 128 {
@@ -7980,7 +7980,7 @@ impl Prop {
                 }
                 let w = a.window().ok_or_else(|| {
                     format!(
-                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                     )
                 })?;
                 if w > 128 {
@@ -8067,7 +8067,7 @@ impl Prop {
                 ),
                 None => {
                     return Err(
-                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string(),
                     )
                 }
@@ -8080,7 +8080,7 @@ impl Prop {
                 ),
                 None => {
                     return Err(
-                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                             .to_string(),
                     )
                 }
@@ -8204,7 +8204,7 @@ impl Prop {
             | Prop::UntilWith(..)
             | Prop::StrongUntilWith(..) => {
                 return Err(
-                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl, Büchi product in crate::buchi for the LTL forms, or native SVA emission to an external formal tool)"
                         .to_string(),
                 )
             }
@@ -8243,7 +8243,7 @@ impl Prop {
                     return Err(e);
                 }
                 let w = self.window().ok_or_else(|| {
-                    "sequence is liveness (unbounded repetition/delay/goto/non-consecutive operand) with no finite monitor/SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    "sequence is liveness (unbounded repetition/delay/goto/non-consecutive operand) with no finite monitor/SMT window (refused by name; native SVA emission, ranking discharge in crate::ltl, or Büchi product in crate::buchi for the LTL forms)"
                         .to_string()
                 })?;
                 if w > 128 {

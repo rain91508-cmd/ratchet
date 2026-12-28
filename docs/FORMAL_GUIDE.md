@@ -953,9 +953,42 @@ every invariant state, invariant preserved, induction
 over occurrences, rank a per-occurrence countdown that
 may reset on occurrence ticks; one-tick obligations
 pair-required, fairness assumptions named in the
-verdict) or external
-formal tool via native SVA. No Büchi product / general LTL
-model checking.
+verdict), Büchi product (below), or external
+formal tool via native SVA.
+
+Büchi product (`crate::buchi`) discharges general LTL
+shape -- nested `G F`, response under contention,
+fairness combinations ranking cannot shape. A tableau
+automaton for `¬φ ∧ fairness` (one acceptance set per
+`U` subformula, degeneralized into a phase counter;
+a transition *wraps* when it completes a cycle through
+every acceptance set) is producted with the transition
+system: an accepting product run is exactly a legal
+trace satisfying every fairness assumption and
+violating `φ`. `prove_ltl_buchi` proves emptiness by
+acceptance ranking: user invariant and rank tuple over
+system state plus `__buchi_state`, tuple decreasing
+lexicographically on wrapping transitions and
+nonincreasing otherwise, every obligation pair-required,
+fairness assumptions named in the verdict. The typical
+rank is a product potential: constant before the
+automaton commits to the counterexample shape, then
+the progress countdown. `find_lasso_counterexample`
+searches a bounded accepting lasso (prefix + loop);
+a SAT model is concretely replayed before being
+reported, and both-engines-UNSAT is reported as
+no-lasso-within-bound, explicitly not a proof. Atoms
+are one-tick boolean propositions; history forms
+(`$past`, `$rose`, `.triggered`) and sequence forms
+(goto, repetition, concatenation) refuse by name, as
+do tableau closures over the named cap.
+
+```rust
+let fairness = vec![("fair: GF en".to_string(), gf_en)];
+let aut = buchi_automaton(&prop, &fairness)?;
+let proof = prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks)?;
+let lasso = find_lasso_counterexample(&ts, &prop, &fairness, 8)?;
+```
 
 ## Contracts
 
