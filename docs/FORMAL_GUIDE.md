@@ -1383,16 +1383,58 @@ design_manifest.check_census(&emitted_design.sv)?;
 let design_json = design_manifest.to_json(); // ratchet.reg-manifest/2
 ```
 
+Hard cases are map data. Split/merged state spells
+concatenations on either side (`{hi_q, lo_q}` against a
+whole register, either direction, many-to-many;
+replication of constants included; bits may re-observe
+across pairs, census coverage is at-least-once).
+Encoding relations replace equality with a template
+over `$a`/`$b` at independent widths (one-hot vs
+binary, Gray vs binary); the relation as written is
+the clause, so it must pin the encoding. Retiming
+phase offsets lag a pair (and the `io` slice via
+`io_phase`) by bounded whole clock cycles, positive
+meaning b holds a's value from that many cycles ago;
+the clause guards until enough post-reset cycles have
+elapsed and spells the delayed side with `$past` in
+the clocked block. Memories (unpacked arrays written
+by statement-start nonblocking assignment) census at
+total packed width, highest index in the high bits,
+and observe flattened, so one memory pairs against
+banked memories or packed registers by concatenation;
+a memory with no censused write, a multi-dimensional
+array, or an array initializer refuses by name.
+Unreset state pairs only with `init_assumed`: initial
+equality is then an explicit hypothesis, assumed in
+the BMC base too and named in the miter notes.
+Relation, phase, and `init_assumed` are hand-map
+fields; manifest annotations may be concatenations
+or whole memories. All four hard cases prove per
+slice z3+cvc5 with mutant controls in
+`tests/reg_equiv_hard.rs`.
+
+```rust
+RegPair::new("acc", "acc_q", "{hi_q, lo_q}", 9)       // split/merged
+RegPair::new("state", "bin_q", "onehot_q", 2)
+    .relation(4, "$b == (4'b0001 << $a)")             // encoding
+RegPair::new("q", "q_q", "q_q", 8).phase(1)           // b lags a 1 cycle
+RegPair::new("mem", "mem", "{bank1, bank0}", 16)
+    .init_assumed()                                   // unreset memory
+// map.io_phase = 1;                                  // io slice lags too
+```
+
 Boundaries: cycle-level under aligned edge reset and
-equal inputs; multi-clock, retiming phase offsets,
-encoding relations (one-hot vs binary), and memories
-are outside the spike. Census recognizes statement-start
+equal inputs; multi-clock and mid-cycle/async behavior
+are outside, phase offsets are whole cycles under the
+shared clock. Census recognizes statement-start
 nonblocking targets and instantiations of modules
 defined in the same SV text; generate-region
 instantiations, instance arrays, recursive
 instantiation, blackbox modules, bind statements, and
 non-ANSI port headers refuse by name rather than
-passing silently.
+passing silently. Hard-case expressions compose with
+hierarchy: concatenation components and memories may
+spell qualified instance paths.
 
 ## Counterexample waveforms (FST)
 

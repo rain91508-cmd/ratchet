@@ -524,6 +524,57 @@ fn guide_reg_equiv_example() {
     assert!(miter.sv.contains("assert (map_q)"));
     assert!(miter.sv.contains("__reg_equiv_obs_count_q"));
     check_slice_coverage(&map, &["q", "ext", "io"]).unwrap();
+
+    // Hard-case map data from the guide snippet.
+    let hard = vec![
+        RegPair::new("acc", "acc_q", "{hi_q, lo_q}", 9), // split/merged
+        RegPair::new("state", "bin_q", "onehot_q", 2)
+            .relation(4, "$b == (4'b0001 << $a)"), // encoding
+        RegPair::new("q", "q_q", "q_q", 8).phase(1), // b lags a 1 cycle
+        RegPair::new("mem", "mem", "{bank1, bank0}", 16).init_assumed(), // unreset memory
+    ];
+    assert_eq!(hard[1].b_width, Some(4));
+    assert_eq!(hard[2].phase, 1);
+    assert!(hard[3].init_assumed);
+    // Phase + memory emission over tiny sides: $past in
+    // the clocked block, flattened memory observation.
+    let side = |module: &str, sv: &str| RegEquivSide {
+        module: module.into(),
+        sv: sv.into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    let a = side(
+        "ha",
+        "module ha (input logic clk, input logic rst, input logic [7:0] d);\n\
+         logic [7:0] q_q;\n logic [1:0] mem [0:7];\n\
+         always_ff @(posedge clk) begin\n q_q <= d;\n mem[0] <= d[1:0];\n end\nendmodule\n",
+    );
+    let b = side(
+        "hb",
+        "module hb (input logic clk, input logic rst, input logic [7:0] d);\n\
+         logic [7:0] stage_q;\n logic [7:0] q_q;\n\
+         logic [1:0] bank0 [0:3];\n logic [1:0] bank1 [0:3];\n\
+         always_ff @(posedge clk) begin\n stage_q <= d;\n q_q <= stage_q;\n\
+         bank0[0] <= d[1:0];\n bank1[0] <= d[1:0];\n end\nendmodule\n",
+    );
+    let map = RegEquivMap {
+        inputs: vec![("d".into(), 8)],
+        a_conns: vec![("d".into(), "d".into())],
+        b_conns: vec![("d".into(), "d".into())],
+        registers: vec![
+            RegPair::new("stage", "q_q", "stage_q", 8),
+            RegPair::new("q", "q_q", "q_q", 8).phase(1),
+            RegPair::new("mem", "mem", "{bank1, bank0}", 16).init_assumed(),
+        ],
+        io_phase: 1,
+        ..Default::default()
+    };
+    let miter = emit_reg_equiv_miter(&a, &b, &map, None).unwrap();
+    assert!(miter.sv.contains("$past(obs_a_q_q, 1)"), "{}", miter.sv);
+    assert!(miter.sv.contains("assign __reg_equiv_obs_mem = {mem[7]"));
+    assert!(miter.notes.iter().any(|n| n.contains("init_assumed")));
 }
 
 #[test]

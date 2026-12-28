@@ -1091,3 +1091,142 @@ endmodule
     let err = emit_reg_equiv_miter(&a2, &b2, &map, Some("count")).err().unwrap();
     assert!(err.contains("non-ANSI"), "{err}");
 }
+
+#[test]
+fn hierarchy_hard_cases_compose() {
+    // Hard-case expressions compose with hierarchy: a
+    // memory inside a child instance pairs whole against
+    // a flat packed register, and a concatenation of
+    // qualified-path slices pairs against a whole register.
+    const HIER: &str = r#"
+module hm_leaf (
+    input logic clk,
+    input logic rst,
+    input logic wr,
+    input logic addr,
+    input logic [7:0] wdata,
+    output logic [7:0] q_o
+);
+    logic [7:0] mem [2];
+    logic [7:0] count_q;
+    always_ff @(posedge clk or posedge rst) begin
+        if (rst) begin
+            mem[0] <= 8'b0;
+            mem[1] <= 8'b0;
+            count_q <= 8'b0;
+        end else begin
+            if (wr) begin
+                mem[addr] <= wdata;
+            end
+            count_q <= count_q + 8'd1;
+        end
+    end
+    assign q_o = count_q;
+endmodule
+
+module hm_top (
+    input logic clk,
+    input logic rst,
+    input logic wr,
+    input logic addr,
+    input logic [7:0] wdata,
+    output logic [7:0] q_o
+);
+    hm_leaf u_leaf (.clk(clk), .rst(rst), .wr(wr), .addr(addr), .wdata(wdata), .q_o(q_o));
+endmodule
+"#;
+    const FLAT: &str = r#"
+module hm_flat (
+    input logic clk,
+    input logic rst,
+    input logic wr,
+    input logic addr,
+    input logic [7:0] wdata,
+    output logic [7:0] q_o
+);
+    logic [15:0] mem_q;
+    logic [7:0] count_q;
+    always_ff @(posedge clk or posedge rst) begin
+        if (rst) begin
+            mem_q <= 16'b0;
+            count_q <= 8'b0;
+        end else begin
+            if (wr) begin
+                if (addr) begin
+                    mem_q[15:8] <= wdata;
+                end else begin
+                    mem_q[7:0] <= wdata;
+                end
+            end
+            count_q <= count_q + 8'd1;
+        end
+    end
+    assign q_o = count_q;
+endmodule
+"#;
+    let census = census_design_registers(HIER, "hm_top").unwrap();
+    assert_eq!(census.get("u_leaf.mem"), Some(&16));
+    assert_eq!(census.get("u_leaf.count_q"), Some(&8));
+    let map = RegEquivMap {
+        inputs: vec![("wr".into(), 1), ("addr".into(), 1), ("wdata".into(), 8)],
+        wires: vec![("a_q".into(), 8), ("b_q".into(), 8)],
+        a_conns: vec![
+            ("wr".into(), "wr".into()),
+            ("addr".into(), "addr".into()),
+            ("wdata".into(), "wdata".into()),
+            ("q_o".into(), "a_q".into()),
+        ],
+        b_conns: vec![
+            ("wr".into(), "wr".into()),
+            ("addr".into(), "addr".into()),
+            ("wdata".into(), "wdata".into()),
+            ("q_o".into(), "b_q".into()),
+        ],
+        registers: vec![
+            RegPair::new("mem", "u_leaf.mem", "mem_q", 16),
+            RegPair::new(
+                "count",
+                "{u_leaf.count_q[7:4], u_leaf.count_q[3:0]}",
+                "count_q",
+                8,
+            ),
+        ],
+        outputs: vec![IoPair {
+            origin: "q_o".into(),
+            a_expr: "a_q".into(),
+            b_expr: "b_q".into(),
+            width: 8,
+        }],
+        ..Default::default()
+    };
+    let a = RegEquivSide {
+        module: "hm_top".into(),
+        sv: HIER.into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    let b = RegEquivSide {
+        module: "hm_flat".into(),
+        sv: FLAT.into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    for slice in ["mem", "count", "io"] {
+        let miter = emit_reg_equiv_miter(&a, &b, &map, Some(slice)).unwrap();
+        for engine in ["z3", "cvc5"] {
+            let bmc = sby_run(
+                &format!("hm-{slice}"),
+                &miter.sv,
+                &miter.top,
+                "bmc",
+                8,
+                engine,
+            );
+            if bmc != "SKIP" {
+                assert_eq!(bmc, "PASS", "{slice} {engine}");
+            }
+        }
+    }
+}

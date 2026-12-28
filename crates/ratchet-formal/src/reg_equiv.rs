@@ -8,7 +8,10 @@
 //!
 //! The correspondence is data: a map pairing register
 //! expressions on each side (whole registers, bit slices,
-//! or constants), each pair keyed by an origin name (the
+//! constants, or concatenations of those -- split state on
+//! one side against merged state on the other, in either
+//! direction, many-to-many), each pair keyed by an origin
+//! name (the
 //! translator annotation key; renaming/flattening on either
 //! side does not break the map as long as the expressions
 //! are updated), with an optional condition expression
@@ -36,33 +39,68 @@
 //! asserted in some slice -- an assumed pair asserted
 //! nowhere is an unproven hypothesis).
 //!
+//! Hard cases are map data, not new proof shapes:
+//! - split/merged state: concatenation expressions on
+//!   either side (replication of constants included);
+//!   bits may repeat inside or across pairs (sign
+//!   extension, a retiming delay line re-observing the
+//!   source register at a different phase) -- census
+//!   requires coverage at least once, and the slice
+//!   coverage gate requires every pair asserted.
+//! - encoding relations: a pair may carry a relation
+//!   template over `$a`/`$b` instead of equality, with
+//!   independent side widths (one-hot vs binary, Gray vs
+//!   binary). The relation is the clause; it must pin the
+//!   encoding (an under-constrained relation proves a
+//!   weaker theorem, exactly as written).
+//! - retiming phase offsets: a pair (and the `io` slice,
+//!   via `io_phase`) may lag by a bounded number of clock
+//!   cycles; positive phase means side b holds side a's
+//!   value from `phase` cycles ago. The clause is guarded
+//!   until enough post-reset cycles have elapsed, and the
+//!   delayed side is spelled with `$past` inside the
+//!   clocked assume/assert block (never a clause wire:
+//!   yosys rejects `$past` outside clocked blocks).
+//! - memories: unpacked-array declarations written by
+//!   statement-start nonblocking assignment are censused
+//!   at total packed width (highest index in the high
+//!   bits) and observed through a flattened port, so a
+//!   memory pairs against banked memories or packed
+//!   registers by concatenation. A memory with no
+//!   censused write, a multi-dimensional array, or an
+//!   array initializer refuses by name. Unreset state
+//!   (memories, plain uninit registers) pairs only with
+//!   `init_assumed`: initial equality is then an explicit
+//!   hypothesis of the theorem, assumed in the BMC base
+//!   as well as at `$initstate`, never silent.
+//!
 //! Soundness rests on map completeness, so both netlists
 //! are censused over the whole hierarchy: elaboration
 //! from the top module follows instantiations of modules
-//! defined in the same SV text, and every register
-//! (statement-start nonblocking-assignment target, width
-//! from its `logic`/`reg` declaration) is keyed by its
-//! instance path (`u_child.u_leaf.count_q`; top-module
-//! registers are unqualified). Every register bit must be
-//! covered bit for bit by mapped slices or ledgered as an
-//! exclusion with a reason (dead unselected state, debug
-//! counters). Unmapped state, uncovered bits, overlapping
-//! slices, width mismatches, and reason-less exclusions
-//! refuse by name -- never silent. Census boundaries:
-//! nonblocking targets not at statement start, unpacked
-//! arrays, memories, generate-region instantiations,
+//! defined in the same SV text, and every register or
+//! memory (statement-start nonblocking-assignment target,
+//! width from its declaration) is keyed by its instance
+//! path (`u_child.u_leaf.count_q`; top-module state is
+//! unqualified). Every bit must be covered bit for bit by
+//! mapped slices or ledgered as an exclusion with a
+//! reason (dead unselected state, debug counters).
+//! Unmapped state, uncovered bits, width mismatches, and
+//! reason-less exclusions refuse by name -- never silent.
+//! Census boundaries: nonblocking targets not at
+//! statement start, generate-region instantiations,
 //! instance arrays, recursive instantiation, and
 //! instantiations of modules not defined in the SV text
 //! (blackboxes) are not recognized; a design using them
 //! for state must spell it so the census sees it or the
-//! map refuses as unmapped/unknown by name.
+//! map refuses as unmapped/unknown by name (a declared
+//! memory with no censused write refuses outright, since
+//! its state would otherwise be silent).
 //!
 //! Boundaries: cycle-level equivalence under aligned
-//! edge reset and equal inputs; mid-cycle/async behavior,
-//! multi-clock, retiming phase offsets, and encoding
-//! relations (one-hot vs binary) are outside this spike
-//! (priced separately in the register-equivalence pricing
-//! note). Discharge is sby prove (k-induction) + BMC base
+//! edge reset and equal inputs; mid-cycle/async behavior
+//! and multi-clock are outside. Phase offsets are whole
+//! clock cycles under the shared clock, not clock-domain
+//! retiming. Discharge is sby prove (k-induction) + BMC base
 //! per slice via `refine::sby_config`, pair-required any
 //! two independent engines, mutant FAIL control per
 //! design pair.
@@ -83,14 +121,18 @@ pub struct RegEquivSide {
 }
 
 /// One mapped register pair. `a_expr`/`b_expr` are
-/// instance-path register expressions in each design:
-/// a register name, a qualified path
+/// instance-path expressions in each design: a register
+/// or memory name, a qualified path
 /// `u_child.u_leaf.count_q`, a bit slice of either
-/// (`...count_q[hi:lo]` / `...count_q[i]`), or a sized
-/// constant. `cond` is a miter-scope expression over
-/// observation wires (`obs_a_<reg>` for a top register,
+/// (`...count_q[hi:lo]` / `...count_q[i]`, of the
+/// flattened memory bits for a memory), a sized
+/// constant, or a concatenation `{x, y[3:0], 2'b00}` of
+/// those (split/merged state). `width` is the a-side
+/// width; `b_width` differs only under a relation.
+/// `cond` is a miter-scope expression over observation
+/// wires (`obs_a_<reg>` for a top register,
 /// `obs_a_h_<encoded path>` for a qualified register)
-/// and map wires; equality is required only while it
+/// and map wires; the clause is required only while it
 /// holds.
 #[derive(Clone, Debug)]
 pub struct RegPair {
@@ -99,6 +141,19 @@ pub struct RegPair {
     pub b_expr: String,
     pub width: u32,
     pub cond: Option<String>,
+    /// Encoding relation template over `$a`/`$b`
+    /// (combinational, miter scope) replacing equality.
+    pub relation: Option<String>,
+    /// B-side width when it differs (relation pairs).
+    pub b_width: Option<u32>,
+    /// Retiming phase in clock cycles: positive means
+    /// b holds a's value from `phase` cycles ago,
+    /// negative the converse. Bounded to +-8.
+    pub phase: i32,
+    /// Initial equality is an explicit hypothesis
+    /// (unreset memory / uninit state), assumed in the
+    /// BMC base too.
+    pub init_assumed: bool,
 }
 
 impl RegPair {
@@ -109,11 +164,37 @@ impl RegPair {
             b_expr: b_expr.into(),
             width,
             cond: None,
+            relation: None,
+            b_width: None,
+            phase: 0,
+            init_assumed: false,
         }
     }
     pub fn cond(mut self, cond: &str) -> Self {
         self.cond = Some(cond.into());
         self
+    }
+    /// Encoding relation: `template` over `$a`/`$b`
+    /// replaces equality; `b_width` is the b-side width.
+    pub fn relation(mut self, b_width: u32, template: &str) -> Self {
+        self.b_width = Some(b_width);
+        self.relation = Some(template.into());
+        self
+    }
+    /// Retiming phase offset in clock cycles (b lags a
+    /// by `phase` when positive).
+    pub fn phase(mut self, phase: i32) -> Self {
+        self.phase = phase;
+        self
+    }
+    /// Assume initial equality explicitly (unreset
+    /// memory / uninit state).
+    pub fn init_assumed(mut self) -> Self {
+        self.init_assumed = true;
+        self
+    }
+    fn b_width(&self) -> u32 {
+        self.b_width.unwrap_or(self.width)
     }
 }
 
@@ -151,6 +232,9 @@ pub struct RegEquivMap {
     /// Ledgered unmapped registers: (name, reason).
     pub exclude_a: Vec<(String, String)>,
     pub exclude_b: Vec<(String, String)>,
+    /// Retiming phase of the `io` slice in clock cycles
+    /// (positive: b outputs lag a outputs). +-8.
+    pub io_phase: i32,
 }
 
 fn strip_comments(sv: &str) -> String {
@@ -207,6 +291,14 @@ fn is_ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+
+/// One censused memory: unpacked array flattened to
+/// total packed width, highest index in the high bits.
+#[derive(Clone, Debug)]
+struct MemoryInfo {
+    lo_idx: u32,
+    hi_idx: u32,
+}
 
 fn is_path(s: &str) -> bool {
     !s.is_empty() && s.split('.').all(is_ident)
@@ -350,6 +442,7 @@ fn ident_tokens(text: &str) -> Vec<(usize, &str)> {
             i = j;
         } else {
             i += 1;
+
         }
     }
     out
@@ -655,6 +748,8 @@ struct Elaborated {
     /// (local registers plus descendant paths).
     relative: BTreeMap<String, BTreeMap<String, u32>>,
     instantiations: BTreeMap<String, Vec<Instantiation>>,
+    /// Reachable module -> its local memories.
+    memories: BTreeMap<String, BTreeMap<String, MemoryInfo>>,
 }
 
 fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
@@ -667,12 +762,14 @@ fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
     }
     let mut instantiations: BTreeMap<String, Vec<Instantiation>> = BTreeMap::new();
     let mut relative: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+    let mut memories: BTreeMap<String, BTreeMap<String, MemoryInfo>> = BTreeMap::new();
     fn rel_census(
         text: &str,
         module: &str,
         modules: &BTreeMap<String, ModuleDef>,
         instantiations: &mut BTreeMap<String, Vec<Instantiation>>,
         relative: &mut BTreeMap<String, BTreeMap<String, u32>>,
+        memories: &mut BTreeMap<String, BTreeMap<String, MemoryInfo>>,
         stack: &mut Vec<String>,
     ) -> Result<BTreeMap<String, u32>, String> {
         if let Some(done) = relative.get(module) {
@@ -685,7 +782,9 @@ fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
             ));
         }
         let def = &modules[module];
-        let mut census = census_module_body(&text[def.body_start..def.end_start], module)?;
+        let (mut census, local_memories) =
+            census_module_body(&text[def.body_start..def.end_start], module)?;
+        memories.insert(module.to_string(), local_memories);
         let insts = parse_instantiations(text, def, modules)?;
         stack.push(module.to_string());
         for inst in &insts {
@@ -695,6 +794,7 @@ fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
                 modules,
                 instantiations,
                 relative,
+                memories,
                 stack,
             )?;
             for (reg, w) in child {
@@ -712,6 +812,7 @@ fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
         &modules,
         &mut instantiations,
         &mut relative,
+        &mut memories,
         &mut Vec::new(),
     )?;
     // Instance list by walking the reachable tree.
@@ -737,6 +838,7 @@ fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
         modules,
         relative,
         instantiations,
+        memories,
     })
 }
 
@@ -771,23 +873,52 @@ pub fn census_registers(sv: &str, module: &str) -> Result<BTreeMap<String, u32>,
     let def = modules.get(module).ok_or_else(|| {
         format!("reg_equiv census: module {module} not found (refused by name)")
     })?;
-    census_module_body(&text[def.body_start..def.end_start], module)
+    Ok(census_module_body(&text[def.body_start..def.end_start], module)?.0)
 }
 
-fn census_module_body(body: &str, module: &str) -> Result<BTreeMap<String, u32>, String> {
+fn census_module_body(
+    body: &str,
+    module: &str,
+) -> Result<(BTreeMap<String, u32>, BTreeMap<String, MemoryInfo>), String> {
 
-    // Declarations: `logic|reg [signed] [hi:lo] name, ...;`
+    // Declarations: `[input|output|inout] logic|reg|wire|var
+    // [signed] [hi:lo] name, ...;`, integer-family types,
+    // and unpacked arrays `logic [hi:lo] name [depth];` /
+    // `name [hi:lo];` (memories).
     let mut decls: BTreeMap<String, u32> = BTreeMap::new();
+    let mut memories: BTreeMap<String, MemoryInfo> = BTreeMap::new();
     for stmt in body.split(';') {
         let toks: Vec<&str> = stmt.split_whitespace().collect();
-        if toks.first().is_some_and(|t| *t == "logic" || *t == "reg") {
-            let mut i = 1;
-            if toks.get(i).is_some_and(|t| *t == "signed" || *t == "unsigned") {
-                i += 1;
-            }
-            let mut width = 1u32;
-            let joined = toks[i..].join(" ");
-            let mut rest = joined.as_str();
+        let mut i = 0;
+        if toks
+            .first()
+            .is_some_and(|t| matches!(*t, "input" | "output" | "inout"))
+        {
+            i += 1;
+        }
+        let int_width = match toks.get(i).copied() {
+            Some("byte") => Some(8),
+            Some("shortint") => Some(16),
+            Some("int") | Some("integer") => Some(32),
+            Some("longint") | Some("time") => Some(64),
+            Some("bit") => Some(1),
+            _ => None,
+        };
+        if int_width.is_none()
+            && !toks
+                .get(i)
+                .is_some_and(|t| matches!(*t, "logic" | "reg" | "wire" | "var"))
+        {
+            continue;
+        }
+        i += 1;
+        if toks.get(i).is_some_and(|t| *t == "signed" || *t == "unsigned") {
+            i += 1;
+        }
+        let mut width = int_width.unwrap_or(1);
+        let joined = toks[i..].join(" ");
+        let mut rest = joined.as_str();
+        if int_width.is_none() {
             if let Some(r) = rest.strip_prefix('[') {
                 let close = r
                     .find(']')
@@ -804,24 +935,94 @@ fn census_module_body(body: &str, module: &str) -> Result<BTreeMap<String, u32>,
                 })?;
                 width = (hi - lo).unsigned_abs() as u32 + 1;
                 rest = r[close + 1..].trim_start();
-            }
-            for name in rest.split(',') {
-                let name = name.trim();
-                let name = name.split('=').next().unwrap_or(name).trim();
-                if name.contains('[') {
+                if rest.starts_with('[') {
                     return Err(format!(
-                        "reg_equiv census: unpacked array declaration `{name}` in {module} (refused by name; memories are outside the spike)"
+                        "reg_equiv census: multiple packed dimensions in {module} (refused by name)"
                     ));
                 }
-                if is_ident(name) {
-                    decls.insert(name.to_string(), width);
+            }
+        }
+        if rest.contains('{') {
+            return Err(format!(
+                "reg_equiv census: declaration initializer with braces in {module} (refused by name; array initializers are not censused)"
+            ));
+        }
+        for name in split_top_commas(rest) {
+            let name = name.trim();
+            let name = name.split('=').next().unwrap_or(name).trim();
+            let ident_end = name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(name.len());
+            if ident_end == 0 {
+                continue;
+            }
+            let (ident, tail) = name.split_at(ident_end);
+            let tail = tail.trim();
+            if tail.is_empty() {
+                if is_ident(ident) {
+                    decls.insert(ident.to_string(), width);
                 }
+                continue;
+            }
+            // Unpacked array: a memory.
+            let dim = tail
+                .strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .ok_or_else(|| {
+                    format!(
+                        "reg_equiv census: declaration `{name}` in {module} not recognized (refused by name)"
+                    )
+                })?;
+            if dim.contains('[') || dim.contains(']') {
+                return Err(format!(
+                    "reg_equiv census: multi-dimensional unpacked array `{ident}` in {module} (refused by name)"
+                ));
+            }
+            let (lo_idx, hi_idx) = match dim.split_once(':') {
+                Some((h, l)) => {
+                    let h: u32 = h.trim().parse().map_err(|_| {
+                        format!("reg_equiv census: memory `{ident}` non-constant bound [{dim}] (refused by name)")
+                    })?;
+                    let l: u32 = l.trim().parse().map_err(|_| {
+                        format!("reg_equiv census: memory `{ident}` non-constant bound [{dim}] (refused by name)")
+                    })?;
+                    (h.min(l), h.max(l))
+                }
+                None => {
+                    let depth: u32 = dim.trim().parse().map_err(|_| {
+                        format!("reg_equiv census: memory `{ident}` non-constant depth [{dim}] (refused by name)")
+                    })?;
+                    if depth == 0 {
+                        return Err(format!(
+                            "reg_equiv census: memory `{ident}` depth 0 (refused by name)"
+                        ));
+                    }
+                    (0, depth - 1)
+                }
+            };
+            let depth = hi_idx - lo_idx + 1;
+            let total = width.checked_mul(depth).filter(|t| *t <= 65536).ok_or_else(|| {
+                format!(
+                    "reg_equiv census: memory `{ident}` total width {width}x{depth} exceeds 65536 bits (refused by name)"
+                )
+            })?;
+            if is_ident(ident) {
+                decls.insert(ident.to_string(), total);
+                memories.insert(
+                    ident.to_string(),
+                    MemoryInfo {
+                        lo_idx,
+                        hi_idx,
+                    },
+                );
             }
         }
     }
 
     // Nonblocking targets at statement start (line start,
     // optionally after begin/else/end keywords on the line).
+    // A memory write `mem[idx] <= ...` (optionally with a
+    // bit/part select after the index) censuses the memory.
     let mut regs: BTreeMap<String, u32> = BTreeMap::new();
     for line in body.lines() {
         let mut s = line.trim();
@@ -847,10 +1048,30 @@ fn census_module_body(body: &str, module: &str) -> Result<BTreeMap<String, u32>,
         }
         let name = &s[..ident_end];
         let mut rest = s[ident_end..].trim_start();
-        if let Some(r) = rest.strip_prefix('[') {
-            if let Some(close) = r.find(']') {
-                rest = r[close + 1..].trim_start();
+        for _ in 0..2 {
+            if rest.starts_with('[') {
+                // Match nested brackets: mem[addr[1:0]] <= ...
+                let mut depth = 0i32;
+                let mut close = None;
+                for (i, c) in rest.char_indices() {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = close {
+                    rest = rest[close + 1..].trim_start();
+                    continue;
+                }
             }
+            break;
         }
         if rest.starts_with("<=") && !rest.starts_with("<==") {
             if let Some(w) = decls.get(name) {
@@ -858,29 +1079,121 @@ fn census_module_body(body: &str, module: &str) -> Result<BTreeMap<String, u32>,
             }
         }
     }
-    Ok(regs)
+    for name in memories.keys() {
+        if !regs.contains_key(name) {
+            return Err(format!(
+                "reg_equiv census: memory `{name}` in {module} has no statement-start nonblocking write (refused by name; uncensused memory state would be silent)"
+            ));
+        }
+    }
+    Ok((regs, memories))
 }
 
-/// Parse a map expression: sized constant, register name,
-/// or bit slice. Returns (base register, lo, hi) or None
-/// for a constant; validates width.
+/// Split on commas not nested in braces/brackets.
+fn split_top_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Parse a map expression: sized constant, register or
+/// memory name, bit slice, concatenation `{x, y[3:0],
+/// 2'b00}`, or replication `{4{x}}` of those. Returns the
+/// covered (base register, lo, hi) components (empty for
+/// a constant); validates total width against `width`.
 fn parse_expr(
     expr: &str,
     width: u32,
     census: &BTreeMap<String, u32>,
     side: &str,
     origin: &str,
-) -> Result<Option<(String, u32, u32)>, String> {
+) -> Result<Vec<(String, u32, u32)>, String> {
+    let (components, w) = parse_expr_infer(expr, census, side, origin)?;
+    if w != width {
+        return Err(format!(
+            "reg_equiv map `{origin}`: {side} expression `{}` is {w} bits, pair width {width} (refused by name)",
+            expr.trim()
+        ));
+    }
+    Ok(components)
+}
+
+fn parse_expr_infer(
+    expr: &str,
+    census: &BTreeMap<String, u32>,
+    side: &str,
+    origin: &str,
+) -> Result<(Vec<(String, u32, u32)>, u32), String> {
     let e = expr.trim();
+    // Concatenation / replication.
+    if let Some(inner) = e.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Err(format!(
+                "reg_equiv map `{origin}`: {side} expression `{e}` empty concatenation (refused by name)"
+            ));
+        }
+        // Replication `{n{...}}`: a leading count directly
+        // before a brace group, as the sole component.
+        let digits: usize = inner
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .map(|c| c.len_utf8())
+            .sum();
+        if digits > 0 && inner[digits..].trim_start().starts_with('{') {
+            let count: u32 = inner[..digits].parse().map_err(|_| {
+                format!("reg_equiv map `{origin}`: {side} replication `{e}` bad count")
+            })?;
+            if count == 0 || count > 64 {
+                return Err(format!(
+                    "reg_equiv map `{origin}`: {side} replication count {count} outside 1..=64 (refused by name)"
+                ));
+            }
+            let (components, w) =
+                parse_expr_infer(inner[digits..].trim(), census, side, origin)?;
+            let mut out = Vec::new();
+            for _ in 0..count {
+                out.extend(components.iter().cloned());
+            }
+            if out.len() > 256 {
+                return Err(format!(
+                    "reg_equiv map `{origin}`: {side} expression `{e}` expands past 256 components (refused by name)"
+                ));
+            }
+            return Ok((out, w * count));
+        }
+        let mut components = Vec::new();
+        let mut total = 0u32;
+        for part in split_top_commas(inner) {
+            let (c, w) = parse_expr_infer(part, census, side, origin)?;
+            components.extend(c);
+            total += w;
+        }
+        if components.len() > 256 {
+            return Err(format!(
+                "reg_equiv map `{origin}`: {side} expression `{e}` expands past 256 components (refused by name)"
+            ));
+        }
+        return Ok((components, total));
+    }
+    // Sized constant.
     if let Some((n, rest)) = e.split_once('\'') {
         if let Ok(n) = n.trim().parse::<u32>() {
             if rest.starts_with(['b', 'h', 'd', 'o', 'B', 'H', 'D', 'O']) {
-                if n != width {
-                    return Err(format!(
-                        "reg_equiv map `{origin}`: {side} constant `{e}` is {n} bits, pair width {width} (refused by name)"
-                    ));
-                }
-                return Ok(None);
+                return Ok((Vec::new(), n));
             }
         }
     }
@@ -895,7 +1208,7 @@ fn parse_expr(
     };
     if !is_path(name) {
         return Err(format!(
-            "reg_equiv map `{origin}`: {side} expression `{e}` is not a register, instance-path register, slice, or sized constant (refused by name)"
+            "reg_equiv map `{origin}`: {side} expression `{e}` is not a register, instance-path register, slice, constant, or concatenation (refused by name)"
         ));
     }
     let decl_w = census.get(name).ok_or_else(|| {
@@ -928,13 +1241,42 @@ fn parse_expr(
             "reg_equiv map `{origin}`: {side} slice `{e}` outside declared width {decl_w} (refused by name)"
         ));
     }
-    if hi - lo + 1 != width {
-        return Err(format!(
-            "reg_equiv map `{origin}`: {side} expression `{e}` is {} bits, pair width {width} (refused by name)",
-            hi - lo + 1
-        ));
+    Ok((vec![(name.to_string(), lo, hi)], hi - lo + 1))
+}
+
+/// Translate a map expression to miter scope: register /
+/// memory names become observation wires, constants pass
+/// through, concatenations and replications recurse.
+fn obs_expr(side: &str, expr: &str) -> String {
+    let e = expr.trim();
+    if let Some(inner) = e.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let inner = inner.trim();
+        let digits: usize = inner
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .map(|c| c.len_utf8())
+            .sum();
+        if digits > 0 && inner[digits..].trim_start().starts_with('{') {
+            return format!(
+                "{{{}{}}}",
+                &inner[..digits],
+                obs_expr(side, inner[digits..].trim())
+            );
+        }
+        let parts: Vec<String> = split_top_commas(inner)
+            .iter()
+            .map(|part| obs_expr(side, part))
+            .collect();
+        return format!("{{{}}}", parts.join(", "));
     }
-    Ok(Some((name.to_string(), lo, hi)))
+    if e.contains('\'') {
+        return e.to_string();
+    }
+    let (name, rest) = match e.split_once('[') {
+        Some((n, r)) => (n.trim(), format!("[{r}")),
+        None => (e, String::new()),
+    };
+    format!("{}{rest}", obs_wire_name(side, name))
 }
 
 fn check_side(
@@ -971,14 +1313,12 @@ fn check_side(
                 "reg_equiv census {side}: register `{name}` ({w} bits) is unmapped and not ledgered (refused by name; unmapped state is the soundness hole)"
             )
         })?;
+        // Coverage at least once; re-observation across
+        // pairs is allowed (retiming delay lines, sign
+        // extension), each pair gated by slice coverage.
         let mut bits = vec![false; *w as usize];
-        for (lo, hi, origin) in slices {
+        for (lo, hi, _origin) in slices {
             for b in *lo..=*hi {
-                if bits[b as usize] {
-                    return Err(format!(
-                        "reg_equiv census {side}: register `{name}` bit {b} mapped twice (pair `{origin}` overlaps; refused by name)"
-                    ));
-                }
                 bits[b as usize] = true;
             }
         }
@@ -1083,7 +1423,21 @@ fn inject_obs_ports(sv: &str, top: &str, elab: &Elaborated) -> Result<String, St
         let mut assigns = String::new();
         for rel in rel_census.keys() {
             if !rel.contains('.') {
-                assigns.push_str(&format!("    assign {} = {rel};\n", obs_port_name(rel)));
+                // Memories observe flattened: highest index
+                // in the high bits, matching census order.
+                if let Some(mem) = elab.memories.get(module).and_then(|m| m.get(rel)) {
+                    let words: Vec<String> = (mem.lo_idx..=mem.hi_idx)
+                        .rev()
+                        .map(|i| format!("{rel}[{i}]"))
+                        .collect();
+                    assigns.push_str(&format!(
+                        "    assign {} = {{{}}};\n",
+                        obs_port_name(rel),
+                        words.join(", ")
+                    ));
+                } else {
+                    assigns.push_str(&format!("    assign {} = {rel};\n", obs_port_name(rel)));
+                }
             }
         }
         if !assigns.is_empty() {
@@ -1131,7 +1485,7 @@ fn inject_obs_ports(sv: &str, top: &str, elab: &Elaborated) -> Result<String, St
     }
     let _ = top;
     edits.sort_by_key(|(pos, _)| std::cmp::Reverse(*pos));
-    let mut out = sv.to_string();
+    let mut out = strip_comments(sv);
     for (pos, text) in edits {
         out.insert_str(pos, &text);
     }
@@ -1144,6 +1498,50 @@ fn logic_decl(w: u32) -> String {
     } else {
         format!("logic [{}:0]", w - 1)
     }
+}
+
+/// Substitute `$a`/`$b` in a relation template. Both
+/// placeholders must appear; any other `$` refuses.
+fn relation_clause(
+    template: &str,
+    a_e: &str,
+    b_e: &str,
+    origin: &str,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let (mut seen_a, mut seen_b) = (false, false);
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            match bytes.get(i + 1) {
+                Some(b'a') if !bytes.get(i + 2).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') => {
+                    out.push_str(&format!("({a_e})"));
+                    seen_a = true;
+                    i += 2;
+                }
+                Some(b'b') if !bytes.get(i + 2).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') => {
+                    out.push_str(&format!("({b_e})"));
+                    seen_b = true;
+                    i += 2;
+                }
+                _ => {
+                    return Err(format!(
+                        "reg_equiv map `{origin}`: relation template `{template}` has a placeholder other than $a/$b (refused by name)"
+                    ));
+                }
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if !seen_a || !seen_b {
+        return Err(format!(
+            "reg_equiv map `{origin}`: relation template `{template}` must mention both $a and $b (refused by name)"
+        ));
+    }
+    Ok(format!("({out})"))
 }
 
 /// Emit the two-design miter. `slice` is None (all pairs
@@ -1175,15 +1573,33 @@ pub fn emit_reg_equiv_miter(
             ));
         }
         origins.push(&p.origin);
-        if let Some((n, lo, hi)) = parse_expr(&p.a_expr, p.width, census_a, "a", &p.origin)? {
+        if p.phase.abs() > 8 {
+            return Err(format!(
+                "reg_equiv map `{}`: phase {} outside +-8 cycles (refused by name)",
+                p.origin, p.phase
+            ));
+        }
+        if p.relation.is_none() && p.b_width.is_some_and(|w| w != p.width) {
+            return Err(format!(
+                "reg_equiv map `{}`: b_width differs without a relation (refused by name; equality needs equal widths)",
+                p.origin
+            ));
+        }
+        for (n, lo, hi) in parse_expr(&p.a_expr, p.width, &census_a, "a", &p.origin)? {
             covered_a.entry(n).or_default().push((lo, hi, p.origin.clone()));
         }
-        if let Some((n, lo, hi)) = parse_expr(&p.b_expr, p.width, census_b, "b", &p.origin)? {
+        for (n, lo, hi) in parse_expr(&p.b_expr, p.b_width(), &census_b, "b", &p.origin)? {
             covered_b.entry(n).or_default().push((lo, hi, p.origin.clone()));
         }
     }
-    check_side("a", census_a, &covered_a, &map.exclude_a)?;
-    check_side("b", census_b, &covered_b, &map.exclude_b)?;
+    if map.io_phase.abs() > 8 {
+        return Err(format!(
+            "reg_equiv map: io_phase {} outside +-8 cycles (refused by name)",
+            map.io_phase
+        ));
+    }
+    check_side("a", &census_a, &covered_a, &map.exclude_a)?;
+    check_side("b", &census_b, &covered_b, &map.exclude_b)?;
 
     let (assert_regs, assert_io): (Vec<&RegPair>, bool) = match slice {
         None => (map.registers.iter().collect(), true),
@@ -1251,75 +1667,138 @@ pub fn emit_reg_equiv_miter(
     inst(&mut m, a, "u_a", &a_conns);
     inst(&mut m, b, "u_b", &b_conns);
 
-    let hier = |side: &str, expr: &str| -> String {
-        let e = expr.trim();
-        if e.contains('\'') {
-            e.to_string()
+    // Clause per pair. Unphased clauses are wires
+    // (`map_<origin>`); phased clauses inline `$past`
+    // in the clocked block (yosys rejects `$past` in a
+    // wire assign), guarded until enough post-reset
+    // cycles have elapsed for the delay to be meaningful.
+    let phased = |expr: String, delay: i32| -> String {
+        if delay > 0 {
+            format!("$past({expr}, {delay})")
         } else {
-            let (name, rest) = match e.split_once('[') {
-                Some((n, r)) => (n.trim(), format!("[{r}")),
-                None => (e, String::new()),
-            };
-            format!("{}{rest}", obs_wire_name(side, name))
+            expr
         }
     };
-    let mut clause_wires: Vec<String> = Vec::new();
+    let mut clause_exprs: Vec<String> = Vec::new();
+    let mut init_clause_exprs: Vec<String> = Vec::new();
     let mut clause_names: BTreeMap<String, &str> = BTreeMap::new();
     for p in &map.registers {
-        let wire = format!("map_{}", sanitize(&p.origin));
-        if let Some(prev) = clause_names.insert(wire.clone(), &p.origin) {
-            return Err(format!(
-                "reg_equiv map: origins `{prev}` and `{}` encode to the same clause wire `{wire}` (refused by name)",
-                p.origin
+        if p.phase == 0 {
+            let wire = format!("map_{}", sanitize(&p.origin));
+            if let Some(prev) = clause_names.insert(wire.clone(), &p.origin) {
+                return Err(format!(
+                    "reg_equiv map: origins `{prev}` and `{}` encode to the same clause wire `{wire}` (refused by name)",
+                    p.origin
+                ));
+            }
+        }
+        let a_obs = obs_expr("a", &p.a_expr);
+        let b_obs = obs_expr("b", &p.b_expr);
+        let base = |a_e: String, b_e: String| -> Result<String, String> {
+            match &p.relation {
+                None => Ok(format!("({a_e} == {b_e})")),
+                Some(t) => relation_clause(t, &a_e, &b_e, &p.origin),
+            }
+        };
+        let wrap_cond = |clause: String| match &p.cond {
+            Some(c) => format!("(!({c}) || {clause})"),
+            None => clause,
+        };
+        // Initial-equality hypothesis is unphased: the
+        // two states start equal, then phase applies.
+        init_clause_exprs.push(wrap_cond(base(a_obs.clone(), b_obs.clone())?));
+        let a_e = phased(a_obs, p.phase);
+        let b_e = phased(b_obs, -p.phase);
+        let clause = wrap_cond(base(a_e, b_e)?);
+        if p.phase == 0 {
+            let wire = format!("map_{}", sanitize(&p.origin));
+            m.push_str(&format!("    wire {wire} = {clause};\n"));
+            clause_exprs.push(wire);
+        } else {
+            clause_exprs.push(format!(
+                "(__reg_equiv_cycles <= {} || {clause})",
+                p.phase.abs()
             ));
         }
-        let eq = format!(
-            "({} == {})",
-            hier("a", &p.a_expr),
-            hier("b", &p.b_expr)
-        );
-        let clause = match &p.cond {
-            Some(c) => format!("(!({c}) || {eq})"),
-            None => eq,
-        };
-        m.push_str(&format!("    wire {wire} = {clause};\n"));
-        clause_wires.push(wire);
     }
-    if !map.outputs.is_empty() {
+    let io_expr = if map.outputs.is_empty() {
+        None
+    } else if map.io_phase == 0 {
         let parts: Vec<String> = map
             .outputs
             .iter()
             .map(|o| format!("({} == {})", o.a_expr, o.b_expr))
             .collect();
         m.push_str(&format!("    wire io_clause = ({});\n", parts.join(" && ")));
-    }
+        Some("io_clause".to_string())
+    } else {
+        let parts: Vec<String> = map
+            .outputs
+            .iter()
+            .map(|o| {
+                format!(
+                    "({} == {})",
+                    phased(format!("({})", o.a_expr), map.io_phase),
+                    phased(format!("({})", o.b_expr), -map.io_phase)
+                )
+            })
+            .collect();
+        Some(format!(
+            "(__reg_equiv_cycles <= {} || ({}))",
+            map.io_phase.abs(),
+            parts.join(" && ")
+        ))
+    };
 
+    let need_cycles = map.io_phase != 0 || map.registers.iter().any(|p| p.phase != 0);
+    m.push_str("`ifdef RATCHET_FORMAL_ASSERT\n    reg past_valid = 0;\n    always @(posedge clk) past_valid <= 1;\n");
+    if need_cycles {
+        m.push_str(
+            "    reg [3:0] __reg_equiv_cycles = 0;\n    always @(posedge clk) if (__reg_equiv_cycles < 15) __reg_equiv_cycles <= __reg_equiv_cycles + 1;\n",
+        );
+    }
     m.push_str(
-        "`ifdef RATCHET_FORMAL_ASSERT\n    reg past_valid = 0;\n    always @(posedge clk) past_valid <= 1;\n    always @(posedge clk) begin\n        if (!past_valid) assume (rst); else assume (!rst);\n",
+        "    always @(posedge clk) begin\n        if (!past_valid) assume (rst); else assume (!rst);\n",
     );
+    // Explicit initial-equality hypotheses (unreset
+    // memory / uninit state): assumed in the BMC base
+    // as well as prove mode, and named in the notes.
+    for (p, init_clause) in map.registers.iter().zip(&init_clause_exprs) {
+        if p.init_assumed {
+            m.push_str(&format!(
+                "        if (!past_valid) assume ({init_clause});\n"
+            ));
+        }
+    }
     m.push_str("`ifdef RATCHET_FORMAL_PROVE\n        if ($initstate) begin\n");
-    for w in &clause_wires {
-        m.push_str(&format!("            assume ({w});\n"));
+    for clause in &clause_exprs {
+        m.push_str(&format!("            assume ({clause});\n"));
     }
     m.push_str("        end\n`endif\n");
     // Simultaneous-induction hypothesis (prove only):
     // every pair not asserted in this slice is assumed at
-    // every past cycle. The BMC base assumes nothing.
+    // every past cycle. The BMC base assumes nothing
+    // beyond explicit init_assumed hypotheses.
     let asserted: Vec<&str> = assert_regs.iter().map(|p| p.origin.as_str()).collect();
     m.push_str("`ifdef RATCHET_FORMAL_PROVE\n        if (past_valid) begin\n");
-    for p in &map.registers {
+    for (p, clause) in map.registers.iter().zip(&clause_exprs) {
         if !asserted.contains(&p.origin.as_str()) {
-            m.push_str(&format!("            assume (map_{});\n", sanitize(&p.origin)));
+            m.push_str(&format!("            assume ({clause});\n"));
         }
     }
     m.push_str("        end\n`endif\n");
     m.push_str("        if (past_valid) begin\n");
     for p in &assert_regs {
-        m.push_str(&format!("            assert (map_{});\n", sanitize(&p.origin)));
+        let idx = map.registers.iter().position(|q| q.origin == p.origin).unwrap();
+        m.push_str(&format!("            assert ({});\n", clause_exprs[idx]));
     }
     m.push_str("        end\n");
-    if assert_io && !map.outputs.is_empty() {
-        m.push_str("        if (!rst) begin\n            assert (io_clause);\n        end\n");
+    if assert_io {
+        if let Some(io) = &io_expr {
+            m.push_str(&format!(
+                "        if (!rst) begin\n            assert ({io});\n        end\n"
+            ));
+        }
     }
     m.push_str("    end\n`endif\nendmodule\n");
 
@@ -1336,6 +1815,35 @@ pub fn emit_reg_equiv_miter(
     )];
     if let Some(s) = slice {
         notes.push(format!("reg_equiv sliced miter: asserting only `{s}`"));
+    }
+    for p in &map.registers {
+        if p.relation.is_some() {
+            notes.push(format!(
+                "reg_equiv relation pair `{}`: {} ({} vs {} bits)",
+                p.origin,
+                p.relation.as_deref().unwrap_or_default(),
+                p.width,
+                p.b_width()
+            ));
+        }
+        if p.phase != 0 {
+            notes.push(format!(
+                "reg_equiv phase pair `{}`: b lags a by {} cycles",
+                p.origin, p.phase
+            ));
+        }
+        if p.init_assumed {
+            notes.push(format!(
+                "reg_equiv init_assumed pair `{}`: initial equality is a hypothesis of the theorem",
+                p.origin
+            ));
+        }
+    }
+    if map.io_phase != 0 {
+        notes.push(format!(
+            "reg_equiv io_phase: b outputs lag a outputs by {} cycles",
+            map.io_phase
+        ));
     }
     Ok(Miter {
         sv: format!(
@@ -1388,11 +1896,14 @@ pub fn emit_reg_equiv_miter(
 // field order; malformed input, wrong schema, and unknown
 // fields refuse by name, never a partial manifest.
 //
-// Boundaries: externalized instances refuse by name (their
-// state is outside the SV text). Plain uninit state (no
-// init leaf) annotates with `uninit` and no condition;
-// pairing it refuses by name, since its pre-first-write
-// value is arbitrary.
+// Annotation expressions may be concatenations or whole
+// memories (split/merged pairing through manifests);
+// relation, phase, and init_assumed are hand-map fields,
+// not manifest schema. Boundaries: externalized
+// instances refuse by name (their state is outside the
+// SV text). Plain uninit state (no init leaf) annotates
+// with `uninit` and no condition; pairing it refuses by
+// name, since its pre-first-write value is arbitrary.
 
 use ratchet_sv::{Emitted, EmittedDesign, LeafClass};
 
@@ -1678,8 +2189,8 @@ impl RegManifest {
                     a.origin
                 )));
             }
-            if let Some((n, lo, hi)) =
-                parse_expr(&a.expr, a.width, census, &self.design, &a.origin).map_err(drift)?
+            for (n, lo, hi) in
+                parse_expr(&a.expr, a.width, &census, &self.design, &a.origin).map_err(drift)?
             {
                 covered.entry(n).or_default().push((lo, hi, a.origin.clone()));
             }
@@ -1926,16 +2437,7 @@ fn translate_cond(
                             || bytes[end] == b'.'
                             || bytes[end] == b'[');
                     if boundary_after {
-                        let e = a.expr.trim();
-                        if e.contains('\'') {
-                            out.push_str(&format!("({e})"));
-                        } else {
-                            let (name, rest) = match e.split_once('[') {
-                                Some((n, r)) => (n.trim(), format!("[{r}")),
-                                None => (e, String::new()),
-                            };
-                            out.push_str(&format!("({}{rest})", obs_wire_name(side, name)));
-                        }
+                        out.push_str(&format!("({})", obs_expr(side, &a.expr)));
                         i = end;
                         replaced = true;
                         break;
@@ -2056,6 +2558,10 @@ pub fn map_from_manifests(
             b_expr: rb.expr.clone(),
             width: ra.width,
             cond,
+            relation: None,
+            b_width: None,
+            phase: 0,
+            init_assumed: false,
         });
     }
     for rb in &b.registers {
@@ -2083,9 +2589,9 @@ pub fn map_from_manifests(
                 if e.contains('\'') {
                     continue;
                 }
-                if e.contains('[') {
+                if e.contains('[') || e.starts_with('{') {
                     return Err(format!(
-                        "reg manifest {}: excluded origin `{}` is a slice `{e}`; ledger its register bits explicitly (refused by name)",
+                        "reg manifest {}: excluded origin `{}` is a slice/concatenation `{e}`; ledger its register bits explicitly (refused by name)",
                         m.design, r.origin
                     ));
                 }
