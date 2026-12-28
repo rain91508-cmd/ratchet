@@ -456,3 +456,72 @@ fn guide_spec_datatype_example() {
     assert!(text.contains("declare-datatypes"), "{text}");
     assert!(text.contains("define-fun-rec"), "{text}");
 }
+
+#[test]
+fn guide_reg_equiv_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)".
+    use ratchet_formal::reg_equiv::{
+        check_slice_coverage, emit_reg_equiv_miter, IoPair, RegEquivMap, RegEquivSide, RegPair,
+    };
+    let orig = RegEquivSide {
+        module: "orig".into(),
+        sv: "module orig (input logic clk_i, input logic rst_ni, \
+             input logic en_i, input logic [7:0] d_i, \
+             output logic [7:0] q_o);\n\
+             logic [8:0] count_q;\n\
+             always_ff @(posedge clk_i or negedge rst_ni) begin\n\
+             if (!rst_ni) begin\n count_q <= 9'b0;\n end else if (en_i) begin\n \
+             count_q <= count_q + {1'b0, d_i};\n end\n end\n\
+             assign q_o = count_q[7:0];\nendmodule\n"
+            .into(),
+        clock_port: "clk_i".into(),
+        reset_port: "rst_ni".into(),
+        reset_active_low: true,
+    };
+    let ported = RegEquivSide {
+        module: "ported".into(),
+        sv: "module ported (input logic clk, input logic rst, \
+             input logic en, input logic [7:0] d, \
+             output logic [7:0] q_ret);\n\
+             logic [7:0] q_q;\n logic ext_q;\n logic sticky_q;\n\
+             always_ff @(posedge clk or posedge rst) begin\n\
+             if (rst) begin\n q_q <= 8'b0;\n ext_q <= 1'b0;\n sticky_q <= 1'b0;\n\
+             end else if (en) begin\n q_q <= q_q + d;\n end\n end\n\
+             assign q_ret = q_q;\nendmodule\n"
+            .into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    let map = RegEquivMap {
+        inputs: vec![("en".into(), 1), ("d".into(), 8)],
+        wires: vec![("a_q".into(), 8), ("b_q".into(), 8)],
+        a_conns: vec![
+            ("en_i".into(), "en".into()),
+            ("d_i".into(), "d".into()),
+            ("q_o".into(), "a_q".into()),
+        ],
+        b_conns: vec![
+            ("en".into(), "en".into()),
+            ("d".into(), "d".into()),
+            ("q_ret".into(), "b_q".into()),
+        ],
+        registers: vec![
+            RegPair::new("q", "count_q[7:0]", "q_q", 8),
+            RegPair::new("ext", "count_q[8]", "ext_q", 1),
+        ],
+        outputs: vec![IoPair {
+            origin: "q_o".into(),
+            a_expr: "a_q".into(),
+            b_expr: "b_q".into(),
+            width: 8,
+        }],
+        exclude_b: vec![("sticky_q".into(), "dead unselected bit".into())],
+        ..Default::default()
+    };
+    let miter = emit_reg_equiv_miter(&orig, &ported, &map, Some("q")).unwrap();
+    assert!(miter.sv.contains("assert (map_q)"));
+    assert!(miter.sv.contains("__reg_equiv_obs_count_q"));
+    check_slice_coverage(&map, &["q", "ext", "io"]).unwrap();
+}

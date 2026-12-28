@@ -17,6 +17,7 @@ pub mod leanspec;
 pub mod ltl;
 pub mod prop;
 pub mod refine;
+pub mod reg_equiv;
 pub mod schedule;
 pub mod smt;
 pub mod solver;

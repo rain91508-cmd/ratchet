@@ -1188,6 +1188,64 @@ let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
 g.export_ucis_xml_to("coverage.xml")?;
 ```
 
+## Register-mapped two-design equivalence (SV<->SV)
+
+C3 refinement proves generated SV against the formal
+reference of the same Ratchet source. To prove a ported
+design equivalent to its original -- internal registers,
+not just IO ports -- `ratchet_formal::reg_equiv` takes
+both SV designs plus a correspondence map: register
+pairs (whole registers, bit slices, or constants) keyed
+by origin name, optional equality condition (payload
+only while valid), shared inputs with per-design
+connection expressions, output pairs, and ledgered
+exclusions for unmapped state (dead unselected bits,
+debug counters) with reasons.
+
+Both netlists are censused (statement-start nonblocking
+targets, declared widths): every register bit must be
+mapped or ledgered, or emission refuses by name --
+unmapped state is the soundness hole, never silent.
+Registers are observed through observation ports
+injected into the miter copies; the emitted miter uses
+no hierarchical references (the yosys AST frontend
+implicitly declares those as undef wires).
+
+Proof is simultaneous induction per register slice:
+assume every non-asserted pair equal at past cycles
+(prove mode) plus aligned reset and equal inputs, assert
+the slice pair; BMC base per slice assumes nothing and
+establishes the pair from reset. `check_slice_coverage`
+gates that every pair plus `io` is asserted in some
+slice. Discharge per slice is sby prove + BMC via
+`refine::sby_config`, pair-required any two independent
+engines, with a mutant FAIL control per design pair.
+Spike pair: CounterCL vs the original cc_counter-form
+SV (accumulator split into `q`/`ext` slices, pending
+slot conditional, sticky bit ledgered), all slices
+proven z3+cvc5 in `tests/reg_equiv.rs`.
+
+```rust
+let map = RegEquivMap {
+    inputs: vec![("en".into(), 1), ("d".into(), 8)],
+    registers: vec![
+        RegPair::new("q", "count_q[7:0]", "q_q", 8),
+        RegPair::new("ext", "count_q[8]", "ext_q", 1),
+    ],
+    exclude_b: vec![("sticky_q".into(), "dead unselected bit".into())],
+    ..Default::default()
+};
+let miter = emit_reg_equiv_miter(&orig, &ported, &map, Some("q"))?;
+check_slice_coverage(&map, &["q", "ext", "io"])?;
+```
+
+Boundaries: cycle-level under aligned edge reset and
+equal inputs; multi-clock, retiming phase offsets,
+encoding relations (one-hot vs binary), and memories
+are outside the spike. Census recognizes statement-start
+nonblocking targets; other state spellings refuse as
+unmapped/unknown rather than passing silently.
+
 ## Counterexample waveforms (FST)
 
 A SAT verdict's solver model replays concretely into an FST
