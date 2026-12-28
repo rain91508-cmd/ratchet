@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::Visit;
 
-const LOCAL_STRIDE: usize = 256;
-const STACK_SIZE: usize = 65536;
+pub(crate) const LOCAL_STRIDE: usize = 256;
+pub(crate) const STACK_SIZE: usize = 65536;
 // Per-thread: parallel codegen workers retry individual
 // jobs at larger stack-frame sizes.
 thread_local! {

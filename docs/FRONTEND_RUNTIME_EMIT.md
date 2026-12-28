@@ -1,0 +1,429 @@
+# Frontend runtime emit — removing rustc from the frontend path
+
+Date: 2026-12-28 (batch 1: shim inventory + layout ABI design
++ bounded first slice)
+Base: ratchet `48dc4c6` (0 native + 0 wasm fallbacks),
+Nova `2a6896b`, `O3CoreBareMetalTb`.
+
+## Goal and non-goal
+
+Goal: a Nova testbench (and CL models generally) that runs
+with **no rustc-compiled stub at all** — native objects and
+the wasm module both link only against a frontend-emitted
+runtime, and the driver constructs/elaborates/ticks through
+that runtime. Today every action/helper/plain-method body is
+frontend-compiled (2,460 native objects; 2,463 wasm defined
+functions = 2,460 exports + 3 closures), but rustc still
+compiles the generated stub crate: type declarations and
+derive glue, the layout descriptor table, 8,230 generated
+`extern "C"` shim definitions, and the driver-facing Rust
+API surface. Fallback count 0 is not rustc share 0.
+
+Non-goal for the early batches: changing model semantics,
+the CL spec surface, or the rustc stub's behavior while it
+still exists. Each batch keeps the native gates green
+(`scripts/frontend-bench.py --verify`,
+`scripts/frontend-oracle.py [--split]`,
+`scripts/wasm-differential/run.py`) and shrinks one shim
+class; the stub remains the reference implementation until
+its class is replaced and differentially verified.
+
+## Inventory (measured, Nova emit at base)
+
+Method: `emit-tree-tb` to a scratch dir (2,460 objects,
+241 split stub crates, 244 `.rs` files, 23.5 MB of stub
+source) and `emit-tree-tb-wasm` (10,436,153-byte module,
+sidecar JSON). Native undefined symbols across the 2,460
+objects: 5,656 distinct = **5,565 shim imports + 91
+cross-object calls** to other frontend-compiled functions.
+The wasm import list is exactly those 5,565 (plus
+`env.memory`), so one inventory covers both targets. The
+stub defines 8,230 `__cl_*` extern-C functions in its wrap
+crates; 2,673 of them are never referenced by any object
+(generated for every type in the layout plan, used or not)
+— rustc type-checks and codegens them anyway today.
+
+Stub source by crate kind: module crates 15.6 MB (94
+crates: type decls, derive glue, retained plain fns such as
+`parse_elf64`/`parse_elf64_entry`), wrap crates 3.9 MB (68:
+the shim definitions), layout crates 3.6 MB (37: the
+39,631-entry descriptor table), iface/decl 0.4 MB, main
+re-exports + tests ~13 KB. The driver is not in the emit:
+`tests/m0.rs` is 103 bytes of imports; real drivers
+(`O3Core::build`, ELF loading, tick loop) live outside and
+enter through the `driver`/`construction`/`runtime`
+classes below.
+
+### Imports by class
+
+Classification is implemented in `classify_import`
+(`frontend/ratchet-frontend/src/stub.rs`) and exported per
+import in the wasm sidecar (`class`/`op` fields plus an
+`import_classes` summary), so this table is reproducible
+from any emit, not hand-counted.
+
+| Class | Count | What it is |
+|---|---:|---|
+| layout | 2,529 | enum/opt/res accessors + payload-enum `eq` |
+| pure | 1,579 | helper forwarders, Bits ops, i128/u128 div/rem, `__cl_copy` |
+| runtime | 1,099 | pending/next/batch/caller/bind/Sim + `ratchet_*` facade |
+| construction | 269 | `__cl_const_*` values, `__cl_cl_new_*` |
+| alloc | 85 | Vec/VecDeque/HashMap/Box/String/format!/clone |
+| driver | 4 | `__cl_plaincall_*` retained plain bodies |
+| **total** | **5,565** | |
+
+Per family (imports; stub definitions in parentheses where
+they differ — the gap is the unused generated surface):
+
+| Family | Imports (defs) | Ops (imports) | Example |
+|---|---:|---|---|
+| `__cl_enum_*` | 1,714 (1,912) | field 1,053, make 344, tag 160, from_tag 155, disc 2 | `__cl_enum_e_AccessKind_from_tag` |
+| `__cl_helper_*` | 1,561 (1,690) | forward to compiled `__cl_pure_*`, injecting `desc` | `__cl_helper_cl_bac_v2_pure_align_down_ft_1` |
+| `__cl_opt_*` | 640 (1,212) | some 160, none 159, is_some 157, payload 156, unwrap_or 6, eq/or 1+1 | `__cl_opt_is_some_o_a_bool_1` |
+| `__cl_batch_*` | 369 (870) | drain 144, push 144, len 41, entry 37, clear 3 | `__cl_batch_b_s_AddConsumerOp_48_drain` |
+| `__cl_caller_*` | 332 (727) | call 129, rdy 114, try_call 82, unbound 7 | `__cl_caller_c_s_AmoOldValueReq_unit_rdy` |
+| `__cl_pending_*` | 294 (924) | set 130, try_consume 130, valid 18, peek 16 | `__cl_pending_p_a_bool_1_set` |
+| `__cl_const_*` | 217 (307) | aggregate/unknown-scalar const copy-out | `__cl_const_ANB_ROW_EMPTY` |
+| `__cl_res_*` | 171 (216) | ok 42, err 40, is_ok 31, payload_ok/err 29+29 | `__cl_res_err_res_e_SystemEffect_e_Fault` |
+| `__cl_bind_*` | 57 (57) | bind caller to comp action | `__cl_bind_c_s_FetchToICacheReq_unit_BareMetalAgentCL_icache_req_ref` |
+| `__cl_cl_new_*` | 52 (52) | derive `cl_new` construction | `__cl_cl_new_BACV2__1` |
+| `__cl_vec_*` | 41 (58) | len/data 10+10, push 9, new 9, clear 2, remove 1 | `__cl_vec_v_s_LoadDCacheResp_len` |
+| `__cl_next_*` | 25 (92) | set 23, peek 1, valid 1 | `__cl_next_n_a_bool_8_set` |
+| `__cl_vecdeque_*` | 21 (21) | push_back 4, push_front 1, clear/front/new/pop_front 4 each | `__cl_vecdeque_clear_vd_t_s_ICacheToFetchResp_u64` |
+| `__cl_sim_*` | 14 (14) | add_named 7, declare_external 5, elaborate 1, trace_finish 1 | `__cl_sim_add_named_BareMetalAgentCL` |
+| `__cl_bits_*` | 13 (42) | `Bits<400>` ops (from_u64/or/shl/shr/to_u64 2 each, and/ones/zero 1) | `__cl_bits_400_shl` |
+| `__cl_clone_*` | 10 (10) | `Clone::clone` copy-out | `__cl_clone_c_s_ICacheToFetchResp_unit` |
+| `__cl_format_*` | 8 (8) | `format!` → String, hash-named | `__cl_format_01d246d414ab4014` |
+| `ratchet_*` | 8 (runtime crate) | sim_new_into, sim_tick_with_ctx, sim_tick_reset, sim_set_sched_seed, comp_borrow(_mut)_typed_aligned, guard_ptr, guard_free | `ratchet_sim_tick_with_ctx` |
+| `__cl_op_eq_*` | 4 (4) | payload-enum `PartialEq` | `__cl_op_eq_e_Regidx` |
+| `__cl_plaincall_*` | 4 (4) | `O3Core::build`, 3× `FreeListState::initialized` | `__cl_plaincall_O3Core__1__32__16__16_build` |
+| `__cl_hashmap_*` | 3 (3) | new/get/entry_or_insert_with, one map type | `__cl_hashmap_get_hm_u64_box_a_u8_4096` |
+| `__cl_i128/u128_*` | 4 (4) | div/rem | `__cl_u128_div` |
+| `__cl_box_new_*`, `__cl_string_from_str_*`, `__cl_copy` | 1+1+1 | Box::new, &str→String, memmove | `__cl_box_new_box_a_u8_4096` |
+
+Distinct type keys behind the layout/runtime families:
+172 enum types, 172 `Option` types, 44 `Result` types,
+130 `Pending`, 144 `PendingBatch`, 220 `Caller`, 23 `Next`.
+The shim count is per-type monomorphization; the runtime
+emit replaces each family with one generic implementation
+parameterized by descriptor entries (below), so import
+count collapses by family, not by type.
+
+### Descriptor table
+
+39,631 layout fields over 10,347 types in the plan.
+By kind: field_off 11,596, size 10,347, align 10,347,
+variant_tag 2,086, elem_size/elem_align 1,110 each, len
+1,101, arg/ret size+align 240 each, tuple_field_* 206
+each, payload_size/align 177 each, width 2. Only 3,213
+values are frontend-known literals today (variant tags,
+array/batch lengths, Bits widths, scalar sizes); the other
+36,418 are rustc-derived exprs (`size_of!` 12,308,
+`align_of!` 12,308, `offset_of!` 11,802) evaluated in the
+stub. That is the core dependency: compiled code reads
+sizes/offsets from the descriptor precisely because it
+does not know rustc's `repr(Rust)` layout (field reordering,
+enum niche encoding, `Option`/`Result` discriminant
+placement, `Pending`/`Caller` internals). Removing rustc
+therefore requires the frontend to **own** the layout
+(below), not merely to re-emit the same table.
+
+### Consts
+
+957 consts in the model; 650 scalar with frontend-known
+values (already immediates in compiled code), 307 with a
+`__cl_const_*` shim (229 struct, 40 enum, 19 int, 10
+array, 6 bool, 3 struct-inst — all `value_known=false`:
+aggregate initializers and scalar const-fn calls the
+frontend evaluator does not evaluate), 217 of those
+actually imported. Const *values* for aggregates are
+struct/enum literals in source; a frontend const evaluator
+over the exported type definitions (batch 1 sidecar)
+can materialize them once layout is frontend-owned.
+
+### What is already frontend-compiled
+
+2,460 defined exports: 1,685 `__cl_pure_*` helpers, 775
+actions/plain methods, plus 3 closures in wasm. The
+`__cl_helper_*` imports (1,561) are not bodies — each is a
+stub forwarder that calls the compiled `__cl_pure_*`
+function and injects the `desc` pointer the caller did not
+pass. They exist only because codegen call sites name the
+wrapper, not the pure function.
+
+## Layout ABI (decided, shared native + wasm)
+
+One ABI for both targets. Model-visible layout is
+**target-independent**: `usize`/`isize` are 64-bit in the
+model (`Ty::Int` already fixes this), pointers in stored
+values are 64-bit words (zero-extended on wasm32), and all
+multi-byte values are little-endian. A state image or
+descriptor built for native is byte-identical for wasm;
+only code addresses and the host memory base differ.
+
+### Descriptor
+
+- Word: **u64**, stride 8 bytes, index = sidecar
+  `layout_fields` order. Codegen already loads i64 at
+  `index*8`; batch 1 changed the stub table from
+  `[usize; N]` to `[u64; N]` (exprs cast `as u64`) in the
+  monolith and split layout chunks, so a wasm32 host/stub
+  no longer stores 4-byte words under 8-byte-stride loads.
+  Native 64-bit layout is unchanged.
+- Values: sizes, aligns, field offsets, variant tags,
+  lengths, widths — all u64. No `usize` anywhere in the
+  ABI: batch/caller lengths return i64, enum tag returns
+  u64, fat-pair length is u64 (below).
+- The descriptor is read-only, host-supplied (`desc`
+  parameter, last argument, as today). The runtime emit
+  computes it in the frontend from the canonical layout
+  rules; during transition the stub keeps computing the
+  rustc-layout table for the classes not yet migrated, and
+  the two tables must not be mixed for one type (a type is
+  either canonical-layout everywhere or rustc-layout
+  everywhere — migration is per family, verified by the
+  differential gates).
+
+### Canonical value layout (frontend-owned)
+
+Deterministic, declaration-order, no niche optimization,
+no field reordering — computable from the exported type
+definitions alone:
+
+- Scalars: natural size/align (bool 1/1, value 0/1;
+  i128/u128 16/16; f32/f64 4/4, 8/8). `Bits<N>`: 64/8,
+  `[u64; 8]` little-endian words, bits ≥ N zero (as today).
+- Struct/tuple: fields in declaration order, each at
+  `align_up(off, align(field))`; size
+  `align_up(end, align)`, align = max field align (min 1).
+  (Tuples differ from rustc, which may reorder — canonical
+  order is the fix, and the descriptor records it.)
+- Array `[T; N]`: stride `size(T)`, align `align(T)`.
+- Enum / `Option<T>` / `Result<T, E>`: tagged union.
+  Tag u32 at offset 0 (variant index; Option: 0=None,
+  1=Some; Result: 0=Ok, 1=Err). Payload at
+  `align_up(4, payload_align)`; variant fields laid out as
+  a tuple in declaration order from the payload offset.
+  Size `align_up(payload_off + max_payload_size, align)`,
+  align `max(4, payload_align)`. Fieldless enum: tag only,
+  4/4; the Rust discriminant value (`as i64` casts) is a
+  separate exported table, not the tag. No niche packing:
+  `Option<u8>` is 8/4, not 1 — accepted cost, bounded and
+  visible in the descriptor; revisit only with measured
+  state-size evidence.
+- `Pending<T>` / `Next<T>` / `Poison<T>`: payload at 0
+  (always materialized, stale value retained as today),
+  then flag bytes — Pending: `valid` at `size(T)`,
+  `consumed` at `size(T)+1`; Next: `valid`; Poison:
+  `init`. Size `align_up(size(T)+flags, align(T))`.
+- `PendingBatch<T, N>`: entries `[T; N]` at 0, `len` u64,
+  `written` u64 after them; align `max(align(T), 8)`.
+- `Caller<A, R>` / `LatencyCaller<A, R>` /
+  `CompHandle<T>`: 16/8 runtime handle —
+  `{id: u64, epoch: u64}`, id 0 = unbound. No `Rc`, no
+  function pointers in stored state; the runtime arena
+  (below) maps id → binding (component instance, action
+  index, rdy index). Clone copies the handle (shared
+  binding, as today). `Probe<T>`: payload + valid byte,
+  like `Next`.
+- Fat pair (`&[T]`, `&str`, `&mut` forms): 16/8,
+  `{ptr: u64 at 0, len: u64 at 8}` — the current slot
+  layout, with both words fixed u64 on wasm32 too. Thin
+  references are a single u64 word (address, zero-extended
+  on wasm32). Stored references do not occur in component
+  state; fat pairs occur in locals/args only.
+- Heap containers (`Vec<T>`, `VecDeque<T>`, `HashMap<K,V>`,
+  `Box<T>`, `String`): 24/8 header
+  `{ptr: u64, len: u64, cap: u64}` for Vec/String
+  (String = Vec<u8> with UTF-8 invariant), Box is a single
+  u64 pointer, VecDeque/HashMap are a single u64 arena id
+  (their internals are runtime-owned; model code only
+  reaches them through the alloc family). This deliberately
+  does **not** match std's layout; it matches only the
+  frontend runtime allocator.
+
+### Frame / shadow stack
+
+- Function ABI unchanged in shape: every compiled function
+  is `__cl_<name>(self?, args..., out, desc) -> i32` fault
+  code, args by pointer to canonical-layout values, `out`
+  by pointer (null for unit), fault 0 = ok. Helper/pure
+  functions take the same trailing `(out, desc)` — batch 2
+  makes call sites pass `desc` directly and deletes the
+  forwarder family.
+- Locals: fixed 256-byte stride slots (`LOCAL_STRIDE`),
+  frame = 256 slots = 64 KiB native (`STACK_SIZE`, retry
+  to 1 MiB for oversized bodies), allocated as one Cranelift
+  stack slot natively. Wasm: explicit shadow stack in
+  linear memory under exported mutable `__cl_sp` (init
+  `STACK_TOP` = 1 MiB, data from `DATA_BASE` = 1024);
+  frame size is the used slot extent rounded to 16, frame
+  base = `sp - frame_size`, restored on exit — as the
+  translator already does. Canonical rule: a local slot
+  holds at most one value; values larger than 256 bytes
+  (e.g. `Bits<400>` is 64, large structs/arrays) occupy
+  consecutive slots — the slot-count accounting codegen
+  already performs becomes part of the ABI contract, and
+  the sidecar exports `local_stride_bytes` /
+  `native_frame_bytes` so hosts size stacks from data, not
+  constants copied by hand. Hosts must provide ≥ 64 MiB
+  native thread stack for driver entry (current practice)
+  until frame sizes shrink; wasm hosts size linear memory
+  for `STACK_TOP` + state + arena and may relocate
+  `__cl_sp` before the first call.
+- No unwinding across the ABI: faults are i32 codes +
+  the fault table (already data-segmented in wasm;
+  native runtime emit does the same). Panic messages are
+  reconstructed by the host/runtime from the table, never
+  by rustc `panic!` in a shim.
+
+### Allocator / arena contract
+
+- One arena per Sim instance, owned by the runtime emit:
+  bump allocation with free-list reuse by size class for
+  heap containers and component state; `alloc(size, align)
+  -> ptr`, `free(ptr, size, align)`, `realloc` for
+  Vec/String growth. Native: backed by a host-supplied
+  region or `malloc` behind the same three imports;
+  wasm: a region of linear memory above the shadow stack,
+  grown via `memory.grow` by the host callback. The
+  contract is the three functions + alignment guarantee
+  (returned ptr aligned to `align`, align ≤ 16) + zeroed
+  fresh state allocations; everything else (size classes,
+  compaction — none) is runtime-private.
+- Component instances, caller bindings, VecDeque/HashMap
+  internals, and Sim schedule state live in the arena
+  behind u64 ids; ids are never reused within a Sim
+  lifetime (epoch word guards stale handles after reset).
+- Drops: model values are `Copy`/plain-data by CL rules;
+  heap containers are freed explicitly by runtime-emitted
+  drop glue at the same points rustc would drop today, or
+  leaked into the arena until Sim teardown where the
+  current code already leaks (String moves via `ptr::read`
+  with no drop — preserved, documented, not silently
+  "fixed" during migration).
+
+### Import naming
+
+- Keep the `__cl_` prefix and family names during
+  migration so inventories diff cleanly batch to batch.
+  The end state is a fixed, small import set, identical
+  native and wasm (`env` module in wasm; plain symbols
+  natively): `__cl_alloc`, `__cl_free`, `__cl_realloc`,
+  `__cl_fault` (host panic/report), plus host I/O the
+  driver tier needs (`__cl_host_*`, defined when the
+  driver batch lands). Per-type shim names disappear as
+  their family is emitted generically; a family is done
+  when its import count reaches 0 in the sidecar summary.
+- `ratchet_*` facade symbols are runtime-crate internals;
+  they are replaced by the same arena/Sim runtime emit,
+  not re-exported.
+
+## Batch 1 slice (implemented)
+
+1. **u64 descriptor word** (above): stub `Layouts` is
+   `[u64; N]` in monolith and split chunks/assembly;
+   layout exprs cast `as u64`. Stub-signature and
+   split-render cache versions bumped (23 / 16) because
+   rendering changed without expr changes — a signature
+   hit must not keep a stale `[usize]` stub.
+2. **Sidecar v2 model export**: `emit-*-wasm` sidecar
+   gains `import_classes`, per-import `class`/`op`, and a
+   `runtime` block — `abi` constants (desc word/stride,
+   pointer widths, fat pair, frame sizes), `layout_fields`
+   (index/key/kind/expr/`known_value`), `types` (key,
+   serialized `Ty`, rust type, size/align descriptor
+   indices), `enums` (variants, tags, field types/names),
+   `structs` (fields with class + type), `consts` (key,
+   path, type, value as decimal string, `value_known`,
+   shim symbol). This is the input later batches compute
+   canonical layout and const materialization from; the
+   builder (`runtime_abi_sidecar`) is target-independent
+   and reusable by the native emit. Sidecar JSON is now
+   compact (Nova: ~13 MB; pretty was ~21 MB with the
+   runtime block, 3.4 MB before it).
+3. Unit tests for the classifier and layout-field
+   kind/known-value extraction.
+
+Not in batch 1: any shim family removal, canonical-layout
+computation, native sidecar file. The wasm module bytes
+and native objects are unchanged in behavior; descriptor
+values are identical, only their stored width is now
+target-independent.
+
+## Phased plan
+
+Each batch: implement, differential-verify against the
+stub reference (bench `--verify`, oracle, wasm
+differential, plus a Nova emit whose sidecar import-class
+summary shows the family at 0), commit + push. Order is
+by dependency: layout ownership unlocks most families.
+
+1. **Inventory + ABI + sidecar export** (this batch).
+2. **Pure family**: call sites pass `desc` to
+   `__cl_pure_*` directly (delete 1,561 helper forwarders);
+   emit Bits ops and i128/u128 div/rem as frontend
+   functions (generic over width, from the `[u64; 8]`
+   representation); `__cl_copy` → inline memmove lowering.
+   Pure → 0. No layout change; lowest risk, biggest count.
+3. **Canonical layout computation** in the frontend from
+   sidecar type definitions; descriptor table emitted by
+   the frontend for canonical types, with a per-type
+   canonical/rustc flag during transition and a layout
+   differential (canonical vs `size_of!`/`offset_of!` for
+   types where they must agree: scalars, arrays, Bits).
+   Struct/tuple field access switches to canonical offsets
+   family by family (payload structs first, components
+   last — component state layout is the Sim-visible one).
+4. **Layout family**: enum/opt/res make/tag/field/payload
+   lowered inline against canonical tagged-union layout
+   (tag load/store + payload copy); payload-enum `eq`
+   lowered as tag + field equality. Layout → 0. This is
+   the batch that makes the descriptor frontend-computed
+   for model types.
+5. **Runtime family**: Pending/Next/Poison/PendingBatch
+   ops inline against canonical slot/batch layout (flag
+   bytes + payload copy, fault codes unchanged);
+   Caller/bind/Sim/`ratchet_*` replaced by the arena
+   runtime emit (binding table, schedule, elaborate,
+   tick) — the largest single piece; split into
+   caller/bind first (dispatch through binding table to
+   compiled actions), then Sim schedule/elaborate/tick.
+   Runtime → 0.
+6. **Construction + consts**: frontend const evaluator
+   materializes aggregate consts into data segments /
+   arena init from exported definitions (scalar unknown
+   consts: extend evaluator to the const-fn calls Nova
+   uses, honest-fallback list shrinks to named cases);
+   `cl_new` emitted from field classification + defaults
+   (derive expansion logic ported, not invoked).
+   Construction → 0.
+7. **Alloc family**: arena allocator + Vec/String/Box
+   header ops inline; VecDeque/HashMap runtime
+   implementations behind arena ids; `format!` lowered to
+   a frontend formatting runtime for the format specs in
+   use (inventory the 8 Nova sites first); clone lowered
+   per type (memcpy for plain data, container clone for
+   heap types). Alloc → 0.
+8. **Driver family**: `O3Core::build` and
+   `FreeListState::initialized` compiled by the frontend
+   (they are plain bodies that today honest-fallback via
+   plaincall — root-cause why, likely Sim/bind/cl_new
+   surface, which batches 5–6 remove); `parse_elf64` and
+   the driver main/tick loop emitted or host-provided
+   behind `__cl_host_*`. Driver → 0.
+9. **Stub deletion**: with all classes at 0, the generated
+   stub crate, split-crate machinery, and layout-expr
+   table are deleted; native emit produces objects + a
+   runtime object + descriptor data; wasm emit produces
+   the module + sidecar with the fixed import set. The
+   482-ELF differential and FST identity checks from the
+   status doc are the acceptance gate, re-run at this
+   point (not per batch).
+
+Risks / open questions, named now: canonical `Option`
+size growth in large arrays (measure state size at batch
+3); Sim schedule/elaborate semantics are the deepest
+rustc-runtime surface (batch 5b); `format!` spec coverage
+(batch 7); driver I/O contract (batch 8) is the only
+place host differences (native vs browser) enter.

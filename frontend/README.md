@@ -59,10 +59,14 @@ in [PERF.md](PERF.md).
   emitting; `emit`/`emit-tree` run the same checks first.
 - `emit-wasm <model.rs> <out.wasm> [extra.rs]` /
   `emit-tree-wasm <lib.rs> <out.wasm>` translate the captured CLIF to one
-  WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports
-  with internal signatures, layout keys in descriptor order, faults,
-  fallbacks, op histogram). `emit-tb-wasm` / `emit-tree-tb-wasm` are the
-  same with the M3 testbench tier (plain methods compiled too, driver
+  WebAssembly module plus a `<out>.wasm.json` sidecar (imports with
+  shim class/op, exports with internal signatures, layout keys in
+  descriptor order, faults, fallbacks, op histogram, and a `runtime`
+  block exporting ABI constants plus layout-field/type/enum/struct/
+  const definitions for the runtime emit; see
+  `docs/FRONTEND_RUNTIME_EMIT.md`). The layout descriptor word is
+  u64 on every target (stub table is `[u64; N]`). `emit-tb-wasm` /
+  `emit-tree-tb-wasm` are the same with the M3 testbench tier (plain methods compiled too, driver
   checks skipped, mirroring `emit-tree-tb`). Nova `2a6896b`
   `O3CoreBareMetalTb` via `emit-tree-tb-wasm`: 10,436,153-byte module
   (3,496,089 gzip -9), 2,463 defined (2,460 exported, matching the

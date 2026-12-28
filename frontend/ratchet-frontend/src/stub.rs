@@ -1531,13 +1531,16 @@ fn patch_component_expansion(
 
 /// Opaque layout table: compiled objects read fields by
 /// offset, Rust code only passes the pointer. A named-field
-/// struct with tens of thousands of fields (Nova: 30,819)
+/// struct with tens of thousands of fields (Nova: 39,631)
 /// costs seconds of typeck/metadata in every stub crate;
-/// the array form is layout-identical (repr(C), all usize,
-/// same field order).
+/// the array form is layout-identical (repr(C), same field
+/// order). The descriptor word is u64 on every target
+/// (docs/FRONTEND_RUNTIME_EMIT.md): codegen loads i64 at
+/// index*8, so a wasm32 host/stub must not store usize
+/// (4 bytes) here. Native 64-bit layout is unchanged.
 fn layout_struct_source(layouts: &LayoutPlan) -> String {
     format!(
-        "#[repr(C)]\npub struct Layouts(pub [usize; {}]);\n\n",
+        "#[repr(C)]\npub struct Layouts(pub [u64; {}]);\n\n",
         layouts.fields.len()
     )
 }
@@ -1546,7 +1549,7 @@ fn layout_static_source(layouts: &LayoutPlan) -> String {
     let mut s = String::new();
     s.push_str("#[no_mangle]\npub static __CL_LAYOUTS: Layouts = Layouts([\n");
     for f in &layouts.fields {
-        s.push_str(&format!("    {},\n", f.expr));
+        s.push_str(&format!("    ({}) as u64,\n", f.expr));
     }
     s.push_str("]);\n\n");
     s
@@ -5508,7 +5511,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 22;
+const STUB_SIGNATURE_VERSION: u64 = 23;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6027,6 +6030,369 @@ fn stub_signature(
 }
 
 
+/// Classify one shim/import symbol for the runtime-emit
+/// inventory (docs/FRONTEND_RUNTIME_EMIT.md). Classes:
+/// `pure` (frontend-computable, no layout/alloc/runtime
+/// state), `layout` (needs a type's memory representation),
+/// `alloc` (heap container/string semantics), `runtime`
+/// (Sim/slot/caller state machine), `construction`
+/// (component/const construction), `driver` (plain Rust
+/// body retained for the driver tier). Returns (class, op);
+/// op is the shim operation where the name carries one.
+fn classify_import(name: &str) -> (&'static str, String) {
+    // Suffix ops shared by the slot/batch/caller families.
+    fn suffix_op(rest: &str, ops: &[&str]) -> String {
+        let mut best: Option<&str> = None;
+        for op in ops {
+            if rest == *op || rest.ends_with(&format!("_{op}")) {
+                if best.map(|b| op.len() > b.len()).unwrap_or(true) {
+                    best = Some(op);
+                }
+            }
+        }
+        best.unwrap_or("other").to_string()
+    }
+    fn prefix_op(rest: &str, ops: &[&str]) -> String {
+        let mut best: Option<&str> = None;
+        for op in ops {
+            if rest == *op || rest.starts_with(&format!("{op}_")) {
+                if best.map(|b| op.len() > b.len()).unwrap_or(true) {
+                    best = Some(op);
+                }
+            }
+        }
+        best.unwrap_or("other").to_string()
+    }
+    if let Some(rest) = name.strip_prefix("__cl_helper_") {
+        let _ = rest;
+        return ("pure", "helper_forward".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_enum_") {
+        let op = if rest.contains("_make_") {
+            "make".to_string()
+        } else if rest.contains("_field_") {
+            "field".to_string()
+        } else {
+            suffix_op(rest, &["from_tag", "tag", "disc"])
+        };
+        return ("layout", op);
+    }
+    if let Some(rest) = name.strip_prefix("__cl_opt_") {
+        return (
+            "layout",
+            prefix_op(
+                rest,
+                &["is_some", "some", "none", "payload", "unwrap_or", "eq", "and", "or"],
+            ),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_res_") {
+        return (
+            "layout",
+            prefix_op(rest, &["is_ok", "ok", "err", "payload_ok", "payload_err"]),
+        );
+    }
+    if name.starts_with("__cl_op_") {
+        return ("layout", prefix_op(&name["__cl_op_".len()..], &["eq", "ne", "add", "sub", "mul", "div", "rem", "bitand", "bitor", "bitxor", "shl", "shr"]));
+    }
+    if let Some(rest) = name.strip_prefix("__cl_pending_") {
+        return (
+            "runtime",
+            suffix_op(rest, &["set", "try_consume", "consume", "valid", "peek", "consumed"]),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_next_") {
+        return ("runtime", suffix_op(rest, &["set", "valid", "peek", "take"]));
+    }
+    if let Some(rest) = name.strip_prefix("__cl_poison_") {
+        return (
+            "runtime",
+            suffix_op(rest, &["uninit", "set", "get", "is_init"]),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_batch_") {
+        return (
+            "runtime",
+            suffix_op(rest, &["new", "push", "len", "entry", "clear", "drain"]),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_caller_") {
+        if let Some(u) = rest.strip_prefix("unbound_") {
+            let _ = u;
+            return ("runtime", "unbound".to_string());
+        }
+        return ("runtime", suffix_op(rest, &["try_call", "call", "rdy"]));
+    }
+    if let Some(rest) = name.strip_prefix("__cl_latcaller_") {
+        return (
+            "runtime",
+            suffix_op(rest, &["rdy", "call", "resp_valid", "resp"]),
+        );
+    }
+    if name.starts_with("__cl_bind_") {
+        return ("runtime", "bind".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_sim_") {
+        return (
+            "runtime",
+            prefix_op(rest, &["add_named", "declare_external", "elaborate", "trace_finish"]),
+        );
+    }
+    if name.starts_with("ratchet_") {
+        return ("runtime", name["ratchet_".len()..].to_string());
+    }
+    if name.starts_with("__cl_const_") {
+        return ("construction", "const".to_string());
+    }
+    if name.starts_with("__cl_cl_new_") {
+        return ("construction", "cl_new".to_string());
+    }
+    if name.starts_with("__cl_plaincall_") {
+        return ("driver", "plaincall".to_string());
+    }
+    if name.starts_with("__cl_format_") {
+        return ("alloc", "format".to_string());
+    }
+    if name.starts_with("__cl_clone_") {
+        return ("alloc", "clone".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_vecdeque_") {
+        return (
+            "alloc",
+            prefix_op(rest, &["new", "push_back", "push_front", "len", "clear", "pop_front", "front"]),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_vec_") {
+        // __cl_vec_new_<key> / push / remove / as_slice forms
+        // carry the op first; __cl_vec_<key>_len|data|clear
+        // carry it last.
+        let pre = prefix_op(rest, &["new", "push", "remove", "as_mut_slice", "as_slice"]);
+        if pre != "other" {
+            return ("alloc", pre);
+        }
+        return ("alloc", suffix_op(rest, &["len", "data", "clear"]));
+    }
+    if let Some(rest) = name.strip_prefix("__cl_hashmap_") {
+        return (
+            "alloc",
+            prefix_op(
+                rest,
+                &[
+                    "new",
+                    "get_mut",
+                    "get",
+                    "contains_key",
+                    "len",
+                    "remove",
+                    "insert",
+                    "clear",
+                    "entry_or_insert_with",
+                ],
+            ),
+        );
+    }
+    if name.starts_with("__cl_box_") {
+        return ("alloc", "box_new".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_string_") {
+        return (
+            "alloc",
+            prefix_op(rest, &["from_str", "as_mut_str", "as_str"]),
+        );
+    }
+    if let Some(rest) = name.strip_prefix("__cl_bits_") {
+        // __cl_bits_<width>_<op> (op may carry a width tail).
+        let op = rest
+            .split_once('_')
+            .map(|(_, o)| o)
+            .unwrap_or("other")
+            .to_string();
+        return ("pure", op);
+    }
+    if name == "__cl_copy" {
+        return ("pure", "copy".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_i128_") {
+        return ("pure", rest.to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_u128_") {
+        return ("pure", rest.to_string());
+    }
+    ("driver", "other".to_string())
+}
+
+/// Descriptor-field kind from its layout key
+/// (`ty.<type>.<kind>`, `ty.<type>.f.<field>.off`,
+/// `ty.<type>.v.<variant>.tag`, `ty.<tuple>.f<i>.<kind>`).
+fn layout_field_kind(key: &str) -> String {
+    if key.contains(".f.") && key.ends_with(".off") {
+        return "field_off".to_string();
+    }
+    if key.contains(".v.") && key.ends_with(".tag") {
+        return "variant_tag".to_string();
+    }
+    let last = key.rsplit('.').next().unwrap_or("");
+    let prev = key
+        .rsplit('.')
+        .nth(1)
+        .unwrap_or("");
+    if prev.len() > 1
+        && prev.starts_with('f')
+        && prev[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("tuple_field_{last}");
+    }
+    last.to_string()
+}
+
+/// Value of a descriptor expr the frontend already knows
+/// without rustc (integer literals: tags, array/batch
+/// lengths, Bits widths, scalar sizes). `None` means the
+/// expr is rustc-derived (`size_of!`/`offset_of!`/…) or a
+/// const-generic parameter name.
+fn layout_known_value(expr: &str) -> Option<u64> {
+    expr.strip_suffix("usize")?.parse::<u64>().ok()
+}
+
+/// Runtime-ABI sidecar block (docs/FRONTEND_RUNTIME_EMIT.md):
+/// the layout/const/type facts later batches need to emit
+/// the runtime without rustc, exported from the model the
+/// frontend already built. Additive to the wasm sidecar;
+/// the native emit can reuse this builder unchanged.
+fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value {
+    // Const shim symbols, mirroring wrappers_source: a
+    // const gets a __cl_const_<name> shim unless it is a
+    // scalar with a frontend-known value.
+    let mut const_shims: std::collections::BTreeSet<String> = Default::default();
+    {
+        let mut seen: FastSet<String> = FastSet::default();
+        for (name, _item) in &model.const_items {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(cd) = model.consts.get(name) {
+                if !(cd.ty.is_scalar() && cd.value_known) {
+                    const_shims.insert(format!(
+                        "__cl_const_{}",
+                        crate::layouts::sanitize(name)
+                    ));
+                }
+            }
+        }
+    }
+    let mut layout_fields: Vec<serde_json::Value> = vec![serde_json::Value::Null; layouts.fields.len()];
+    for (key, idx) in &layouts.index {
+        if let Some(f) = layouts.fields.get(*idx) {
+            layout_fields[*idx] = serde_json::json!({
+                "index": idx,
+                "key": key,
+                "kind": layout_field_kind(key),
+                "expr": f.expr,
+                "known_value": layout_known_value(&f.expr),
+            });
+        }
+    }
+    let types: Vec<serde_json::Value> = layouts
+        .types
+        .iter()
+        .map(|(key, ty)| {
+            serde_json::json!({
+                "key": key,
+                "ty": serde_json::to_value(ty).unwrap_or(serde_json::Value::Null),
+                "rust_type": rust_type(ty, &model.structs),
+                "size_index": layouts.get(&format!("ty.{key}.size")),
+                "align_index": layouts.get(&format!("ty.{key}.align")),
+            })
+        })
+        .collect();
+    let enums: Vec<serde_json::Value> = model
+        .enums
+        .values()
+        .map(|ed| {
+            serde_json::json!({
+                "name": ed.name,
+                "rust_path": ed.rust_path,
+                "is_generic": ed.is_generic,
+                "type_params": ed.type_params,
+                "variants": ed.variants.iter().enumerate().map(|(i, v)| {
+                    serde_json::json!({
+                        "name": v,
+                        "tag": i,
+                        "named": ed.variant_named.get(v).copied().unwrap_or(false),
+                        "field_names": ed.variant_field_names.get(v).cloned().unwrap_or_default(),
+                        "fields": ed.variant_fields.get(v).map(|fs| {
+                            fs.iter().map(|t| serde_json::to_value(t).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>()
+                        }).unwrap_or_default(),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let structs: Vec<serde_json::Value> = model
+        .structs
+        .values()
+        .map(|sd| {
+            serde_json::json!({
+                "name": sd.name,
+                "rust_path": sd.rust_path,
+                "is_component": sd.is_component,
+                "is_generic": sd.is_generic,
+                "type_params": sd.type_params,
+                "const_params": sd.const_params,
+                "fields": sd.fields.iter().map(|f| {
+                    serde_json::json!({
+                        "name": f.name,
+                        "class": format!("{:?}", f.class),
+                        "ty": serde_json::to_value(&f.ty).unwrap_or(serde_json::Value::Null),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    // model.consts keys are the shim-relevant identity:
+    // duplicate bare names that differ get module-qualified
+    // keys (`cl::types::TRANSLATE_REQ_EMPTY`), and the shim
+    // symbol sanitizes that key, not the bare name.
+    let consts: Vec<serde_json::Value> = model
+        .consts
+        .iter()
+        .map(|(name, cd)| {
+            let shim = format!("__cl_const_{}", crate::layouts::sanitize(name));
+            serde_json::json!({
+                "name": name,
+                "path": model.const_paths.get(name),
+                "ty": serde_json::to_value(&cd.ty).unwrap_or(serde_json::Value::Null),
+                "rust_type": rust_type(&cd.ty, &model.structs),
+                // i128 does not fit JSON numbers exactly.
+                "value": cd.value.to_string(),
+                "value_known": cd.value_known,
+                "shim": if const_shims.contains(&shim) { Some(shim) } else { None },
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "abi": {
+            "desc_word_bits": 64,
+            "desc_stride_bytes": 8,
+            "pointer_bits": {"native": 64, "wasm": 32},
+            "fat_pair": {"ptr_off": 0, "len_off": 8, "word_bits": 64, "size": 16, "align": 8},
+            "frame": {
+                "local_stride_bytes": codegen::LOCAL_STRIDE,
+                "native_frame_bytes": codegen::STACK_SIZE,
+                "wasm_stack_top": crate::wasm::STACK_TOP,
+                "wasm_data_base": crate::wasm::DATA_BASE,
+            },
+            "fault_return": "i32",
+            "import_module": "env",
+        },
+        "layout_fields": layout_fields,
+        "types": types,
+        "enums": enums,
+        "structs": structs,
+        "consts": consts,
+    })
+}
+
 /// emit-wasm: capture CLIF for the model (same entry
 /// selection as emit) and translate to one wasm module
 /// plus a JSON sidecar (imports, exports, layout keys in
@@ -6059,8 +6425,12 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Res
             layout_keys[*i] = k.clone();
         }
     }
+    let mut import_classes: std::collections::BTreeMap<String, usize> = Default::default();
+    for (n, _, _) in &report.imports {
+        *import_classes.entry(classify_import(n).0.to_string()).or_insert(0) += 1;
+    }
     let sidecar = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "tree": tree,
         "tb": tb,
         "stack_top": crate::wasm::STACK_TOP,
@@ -6074,8 +6444,11 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Res
         }).collect::<Vec<_>>(),
         "defined": report.defined,
         "imports": report.imports.iter().map(|(n, p, r)| {
-            serde_json::json!({"name": n, "params": p, "returns": r})
+            let (class, op) = classify_import(n);
+            serde_json::json!({"name": n, "params": p, "returns": r, "class": class, "op": op})
         }).collect::<Vec<_>>(),
+        "import_classes": import_classes,
+        "runtime": runtime_abi_sidecar(&model, &layouts),
         "layouts": layout_keys,
         "faults": cg.faults.iter().map(|(c, m)| serde_json::json!([c, m])).collect::<Vec<_>>(),
         "fallbacks": fallbacks.iter().map(|(n, e)| serde_json::json!({"name": n, "error": e})).collect::<Vec<_>>(),
@@ -6084,7 +6457,7 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Res
     let sidecar_path = out.with_extension("wasm.json");
     std::fs::write(
         &sidecar_path,
-        serde_json::to_string_pretty(&sidecar).unwrap_or_default(),
+        serde_json::to_string(&sidecar).unwrap_or_default(),
     )
     .map_err(|e| format!("write {}: {e}", sidecar_path.display()))?;
     println!(
@@ -7201,7 +7574,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 15;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 16;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -8242,11 +8615,11 @@ fn emit_split_crates(
                 "use {name}::{{__CL_LAYOUTS_CHUNK_{ci}, __CL_LAYOUTS_IDX_{ci}}};\n"
             ));
             let mut raw = format!(
-                "pub const __CL_LAYOUTS_CHUNK_{ci}: [usize; {}] = [\n",
+                "pub const __CL_LAYOUTS_CHUNK_{ci}: [u64; {}] = [\n",
                 idxs.len()
             );
             for &i in idxs {
-                raw.push_str(&format!("    {},\n", layouts.fields[i].expr));
+                raw.push_str(&format!("    ({}) as u64,\n", layouts.fields[i].expr));
             }
             raw.push_str("];\n");
             raw.push_str(&format!(
@@ -8288,7 +8661,7 @@ fn emit_split_crates(
             crates.push(SplitCrate { name, text, deps });
         }
         assembly.push_str(&format!(
-            "const fn __cl_build_layouts() -> [usize; {}] {{\n    let mut out = [0usize; {}];\n",
+            "const fn __cl_build_layouts() -> [u64; {}] {{\n    let mut out = [0u64; {}];\n",
             layouts.fields.len(),
             layouts.fields.len()
         ));
@@ -9841,4 +10214,59 @@ fn nested_variant_patterns_guarded_by_outer_variant() {
         );
     }
     s
+}
+
+#[cfg(test)]
+mod runtime_abi_tests {
+    use super::{classify_import, layout_field_kind, layout_known_value};
+
+    #[test]
+    fn classify_import_classes() {
+        let cases = [
+            ("__cl_helper_cl_foo_pure_bar_2", "pure", "helper_forward"),
+            ("__cl_bits_400_shl", "pure", "shl"),
+            ("__cl_u128_div", "pure", "div"),
+            ("__cl_copy", "pure", "copy"),
+            ("__cl_enum_e_Foo_make_Bar", "layout", "make"),
+            ("__cl_enum_e_Foo_field_Bar_0", "layout", "field"),
+            ("__cl_enum_e_Foo_from_tag", "layout", "from_tag"),
+            ("__cl_opt_is_some_o_u64", "layout", "is_some"),
+            ("__cl_res_payload_err_res_u64_e_Fault", "layout", "payload_err"),
+            ("__cl_op_eq_e_Regidx", "layout", "eq"),
+            ("__cl_pending_p_u64_try_consume", "runtime", "try_consume"),
+            ("__cl_batch_b_u64_8_drain", "runtime", "drain"),
+            ("__cl_caller_c_u64_unit_try_call", "runtime", "try_call"),
+            ("__cl_caller_unbound_c_u64_unit", "runtime", "unbound"),
+            ("__cl_bind_c_u64_unit_Foo_req_ref", "runtime", "bind"),
+            ("__cl_sim_add_named_Foo", "runtime", "add_named"),
+            ("ratchet_sim_tick_with_ctx", "runtime", "sim_tick_with_ctx"),
+            ("__cl_const_FOO_EMPTY", "construction", "const"),
+            ("__cl_cl_new_Foo", "construction", "cl_new"),
+            ("__cl_plaincall_O3Core_build", "driver", "plaincall"),
+            ("__cl_vec_v_u8_len", "alloc", "len"),
+            ("__cl_vec_new_v_u8", "alloc", "new"),
+            ("__cl_vecdeque_pop_front_vd_u64", "alloc", "pop_front"),
+            ("__cl_hashmap_entry_or_insert_with_hm_u64_u8", "alloc", "entry_or_insert_with"),
+            ("__cl_format_0123456789abcdef", "alloc", "format"),
+            ("__cl_string_from_str_string", "alloc", "from_str"),
+            ("__cl_box_new_box_u8", "alloc", "box_new"),
+            ("__cl_clone_s_Foo", "alloc", "clone"),
+        ];
+        for (name, class, op) in cases {
+            assert_eq!(classify_import(name), (class, op.to_string()), "{name}");
+        }
+    }
+
+    #[test]
+    fn layout_field_kinds_and_known_values() {
+        assert_eq!(layout_field_kind("ty.s_Foo.size"), "size");
+        assert_eq!(layout_field_kind("ty.s_Foo.f.bar.off"), "field_off");
+        assert_eq!(layout_field_kind("ty.e_Foo.v.Bar.tag"), "variant_tag");
+        assert_eq!(layout_field_kind("ty.t_u64_bool.f1.off"), "tuple_field_off");
+        assert_eq!(layout_field_kind("ty.a_u8_16.elem_size"), "elem_size");
+        assert_eq!(layout_known_value("16usize"), Some(16));
+        assert_eq!(layout_known_value("0usize"), Some(0));
+        assert_eq!(layout_known_value("std::mem::size_of::<Foo>()"), None);
+        assert_eq!(layout_known_value("N"), None);
+    }
 }
