@@ -1154,6 +1154,202 @@ impl Emitter<'_> {
     }
 }
 
+
+/// Local reuse for huge functions: one wasm local per CLIF
+/// value exceeds engine local-count limits (V8 rejects
+/// encdec_backwards, ~80k values). Compute CFG liveness,
+/// build a conservative layout-order live interval per
+/// value (extended over every block it is live into/out
+/// of, so non-overlapping intervals are never
+/// simultaneously live at runtime), and linear-scan assign
+/// locals per wasm type. Entry params keep their fixed
+/// indices; other values may reuse a param local once the
+/// param's interval has expired.
+fn alloc_locals_reuse(
+    f: &CapturedFn,
+    blocks: &[Block],
+    block_index: &HashMap<Block, u32>,
+    params: &[Type],
+    locals: &mut HashMap<Value, Vec<u32>>,
+    local_tys: &mut Vec<WT>,
+) -> Result<(), String> {
+    let func = &f.func;
+    // Block layout ranges (doubled positions: block params
+    // def at 2*start, instruction j at 2*(start+j)+1).
+    let mut block_start: Vec<usize> = Vec::with_capacity(blocks.len());
+    let mut pos = 0usize;
+    let mut block_insts: Vec<Vec<cranelift_codegen::ir::Inst>> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        block_start.push(pos);
+        let insts: Vec<_> = func.layout.block_insts(*b).collect();
+        pos += insts.len();
+        block_insts.push(insts);
+    }
+    let block_end = |bi: usize| -> usize {
+        block_start[bi] + block_insts[bi].len()
+    };
+    // Defs, upward-exposed uses, successors per block.
+    let mut defs: Vec<std::collections::HashSet<Value>> = Vec::with_capacity(blocks.len());
+    let mut upward: Vec<std::collections::HashSet<Value>> = Vec::with_capacity(blocks.len());
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    let mut interval: HashMap<Value, (usize, usize)> = HashMap::new();
+    let note_def = |interval: &mut HashMap<Value, (usize, usize)>, v: Value, p: usize| {
+        let e = interval.entry(v).or_insert((p, p));
+        e.0 = e.0.min(p);
+        e.1 = e.1.max(p);
+    };
+    for (bi, b) in blocks.iter().enumerate() {
+        let mut def: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        let mut up: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        for v in func.dfg.block_params(*b) {
+            def.insert(*v);
+            note_def(&mut interval, *v, 2 * block_start[bi]);
+        }
+        let mut succ: Vec<usize> = Vec::new();
+        for (j, inst) in block_insts[bi].iter().enumerate() {
+            let p = 2 * (block_start[bi] + j) + 1;
+            for a in func.dfg.inst_args(*inst) {
+                if !def.contains(a) {
+                    up.insert(*a);
+                }
+                let e = interval.entry(*a).or_insert((p, p));
+                e.1 = e.1.max(p);
+            }
+            for bc in func.dfg.insts[*inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = bc.block(&func.dfg.value_lists);
+                if let Some(ti) = block_index.get(&target) {
+                    succ.push(*ti as usize);
+                }
+                for a in bc.args(&func.dfg.value_lists) {
+                    if let cranelift_codegen::ir::BlockArg::Value(v) = a {
+                        if !def.contains(&v) {
+                            up.insert(v);
+                        }
+                        let e = interval.entry(v).or_insert((p, p));
+                        e.1 = e.1.max(p);
+                    }
+                }
+            }
+            for v in func.dfg.inst_results(*inst) {
+                def.insert(*v);
+                note_def(&mut interval, *v, p);
+            }
+        }
+        defs.push(def);
+        upward.push(up);
+        succs.push(succ);
+    }
+    // Liveness fixpoint, reverse layout order.
+    let mut live_in: Vec<std::collections::HashSet<Value>> =
+        (0..blocks.len()).map(|_| std::collections::HashSet::new()).collect();
+    let mut live_out: Vec<std::collections::HashSet<Value>> =
+        (0..blocks.len()).map(|_| std::collections::HashSet::new()).collect();
+    loop {
+        let mut changed = false;
+        for bi in (0..blocks.len()).rev() {
+            let mut out: std::collections::HashSet<Value> = std::collections::HashSet::new();
+            for si in &succs[bi] {
+                out.extend(live_in[*si].iter().copied());
+            }
+            let mut inn: std::collections::HashSet<Value> = upward[bi].clone();
+            for v in &out {
+                if !defs[bi].contains(v) {
+                    inn.insert(*v);
+                }
+            }
+            if inn != live_in[bi] || out != live_out[bi] {
+                changed = true;
+                live_in[bi] = inn;
+                live_out[bi] = out;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Extend intervals over blocks the value is live
+    // into/out of.
+    for bi in 0..blocks.len() {
+        for v in live_in[bi].iter().chain(live_out[bi].iter()) {
+            let e = interval.entry(*v).or_insert((2 * block_start[bi], 2 * block_end(bi) + 1));
+            e.0 = e.0.min(2 * block_start[bi]);
+            e.1 = e.1.max(2 * block_end(bi) + 1);
+        }
+    }
+    // Linear scan. Entry params are pre-assigned in
+    // `locals`/`local_tys` and enter as active intervals
+    // holding their fixed indices.
+    let entry = blocks[0];
+    let entry_params: std::collections::HashSet<Value> =
+        func.dfg.block_params(entry).iter().copied().collect();
+    let mut items: Vec<(usize, usize, Value)> = interval
+        .iter()
+        .filter(|(v, _)| !entry_params.contains(v))
+        .map(|(v, (a, b))| (*a, *b, *v))
+        .collect();
+    items.sort_by_key(|(a, b, _)| (*a, *b));
+    // Active: (end, local indices with types).
+    let mut active: Vec<(usize, Vec<(u32, WT)>)> = Vec::new();
+    for v in func.dfg.block_params(entry) {
+        if let Some((_, end)) = interval.get(v) {
+            let tys = internal_tys(func.dfg.value_type(*v))?;
+            let ls: Vec<(u32, WT)> = locals[v].iter().copied().zip(tys).collect();
+            active.push((*end, ls));
+        }
+    }
+    let _ = params;
+    let mut free: HashMap<WT, Vec<u32>> = HashMap::new();
+    let mut next_local = local_tys.len() as u32;
+    for (start, end, v) in items {
+        // Expire intervals ending at or before this start:
+        // a value last used by an instruction frees its
+        // local for that instruction's results (args are
+        // read before results are stored), and a block
+        // param may reuse a branch arg's local (parallel
+        // copy stages through temps).
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].0 <= start {
+                let (_, ls) = active.swap_remove(i);
+                for (l, wt) in ls {
+                    free.entry(wt).or_default().push(l);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let tys = internal_tys(func.dfg.value_type(v))?;
+        let mut ls: Vec<u32> = Vec::with_capacity(tys.len());
+        for wt in &tys {
+            let l = match free.get_mut(wt).and_then(|v| v.pop()) {
+                Some(l) => l,
+                None => {
+                    let l = next_local;
+                    next_local += 1;
+                    l
+                }
+            };
+            ls.push(l);
+        }
+        active.push((end, ls.iter().copied().zip(tys.iter().copied()).collect()));
+        locals.insert(v, ls);
+    }
+    // Size local_tys to the highest assigned index and
+    // fill types from assignments.
+    if (next_local as usize) > local_tys.len() {
+        local_tys.resize(next_local as usize, WT::I64);
+    }
+    for (v, ls) in locals.iter() {
+        let tys = internal_tys(func.dfg.value_type(*v))?;
+        for (l, wt) in ls.iter().zip(tys) {
+            local_tys[*l as usize] = wt;
+        }
+    }
+    Ok(())
+}
+
 fn translate_fn(
     f: &CapturedFn,
     ctx: &Ctx,
@@ -1246,13 +1442,32 @@ fn translate_fn(
         local_tys.extend(tys);
         Ok(())
     };
-    for b in &blocks {
-        for v in func.dfg.block_params(*b) {
-            alloc_value(*v, &mut locals, &mut local_tys)?;
-        }
-        for inst in func.layout.block_insts(*b) {
-            for v in func.dfg.inst_results(inst) {
+    // Huge functions (sail encdec) exceed engine
+    // local-count limits with one local per value; reuse
+    // locals by liveness there. RATCHET_WASM_LOCAL_REUSE=1
+    // forces reuse for differential testing.
+    let est_locals: usize = blocks
+        .iter()
+        .map(|b| {
+            func.dfg.block_params(*b).len()
+                + func
+                    .layout
+                    .block_insts(*b)
+                    .map(|inst| func.dfg.inst_results(inst).len())
+                    .sum::<usize>()
+        })
+        .sum();
+    if est_locals > 30_000 || std::env::var_os("RATCHET_WASM_LOCAL_REUSE").is_some() {
+        alloc_locals_reuse(f, &blocks, &block_index, &params, &mut locals, &mut local_tys)?;
+    } else {
+        for b in &blocks {
+            for v in func.dfg.block_params(*b) {
                 alloc_value(*v, &mut locals, &mut local_tys)?;
+            }
+            for inst in func.layout.block_insts(*b) {
+                for v in func.dfg.inst_results(inst) {
+                    alloc_value(*v, &mut locals, &mut local_tys)?;
+                }
             }
         }
     }
