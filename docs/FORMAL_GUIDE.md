@@ -47,6 +47,25 @@ skips with lines naming the found and minimum versions,
 or fails under `_REQUIRE_TOOLS=1`; point
 `RATCHET_FORMAL_VERILATOR` at a newer binary to run them.
 
+CI runs this suite with solvers in the `formal-solvers`
+job (`.github/workflows/ci.yml`): pinned OSS CAD Suite
+2026-12-18 (SHA-256 verified, cached archive) provides
+z3/cvc5/bitwuzla/boolector/yices, yosys + sby + the slang
+plugin, Verilator 5.055, iverilog/vvp, and fst2vcd;
+`scripts/check-formal-tools.sh` verifies the set by name
+before the run. The job sets
+`RATCHET_FORMAL_REQUIRE_SOLVERS=1` and
+`RATCHET_FORMAL_REQUIRE_TOOLS=1`, points every
+`RATCHET_FORMAL_*` tool path at the pinned suite, installs
+the pinned nightly for the syn-parse differential, and
+runs `cargo test --locked --release -p ratchet-formal --
+--test-threads=2`. The plain `stable` job has no solvers,
+so its formal legs are skip-with-lines and prove nothing
+about discharge; `formal-solvers` is the CI evidence for
+solver-gated verdicts. Env-gated heavy sweeps
+(`RATCHET_FORMAL_UNKNOWNS_SWEEP`, `RATCHET_FORMAL_C3_SWEEP`,
+and kin) stay opt-in and are not part of either job.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
@@ -933,6 +952,42 @@ form, differentially gated) and native SVA checker modules
 + `bind` (preferred external-tool form, opt-in, DUT text
 byte-identical prefix; Verilator-differential).
 
+Vacuity / antecedent reachability (`crate::vacuity`): a
+proven implication whose antecedent never matches says
+nothing about the consequent. Obligations are extracted
+automatically — `|->`/`|=>`/`implies` antecedents,
+`if`/`case`/`iff` branches, `disable iff` and abort-family
+bodies deciding without abort, until left operand and
+release, and a `cover` statement's own hit — each spelled
+as a cover property (`vacuity_covers` names them
+`<name>.vacuity.<path>` for monitor/native emission).
+Nested antecedents are contextual: an antecedent inside a
+consequent must be reached after the outer antecedent
+matches (`seq #-# inner`), under its branch condition, and
+without disable/abort first, so a flat antecedent hit
+outside its context does not mask vacuity. Followed-by
+carries no antecedent obligation (no match is false,
+never vacuous). `check_vacuity(ts, named, depth)`
+discharges every leg by bounded search over legal traces,
+pair-required; `check_vacuity_block` runs a whole `sva!`
+block modulo its other `assume`/`restrict` statements,
+and an unsatisfiable assumption set is named separately
+from unreachable antecedents. `Reachable` witnesses are
+replay-verified concretely (attempt cycle and leaf rows
+in the leg); `UnreachableWithinBound` is a bounded
+verdict only, never an unbounded unreachability proof.
+Liveness antecedents, multi-clock/checker packaging, and
+covers whose window exceeds the depth refuse by name in
+that leg while sibling legs still discharge.
+`trace_vacuity` counts cover hits over concrete rows
+(zero hits is vacuous on that trace).
+
+```rust
+let reports = check_vacuity_block(&ts, &props, 8)?;
+assert!(reports.iter().all(|r| r.non_vacuous()));
+let covers = vacuity_covers(&props[1]);
+```
+
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA
@@ -1317,6 +1372,30 @@ SV (accumulator split into `q`/`ext` slices, pending
 slot conditional, sticky bit ledgered), all slices
 proven z3+cvc5 in `tests/reg_equiv.rs`.
 
+Applied to the ported stdlib pairs in
+`tests/reg_equiv_stdlib.rs`: nine more pairs proven
+every slice plus `io` z3+cvc5 with a mutant-original
+FAIL control each -- DeltaCounterCL (cc_delta_counter
+form), WrapCounterCL (Chisel Counter form),
+SpillRegisterCL, StreamRegisterCL,
+FallThroughRegisterCL, PipeValidCL, PipeReadyCL,
+DelayCL (elastic original forms under the ready/valid
+interface mapping, data masked while invalid), and
+PrimLfsrCL (prim_lfsr Galois form). Originals are
+hand-authored original-form SV from the documented
+upstream semantics in the stdlib headers; upstream RTL
+is not vendored, so each theorem is ported SV ==
+original-form SV under the stated mapping, exactly as
+written. The same file censuses all 60 corpus entries
+in a ledger: 9 proven there, 2 proven earlier
+(CounterCL, BufferValidReadyCL), 49 ledgered with
+reasons (authored designs with no ported original,
+ported designs with no original-form SV authored yet,
+and the P-class arbiters, whose pending request slots
+persist ungranted and have no original register
+counterpart under free inputs). The ledger test fails
+if a corpus entry is added without a ledger row.
+
 ```rust
 let map = RegEquivMap {
     inputs: vec![("en".into(), 1), ("d".into(), 8)],
@@ -1480,6 +1559,35 @@ for an exact caller-chosen file name.
 the solver actually made against the replay; a mismatch
 means the model is not a trace of this system (wrong depth
 or stale encoding) and the waveform would mislead.
+
+Solver witnesses are rarely minimal: idle cycles, junk
+inputs, and cycles after the violation ride along.
+`minimize_counterexample(model, depth, bad)` delta-debugs
+the witness by concrete replay (no solver calls): truncate
+after the first violation, remove whole cycles in chunks
+then singly, and simplify input values toward zero,
+accepting a move only when replay still fires the same
+violation — same obligation classes at the first violating
+cycle, legal prefix preserved when the original was legal.
+A model-supplied cycle-0 state is replaced by the encoded
+init only wholesale and only when the violation survives
+(then the witness is reachable from init); it is never
+edited piecemeal. The result carries the minimized trace,
+a model map feedable to the FST APIs, and statistics;
+`complete` means 1-minimal for the enabled moves (no single
+cycle removal or input simplification preserves the
+violation — a local minimum, not global minimality), and
+budget exhaustion (`CexMinimizeOptions::max_trials`)
+reports `complete == false` instead of claiming it. A
+model that does not replay to a violation refuses by name.
+`write_minimized_counterexample_fst_in_dir` minimizes and
+writes the auto-named FST in one call:
+
+```rust
+let min = ts.minimize_counterexample(&model, depth, Some(&bad));
+assert!(min.complete);
+assert_eq!(min.trace.violation_cycle, Some(3));
+```
 
 ## Probe layers
 

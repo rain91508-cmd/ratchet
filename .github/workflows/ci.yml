@@ -14,6 +14,61 @@ jobs:
       # runner installs it on first cargo invocation.
       - name: Test (pinned stable)
         run: cargo test --locked
+  formal-solvers:
+    # Solver-gated formal suite: the stable job runs the
+    # workspace without solvers, so every discharge leg
+    # there is skip-with-lines. This job installs the
+    # pinned OSS CAD Suite (the same 2026-12-18 build the
+    # local gates run: z3/cvc5/bitwuzla/boolector/yices,
+    # yosys+sby+slang plugin, Verilator 5.055, iverilog,
+    # fst2vcd), requires solvers/tools (absence fails,
+    # never skips), and runs the formal crate in release.
+    # Env-gated heavy sweeps stay opt-in; the default
+    # suite is what lands are gated on locally.
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      OSS_CAD_VERSION: "20261218"
+      OSS_CAD_SHA256: "98f98909c2e6b21562424c59a1364c5ced2a3d97eaf6da258dd6d119dd100027"
+      RATCHET_FORMAL_REQUIRE_SOLVERS: "1"
+      RATCHET_FORMAL_REQUIRE_TOOLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache OSS CAD Suite archive
+        uses: actions/cache@v4
+        with:
+          path: /tmp/oss-cad-suite.tgz
+          key: oss-cad-suite-linux-x64-${{ env.OSS_CAD_VERSION }}-${{ env.OSS_CAD_SHA256 }}
+      - name: Install pinned OSS CAD Suite
+        run: |
+          if [ ! -f /tmp/oss-cad-suite.tgz ]; then
+            curl -fsSL -o /tmp/oss-cad-suite.tgz \
+              "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-18/oss-cad-suite-linux-x64-${OSS_CAD_VERSION}.tgz"
+          fi
+          echo "${OSS_CAD_SHA256}  /tmp/oss-cad-suite.tgz" | sha256sum -c -
+          mkdir -p /tmp/oss-cad
+          tar -xzf /tmp/oss-cad-suite.tgz -C /tmp/oss-cad
+          echo "/tmp/oss-cad/oss-cad-suite/bin" >> "$GITHUB_PATH"
+      - name: Verify formal tools
+        run: scripts/check-formal-tools.sh /tmp/oss-cad/oss-cad-suite/bin
+      - name: Install pinned nightly (syn-parse differential)
+        run: rustup toolchain install nightly-2026-12-22 --profile minimal
+      - name: Formal suite (release, solvers required)
+        env:
+          RATCHET_FORMAL_Z3: /tmp/oss-cad/oss-cad-suite/bin/z3
+          RATCHET_FORMAL_CVC5: /tmp/oss-cad/oss-cad-suite/bin/cvc5
+          RATCHET_FORMAL_BITWUZLA: /tmp/oss-cad/oss-cad-suite/bin/bitwuzla
+          RATCHET_FORMAL_YICES: /tmp/oss-cad/oss-cad-suite/bin/yices-smt2
+          RATCHET_FORMAL_SBY: /tmp/oss-cad/oss-cad-suite/bin/sby
+          RATCHET_FORMAL_YOSYS: /tmp/oss-cad/oss-cad-suite/bin/yosys
+          RATCHET_FORMAL_VERILATOR: /tmp/oss-cad/oss-cad-suite/bin/verilator
+          RATCHET_FORMAL_IVERILOG: /tmp/oss-cad/oss-cad-suite/bin/iverilog
+          RATCHET_FORMAL_VVP: /tmp/oss-cad/oss-cad-suite/bin/vvp
+          RATCHET_FORMAL_FST2VCD: /tmp/oss-cad/oss-cad-suite/bin/fst2vcd
+        run: |
+          export RATCHET_RUSTC_NIGHTLY="$(rustup which --toolchain nightly-2026-12-22 rustc)"
+          cargo test --locked --release -p ratchet-formal -- --test-threads=2
+
   frontend:
     runs-on: ubuntu-latest
     steps:

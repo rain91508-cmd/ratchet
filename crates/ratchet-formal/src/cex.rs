@@ -1,4 +1,5 @@
-//! Counterexample -> FST waveform export.
+//! Counterexample -> FST waveform export, and counterexample
+//! minimization (delta-debug shrink of a witness).
 //!
 //! A solver SAT verdict carries a model: assignments to
 //! `name@cycle` variables. [`TransitionSystem::counterexample_trace`]
@@ -564,4 +565,422 @@ impl TransitionSystem {
         }
         out
     }
+}
+
+/// Options for [`TransitionSystem::minimize_counterexample`].
+/// Every move is accepted only when replay still fires the
+/// same violation (the explicit `bad`, or the same
+/// obligation classes at the first violating cycle) with a
+/// legal prefix whenever the original prefix was legal.
+#[derive(Clone, Copy, Debug)]
+pub struct CexMinimizeOptions {
+    /// Delta-debug removal of whole cycles (contiguous
+    /// chunks, then single cycles) from the witness inputs.
+    pub remove_cycles: bool,
+    /// Greedily simplify each input value toward zero
+    /// (zero, smaller powers of two, clearing set bits).
+    pub simplify_inputs: bool,
+    /// Try replacing a model-supplied cycle-0 state
+    /// (induction-step witness) with the encoded init as a
+    /// whole; accepted only when the violation survives, so
+    /// a minimized trace that took this move is reachable
+    /// from init. The initial state is otherwise never
+    /// edited piecemeal, so an induction witness keeps the
+    /// state its invariant was about.
+    pub try_encoded_init: bool,
+    /// Replay-trial budget. Exhausting it stops the search
+    /// and reports `complete == false` on the result rather
+    /// than claiming 1-minimality.
+    pub max_trials: usize,
+}
+
+impl Default for CexMinimizeOptions {
+    fn default() -> Self {
+        CexMinimizeOptions {
+            remove_cycles: true,
+            simplify_inputs: true,
+            try_encoded_init: true,
+            max_trials: 100_000,
+        }
+    }
+}
+
+/// A minimized counterexample: the replayed trace, a solver
+/// model map for it (feedable to the FST APIs; replay
+/// mismatches against it are empty by construction), and
+/// search statistics. When `complete` is true the witness
+/// is 1-minimal for the enabled moves: no single cycle
+/// removal and no single input simplification preserves
+/// the violation. That is a local minimum, not a proof of
+/// global minimality.
+#[derive(Clone, Debug)]
+pub struct MinimizedCex {
+    pub trace: CexTrace,
+    pub model: BTreeMap<String, u128>,
+    /// Ticks in the minimized witness (`trace.depth()`).
+    pub depth: usize,
+    pub original_depth: usize,
+    pub original_violation_cycle: usize,
+    /// Candidate replays tried during the search.
+    pub trials: usize,
+    /// Moves accepted (cycle removals, input
+    /// simplifications, init replacement).
+    pub accepted_reductions: usize,
+    /// `original_depth - depth`: suffix truncation after
+    /// the first violation plus removed cycles.
+    pub removed_cycles: usize,
+    pub input_simplifications: usize,
+    pub initial_state_replaced: bool,
+    pub complete: bool,
+}
+
+/// One minimization candidate: fixed initial boundary state
+/// plus per-cycle witness inputs.
+#[derive(Clone)]
+struct CexCandidate {
+    init_state: BTreeMap<String, u128>,
+    inputs: Vec<BTreeMap<String, u128>>,
+}
+
+impl TransitionSystem {
+    /// Replay a candidate; `Some((violation_cycle, classes,
+    /// legal_prefix))` at the first firing cycle, else
+    /// `None`. Classes are the obligation classes violated
+    /// at that cycle (possibly empty for an explicit `bad`
+    /// with no obligation firing).
+    fn cex_candidate_verdict(
+        &self,
+        cand: &CexCandidate,
+        bad: Option<&Expr>,
+    ) -> Option<(usize, Vec<String>, bool)> {
+        let mut state = cand.init_state.clone();
+        let mut legal_prefix = true;
+        for (t, inputs) in cand.inputs.iter().enumerate() {
+            let (env, next, _outputs, legal, violated) = self.eval_tick(&state, inputs);
+            legal_prefix &= legal;
+            let fired = match bad {
+                Some(b) => b.eval(&env) != 0,
+                None => !violated.is_empty(),
+            };
+            if fired {
+                return Some((t, violated, legal_prefix));
+            }
+            state = next;
+        }
+        None
+    }
+
+    /// Minimize a counterexample witness by delta debugging:
+    /// truncate after the first violation, remove cycles,
+    /// and simplify input values, accepting a move only
+    /// when concrete replay still fires the same violation
+    /// (same obligation classes at the first violating
+    /// cycle; legal prefix preserved when the original was
+    /// legal). No solver calls: every candidate is decided
+    /// by replay, so the result is a witness of this
+    /// transition system by construction.
+    ///
+    /// Panics by name when the original model does not
+    /// replay to a violation — there is nothing to shrink,
+    /// and silently returning the input would mislead.
+    pub fn minimize_counterexample(
+        &self,
+        model: &BTreeMap<String, u128>,
+        depth: usize,
+        bad: Option<&Expr>,
+    ) -> MinimizedCex {
+        self.minimize_counterexample_with_options(model, depth, bad, CexMinimizeOptions::default())
+    }
+
+    /// [`TransitionSystem::minimize_counterexample`] with
+    /// explicit move/budget options.
+    pub fn minimize_counterexample_with_options(
+        &self,
+        model: &BTreeMap<String, u128>,
+        depth: usize,
+        bad: Option<&Expr>,
+        options: CexMinimizeOptions,
+    ) -> MinimizedCex {
+        let original_depth = depth;
+        let encoded_init = self.initial_state();
+        let full_init = |from_model: bool| -> BTreeMap<String, u128> {
+            self.state
+                .iter()
+                .map(|v| {
+                    let val = if from_model {
+                        model
+                            .get(&format!("{}@0", v.name))
+                            .copied()
+                            .unwrap_or_else(|| encoded_init.get(&v.name).copied().unwrap_or(0))
+                    } else {
+                        encoded_init.get(&v.name).copied().unwrap_or(0)
+                    };
+                    (v.name.clone(), val)
+                })
+                .collect()
+        };
+        let mut cand = CexCandidate {
+            init_state: full_init(true),
+            inputs: self.witness_inputs(model, depth),
+        };
+        let (orig_vc, target_classes, orig_legal) =
+            self.cex_candidate_verdict(&cand, bad).unwrap_or_else(|| {
+                panic!(
+                    "counterexample minimization: model does not replay to a \
+                     violation within depth {depth} (named refusal)"
+                )
+            });
+        let require_legal = orig_legal;
+        // Canonical form: nothing after the first violation.
+        cand.inputs.truncate(orig_vc + 1);
+
+        let mut trials = 0usize;
+        let mut accepted = 0usize;
+        let mut input_simplifications = 0usize;
+        let mut initial_state_replaced = false;
+        let mut budget_exhausted = false;
+
+        // One trial: does this candidate preserve the
+        // violation identity (and legality, when required)?
+        // On acceptance the candidate is truncated to its
+        // own first violation.
+        macro_rules! preserves {
+            ($trial:expr) => {{
+                if trials >= options.max_trials {
+                    budget_exhausted = true;
+                    None
+                } else {
+                    trials += 1;
+                    let mut trial = $trial;
+                    match self.cex_candidate_verdict(&trial, bad) {
+                        Some((vc, classes, legal))
+                            if classes == target_classes && (!require_legal || legal) =>
+                        {
+                            trial.inputs.truncate(vc + 1);
+                            Some(trial)
+                        }
+                        _ => None,
+                    }
+                }
+            }};
+        }
+
+        if options.try_encoded_init {
+            let encoded = full_init(false);
+            if encoded != cand.init_state {
+                let trial = CexCandidate {
+                    init_state: encoded,
+                    inputs: cand.inputs.clone(),
+                };
+                if let Some(trial) = preserves!(trial) {
+                    cand = trial;
+                    accepted += 1;
+                    initial_state_replaced = true;
+                }
+            }
+        }
+
+        // Alternate cycle removal and input simplification
+        // to a fixpoint: each can enable the other.
+        loop {
+            let mut changed = false;
+            if options.remove_cycles {
+                // Contiguous chunks first (ddmin), down to
+                // single cycles; restart the scan at the same
+                // chunk size after every acceptance.
+                let mut chunk = cand.inputs.len() / 2;
+                while chunk >= 1 && !budget_exhausted {
+                    let mut i = 0;
+                    while i + chunk <= cand.inputs.len() && cand.inputs.len() > 1 {
+                        let keep = cand.inputs.len() - chunk;
+                        if keep == 0 {
+                            break;
+                        }
+                        let mut trial = cand.clone();
+                        trial.inputs.drain(i..i + chunk);
+                        match preserves!(trial) {
+                            Some(trial) => {
+                                cand = trial;
+                                accepted += 1;
+                                changed = true;
+                                // Same i: a new chunk slid in.
+                            }
+                            None => i += chunk,
+                        }
+                        if budget_exhausted {
+                            break;
+                        }
+                    }
+                    chunk /= 2;
+                }
+            }
+            if options.simplify_inputs && !budget_exhausted {
+                for t in 0..cand.inputs.len() {
+                    for v in &self.inputs {
+                        loop {
+                            let cur = cand.inputs[t].get(&v.name).copied().unwrap_or(0);
+                            let mut took = false;
+                            for simpler in simpler_values(cur, v.sort) {
+                                let mut trial = cand.clone();
+                                trial.inputs[t].insert(v.name.clone(), simpler);
+                                if let Some(trial) = preserves!(trial) {
+                                    cand = trial;
+                                    accepted += 1;
+                                    input_simplifications += 1;
+                                    changed = true;
+                                    took = true;
+                                    break;
+                                }
+                                if budget_exhausted {
+                                    break;
+                                }
+                            }
+                            if !took || budget_exhausted {
+                                break;
+                            }
+                            // The accepted trial may have
+                            // truncated later cycles away.
+                            if t >= cand.inputs.len() {
+                                break;
+                            }
+                        }
+                        if t >= cand.inputs.len() || budget_exhausted {
+                            break;
+                        }
+                    }
+                    if t >= cand.inputs.len() || budget_exhausted {
+                        break;
+                    }
+                }
+            }
+            if !changed || budget_exhausted {
+                break;
+            }
+        }
+
+        // Materialize the model map by simulation so the
+        // result feeds the FST/replay APIs directly.
+        let depth = cand.inputs.len();
+        let mut model_out: BTreeMap<String, u128> = BTreeMap::new();
+        let mut state = cand.init_state.clone();
+        for (t, inputs) in cand.inputs.iter().enumerate() {
+            for v in &self.state {
+                model_out.insert(
+                    format!("{}@{t}", v.name),
+                    state.get(&v.name).copied().unwrap_or(0),
+                );
+            }
+            for v in &self.inputs {
+                model_out.insert(
+                    format!("{}@{t}", v.name),
+                    inputs.get(&v.name).copied().unwrap_or(0),
+                );
+            }
+            let (_env, next, _o, _l, _v) = self.eval_tick(&state, inputs);
+            state = next;
+        }
+        for v in &self.state {
+            model_out.insert(
+                format!("{}@{depth}", v.name),
+                state.get(&v.name).copied().unwrap_or(0),
+            );
+        }
+        let trace = self.counterexample_trace(&model_out, depth, bad);
+        debug_assert!(trace.violation_cycle.is_some());
+        debug_assert!(self
+            .counterexample_replay_mismatches(&model_out, &trace)
+            .is_empty());
+        MinimizedCex {
+            trace,
+            model: model_out,
+            depth,
+            original_depth,
+            original_violation_cycle: orig_vc,
+            trials,
+            accepted_reductions: accepted,
+            removed_cycles: original_depth - depth,
+            input_simplifications,
+            initial_state_replaced,
+            complete: !budget_exhausted,
+        }
+    }
+
+    /// Minimize, then write the minimized trace as an FST
+    /// into directory `dir` under the auto-generated name
+    /// (violation cycle of the minimized witness). Returns
+    /// the path written and the minimization result.
+    pub fn write_minimized_counterexample_fst_in_dir(
+        &self,
+        dir: impl AsRef<Path>,
+        contract: &str,
+        model: &BTreeMap<String, u128>,
+        depth: usize,
+        bad: Option<&Expr>,
+    ) -> std::io::Result<(PathBuf, MinimizedCex)> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let minimized = self.minimize_counterexample(model, depth, bad);
+        let path = collision_free_path(dir, &minimized.trace.auto_file_name(contract));
+        minimized.trace.write_fst(&path)?;
+        Ok((path, minimized))
+    }
+}
+
+/// Values strictly simpler than `cur` for `sort`, simplest
+/// first. Simplicity is lexicographic (popcount, value) for
+/// unsigned sorts, so every accepted simplification
+/// strictly decreases it and the search terminates. Int
+/// values simplify toward zero in signed magnitude.
+fn simpler_values(cur: u128, sort: Sort) -> Vec<u128> {
+    let mut out: Vec<u128> = Vec::new();
+    let mut push = |v: u128| {
+        if v != cur && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    match sort {
+        Sort::Bool => push(0),
+        Sort::Bv(w) => {
+            let mask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+            let cur = cur & mask;
+            push(0);
+            // Smaller powers of two, then clearing each set
+            // bit (highest first).
+            let mut p = 1u128;
+            while p < cur {
+                push(p);
+                match p.checked_mul(2) {
+                    Some(n) => p = n,
+                    None => break,
+                }
+            }
+            for bit in (0..128).rev() {
+                if cur & (1u128 << bit) != 0 {
+                    push(cur & !(1u128 << bit));
+                }
+            }
+            out.retain(|&v| {
+                (v.count_ones(), v) < (cur.count_ones(), cur) && v & !mask == 0
+            });
+            out.sort_by_key(|&v| (v.count_ones(), v));
+        }
+        Sort::Int => {
+            let s = cur as i128;
+            push(0);
+            if s != 0 {
+                push(s.signum() as u128);
+                push((s / 2) as u128);
+                push((s - s.signum()) as u128);
+            }
+            out.retain(|&v| (v as i128).unsigned_abs() < s.unsigned_abs());
+            out.sort_by_key(|&v| (v as i128).unsigned_abs());
+        }
+        Sort::Data(name) => {
+            panic!(
+                "counterexample minimization: datatype sort `{name}` has no \
+                 simpler values (named refusal)"
+            )
+        }
+    }
+    out
 }

@@ -26,9 +26,10 @@ pub mod spec;
 pub mod sv;
 pub mod syn_parse;
 pub mod ts;
+pub mod vacuity;
 pub mod vcgen;
 
-pub use cex::{CexFstQuery, CexSignal, CexTrace};
+pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;
 pub use encode::{
     encode, transcription_details, ActionFaults, ActionProgram, BodyInfer, BodyTySite, CallerSite,
@@ -53,3 +54,9 @@ pub use solver::{
     AgreementPolicy, EngineCapabilities, EngineConfig, EngineKind, QueryNeeds, SolverConfig,
 };
 pub use ts::{SlicedProof, TransitionSystem};
+pub use vacuity::{
+    check_vacuity, check_vacuity_block, check_vacuity_with, named_vacuity_obligations,
+    trace_vacuity, vacuity_covers, vacuity_obligations, TraceVacuityLeg,
+    TraceVacuityReport, VacuityKind, VacuityLeg, VacuityObligation, VacuityReport,
+    VacuityStatus,
+};
