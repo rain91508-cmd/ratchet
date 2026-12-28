@@ -158,6 +158,35 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], const_pat_out, env)
             print(f"verify const-pat: check+objects+cargo test ok ({dt:.3f}s)")
 
+            # Nested-pattern fixture: testing subpatterns
+            # inside enum-variant patterns must be guarded by
+            # the outer variant test (field extraction is
+            # null for a non-matching variant; Nova
+            # snapshot_word segfaulted on non-vector
+            # instructions). Objects must exist (compiled,
+            # not rustc fallback bodies).
+            nested_pat_out = tmp / "nested-pat"
+            nested_pat_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/nested_pat.rs"
+            )
+            run([str(binary), "check", str(nested_pat_fixture)], root, env)
+            run(
+                [str(binary), "emit", str(nested_pat_fixture), str(nested_pat_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_NestedPatCL_up.o",
+                "model_NestedPatCL_classify.o",
+            ):
+                if not (nested_pat_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: nested-pat object {obj} missing "
+                        "(action fell back to rustc body)"
+                    )
+            dt, _ = run(["cargo", "test", "-q"], nested_pat_out, env)
+            print(f"verify nested-pat: check+objects+cargo test ok ({dt:.3f}s)")
+
             # Fault-code collision auto-salt fixture: forced
             # unsalted collisions must resolve by salting
             # only the colliding entries, fault table exact,
