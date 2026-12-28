@@ -456,3 +456,351 @@ fn guide_spec_datatype_example() {
     assert!(text.contains("declare-datatypes"), "{text}");
     assert!(text.contains("define-fun-rec"), "{text}");
 }
+
+#[test]
+fn guide_reg_equiv_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)".
+    use ratchet_formal::reg_equiv::{
+        check_slice_coverage, emit_reg_equiv_miter, IoPair, RegEquivMap, RegEquivSide, RegPair,
+    };
+    let orig = RegEquivSide {
+        module: "orig".into(),
+        sv: "module orig (input logic clk_i, input logic rst_ni, \
+             input logic en_i, input logic [7:0] d_i, \
+             output logic [7:0] q_o);\n\
+             logic [8:0] count_q;\n\
+             always_ff @(posedge clk_i or negedge rst_ni) begin\n\
+             if (!rst_ni) begin\n count_q <= 9'b0;\n end else if (en_i) begin\n \
+             count_q <= count_q + {1'b0, d_i};\n end\n end\n\
+             assign q_o = count_q[7:0];\nendmodule\n"
+            .into(),
+        clock_port: "clk_i".into(),
+        reset_port: "rst_ni".into(),
+        reset_active_low: true,
+    };
+    let ported = RegEquivSide {
+        module: "ported".into(),
+        sv: "module ported (input logic clk, input logic rst, \
+             input logic en, input logic [7:0] d, \
+             output logic [7:0] q_ret);\n\
+             logic [7:0] q_q;\n logic ext_q;\n logic sticky_q;\n\
+             always_ff @(posedge clk or posedge rst) begin\n\
+             if (rst) begin\n q_q <= 8'b0;\n ext_q <= 1'b0;\n sticky_q <= 1'b0;\n\
+             end else if (en) begin\n q_q <= q_q + d;\n end\n end\n\
+             assign q_ret = q_q;\nendmodule\n"
+            .into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    let map = RegEquivMap {
+        inputs: vec![("en".into(), 1), ("d".into(), 8)],
+        wires: vec![("a_q".into(), 8), ("b_q".into(), 8)],
+        a_conns: vec![
+            ("en_i".into(), "en".into()),
+            ("d_i".into(), "d".into()),
+            ("q_o".into(), "a_q".into()),
+        ],
+        b_conns: vec![
+            ("en".into(), "en".into()),
+            ("d".into(), "d".into()),
+            ("q_ret".into(), "b_q".into()),
+        ],
+        registers: vec![
+            RegPair::new("q", "count_q[7:0]", "q_q", 8),
+            RegPair::new("ext", "count_q[8]", "ext_q", 1),
+        ],
+        outputs: vec![IoPair {
+            origin: "q_o".into(),
+            a_expr: "a_q".into(),
+            b_expr: "b_q".into(),
+            width: 8,
+        }],
+        exclude_b: vec![("sticky_q".into(), "dead unselected bit".into())],
+        ..Default::default()
+    };
+    let miter = emit_reg_equiv_miter(&orig, &ported, &map, Some("q")).unwrap();
+    assert!(miter.sv.contains("assert (map_q)"));
+    assert!(miter.sv.contains("__reg_equiv_obs_count_q"));
+    check_slice_coverage(&map, &["q", "ext", "io"]).unwrap();
+
+    // Hard-case map data from the guide snippet.
+    let hard = vec![
+        RegPair::new("acc", "acc_q", "{hi_q, lo_q}", 9), // split/merged
+        RegPair::new("state", "bin_q", "onehot_q", 2)
+            .relation(4, "$b == (4'b0001 << $a)"), // encoding
+        RegPair::new("q", "q_q", "q_q", 8).phase(1), // b lags a 1 cycle
+        RegPair::new("mem", "mem", "{bank1, bank0}", 16).init_assumed(), // unreset memory
+    ];
+    assert_eq!(hard[1].b_width, Some(4));
+    assert_eq!(hard[2].phase, 1);
+    assert!(hard[3].init_assumed);
+    // Phase + memory emission over tiny sides: $past in
+    // the clocked block, flattened memory observation.
+    let side = |module: &str, sv: &str| RegEquivSide {
+        module: module.into(),
+        sv: sv.into(),
+        clock_port: "clk".into(),
+        reset_port: "rst".into(),
+        reset_active_low: false,
+    };
+    let a = side(
+        "ha",
+        "module ha (input logic clk, input logic rst, input logic [7:0] d);\n\
+         logic [7:0] q_q;\n logic [1:0] mem [0:7];\n\
+         always_ff @(posedge clk) begin\n q_q <= d;\n mem[0] <= d[1:0];\n end\nendmodule\n",
+    );
+    let b = side(
+        "hb",
+        "module hb (input logic clk, input logic rst, input logic [7:0] d);\n\
+         logic [7:0] stage_q;\n logic [7:0] q_q;\n\
+         logic [1:0] bank0 [0:3];\n logic [1:0] bank1 [0:3];\n\
+         always_ff @(posedge clk) begin\n stage_q <= d;\n q_q <= stage_q;\n\
+         bank0[0] <= d[1:0];\n bank1[0] <= d[1:0];\n end\nendmodule\n",
+    );
+    let map = RegEquivMap {
+        inputs: vec![("d".into(), 8)],
+        a_conns: vec![("d".into(), "d".into())],
+        b_conns: vec![("d".into(), "d".into())],
+        registers: vec![
+            RegPair::new("stage", "q_q", "stage_q", 8),
+            RegPair::new("q", "q_q", "q_q", 8).phase(1),
+            RegPair::new("mem", "mem", "{bank1, bank0}", 16).init_assumed(),
+        ],
+        io_phase: 1,
+        ..Default::default()
+    };
+    let miter = emit_reg_equiv_miter(&a, &b, &map, None).unwrap();
+    assert!(miter.sv.contains("$past(obs_a_q_q, 1)"), "{}", miter.sv);
+    assert!(miter.sv.contains("assign __reg_equiv_obs_mem = {mem[7]"));
+    assert!(miter.notes.iter().any(|n| n.contains("init_assumed")));
+}
+
+#[test]
+fn guide_spec_refined_example() {
+    // docs/FORMAL_GUIDE.md "Dependent (refinement) types".
+    use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
+    use ratchet_formal::spec::parse_specs;
+    let src = r#"
+        #[spec(datatype)]
+        pub enum List { Nil, Cons(u32, Box<List>) }
+        #[spec(recursive)]
+        pub fn len(xs: List) -> u32 {
+            match xs {
+                List::Nil => 0,
+                List::Cons(_, t) => 1 + len(*t),
+            }
+        }
+        #[spec(invariant = "len(self) == N && N <= 1024")]
+        pub struct Queue<const N: u32>(pub List);
+        #[spec(invariant = "self < 1024")]
+        pub struct Small(pub u32);
+        #[spec]
+        pub fn empty() -> Queue<0> { List::Nil }
+        #[spec]
+        pub fn push(n: Small, x: u32, q: Queue<n>) -> Queue<{n + 1}> {
+            List::Cons(x, Box::new(q))
+        }
+        #[spec]
+        pub fn pop(n: Small, q: Queue<{n + 1}>) -> Queue<n> {
+            match q {
+                List::Nil => List::Nil,
+                List::Cons(_, t) => *t,
+            }
+        }
+    "#;
+    let file: syn::File = syn::parse_str(src).unwrap();
+    let specs = parse_specs(&[file]).unwrap();
+    assert!(specs.refined_type("Queue").is_some());
+    let census = ContractCensus { specs, ..Default::default() };
+    let expr: syn::Expr =
+        syn::parse_str("len(pop(0, push(0, 7, empty()))) == 0").unwrap();
+    let (_pred, _defs, _used, obligations, _dts) =
+        lower_contract_expr(&expr, &census, true, "guide").unwrap();
+    // Return well-typedness obligations plus Small index
+    // obligations; Queue arguments are by construction.
+    assert!(!obligations.is_empty());
+}
+
+#[test]
+fn guide_buchi_examples() {
+    // docs/FORMAL_GUIDE.md "Full LTL (liveness)":
+    // Büchi product snippet, over the gated reload
+    // counter (grant = count == 0, decrement/reload
+    // only on en ticks).
+    use ratchet_formal::buchi::{
+        buchi_automaton, find_lasso_counterexample, prove_ltl_buchi,
+        LassoVerdict, BUCHI_STATE_VAR,
+    };
+    use ratchet_formal::prop::Prop;
+    if !solver_gate("guide_buchi_examples") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let step = Expr::ite(
+        Expr::eq(count.clone(), Expr::int(0)),
+        Expr::int(3),
+        Expr::sub(count.clone(), Expr::int(1)),
+    );
+    let next = Expr::ite(
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        step,
+        count.clone(),
+    );
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(count.clone(), Expr::int(0)),
+    );
+    leaves.insert(
+        "en".to_string(),
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "gated-counter".into(),
+        state: vec![Var {
+            name: "count".into(),
+            sort: Sort::Int,
+        }],
+        inputs: vec![Var {
+            name: "en".into(),
+            sort: Sort::Int,
+        }],
+        init: vec![("count".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let gf = |name: &str| {
+        Prop::StrongAlways(Box::new(Prop::StrongEventually(Box::new(
+            Prop::leaf(name),
+        ))))
+    };
+    let prop = gf("grant");
+    let gf_en = gf("en");
+    let fairness = vec![("fair: GF en".to_string(), gf_en)];
+    let aut = buchi_automaton(&prop, &fairness).unwrap();
+    let inv = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+        Expr::uge(Expr::int_var(BUCHI_STATE_VAR), Expr::int(0)),
+        Expr::ult(
+            Expr::int_var(BUCHI_STATE_VAR),
+            Expr::int(aut.states.len() as i128),
+        ),
+    ]);
+    // Product potential: constant 4 before the automaton
+    // commits to G !grant, then the countdown.
+    let mut potential = Expr::int(4);
+    for (i, state) in aut.states.iter().enumerate() {
+        if state.formulas.iter().any(|f| f == "(false R !atom0)") {
+            potential = Expr::ite(
+                Expr::eq(
+                    Expr::int_var(BUCHI_STATE_VAR),
+                    Expr::int(i as i128),
+                ),
+                Expr::int_var("count"),
+                potential,
+            );
+        }
+    }
+    let ranks = vec![potential];
+    let proof =
+        prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks).unwrap();
+    assert!(proof.proven(), "{}", proof.summary());
+    let lasso =
+        find_lasso_counterexample(&ts, &prop, &fairness, 8).unwrap();
+    assert!(matches!(
+        lasso.verdict,
+        LassoVerdict::NoLassoWithinBound
+    ));
+}
+
+#[test]
+fn guide_reg_manifest_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)", manifest paragraph.
+    use ratchet_formal::corpus::{corpus_config, stdlib_sources, STDLIB_CORPUS};
+    use ratchet_formal::reg_equiv::{map_from_manifests, RegEquivMap, RegManifest};
+    use ratchet_formal::sv::emit_config_for;
+    use ratchet_sv::{emit, SourceFile};
+    let entry = STDLIB_CORPUS.iter().find(|e| e.name == "CounterCL").unwrap();
+    let sources: Vec<SourceFile> = stdlib_sources(entry.file)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| SourceFile::new(&format!("src{i}.rs"), t))
+        .collect();
+    let emitted = emit(&sources, &emit_config_for(&corpus_config("CounterCL"))).unwrap();
+    let mut ported_manifest = RegManifest::from_emitted(&emitted);
+    ported_manifest
+        .excluded_origins
+        .push(("sticky".into(), "dead unselected bit".into()));
+    ported_manifest.check_census(&emitted.sv).unwrap();
+    let json = ported_manifest.to_json(); // ratchet.reg-manifest/1
+    assert!(json.contains("ratchet.reg-manifest/1"));
+    let original_sv = "module orig (input logic clk_i, input logic rst_ni);\n\
+        logic [8:0] count_q;\n\
+        always_ff @(posedge clk_i or negedge rst_ni) begin\n\
+        if (!rst_ni) begin\n count_q <= 9'b0;\n end\n end\nendmodule\n";
+    let original_json = r#"{
+      "schema": "ratchet.reg-manifest/1", "design": "orig", "module": "orig",
+      "clock": "clk_i", "reset": "rst_ni", "reset_active_low": true,
+      "registers": [
+        {"origin": "q", "expr": "count_q[7:0]", "width": 8, "cond": null, "uninit": false},
+        {"origin": "ext", "expr": "count_q[8]", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.valid", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.clr", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.en", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.load", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.down", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.d", "expr": "8'b0", "width": 8, "cond": null, "uninit": false}
+      ],
+      "exclusions": [], "excluded_origins": []
+    }"#;
+    let original_manifest = RegManifest::from_json(original_json).unwrap();
+    original_manifest.check_census(original_sv).unwrap();
+    let template = RegEquivMap::default();
+    let map = map_from_manifests(&original_manifest, &ported_manifest, template).unwrap();
+    assert_eq!(map.registers.len(), 8);
+    assert_eq!(map.exclude_b[0].0, "sticky_q");
+}
+
+#[test]
+fn guide_reg_hierarchy_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)", hierarchy paragraph.
+    use ratchet_formal::corpus::{corpus_config, stdlib_sources, STDLIB_CORPUS};
+    use ratchet_formal::reg_equiv::RegManifest;
+    use ratchet_formal::sv::emit_config_for;
+    use ratchet_sv::{emit_design, DesignConfig, SourceFile};
+    let entry = STDLIB_CORPUS
+        .iter()
+        .find(|e| e.name == "BufferValidReadyCL")
+        .unwrap();
+    let sources: Vec<SourceFile> = stdlib_sources(entry.file)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| SourceFile::new(&format!("src{i}.rs"), t))
+        .collect();
+    let mut design = DesignConfig::new("BufferValidReadyCL");
+    design.top = emit_config_for(&corpus_config("BufferValidReadyCL"));
+    let emitted_design = emit_design(&sources, &design).unwrap();
+    let design_manifest = RegManifest::from_emitted_design(&emitted_design).unwrap();
+    design_manifest.check_census(&emitted_design.sv).unwrap();
+    let design_json = design_manifest.to_json(); // ratchet.reg-manifest/2
+    assert!(design_json.contains("ratchet.reg-manifest/2"));
+    assert_eq!(design_manifest.instances.len(), 3);
+    assert_eq!(
+        design_manifest.registers[1].expr,
+        "pipe_valid.out_payload_q"
+    );
+}

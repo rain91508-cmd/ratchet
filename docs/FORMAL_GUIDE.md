@@ -953,9 +953,42 @@ every invariant state, invariant preserved, induction
 over occurrences, rank a per-occurrence countdown that
 may reset on occurrence ticks; one-tick obligations
 pair-required, fairness assumptions named in the
-verdict) or external
-formal tool via native SVA. No Büchi product / general LTL
-model checking.
+verdict), Büchi product (below), or external
+formal tool via native SVA.
+
+Büchi product (`crate::buchi`) discharges general LTL
+shape -- nested `G F`, response under contention,
+fairness combinations ranking cannot shape. A tableau
+automaton for `¬φ ∧ fairness` (one acceptance set per
+`U` subformula, degeneralized into a phase counter;
+a transition *wraps* when it completes a cycle through
+every acceptance set) is producted with the transition
+system: an accepting product run is exactly a legal
+trace satisfying every fairness assumption and
+violating `φ`. `prove_ltl_buchi` proves emptiness by
+acceptance ranking: user invariant and rank tuple over
+system state plus `__buchi_state`, tuple decreasing
+lexicographically on wrapping transitions and
+nonincreasing otherwise, every obligation pair-required,
+fairness assumptions named in the verdict. The typical
+rank is a product potential: constant before the
+automaton commits to the counterexample shape, then
+the progress countdown. `find_lasso_counterexample`
+searches a bounded accepting lasso (prefix + loop);
+a SAT model is concretely replayed before being
+reported, and both-engines-UNSAT is reported as
+no-lasso-within-bound, explicitly not a proof. Atoms
+are one-tick boolean propositions; history forms
+(`$past`, `$rose`, `.triggered`) and sequence forms
+(goto, repetition, concatenation) refuse by name, as
+do tableau closures over the named cap.
+
+```rust
+let fairness = vec![("fair: GF en".to_string(), gf_en)];
+let aut = buchi_automaton(&prop, &fairness)?;
+let proof = prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks)?;
+let lasso = find_lasso_counterexample(&ts, &prop, &fairness, 8)?;
+```
 
 ## Contracts
 
@@ -1027,6 +1060,58 @@ named-field variants refuse by name. SMT discharge does
 not do induction: quantified recursive equations unfold
 one step, and full inductive theorems (e.g. append/length
 homomorphism) are stated/proved on the Lean route.
+
+Dependent (refinement) types: `#[spec(invariant = "..")]`
+on a one-field tuple struct declares a type whose values
+carry an invariant — `Queue<const N: u32>(pub List)` with
+invariant `"len(self) == N && N <= 1024"`, or a non-indexed
+`NonEmpty(pub List)` with `"len(self) > 0"`. Spec
+parameters/returns spell `Queue<n>`, `Queue<{n + 1}>`,
+`Queue<3>`, `NonEmpty`; the base value is the
+representation, so bodies use the parameter directly and
+return a base value. The invariant is over `self` and the
+index binder and may call `#[spec]` helpers / datatype
+constructors; it must not capture call-site leaves. A base
+value entering a refined parameter raises the invariant
+as a proof obligation on the guard-obligation channel
+(discharged in ensures, a caller obligation from
+requires), unless it was produced by a spec returning
+exactly that type and index (constant index arithmetic is
+folded for the comparison) or the invariant is already
+assumed from an enclosing refined parameter. Inside a
+spec body the parameter invariants are assumed and encoded
+`ite(invariants, body, default)`: an ill-typed argument
+has no specified result, which is what forces the
+call-site obligation. A refined return raises the
+quantified well-typedness obligation `forall params,
+param invariants => invariant(result)` at the spelled
+index. Illegal states are therefore unrepresentable in a
+discharged contract: `pop(n, q: Queue<{n + 1}>) -> Queue<n>`
+cannot be called on an empty queue (the obligation
+`len(Nil) == 1` is UNSAT), and `head(q: NonEmpty)` cannot
+be called on `Nil`. Index arithmetic is bitvector
+arithmetic and wraps, so an indexed invariant should
+bound its index (as `N <= 1024` above, with the index
+argument itself a refined `Small` type) or the successor
+obligation is false at the wrap point. Combinator form:
+`InvariantType::new(name, base, index, invariant)` +
+`obligation(value, index)` (sort/free-variable checked).
+Lean route: `vcgen::refined_to_lean` emits the subtype
+`def Queue (N : BitVec 32) := { self : List__.. // .. }`,
+whose values carry the invariant proof. Boundaries:
+dependent types live in specs/contracts only — property
+predicates refuse refined specs by name (no obligation
+channel there), recursive specs refuse refined
+parameters/returns (no obligation at a recursive call),
+captured-leaf specs refuse refined returns, generic
+(type-parameter) and named-field dependent types refuse
+by name, and there is no dependent quantification binder
+(`forall` over the base type plus the invariant predicate
+spells it). This is a refinement/indexed surface over the
+existing sorts, not a dependent type theory: indices are
+integer expressions over spec parameters, and proof terms
+are the discharged obligations (SMT) / subtype proofs
+(Lean), not terms in the spec language.
 
 Ghost state: `#[ghost(default = 0)]` field, updates only via
 `ghost!(self.hist = ...)`; excluded from SV/FST/KDB
@@ -1187,6 +1272,169 @@ g.export_json_to("coverage.json")?;
 let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
 g.export_ucis_xml_to("coverage.xml")?;
 ```
+
+## Register-mapped two-design equivalence (SV<->SV)
+
+C3 refinement proves generated SV against the formal
+reference of the same Ratchet source. To prove a ported
+design equivalent to its original -- internal registers,
+not just IO ports -- `ratchet_formal::reg_equiv` takes
+both SV designs plus a correspondence map: register
+pairs (whole registers, bit slices, or constants) keyed
+by origin name, optional equality condition (payload
+only while valid), shared inputs with per-design
+connection expressions, output pairs, and ledgered
+exclusions for unmapped state (dead unselected bits,
+debug counters) with reasons.
+
+Both netlists are censused over the whole hierarchy:
+elaboration from the top module follows instantiations
+of modules defined in the same SV text, and every
+register (statement-start nonblocking target, declared
+width) is keyed by its instance path
+(`u_child.u_leaf.count_q`; top-module registers are
+unqualified). Map expressions spell that path, with an
+optional bit slice. Every register bit must be mapped
+or ledgered, or emission refuses by name -- unmapped
+state is the soundness hole, never silent. Registers
+are observed through observation ports injected into
+the miter copies and threaded through every
+instantiation; the emitted miter uses no hierarchical
+references (the yosys AST frontend implicitly declares
+those as undef wires).
+
+Proof is simultaneous induction per register slice:
+assume every non-asserted pair equal at past cycles
+(prove mode) plus aligned reset and equal inputs, assert
+the slice pair; BMC base per slice assumes nothing and
+establishes the pair from reset. `check_slice_coverage`
+gates that every pair plus `io` is asserted in some
+slice. Discharge per slice is sby prove + BMC via
+`refine::sby_config`, pair-required any two independent
+engines, with a mutant FAIL control per design pair.
+Spike pair: CounterCL vs the original cc_counter-form
+SV (accumulator split into `q`/`ext` slices, pending
+slot conditional, sticky bit ledgered), all slices
+proven z3+cvc5 in `tests/reg_equiv.rs`.
+
+```rust
+let map = RegEquivMap {
+    inputs: vec![("en".into(), 1), ("d".into(), 8)],
+    registers: vec![
+        RegPair::new("q", "count_q[7:0]", "q_q", 8),
+        RegPair::new("ext", "count_q[8]", "ext_q", 1),
+    ],
+    exclude_b: vec![("sticky_q".into(), "dead unselected bit".into())],
+    ..Default::default()
+};
+let miter = emit_reg_equiv_miter(&orig, &ported, &map, Some("q"))?;
+check_slice_coverage(&map, &["q", "ext", "io"])?;
+```
+
+The map need not be hand-maintained. The SV translator
+auto-annotates: `RegManifest::from_emitted` turns the
+emitter leaf-binding table into a sidecar manifest
+(schema `ratchet.reg-manifest/1` JSON) keyed by origin
+leaf, with the equality condition derived from the leaf
+class (slot payload only while valid, batch entry only
+below `len`, Poison payload only while init). The
+original design carries a hand-authored manifest with
+the same origins (sized constants where it has no
+counterpart register, `excluded_origins` with reasons
+where the port has dead state). `map_from_manifests`
+pairs origins into the correspondence map; unmatched
+origins, width mismatches, plain-uninit pairing, and
+condition typos refuse by name. `check_census` is the
+drift gate: manifest against SV, every register bit
+annotated or ledgered and every annotation present at
+its declared width, so a renamed/added/removed/resized
+register or a stale manifest fails loudly instead of
+silently weakening the theorem. The gate runs over all 60 stdlib corpus designs in
+`tests/reg_manifest.rs`.
+
+Hierarchy designs annotate whole:
+`RegManifest::from_emitted_design` keys origins by
+instance-path leaf (`pipe_valid.out.valid`; the top
+component's own leaves are unprefixed), qualifies each
+register expression with the SV instance path
+(`pipe_valid.out_payload_q`, top core `core.<reg>`),
+and records every instance, so the drift gate also
+catches renamed/removed instances and module swaps.
+The JSON schema is `ratchet.reg-manifest/2` when
+instances are recorded (`/1` stays the flat form). The
+original side carries the same origins with its own
+instance paths. Proven pair: `BufferValidReadyCL` vs a
+hand-written two-stage original hierarchy, all slices
+plus `io` z3+cvc5, mutant FAIL; a nested/repeated
+instance pair against a flat design is proven in the
+same test file. Externalized instances and
+`expose_versions` emissions refuse by name.
+
+```rust
+let ported_manifest = RegManifest::from_emitted(&emitted);
+ported_manifest.check_census(&emitted.sv)?;
+let json = ported_manifest.to_json(); // ratchet.reg-manifest/1
+let original_manifest = RegManifest::from_json(&original_json)?;
+original_manifest.check_census(&original_sv)?;
+let map = map_from_manifests(&original_manifest, &ported_manifest, template)?;
+// Hierarchy form (schema /2):
+let design_manifest = RegManifest::from_emitted_design(&emitted_design)?;
+design_manifest.check_census(&emitted_design.sv)?;
+let design_json = design_manifest.to_json(); // ratchet.reg-manifest/2
+```
+
+Hard cases are map data. Split/merged state spells
+concatenations on either side (`{hi_q, lo_q}` against a
+whole register, either direction, many-to-many;
+replication of constants included; bits may re-observe
+across pairs, census coverage is at-least-once).
+Encoding relations replace equality with a template
+over `$a`/`$b` at independent widths (one-hot vs
+binary, Gray vs binary); the relation as written is
+the clause, so it must pin the encoding. Retiming
+phase offsets lag a pair (and the `io` slice via
+`io_phase`) by bounded whole clock cycles, positive
+meaning b holds a's value from that many cycles ago;
+the clause guards until enough post-reset cycles have
+elapsed and spells the delayed side with `$past` in
+the clocked block. Memories (unpacked arrays written
+by statement-start nonblocking assignment) census at
+total packed width, highest index in the high bits,
+and observe flattened, so one memory pairs against
+banked memories or packed registers by concatenation;
+a memory with no censused write, a multi-dimensional
+array, or an array initializer refuses by name.
+Unreset state pairs only with `init_assumed`: initial
+equality is then an explicit hypothesis, assumed in
+the BMC base too and named in the miter notes.
+Relation, phase, and `init_assumed` are hand-map
+fields; manifest annotations may be concatenations
+or whole memories. All four hard cases prove per
+slice z3+cvc5 with mutant controls in
+`tests/reg_equiv_hard.rs`.
+
+```rust
+RegPair::new("acc", "acc_q", "{hi_q, lo_q}", 9)       // split/merged
+RegPair::new("state", "bin_q", "onehot_q", 2)
+    .relation(4, "$b == (4'b0001 << $a)")             // encoding
+RegPair::new("q", "q_q", "q_q", 8).phase(1)           // b lags a 1 cycle
+RegPair::new("mem", "mem", "{bank1, bank0}", 16)
+    .init_assumed()                                   // unreset memory
+// map.io_phase = 1;                                  // io slice lags too
+```
+
+Boundaries: cycle-level under aligned edge reset and
+equal inputs; multi-clock and mid-cycle/async behavior
+are outside, phase offsets are whole cycles under the
+shared clock. Census recognizes statement-start
+nonblocking targets and instantiations of modules
+defined in the same SV text; generate-region
+instantiations, instance arrays, recursive
+instantiation, blackbox modules, bind statements, and
+non-ANSI port headers refuse by name rather than
+passing silently. Hard-case expressions compose with
+hierarchy: concatenation components and memories may
+spell qualified instance paths.
 
 ## Counterexample waveforms (FST)
 

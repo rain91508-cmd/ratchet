@@ -373,6 +373,45 @@ pub fn datatype_to_lean(dt: &DataTypeDef) -> String {
     out
 }
 
+/// Lean subtype declaration for one dependent
+/// (refinement) type: `def Queue (N : BitVec 32) :=
+/// { self : List__.. // len self = N }`. The invariant
+/// `Expr` is over the variables `self` and the index
+/// binder, exactly the combinator `InvariantType` form;
+/// a value of the Lean subtype carries its invariant
+/// proof, mirroring the SMT obligation discipline.
+pub fn refined_to_lean(
+    name: &str,
+    base: Sort,
+    index: Option<(&str, Sort)>,
+    invariant: &Expr,
+    cfg: &VcConfig,
+) -> Result<String, String> {
+    let mut locals = BTreeMap::new();
+    locals.insert(
+        "self".to_string(),
+        LeafBinding::new("self", sort_lean_ty(base)),
+    );
+    if let Some((iname, isort)) = index {
+        locals.insert(
+            iname.to_string(),
+            LeafBinding::new(iname, sort_lean_ty(isort)),
+        );
+    }
+    let pred = Emitter { cfg, locals }.prop(invariant)?;
+    Ok(match index {
+        Some((iname, isort)) => format!(
+            "def {name} ({iname} : {}) := {{ self : {} // {pred} }}\n",
+            sort_lean_ty(isort).lean_name(),
+            sort_lean_ty(base).lean_name()
+        ),
+        None => format!(
+            "def {name} := {{ self : {} // {pred} }}\n",
+            sort_lean_ty(base).lean_name()
+        ),
+    })
+}
+
 struct Emitter<'a> {
     cfg: &'a VcConfig,
     /// Extra leaf bindings (spec definition parameters).
