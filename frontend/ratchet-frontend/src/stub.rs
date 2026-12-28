@@ -5252,7 +5252,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 24;
+const STUB_SIGNATURE_VERSION: u64 = 25;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6036,6 +6036,12 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
                 "kind": layout_field_kind(key),
                 "expr": f.expr,
                 "known_value": layout_known_value(&f.expr),
+                // Batch 3: frontend-computed canonical value
+                // (null when the type is uncovered) and
+                // whether the descriptor expr is that value
+                // as a frontend literal (migrated class).
+                "canonical_value": f.canonical_value,
+                "migrated": f.migrated,
             });
         }
     }
@@ -6043,15 +6049,55 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
         .types
         .iter()
         .map(|(key, ty)| {
+            // Batch 3 per-type transition flag: "canonical"
+            // types have frontend-literal descriptor values,
+            // "rustc" types are computed canonically but
+            // keep rustc descriptor exprs until their family
+            // migrates, "uncovered" types have no canonical
+            // layout yet (reason exported).
+            let canonical = layouts.canonical.get(key);
             serde_json::json!({
                 "key": key,
                 "ty": serde_json::to_value(ty).unwrap_or(serde_json::Value::Null),
                 "rust_type": rust_type(ty, &model.structs),
                 "size_index": layouts.get(&format!("ty.{key}.size")),
                 "align_index": layouts.get(&format!("ty.{key}.align")),
+                "layout_source": match canonical {
+                    Some(l) if l.migrated => "canonical",
+                    Some(_) => "rustc",
+                    None => "uncovered",
+                },
+                "canonical": canonical.map(|l| serde_json::json!({
+                    "size": l.size,
+                    "align": l.align,
+                    "migrated": l.migrated,
+                    "field_offsets": l.field_offsets.iter()
+                        .map(|(n, o)| serde_json::json!([n, o]))
+                        .collect::<Vec<_>>(),
+                    "variants": l.variants.iter().map(|v| serde_json::json!({
+                        "name": v.name,
+                        "tag": v.tag,
+                        "payload_off": v.payload_off,
+                        "field_offsets": v.field_offsets,
+                    })).collect::<Vec<_>>(),
+                })),
+                "uncovered_reason": layouts.uncovered.get(key),
             })
         })
         .collect();
+    let layout_summary = serde_json::json!({
+        "types": layouts.types.len(),
+        "canonical_covered": layouts.canonical.len(),
+        "uncovered": layouts.uncovered.len(),
+        "migrated_types": layouts.canonical.values().filter(|l| l.migrated).count(),
+        "rustc_types": layouts.canonical.values().filter(|l| !l.migrated).count(),
+        "descriptor_fields": layouts.fields.len(),
+        "known_values": layouts.fields.iter()
+            .filter(|f| layout_known_value(&f.expr).is_some()).count(),
+        "canonical_values": layouts.fields.iter()
+            .filter(|f| f.canonical_value.is_some()).count(),
+        "migrated_fields": layouts.fields.iter().filter(|f| f.migrated).count(),
+    });
     let enums: Vec<serde_json::Value> = model
         .enums
         .values()
@@ -6132,6 +6178,7 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
             "fault_return": "i32",
             "import_module": "env",
         },
+        "layout_summary": layout_summary,
         "layout_fields": layout_fields,
         "types": types,
         "enums": enums,
@@ -7321,7 +7368,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 17;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 18;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

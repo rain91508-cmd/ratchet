@@ -1,7 +1,8 @@
 # Frontend runtime emit — removing rustc from the frontend path
 
 Date: 2026-12-28 (batch 1: shim inventory + layout ABI design
-+ bounded first slice; batch 2: pure family -> 0)
++ bounded first slice; batch 2: pure family -> 0;
+batch 3: canonical layout computation)
 Base: ratchet `48dc4c6` (0 native + 0 wasm fallbacks),
 Nova `2a6896b`, `O3CoreBareMetalTb`.
 
@@ -424,6 +425,124 @@ fixture's `Bits<1>` helper honest-fell-back before this
 batch too), full 482-ELF sweep (spot set only, as in the
 status doc).
 
+## Batch 3 slice (implemented)
+
+Canonical layout computation; no shim family removed, no
+behavior change. Nova imports unchanged at 3,988
+(layout 2,529, runtime 1,099, construction 269, alloc 85,
+driver 6), 0 fallbacks native + wasm, 2,477 native
+objects, 2,480 wasm defined.
+
+1. **Frontend canonical layout** (`Canon` in
+   `frontend/ratchet-frontend/src/layouts.rs`), computed
+   from the model type definitions for every plan type:
+   size/align, struct/tuple field offsets in declaration
+   order, tagged-union variant payload offsets (u32 tag
+   at 0, one shared payload offset per enum/Option/
+   Result), Pending/Next/Poison/Probe payload+flag
+   offsets, PendingBatch entries/len/written, Caller/
+   LatencyCaller/CompHandle 16/8 `{id, epoch}`, fat pair
+   16/8, Vec/String 24/8 header, Box 8/8, VecDeque/
+   HashMap 8/8 arena id — the ABI above, exactly.
+   Generic instantiations resolve through the specialized
+   mangled definition or by substituting the generic
+   definition; bare generic-with-defaults types (99 in
+   Nova, e.g. `size_of::<BACV2>()`) substitute their
+   defaults, with module-scoped const resolution for
+   components (Nova's two `RESPONSE_BUFFER_DEPTH` consts
+   are ambiguous model-wide; the defining module's
+   imports pin the value).
+2. **Per-type transition flag + migrated descriptor
+   literals.** A type is `canonical` (migrated) only
+   where canonical layout equals rustc layout by
+   construction, so its descriptor values can become
+   frontend literals while stub shims still produce
+   rustc-layout values: scalars, `Bits<N>`, arrays /
+   single-field structs / 0–1-tuples thereof, thin/fat
+   pointers, and the std Vec/String/Box headers (native
+   sizes the differential verifies). Component descriptor
+   fields (elem/payload/arg/ret/tuple-field size+align)
+   migrate with their component type even when the
+   container does not. Everything else is `rustc`:
+   computed canonically and exported, descriptor exprs
+   unchanged. Nova: 500 migrated types (393 Array,
+   81 Struct, 1 StructInst, 10 Int, 9 Vec, 2 Bits, Bool/
+   Box/String/Unit), 9,841 rustc types, 6 uncovered.
+   Descriptor known values 3,213 -> **5,863** of 39,631;
+   canonical values on 39,564 fields. Stub-signature and
+   split-render cache versions bumped (25 / 18).
+3. **Coverage: 10,341 / 10,347 types.** Uncovered, with
+   reasons exported per type in the sidecar: the opaque
+   `Sim` type and its containers (`op_Sim`, `o_op_Sim`,
+   `s_O3CoreBareMetalTb`, `o_s_O3CoreBareMetalTb` — Sim
+   internals are runtime-owned, batch 5), and
+   `s_DTLBProbe` + its `Option`, whose const-generic
+   default is a const-fn call
+   (`{ max_tags_for(LQ_SIZE, SQ_SIZE) }`) the frontend
+   const evaluator does not evaluate (batch 6). The
+   mangled `DTLBProbe` instantiation used by the TB is
+   covered; only the bare defaults form is not.
+4. **Sidecar export**: per type `layout_source`
+   (canonical/rustc/uncovered), `canonical`
+   {size, align, migrated, field_offsets, variants
+   [{name, tag, payload_off, field_offsets}]},
+   `uncovered_reason`; per descriptor field
+   `canonical_value` + `migrated`; a `layout_summary`
+   count block. Nova sidecar 12.8 -> 16.8 MB compact.
+5. **Layout differential**
+   (`scripts/frontend-layout-differential.py`): extracts
+   the stub descriptor and compares every canonical value
+   against it. Hard failure if any migrated/known-value
+   literal differs from the stub value, or a covered type
+   has a field without a canonical value. Nova result:
+   all 5,863 literals match; of 39,564 canonical fields,
+   20,816 agree with rustc and **18,748 diverge**, as
+   expected for unmigrated classes — by field kind:
+   field_off 9,416, size 7,922, align 721, elem_size 423,
+   arg_size 90, payload_size 76, tuple_field_size 56,
+   tuple_field_off 25, ret_size 9, tuple_field_align 6,
+   elem_align 4; by type kind: Struct 10,103, Option
+   6,709, Array 732, Enum 343, Caller 339, Pending 160,
+   Tuple 134, PendingBatch 110, Result 38, StructInst 35,
+   Next 34, Vec 6 (elem fields only), VecDeque 4,
+   HashMap 1. Size diverges for 7,922 types (Option
+   6,165 of them — niche packing vs the u32 tag; e.g.
+   `Option<ExceptionType>` 12 canonical vs 1 rustc) and
+   agrees for 2,419. State-size cost, indicative only
+   (sums double-count nested and snapshot types):
+   canonical size total over covered types 20,832,301 vs
+   rustc 18,442,910 (+13.0%); over component types
+   3,490,792 vs 3,297,312 (+5.9%).
+
+Verification: `frontend-bench.py --verify`,
+`frontend-oracle.py`, `frontend-oracle.py --split`, and
+`wasm-differential/run.py` green; layout differential
+above; Nova driver spot differential (exit-42,
+branch+mem with latencies and randomized I-cache,
+100-iteration sum loop, timeout) byte-identical to the
+pre-batch output; unit tests for declaration-order and
+tagged-union layout and generic substitution. Descriptor
+indices and import set are unchanged; compiled code is
+unchanged in behavior because every literal that replaced
+a rustc expr has the same value (differential-checked).
+Not covered: full 482-ELF sweep (spot set only, as in
+the status doc).
+
+Batch 4 scope note, measured here: flipping
+enum/Option/Result to canonical layout flips every type
+containing one transitively — 7,781 of 10,347 Nova types
+(6,922 of them the Option snapshot types, 388 structs,
+169 arrays, 38 Pending, 35 tuples, 10 PendingBatch) —
+so layout-family inlining cannot flip those types'
+descriptor values alone while typed stub shims
+(const/cl_new/clone/pending/batch/caller) still construct
+and copy rustc-layout values of containing types. Batch
+4 needs the descriptor flip for that closure together
+with byte-generic copy/construction shims (or a
+canonical-bytes boundary) for the still-typed families,
+or it must pull the relevant parts of batches 5–6
+forward; that choice is the batch-4 design decision.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
@@ -439,21 +558,17 @@ by dependency: layout ownership unlocks most families.
    functions (generic over width, from the `[u64; 8]`
    representation); `__cl_copy` → inline memmove lowering.
    Pure → 0. No layout change; lowest risk, biggest count.
-3. **Canonical layout computation** in the frontend from
-   sidecar type definitions; descriptor table emitted by
-   the frontend for canonical types, with a per-type
-   canonical/rustc flag during transition and a layout
-   differential (canonical vs `size_of!`/`offset_of!` for
-   types where they must agree: scalars, arrays, Bits).
-   Struct/tuple field access switches to canonical offsets
-   family by family (payload structs first, components
-   last — component state layout is the Sim-visible one).
+3. **Canonical layout computation** (implemented, above):
+   frontend layout for all covered types, per-type
+   canonical/rustc flag, migrated descriptor literals,
+   layout differential with divergence counts.
 4. **Layout family**: enum/opt/res make/tag/field/payload
    lowered inline against canonical tagged-union layout
    (tag load/store + payload copy); payload-enum `eq`
-   lowered as tag + field equality. Layout → 0. This is
-   the batch that makes the descriptor frontend-computed
-   for model types.
+   lowered as tag + field equality. Layout → 0. Includes
+   the descriptor flip for the containing-type closure
+   and the copy/construction-shim boundary that flip
+   forces (batch-3 scope note above).
 5. **Runtime family**: Pending/Next/Poison/PendingBatch
    ops inline against canonical slot/batch layout (flag
    bytes + payload copy, fault codes unchanged);
@@ -495,8 +610,9 @@ by dependency: layout ownership unlocks most families.
    point (not per batch).
 
 Risks / open questions, named now: canonical `Option`
-size growth in large arrays (measure state size at batch
-3); Sim schedule/elaborate semantics are the deepest
+size growth measured at batch 3 (+13.0% summed type
+sizes, +5.9% component types; indicative, see above);
+Sim schedule/elaborate semantics are the deepest
 rustc-runtime surface (batch 5b); `format!` spec coverage
 (batch 7); driver I/O contract (batch 8) is the only
 place host differences (native vs browser) enter.

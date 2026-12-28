@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use crate::model::{Model, StructDef};
-use crate::types::Ty;
-use crate::hash::FastMap;
+use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, Ty};
+use crate::hash::{FastMap, FastSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::cell::RefCell;
 
@@ -82,6 +82,62 @@ fn all_generic_params_have_defaults(g: &syn::Generics) -> bool {
 pub struct LayoutField {
     pub name: String,
     pub expr: String,
+    /// Frontend-computed canonical value for this descriptor
+    /// field (docs/FRONTEND_RUNTIME_EMIT.md, batch 3), when
+    /// the type it describes has a canonical layout.
+    pub canonical_value: Option<u64>,
+    /// True when `expr` is the canonical value as a frontend
+    /// literal: the field's type class is migrated, meaning
+    /// canonical layout provably equals the rustc layout the
+    /// stub still produces, so the descriptor no longer
+    /// needs a rustc `size_of!`/`offset_of!` expr. Fields of
+    /// unmigrated types keep their rustc expr during the
+    /// transition; their canonical value is exported for
+    /// the layout differential only.
+    pub migrated: bool,
+}
+
+/// One variant of a canonical tagged union (enum / Option /
+/// Result): u32 tag at offset 0, payload fields laid out as
+/// a declaration-order tuple from `payload_off`.
+#[derive(Clone, Debug)]
+pub struct VariantLayout {
+    pub name: String,
+    pub tag: u64,
+    pub payload_off: u64,
+    pub field_offsets: Vec<u64>,
+}
+
+/// Canonical (frontend-owned) layout of one type, per the
+/// ABI in docs/FRONTEND_RUNTIME_EMIT.md: declaration order,
+/// no niche packing, no field reordering, target-independent
+/// 64-bit words. `migrated` is the per-type transition flag:
+/// true only for classes whose canonical layout equals
+/// rustc's by construction (scalars, Bits, arrays / single-
+/// field structs / 0-1-tuples thereof, pointer and std
+/// Vec/String/Box headers), so their descriptor values can
+/// become frontend literals while stub shims still produce
+/// rustc-layout values. Everything else is computed and
+/// exported but keeps rustc descriptor exprs until its
+/// family is emitted against the canonical layout.
+#[derive(Clone, Debug)]
+pub struct CanonicalLayout {
+    pub size: u64,
+    pub align: u64,
+    pub migrated: bool,
+    /// Named sub-offsets: struct/tuple fields, Pending /
+    /// Next / Poison / Probe payload+flags, PendingBatch
+    /// entries/len/written, Caller id/epoch, Vec/String
+    /// ptr/len/cap, Box ptr.
+    pub field_offsets: Vec<(String, u64)>,
+    /// Tagged-union variants (enum / Option / Result).
+    pub variants: Vec<VariantLayout>,
+}
+
+impl CanonicalLayout {
+    fn plain(size: u64, align: u64, migrated: bool) -> Self {
+        CanonicalLayout { size, align, migrated, field_offsets: Vec::new(), variants: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +145,752 @@ pub struct LayoutPlan {
     pub fields: Vec<LayoutField>,
     pub index: FastMap<String, usize>,
     pub types: BTreeMap<String, Ty>,
+    /// Canonical layout per type key, for every covered type
+    /// in `types`.
+    pub canonical: BTreeMap<String, CanonicalLayout>,
+    /// Type key -> reason canonical layout could not be
+    /// computed (opaque / unresolved generic parameter /
+    /// unknown definition / recursive sized type).
+    pub uncovered: BTreeMap<String, String>,
+}
+
+fn align_up_u64(n: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        Some(n)
+    } else {
+        n.checked_add(align - 1).map(|v| v & !(align - 1))
+    }
+}
+
+/// Declaration-order layout of `(size, align)` fields:
+/// (size, align, offsets). Pure helper, unit-tested.
+fn decl_layout(fields: &[(u64, u64)]) -> Option<(u64, u64, Vec<u64>)> {
+    let mut off = 0u64;
+    let mut max_align = 1u64;
+    let mut offsets = Vec::with_capacity(fields.len());
+    for (size, align) in fields {
+        off = align_up_u64(off, *align)?;
+        offsets.push(off);
+        off = off.checked_add(*size)?;
+        max_align = max_align.max(*align);
+    }
+    Some((align_up_u64(off, max_align)?, max_align, offsets))
+}
+
+/// Tagged-union layout from per-variant field `(size,
+/// align)` lists: (size, align, payload_off, per-variant
+/// field offsets). Tag is u32 at 0; every variant's payload
+/// starts at the same `payload_off = align_up(4,
+/// payload_align)`. Pure helper, unit-tested.
+fn tagged_layout(variants: &[Vec<(u64, u64)>]) -> Option<(u64, u64, u64, Vec<Vec<u64>>)> {
+    let payload_align = variants
+        .iter()
+        .flat_map(|v| v.iter().map(|(_, a)| *a))
+        .max()
+        .unwrap_or(1);
+    let align = payload_align.max(4);
+    let payload_off = align_up_u64(4, payload_align)?;
+    let mut end = 4u64;
+    let mut all_offsets = Vec::with_capacity(variants.len());
+    for fields in variants {
+        let (_, _, offsets) = decl_layout(fields)?;
+        let variant_end = fields
+            .iter()
+            .zip(offsets.iter())
+            .map(|((size, _), off)| payload_off + off + size)
+            .max()
+            .unwrap_or(payload_off);
+        end = end.max(variant_end);
+        all_offsets.push(offsets.iter().map(|o| payload_off + o).collect());
+    }
+    Some((align_up_u64(end, align)?, align, payload_off, all_offsets))
+}
+
+/// Substitute generic parameters in a type. Unlike
+/// `model::subst_ty`, an unbound const parameter stays a
+/// parameter (so callers can report it uncovered instead
+/// of silently laying out a zero length), and every `Ty`
+/// variant recurses.
+fn subst_canonical(
+    ty: &Ty,
+    type_map: &FastMap<String, Ty>,
+    const_map: &FastMap<String, i128>,
+) -> Ty {
+    fn len(l: &ArrayLen, const_map: &FastMap<String, i128>) -> ArrayLen {
+        match l {
+            ArrayLen::Const(n) => ArrayLen::Const(*n),
+            ArrayLen::Param(p) => match const_map.get(p) {
+                Some(v) if *v >= 0 => ArrayLen::Const(*v as usize),
+                _ => l.clone(),
+            },
+        }
+    }
+    let s = |t: &Ty| subst_canonical(t, type_map, const_map);
+    match ty {
+        Ty::Param(n) => type_map.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Array(e, l) => Ty::Array(Box::new(s(e)), len(l, const_map)),
+        Ty::Slice(e) => Ty::Slice(Box::new(s(e))),
+        Ty::Vec(e) => Ty::Vec(Box::new(s(e))),
+        Ty::VecDeque(e) => Ty::VecDeque(Box::new(s(e))),
+        Ty::Box(e) => Ty::Box(Box::new(s(e))),
+        Ty::PendingBatch(e, l) => Ty::PendingBatch(Box::new(s(e)), len(l, const_map)),
+        Ty::Bits(l) => Ty::Bits(len(l, const_map)),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(s).collect()),
+        Ty::Option(e) => Ty::Option(Box::new(s(e))),
+        Ty::Pending(e) => Ty::Pending(Box::new(s(e))),
+        Ty::Next(e) => Ty::Next(Box::new(s(e))),
+        Ty::Poison(e) => Ty::Poison(Box::new(s(e))),
+        Ty::Probe(e) => Ty::Probe(Box::new(s(e))),
+        Ty::Caller(a, r) => Ty::Caller(Box::new(s(a)), Box::new(s(r))),
+        Ty::LatencyCaller(a, r) => Ty::LatencyCaller(Box::new(s(a)), Box::new(s(r))),
+        Ty::HashMap(k, v) => Ty::HashMap(Box::new(s(k)), Box::new(s(v))),
+        Ty::Result(o, e) => Ty::Result(Box::new(s(o)), Box::new(s(e))),
+        Ty::Ref(e) => Ty::Ref(Box::new(s(e))),
+        Ty::RefMut(e) => Ty::RefMut(Box::new(s(e))),
+        Ty::StructInst(n, ts, cs) => Ty::StructInst(
+            n.clone(),
+            ts.iter().map(s).collect(),
+            cs.iter().map(|c| len(c, const_map)).collect(),
+        ),
+        Ty::EnumInst(n, ts) => Ty::EnumInst(n.clone(), ts.iter().map(s).collect()),
+        _ => ty.clone(),
+    }
+}
+
+/// Canonical layout computer over a model's type
+/// definitions. Memoized by type key; recursion through
+/// sized positions is reported uncovered (a valid Rust
+/// type cannot recurse that way — handles/containers that
+/// break the cycle have fixed canonical size and do not
+/// recurse into their element).
+struct Canon<'m> {
+    model: &'m Model,
+    consts: FastMap<String, i128>,
+    struct_names: FastSet<String>,
+    enum_names: FastSet<String>,
+    memo: FastMap<String, Result<CanonicalLayout, String>>,
+    visiting: Vec<String>,
+}
+
+impl<'m> Canon<'m> {
+    fn new(model: &'m Model) -> Self {
+        let mut consts: FastMap<String, i128> = FastMap::default();
+        for (name, cd) in &model.consts {
+            if cd.value_known {
+                consts.insert(name.clone(), cd.value);
+            }
+        }
+        Canon {
+            model,
+            consts,
+            struct_names: model.structs.keys().cloned().collect(),
+            enum_names: model.enums.keys().cloned().collect(),
+            memo: FastMap::default(),
+            visiting: Vec::new(),
+        }
+    }
+
+    fn layout(&mut self, ty: &Ty) -> Result<CanonicalLayout, String> {
+        let key = ty.key();
+        if let Some(r) = self.memo.get(&key) {
+            return r.clone();
+        }
+        if self.visiting.contains(&key) {
+            return Err(format!("recursive sized type `{key}`"));
+        }
+        self.visiting.push(key.clone());
+        let r = self.layout_inner(ty);
+        self.visiting.pop();
+        self.memo.insert(key, r.clone());
+        r
+    }
+
+    /// Generic-parameter defaults of a struct definition,
+    /// for the bare generic-with-defaults types the plan
+    /// includes (`size_of::<BACV2>()` uses the defaults).
+    fn struct_defaults(&self, sd: &StructDef) -> (FastMap<String, Ty>, FastMap<String, i128>) {
+        let mut type_map: FastMap<String, Ty> = FastMap::default();
+        let mut const_map: FastMap<String, i128> = FastMap::default();
+        if !sd.is_generic {
+            return (type_map, const_map);
+        }
+        let empty: FastSet<String> = FastSet::default();
+        // Module-scoped const resolution for defaults: a
+        // bare name may be ambiguous model-wide (Nova has
+        // two RESPONSE_BUFFER_DEPTH consts) while the
+        // defining module's imports pin it. Components
+        // carry their module path; payload structs do not,
+        // and their ambiguous defaults stay uncovered.
+        let mut consts = self.consts.clone();
+        if let Some(comp) = self.model.components.get(&sd.name) {
+            if let Some(map) = self.model.module_maps.get(&comp.module_path) {
+                for (bare, qualified) in map.iter() {
+                    if let Some(v) = self.consts.get(qualified) {
+                        consts.insert(bare.clone(), *v);
+                    }
+                }
+            }
+        }
+        for p in &sd.generics.params {
+            match p {
+                syn::GenericParam::Type(t) => {
+                    if let Some(d) = &t.default {
+                        if let Ok(ty) = resolve_type_with_generics(
+                            d,
+                            &consts,
+                            &self.struct_names,
+                            &self.enum_names,
+                            None,
+                            &empty,
+                            &empty,
+                            &self.model.generic_structs,
+                        ) {
+                            type_map.insert(t.ident.to_string(), ty);
+                        }
+                    }
+                }
+                syn::GenericParam::Const(c) => {
+                    if let Some(d) = &c.default {
+                        if let Ok(v) = eval_const_int(d, &consts) {
+                            const_map.insert(c.ident.to_string(), v);
+                        }
+                    }
+                }
+                syn::GenericParam::Lifetime(_) => {}
+            }
+        }
+        (type_map, const_map)
+    }
+
+    fn struct_layout(
+        &mut self,
+        name: &str,
+        field_tys: Vec<(String, Ty)>,
+    ) -> Result<CanonicalLayout, String> {
+        let mut sizes = Vec::with_capacity(field_tys.len());
+        let mut migrated = field_tys.len() <= 1;
+        for (_, fty) in &field_tys {
+            if ty_has_param(fty) {
+                return Err(format!(
+                    "unresolved generic parameter in struct `{name}` field type `{}`",
+                    fty.key()
+                ));
+            }
+            let fl = self.layout(fty)?;
+            if !fl.migrated {
+                migrated = false;
+            }
+            sizes.push((fl.size, fl.align));
+        }
+        let (size, align, offsets) =
+            decl_layout(&sizes).ok_or_else(|| format!("size overflow in struct `{name}`"))?;
+        Ok(CanonicalLayout {
+            size,
+            align,
+            migrated,
+            field_offsets: field_tys
+                .into_iter()
+                .map(|(n, _)| n)
+                .zip(offsets)
+                .collect(),
+            variants: Vec::new(),
+        })
+    }
+
+    fn tagged(
+        &mut self,
+        variants: Vec<(String, Vec<Ty>)>,
+    ) -> Result<CanonicalLayout, String> {
+        let mut shapes: Vec<Vec<(u64, u64)>> = Vec::with_capacity(variants.len());
+        for (_, fields) in &variants {
+            let mut shape = Vec::with_capacity(fields.len());
+            for fty in fields {
+                if ty_has_param(fty) {
+                    return Err(format!(
+                        "unresolved generic parameter in variant field type `{}`",
+                        fty.key()
+                    ));
+                }
+                let fl = self.layout(fty)?;
+                shape.push((fl.size, fl.align));
+            }
+            shapes.push(shape);
+        }
+        let (size, align, payload_off, offsets) =
+            tagged_layout(&shapes).ok_or_else(|| "size overflow in tagged union".to_string())?;
+        Ok(CanonicalLayout {
+            size,
+            align,
+            // Rustc discriminant size/placement and niche
+            // packing differ; never migrated.
+            migrated: false,
+            field_offsets: Vec::new(),
+            variants: variants
+                .into_iter()
+                .enumerate()
+                .zip(offsets)
+                .map(|((i, (name, _)), field_offsets)| VariantLayout {
+                    name,
+                    tag: i as u64,
+                    payload_off,
+                    field_offsets,
+                })
+                .collect(),
+        })
+    }
+
+    fn layout_inner(&mut self, ty: &Ty) -> Result<CanonicalLayout, String> {
+        match ty {
+            Ty::Unit => Ok(CanonicalLayout::plain(0, 1, true)),
+            Ty::Bool => Ok(CanonicalLayout::plain(1, 1, true)),
+            Ty::Int(i) => {
+                let s = (i.bits / 8) as u64;
+                Ok(CanonicalLayout::plain(s, s, true))
+            }
+            Ty::Float(b) => {
+                let s = (*b / 8) as u64;
+                Ok(CanonicalLayout::plain(s, s, true))
+            }
+            // [u64; 8] little-endian words, whatever the width.
+            Ty::Bits(n) => match n {
+                ArrayLen::Const(_) => Ok(CanonicalLayout::plain(64, 8, true)),
+                ArrayLen::Param(p) => Err(format!("Bits width parameter `{p}`")),
+            },
+            Ty::Array(e, n) => {
+                let n = match n {
+                    ArrayLen::Const(v) => *v as u64,
+                    ArrayLen::Param(p) => {
+                        return Err(format!("array length parameter `{p}`"));
+                    }
+                };
+                let el = self.layout(e)?;
+                let size = el
+                    .size
+                    .checked_mul(n)
+                    .ok_or_else(|| "size overflow in array".to_string())?;
+                Ok(CanonicalLayout::plain(size, el.align, el.migrated))
+            }
+            Ty::Tuple(es) => {
+                let mut sizes = Vec::with_capacity(es.len());
+                let mut migrated = es.len() <= 1;
+                for e in es {
+                    let el = self.layout(e)?;
+                    if !el.migrated {
+                        migrated = false;
+                    }
+                    sizes.push((el.size, el.align));
+                }
+                let (size, align, offsets) =
+                    decl_layout(&sizes).ok_or_else(|| "size overflow in tuple".to_string())?;
+                Ok(CanonicalLayout {
+                    size,
+                    align,
+                    migrated,
+                    field_offsets: offsets
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, o)| (format!("f{i}"), o))
+                        .collect(),
+                    variants: Vec::new(),
+                })
+            }
+            Ty::Struct(name) => {
+                let sd = self
+                    .model
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| format!("unknown struct `{name}`"))?
+                    .clone();
+                let (type_map, const_map) = self.struct_defaults(&sd);
+                let fields = sd
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            subst_canonical(&f.ty, &type_map, &const_map),
+                        )
+                    })
+                    .collect();
+                self.struct_layout(name, fields)
+            }
+            Ty::StructInst(name, ts, cs) => {
+                // Prefer the specialized mangled definition
+                // (fields already substituted), as the
+                // descriptor exprs do; fall back to
+                // substituting the generic definition.
+                let mangled = ty.key().strip_prefix("s_").unwrap_or("").to_string();
+                if let Some(sd) = self.model.structs.get(&mangled).filter(|sd| !sd.is_generic) {
+                    let fields = sd
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.ty.clone()))
+                        .collect();
+                    return self.struct_layout(name, fields);
+                }
+                let sd = self
+                    .model
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| format!("unknown struct `{name}`"))?
+                    .clone();
+                let (mut type_map, mut const_map) = self.struct_defaults(&sd);
+                for (p, t) in sd.type_params.iter().zip(ts.iter()) {
+                    type_map.insert(p.clone(), t.clone());
+                }
+                for (p, c) in sd.const_params.iter().zip(cs.iter()) {
+                    match c {
+                        ArrayLen::Const(v) => {
+                            const_map.insert(p.clone(), *v as i128);
+                        }
+                        ArrayLen::Param(_) => {
+                            const_map.remove(p);
+                        }
+                    }
+                }
+                let fields = sd
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            subst_canonical(&f.ty, &type_map, &const_map),
+                        )
+                    })
+                    .collect();
+                self.struct_layout(name, fields)
+            }
+            Ty::Enum(name) => {
+                let ed = self
+                    .model
+                    .enums
+                    .get(name)
+                    .ok_or_else(|| format!("unknown enum `{name}`"))?
+                    .clone();
+                let variants = ed
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.clone(),
+                            ed.variant_fields.get(v).cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                self.tagged(variants)
+            }
+            Ty::EnumInst(name, ts) => {
+                let ed = self
+                    .model
+                    .enums
+                    .get(name)
+                    .ok_or_else(|| format!("unknown enum `{name}`"))?
+                    .clone();
+                let type_map: FastMap<String, Ty> = ed
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(ts.iter().cloned())
+                    .collect();
+                let const_map: FastMap<String, i128> = FastMap::default();
+                let variants = ed
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.clone(),
+                            ed.variant_fields
+                                .get(v)
+                                .map(|fs| {
+                                    fs.iter()
+                                        .map(|t| subst_canonical(t, &type_map, &const_map))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                self.tagged(variants)
+            }
+            Ty::Option(e) => self.tagged(vec![
+                ("None".to_string(), Vec::new()),
+                ("Some".to_string(), vec![(**e).clone()]),
+            ]),
+            Ty::Result(o, e) => self.tagged(vec![
+                ("Ok".to_string(), vec![(**o).clone()]),
+                ("Err".to_string(), vec![(**e).clone()]),
+            ]),
+            // Payload at 0 (always materialized), flag bytes
+            // after it. Rustc stores an Option payload, so
+            // never migrated.
+            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+                let flags: &[&str] = match ty {
+                    Ty::Pending(_) => &["valid", "consumed"],
+                    Ty::Poison(_) => &["init"],
+                    _ => &["valid"],
+                };
+                let pl = self.layout(e)?;
+                let size = align_up_u64(pl.size + flags.len() as u64, pl.align)
+                    .ok_or_else(|| "size overflow in slot".to_string())?;
+                let mut field_offsets = vec![("payload".to_string(), 0)];
+                for (i, f) in flags.iter().enumerate() {
+                    field_offsets.push((f.to_string(), pl.size + i as u64));
+                }
+                Ok(CanonicalLayout {
+                    size,
+                    align: pl.align,
+                    migrated: false,
+                    field_offsets,
+                    variants: Vec::new(),
+                })
+            }
+            Ty::PendingBatch(e, n) => {
+                let n = match n {
+                    ArrayLen::Const(v) => *v as u64,
+                    ArrayLen::Param(p) => {
+                        return Err(format!("PendingBatch capacity parameter `{p}`"));
+                    }
+                };
+                let el = self.layout(e)?;
+                let align = el.align.max(8);
+                let len_off = el
+                    .size
+                    .checked_mul(n)
+                    .ok_or_else(|| "size overflow in PendingBatch".to_string())?;
+                let size = align_up_u64(len_off + 16, align)
+                    .ok_or_else(|| "size overflow in PendingBatch".to_string())?;
+                Ok(CanonicalLayout {
+                    size,
+                    align,
+                    migrated: false,
+                    field_offsets: vec![
+                        ("entries".to_string(), 0),
+                        ("len".to_string(), len_off),
+                        ("written".to_string(), len_off + 8),
+                    ],
+                    variants: Vec::new(),
+                })
+            }
+            // 16-byte runtime handle {id, epoch}; rustc
+            // Caller is an Rc, CompHandle carries one too.
+            Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                Ok(CanonicalLayout {
+                    size: 16,
+                    align: 8,
+                    migrated: false,
+                    field_offsets: vec![("id".to_string(), 0), ("epoch".to_string(), 8)],
+                    variants: Vec::new(),
+                })
+            }
+            // Heap headers. Vec/String/Box canonical sizes
+            // match the native std layout the stub produces
+            // (verified by the layout differential), so they
+            // migrate; VecDeque/HashMap are arena ids
+            // canonically and do not.
+            Ty::Vec(_) | Ty::String => Ok(CanonicalLayout {
+                size: 24,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![
+                    ("ptr".to_string(), 0),
+                    ("len".to_string(), 8),
+                    ("cap".to_string(), 16),
+                ],
+                variants: Vec::new(),
+            }),
+            Ty::Box(_) => Ok(CanonicalLayout {
+                size: 8,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![("ptr".to_string(), 0)],
+                variants: Vec::new(),
+            }),
+            Ty::VecDeque(_) | Ty::HashMap(_, _) => Ok(CanonicalLayout {
+                size: 8,
+                align: 8,
+                migrated: false,
+                field_offsets: vec![("id".to_string(), 0)],
+                variants: Vec::new(),
+            }),
+            // Fat pair {ptr, len}; thin reference one word.
+            Ty::Slice(_) | Ty::Str => Ok(CanonicalLayout {
+                size: 16,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![("ptr".to_string(), 0), ("len".to_string(), 8)],
+                variants: Vec::new(),
+            }),
+            Ty::Ref(e) | Ty::RefMut(e) => {
+                if matches!(&**e, Ty::Slice(_)) {
+                    Ok(CanonicalLayout::plain(16, 8, true))
+                } else {
+                    Ok(CanonicalLayout::plain(8, 8, true))
+                }
+            }
+            Ty::Opaque(n) => Err(format!("opaque type `{n}`")),
+            Ty::Param(n) => Err(format!("type parameter `{n}`")),
+            Ty::Unknown => Err("unknown type".to_string()),
+        }
+    }
+}
+
+/// Canonical value + migrated flag for every descriptor
+/// field key the plan can push, derived from the canonical
+/// layouts of the plan types and their components. A
+/// component field (elem/payload/arg/ret/tuple-field size)
+/// migrates when the component type migrates, even if the
+/// containing type does not: the descriptor value is then
+/// the component's size, which canonical and rustc agree
+/// on, whatever the container's internal layout.
+fn canonical_field_values(
+    canon: &mut Canon,
+    types: &BTreeMap<String, Ty>,
+) -> FastMap<String, (Option<u64>, bool)> {
+    let mut out: FastMap<String, (Option<u64>, bool)> = FastMap::default();
+    fn put(
+        out: &mut FastMap<String, (Option<u64>, bool)>,
+        key: String,
+        value: Option<u64>,
+        migrated: bool,
+    ) {
+        out.insert(key, (value, migrated && value.is_some()));
+    }
+    fn size_align(
+        canon: &mut Canon,
+        out: &mut FastMap<String, (Option<u64>, bool)>,
+        prefix: &str,
+        ty: &Ty,
+    ) {
+        match canon.layout(ty) {
+            Ok(l) => {
+                put(out, format!("{prefix}.size"), Some(l.size), l.migrated);
+                put(out, format!("{prefix}.align"), Some(l.align), l.migrated);
+            }
+            Err(_) => {
+                put(out, format!("{prefix}.size"), None, false);
+                put(out, format!("{prefix}.align"), None, false);
+            }
+        }
+    }
+    for (key, ty) in types {
+        let prefix = format!("ty.{key}");
+        size_align(canon, &mut out, &prefix, ty);
+        let layout = canon.layout(ty).ok();
+        match ty {
+            Ty::Struct(_) | Ty::StructInst(_, _, _) => {
+                if let Some(l) = &layout {
+                    for (fname, off) in &l.field_offsets {
+                        put(
+                            &mut out,
+                            format!("{prefix}.f.{fname}.off"),
+                            Some(*off),
+                            l.migrated,
+                        );
+                    }
+                }
+            }
+            Ty::Enum(_) | Ty::EnumInst(_, _) => {
+                if let Some(l) = &layout {
+                    for v in &l.variants {
+                        put(
+                            &mut out,
+                            format!("{prefix}.v.{}.tag", v.name),
+                            Some(v.tag),
+                            true,
+                        );
+                    }
+                }
+            }
+            Ty::Array(e, n) | Ty::PendingBatch(e, n) => {
+                put(
+                    &mut out,
+                    format!("{prefix}.len"),
+                    n.const_val().map(|v| v as u64),
+                    true,
+                );
+                match canon.layout(e) {
+                    Ok(el) => {
+                        put(&mut out, format!("{prefix}.elem_size"), Some(el.size), el.migrated);
+                        put(&mut out, format!("{prefix}.elem_align"), Some(el.align), el.migrated);
+                    }
+                    Err(_) => {
+                        put(&mut out, format!("{prefix}.elem_size"), None, false);
+                        put(&mut out, format!("{prefix}.elem_align"), None, false);
+                    }
+                }
+            }
+            Ty::Vec(e) => match canon.layout(e) {
+                Ok(el) => {
+                    put(&mut out, format!("{prefix}.elem_size"), Some(el.size), el.migrated);
+                    put(&mut out, format!("{prefix}.elem_align"), Some(el.align), el.migrated);
+                }
+                Err(_) => {
+                    put(&mut out, format!("{prefix}.elem_size"), None, false);
+                    put(&mut out, format!("{prefix}.elem_align"), None, false);
+                }
+            },
+            Ty::Bits(n) => {
+                put(
+                    &mut out,
+                    format!("{prefix}.width"),
+                    n.const_val().map(|v| v as u64),
+                    true,
+                );
+            }
+            Ty::Tuple(es) => {
+                for (i, e) in es.iter().enumerate() {
+                    if let Some(l) = &layout {
+                        if let Some((_, off)) = l.field_offsets.get(i) {
+                            put(
+                                &mut out,
+                                format!("{prefix}.f{i}.off"),
+                                Some(*off),
+                                l.migrated,
+                            );
+                        }
+                    }
+                    match canon.layout(e) {
+                        Ok(el) => {
+                            put(&mut out, format!("{prefix}.f{i}.size"), Some(el.size), el.migrated);
+                            put(&mut out, format!("{prefix}.f{i}.align"), Some(el.align), el.migrated);
+                        }
+                        Err(_) => {
+                            put(&mut out, format!("{prefix}.f{i}.size"), None, false);
+                            put(&mut out, format!("{prefix}.f{i}.align"), None, false);
+                        }
+                    }
+                }
+            }
+            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+                match canon.layout(e) {
+                    Ok(el) => {
+                        put(&mut out, format!("{prefix}.payload_size"), Some(el.size), el.migrated);
+                        put(&mut out, format!("{prefix}.payload_align"), Some(el.align), el.migrated);
+                    }
+                    Err(_) => {
+                        put(&mut out, format!("{prefix}.payload_size"), None, false);
+                        put(&mut out, format!("{prefix}.payload_align"), None, false);
+                    }
+                }
+            }
+            Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
+                for (part, t) in [("arg", a), ("ret", r)] {
+                    match canon.layout(t) {
+                        Ok(l) => {
+                            put(&mut out, format!("{prefix}.{part}_size"), Some(l.size), l.migrated);
+                            put(&mut out, format!("{prefix}.{part}_align"), Some(l.align), l.migrated);
+                        }
+                        Err(_) => {
+                            put(&mut out, format!("{prefix}.{part}_size"), None, false);
+                            put(&mut out, format!("{prefix}.{part}_align"), None, false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl LayoutPlan {
@@ -221,15 +1023,40 @@ impl LayoutPlan {
         }
         add_ty(model, &Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
 
+        // Canonical layout for every plan type (batch 3).
+        // Migrated fields become frontend literals in the
+        // descriptor; the rest keep their rustc exprs and
+        // carry the canonical value for the differential.
+        let mut canon = Canon::new(model);
+        let mut canonical: BTreeMap<String, CanonicalLayout> = BTreeMap::new();
+        let mut uncovered: BTreeMap<String, String> = BTreeMap::new();
+        for (key, ty) in &types {
+            match canon.layout(ty) {
+                Ok(l) => {
+                    canonical.insert(key.clone(), l);
+                }
+                Err(reason) => {
+                    uncovered.insert(key.clone(), reason);
+                }
+            }
+        }
+        let field_values = canonical_field_values(&mut canon, &types);
+
         let mut fields: Vec<LayoutField> = Vec::new();
         let mut index: FastMap<String, usize> = FastMap::default();
         let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut FastMap<String, usize>| {
             if index.contains_key(&key) {
                 return;
             }
+            let (canonical_value, migrated) =
+                field_values.get(&key).copied().unwrap_or((None, false));
+            let expr = match (migrated, canonical_value) {
+                (true, Some(v)) => format!("{v}usize"),
+                _ => expr,
+            };
             let idx = fields.len();
             let name = sanitize(&key);
-            fields.push(LayoutField { name, expr });
+            fields.push(LayoutField { name, expr, canonical_value, migrated });
             index.insert(key, idx);
         };
 
@@ -603,7 +1430,7 @@ impl LayoutPlan {
             }
         }
 
-        LayoutPlan { fields, index, types }
+        LayoutPlan { fields, index, types, canonical, uncovered }
     }
 }
 
@@ -691,5 +1518,71 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
         Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
         Ty::Unknown => "()".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decl_layout, subst_canonical, tagged_layout};
+    use crate::hash::FastMap;
+    use crate::types::{ArrayLen, IntTy, Ty};
+
+    #[test]
+    fn decl_order_no_reordering() {
+        // (u8, u64, u8): declaration order, padding kept.
+        let (size, align, offs) = decl_layout(&[(1, 1), (8, 8), (1, 1)]).unwrap();
+        assert_eq!((size, align), (24, 8));
+        assert_eq!(offs, vec![0, 8, 16]);
+        // Empty and ZST-only.
+        assert_eq!(decl_layout(&[]).unwrap(), (0, 1, vec![]));
+        assert_eq!(decl_layout(&[(0, 1), (0, 1)]).unwrap().0, 0);
+        // i128 alignment.
+        let (size, align, offs) = decl_layout(&[(1, 1), (16, 16)]).unwrap();
+        assert_eq!((size, align, offs), (32, 16, vec![0, 16]));
+    }
+
+    #[test]
+    fn tagged_union_layout() {
+        // Fieldless enum: tag only.
+        let (size, align, po, offs) = tagged_layout(&[vec![], vec![]]).unwrap();
+        assert_eq!((size, align, po), (4, 4, 4));
+        assert_eq!(offs, vec![Vec::<u64>::new(), Vec::new()]);
+        // Option<u8>: no niche packing, 8/4, payload at 4.
+        let (size, align, po, offs) = tagged_layout(&[vec![], vec![(1, 1)]]).unwrap();
+        assert_eq!((size, align, po), (8, 4, 4));
+        assert_eq!(offs[1], vec![4]);
+        // Option<u64>: payload at 8, 16/8.
+        let (size, align, po, offs) = tagged_layout(&[vec![], vec![(8, 8)]]).unwrap();
+        assert_eq!((size, align, po), (16, 8, 8));
+        assert_eq!(offs[1], vec![8]);
+        // Multi-field variant shares the payload offset of
+        // the widest variant; fields are a tuple from there.
+        let (size, align, po, offs) =
+            tagged_layout(&[vec![(1, 1), (8, 8)], vec![(2, 2)]]).unwrap();
+        assert_eq!((size, align, po), (24, 8, 8));
+        assert_eq!(offs[0], vec![8, 16]);
+        assert_eq!(offs[1], vec![8]);
+    }
+
+    #[test]
+    fn subst_keeps_unbound_params() {
+        let mut type_map: FastMap<String, Ty> = FastMap::default();
+        type_map.insert("T".to_string(), Ty::Int(IntTy::new(false, 64)));
+        let mut const_map: FastMap<String, i128> = FastMap::default();
+        const_map.insert("N".to_string(), 4);
+        let ty = Ty::Array(
+            Box::new(Ty::Option(Box::new(Ty::Param("T".to_string())))),
+            ArrayLen::Param("N".to_string()),
+        );
+        assert_eq!(
+            subst_canonical(&ty, &type_map, &const_map).key(),
+            "a_o_u64_4"
+        );
+        // Unbound const parameter is preserved, not zeroed.
+        let ty = Ty::Bits(ArrayLen::Param("W".to_string()));
+        assert_eq!(
+            subst_canonical(&ty, &type_map, &const_map).key(),
+            "bits_W"
+        );
     }
 }
