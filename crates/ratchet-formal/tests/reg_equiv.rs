@@ -154,6 +154,7 @@ fn counter_map() -> RegEquivMap {
             },
         ],
         exclude_a: vec![],
+        io_phase: 0,
         exclude_b: vec![(
             "sticky_q".into(),
             "unselected overflow bit maintained regardless of STICKY=false; dead state, no original counterpart".into(),
