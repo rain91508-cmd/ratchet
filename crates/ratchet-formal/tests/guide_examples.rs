@@ -804,3 +804,59 @@ fn guide_reg_hierarchy_example() {
         "pipe_valid.out_payload_q"
     );
 }
+
+#[test]
+fn guide_vacuity_example() {
+    // docs/FORMAL_GUIDE.md SVA vacuity paragraph:
+    // whole-block check modulo assume, automatic covers.
+    use ratchet_formal::vacuity::{check_vacuity_block, vacuity_covers};
+    if !solver_gate("guide_vacuity_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q"), ("reset", "reset")] {
+        leaves.insert(
+            name.to_string(),
+            Expr::eq(Expr::int_var(var), Expr::int(1)),
+        );
+    }
+    let ts = TransitionSystem {
+        name: "guide-vacuity".into(),
+        state: vec![Var {
+            name: "grant_q".into(),
+            sort: Sort::Int,
+        }],
+        inputs: ["req", "reset"]
+            .iter()
+            .map(|n| Var {
+                name: n.to_string(),
+                sort: Sort::Int,
+            })
+            .collect(),
+        init: vec![("grant_q".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("grant_q".into(), Expr::int_var("req"))],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let props = ratchet::sva! {
+        census(req, grant, reset);
+        no_reset: assume property (@(posedge clk) !reset);
+        resp: assert property (@(posedge clk) req |=> grant);
+    };
+    let reports = check_vacuity_block(&ts, &props, 8).unwrap();
+    assert!(reports.iter().all(|r| r.non_vacuous()));
+    let covers = vacuity_covers(&props[1]);
+    assert_eq!(covers.len(), 1);
+    assert_eq!(
+        covers[0].name.as_deref(),
+        Some("resp.vacuity.prop.antecedent")
+    );
+}

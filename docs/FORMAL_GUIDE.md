@@ -933,6 +933,42 @@ form, differentially gated) and native SVA checker modules
 + `bind` (preferred external-tool form, opt-in, DUT text
 byte-identical prefix; Verilator-differential).
 
+Vacuity / antecedent reachability (`crate::vacuity`): a
+proven implication whose antecedent never matches says
+nothing about the consequent. Obligations are extracted
+automatically — `|->`/`|=>`/`implies` antecedents,
+`if`/`case`/`iff` branches, `disable iff` and abort-family
+bodies deciding without abort, until left operand and
+release, and a `cover` statement's own hit — each spelled
+as a cover property (`vacuity_covers` names them
+`<name>.vacuity.<path>` for monitor/native emission).
+Nested antecedents are contextual: an antecedent inside a
+consequent must be reached after the outer antecedent
+matches (`seq #-# inner`), under its branch condition, and
+without disable/abort first, so a flat antecedent hit
+outside its context does not mask vacuity. Followed-by
+carries no antecedent obligation (no match is false,
+never vacuous). `check_vacuity(ts, named, depth)`
+discharges every leg by bounded search over legal traces,
+pair-required; `check_vacuity_block` runs a whole `sva!`
+block modulo its other `assume`/`restrict` statements,
+and an unsatisfiable assumption set is named separately
+from unreachable antecedents. `Reachable` witnesses are
+replay-verified concretely (attempt cycle and leaf rows
+in the leg); `UnreachableWithinBound` is a bounded
+verdict only, never an unbounded unreachability proof.
+Liveness antecedents, multi-clock/checker packaging, and
+covers whose window exceeds the depth refuse by name in
+that leg while sibling legs still discharge.
+`trace_vacuity` counts cover hits over concrete rows
+(zero hits is vacuous on that trace).
+
+```rust
+let reports = check_vacuity_block(&ts, &props, 8)?;
+assert!(reports.iter().all(|r| r.non_vacuous()));
+let covers = vacuity_covers(&props[1]);
+```
+
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA
