@@ -9781,6 +9781,11 @@ fn expand_prop_spec(
     guards: &[PropExpr],
 ) -> Result<Prop, String> {
     let def = specs.get(name).expect("spec checked by caller");
+    if def.has_refinement() {
+        return Err(format!(
+            "dependent-type spec `{name}` in property (invariant obligations discharge in contracts, not on the property surface; named refusal)"
+        ));
+    }
     if spec_stack.iter().any(|n| n == name) {
         return Err(format!(
             "recursive spec `{name}` in property (expansion cycle {} -> {name}; named refusal)",
@@ -11724,6 +11729,11 @@ impl SvExprParser<'_> {
 
     fn parse_spec_call(&mut self, name: &str) -> Result<SvVal, String> {
         let def = self.specs.get(name).expect("checked by caller").clone();
+        if def.has_refinement() {
+            return Err(format!(
+                "dependent-type spec `{name}` in property (invariant obligations discharge in contracts, not on the property surface; named refusal)"
+            ));
+        }
         if self.spec_stack.iter().any(|n| n == name) {
             return Err(format!(
                 "recursive spec `{name}` in property (expansion cycle {} -> {name}; named refusal)",
@@ -12247,6 +12257,11 @@ fn parse_prop_expr(
                     "call `{fname}` in property arithmetic is not a #[spec] value helper (named refusal)"
                 ));
             };
+            if def.has_refinement() {
+                return Err(format!(
+                    "dependent-type spec `{fname}` in property (invariant obligations discharge in contracts, not on the property surface; named refusal)"
+                ));
+            }
             if def.ret == SpecParamTy::Bool {
                 return Err(format!(
                     "predicate spec `{fname}` used as a value in property arithmetic (named refusal)"

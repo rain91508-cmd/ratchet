@@ -60,7 +60,7 @@
 
 use crate::encode::{ActionFaults, CallerSite, Encoded, MethodSummary};
 use crate::smt::{check_both, DataTypeDef, Expr, FunDef, Query, SolverResult, Sort, Verdict};
-use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
+use crate::spec::{expr_roots, RefinedUse, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
 use std::collections::BTreeMap;
 
 /// One callee contract, as parsed from source attributes or
@@ -1734,6 +1734,11 @@ struct LowerState {
     /// Completed mutually recursive group members:
     /// source name -> group-mangled definition name.
     rec_done: BTreeMap<String, String>,
+    /// Dependent-type invariants assumed while lowering a
+    /// spec body (its refined parameters): an obligation
+    /// identical to an assumption is discharged by the type,
+    /// not re-obligated.
+    assumed_invariants: Vec<Expr>,
 }
 
 impl LowerState {
@@ -1748,7 +1753,9 @@ impl LowerState {
         }
     }
     fn obligate(&mut self, guard: Expr) {
-        if !self.obligations.contains(&guard) {
+        if !self.obligations.contains(&guard)
+            && !self.assumed_invariants.contains(&guard)
+        {
             self.obligations.push(guard);
         }
     }
@@ -3674,6 +3681,162 @@ fn lower_mutual_group(
     })
 }
 
+/// Default value of a sort, for the ill-typed branch of a
+/// refined-parameter spec body (`ite(invariant, body,
+/// default)`): a value outside its dependent type has no
+/// specified result, and the call-site obligation is what
+/// forces the caller to prove it never happens.
+fn default_expr(sort: Sort, census: &ContractCensus, depth: usize) -> Option<Expr> {
+    match sort {
+        Sort::Bool => Some(Expr::Bool(false)),
+        Sort::Int => Some(Expr::int(0)),
+        Sort::Bv(w) => Some(Expr::bv(0, w)),
+        Sort::Data(name) => {
+            if depth >= 8 {
+                return None;
+            }
+            let dt = census
+                .specs
+                .datatypes
+                .values()
+                .find(|d| d.name == name)?;
+            for (ctor, fields) in &dt.ctors {
+                let mut args = Vec::new();
+                let mut ok = true;
+                for (_, fsort) in fields {
+                    match default_expr(*fsort, census, depth + 1) {
+                        Some(e) => args.push(e),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Ok(e) = dt.construct(ctor, args) {
+                        return Some(e);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Lower a dependent-type invariant for `value` at the
+/// index spelled in `refinement` (index expression lowered
+/// in `index_env`, where the spec's parameters bind).
+#[allow(clippy::too_many_arguments)]
+fn lower_invariant(
+    refinement: &RefinedUse,
+    value: Lowered,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    index_env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Expr, String> {
+    let def = census
+        .specs
+        .refined_type(&refinement.type_name)
+        .ok_or_else(|| {
+            format!(
+                "{ctx}: dependent type `{}` not in census (named refusal)",
+                refinement.type_name
+            )
+        })?
+        .clone();
+    let mut env = index_env.clone();
+    env.insert("self".to_string(), value);
+    if let (Some(iname), Some(index)) = (&def.index_name, &refinement.index) {
+        let lowered = lower_expr(index, census, allow_ok, ctx, phase, index_env, state)?;
+        env.insert(iname.clone(), lowered);
+    }
+    let ictx = format!("{ctx} (dependent type `{}` invariant)", def.name);
+    collect_guards(&def.invariant, census, allow_ok, &ictx, phase, &env, state);
+    let out = lower_expr(&def.invariant, census, allow_ok, &ictx, phase, &env, state)?;
+    if out.expr.sort() != Sort::Bool {
+        return Err(format!(
+            "{ictx}: invariant must be bool, got {:?} (named refusal)",
+            out.expr.sort()
+        ));
+    }
+    Ok(out.expr)
+}
+
+/// True when `arg` is a direct call to a spec returning
+/// exactly the refined type (and index, after parameter
+/// substitution) the parameter requires: the value enters
+/// the type by construction, and the callee's return
+/// obligation (generated at that call) is the check.
+fn refined_by_construction(
+    arg: &syn::Expr,
+    refinement: &RefinedUse,
+    param_subst: &BTreeMap<String, syn::Expr>,
+    census: &ContractCensus,
+) -> bool {
+    let syn::Expr::Call(call) = arg else {
+        return false;
+    };
+    let syn::Expr::Path(p) = &*call.func else {
+        return false;
+    };
+    if p.path.segments.len() != 1 {
+        return false;
+    }
+    let fname = p.path.segments[0].ident.to_string();
+    let Some(callee) = census.specs.get(&fname) else {
+        return false;
+    };
+    let Some(ret) = &callee.ret_refinement else {
+        return false;
+    };
+    if ret.type_name != refinement.type_name {
+        return false;
+    }
+    let callee_subst: BTreeMap<String, syn::Expr> = callee
+        .params
+        .iter()
+        .map(|(n, _)| n.clone())
+        .zip(call.args.iter().cloned())
+        .collect();
+    fn const_eval(e: &syn::Expr) -> Option<i128> {
+        match e {
+            syn::Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(i) => i.base10_parse::<i128>().ok(),
+                _ => None,
+            },
+            syn::Expr::Paren(p) => const_eval(&p.expr),
+            syn::Expr::Group(g) => const_eval(&g.expr),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+                const_eval(&u.expr).map(|v| -v)
+            }
+            syn::Expr::Binary(b) => {
+                let l = const_eval(&b.left)?;
+                let r = const_eval(&b.right)?;
+                match b.op {
+                    syn::BinOp::Add(_) => l.checked_add(r),
+                    syn::BinOp::Sub(_) => l.checked_sub(r),
+                    syn::BinOp::Mul(_) => l.checked_mul(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let norm = |index: &Option<syn::Expr>, subst: &BTreeMap<String, syn::Expr>| {
+        index.as_ref().map(|e| {
+            let e = crate::spec::substitute_params(e, subst);
+            match const_eval(&e) {
+                Some(v) => format!("const:{v}"),
+                None => quote::ToTokens::to_token_stream(&e).to_string(),
+            }
+        })
+    };
+    norm(&ret.index, &callee_subst) == norm(&refinement.index, param_subst)
+}
+
 fn lower_spec_call(
     fname: &str,
     c: &syn::ExprCall,
@@ -3761,6 +3924,42 @@ fn lower_spec_call(
         checked_args.push(checked);
     }
     state.note_used(fname);
+    // Dependent-type parameter obligations: a base value
+    // entering a refined parameter must prove the type
+    // invariant at the spelled index, unless it was
+    // produced by a spec returning exactly that type/index
+    // (checked by that spec's return obligation) or the
+    // invariant is already assumed (enclosing refined
+    // parameter). Obligations ride the guard-obligation
+    // channel: discharged, never assumed, in ensures;
+    // caller obligations from requires.
+    let param_subst: BTreeMap<String, syn::Expr> = def
+        .params
+        .iter()
+        .map(|(n, _)| n.clone())
+        .zip(c.args.iter().cloned())
+        .collect();
+    let mut call_env = env.clone();
+    for ((pname, _), arg) in def.params.iter().zip(checked_args.iter()) {
+        call_env.insert(pname.clone(), arg.clone());
+    }
+    for (i, refinement) in def.param_refinements.iter().enumerate() {
+        if let Some(refinement) = refinement {
+            if !refined_by_construction(&c.args[i], refinement, &param_subst, census) {
+                let inv = lower_invariant(
+                    refinement,
+                    checked_args[i].clone(),
+                    census,
+                    allow_ok,
+                    ctx,
+                    phase,
+                    &call_env,
+                    state,
+                )?;
+                state.obligate(inv);
+            }
+        }
+    }
     let closed = roots.iter().all(|root| {
         def.params.iter().any(|(n, _)| n == root)
             || census.specs.get(root).is_some()
@@ -3816,6 +4015,42 @@ fn lower_spec_call(
             .collect();
         let outer_guards = state.guards.clone();
         let oblig_snapshot = state.obligations.len();
+        // Dependent-type parameter invariants over the
+        // parameter variables: assumed inside the body and
+        // encoded in the definition as
+        // `ite(invariants, body, default)`, so a caller that
+        // has not discharged the call-site obligation gets
+        // no specified result.
+        state.stack.push(fname.to_string());
+        let mut param_invariants: Vec<Expr> = Vec::new();
+        let mut invariant_result: Result<(), String> = Ok(());
+        for (i, refinement) in def.param_refinements.iter().enumerate() {
+            if let Some(refinement) = refinement {
+                let value = body_env[&def.params[i].0].clone();
+                match lower_invariant(
+                    refinement,
+                    value,
+                    census,
+                    allow_ok,
+                    &body_ctx,
+                    phase,
+                    &body_env,
+                    state,
+                ) {
+                    Ok(inv) => param_invariants.push(inv),
+                    Err(e) => {
+                        invariant_result = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        state.stack.pop();
+        invariant_result?;
+        let assumed_snapshot = state.assumed_invariants.len();
+        state
+            .assumed_invariants
+            .extend(param_invariants.iter().cloned());
         collect_guards(
             &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
         );
@@ -3833,8 +4068,23 @@ fn lower_spec_call(
             state.rec_self.pop();
         }
         state.stack.pop();
+        state.assumed_invariants.truncate(assumed_snapshot);
         state.guards = outer_guards.clone();
         let out = check_spec_body_sort(&body_ctx, def, out?)?;
+        let out = if param_invariants.is_empty() {
+            out
+        } else {
+            let default = default_expr(out.expr.sort(), census, 0).ok_or_else(|| {
+                format!(
+                    "{body_ctx}: no default value of sort {:?} for the ill-typed branch of a dependent-type parameter (named refusal)",
+                    out.expr.sort()
+                )
+            })?;
+            Lowered {
+                expr: Expr::ite(Expr::and(param_invariants.clone()), out.expr, default),
+                signed: out.signed,
+            }
+        };
         // Division obligations raised in the body are over
         // parameter variables; substitute the call arguments
         // and drop any the call-site predicate guards.
@@ -3881,25 +4131,94 @@ fn lower_spec_call(
         };
         state.register(FunDef {
             name: mangled.clone(),
-            params,
+            params: params.clone(),
             body,
             recursive: def.recursive,
             datatypes: census.specs.datatype_defs(),
         });
+        // Dependent-type return obligation: for all
+        // parameters satisfying their invariants, the result
+        // satisfies the return invariant at the spelled
+        // index. Generated once per call-site lowering
+        // (deduplicated as an obligation); this is the
+        // well-typedness check of the spec definition, and
+        // what `refined_by_construction` relies on.
+        if let Some(refinement) = &def.ret_refinement {
+            let result = Lowered {
+                expr: Expr::App(
+                    mangled.clone(),
+                    params
+                        .iter()
+                        .map(|(n, sort)| Expr::var(n.clone(), *sort))
+                        .collect(),
+                    ret_sort,
+                ),
+                signed: def.ret.signed(),
+            };
+            let snap = state.obligations.len();
+            state.stack.push(fname.to_string());
+            let inv = lower_invariant(
+                refinement,
+                result,
+                census,
+                allow_ok,
+                &body_ctx,
+                phase,
+                &body_env,
+                state,
+            );
+            state.stack.pop();
+            let inv = inv?;
+            let antecedent = Expr::and(param_invariants.clone());
+            let mut extra: Vec<Expr> = state.obligations.drain(snap..).collect();
+            extra.push(inv);
+            for o in extra {
+                let obligation = Expr::implies(antecedent.clone(), o);
+                state.obligate(if params.is_empty() {
+                    obligation
+                } else {
+                    Expr::forall(params.clone(), obligation)
+                });
+            }
+        }
         return Ok(Lowered {
             expr: Expr::App(mangled, arg_exprs, ret_sort),
             signed: def.ret.signed(),
         });
     }
     // Tier 1 expansion form for captured-leaf specs.
+    if def.ret_refinement.is_some() {
+        return Err(format!(
+            "{ctx}: spec `{fname}` returns a dependent type but captures call-site leaves (closed specs only; named refusal)"
+        ));
+    }
     let body_env: BTreeMap<String, Lowered> = def
         .params
         .iter()
         .map(|(pname, _)| pname.clone())
-        .zip(checked_args)
+        .zip(checked_args.iter().cloned())
         .collect();
     let outer_guards = state.guards.clone();
     let oblig_snapshot = state.obligations.len();
+    let mut param_invariants: Vec<Expr> = Vec::new();
+    for (i, refinement) in def.param_refinements.iter().enumerate() {
+        if let Some(refinement) = refinement {
+            param_invariants.push(lower_invariant(
+                refinement,
+                checked_args[i].clone(),
+                census,
+                allow_ok,
+                &body_ctx,
+                phase,
+                &call_env,
+                state,
+            )?);
+        }
+    }
+    let assumed_snapshot = state.assumed_invariants.len();
+    state
+        .assumed_invariants
+        .extend(param_invariants.iter().cloned());
     collect_guards(
         &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
     );
@@ -3908,8 +4227,23 @@ fn lower_spec_call(
         &def.body, census, allow_ok, &body_ctx, phase, &body_env, state,
     );
     state.stack.pop();
+    state.assumed_invariants.truncate(assumed_snapshot);
     state.guards = outer_guards.clone();
     let out = check_spec_body_sort(&body_ctx, def, out?)?;
+    let out = if param_invariants.is_empty() {
+        out
+    } else {
+        let default = default_expr(out.expr.sort(), census, 0).ok_or_else(|| {
+            format!(
+                "{body_ctx}: no default value of sort {:?} for the ill-typed branch of a dependent-type parameter (named refusal)",
+                out.expr.sort()
+            )
+        })?;
+        Lowered {
+            expr: Expr::ite(Expr::and(param_invariants), out.expr, default),
+            signed: out.signed,
+        }
+    };
     let body_obligations: Vec<Expr> = state.obligations.drain(oblig_snapshot..).collect();
     for o in retain_unguarded(body_obligations, &outer_guards) {
         state.obligate(o);

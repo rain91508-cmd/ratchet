@@ -1028,6 +1028,58 @@ not do induction: quantified recursive equations unfold
 one step, and full inductive theorems (e.g. append/length
 homomorphism) are stated/proved on the Lean route.
 
+Dependent (refinement) types: `#[spec(invariant = "..")]`
+on a one-field tuple struct declares a type whose values
+carry an invariant — `Queue<const N: u32>(pub List)` with
+invariant `"len(self) == N && N <= 1024"`, or a non-indexed
+`NonEmpty(pub List)` with `"len(self) > 0"`. Spec
+parameters/returns spell `Queue<n>`, `Queue<{n + 1}>`,
+`Queue<3>`, `NonEmpty`; the base value is the
+representation, so bodies use the parameter directly and
+return a base value. The invariant is over `self` and the
+index binder and may call `#[spec]` helpers / datatype
+constructors; it must not capture call-site leaves. A base
+value entering a refined parameter raises the invariant
+as a proof obligation on the guard-obligation channel
+(discharged in ensures, a caller obligation from
+requires), unless it was produced by a spec returning
+exactly that type and index (constant index arithmetic is
+folded for the comparison) or the invariant is already
+assumed from an enclosing refined parameter. Inside a
+spec body the parameter invariants are assumed and encoded
+`ite(invariants, body, default)`: an ill-typed argument
+has no specified result, which is what forces the
+call-site obligation. A refined return raises the
+quantified well-typedness obligation `forall params,
+param invariants => invariant(result)` at the spelled
+index. Illegal states are therefore unrepresentable in a
+discharged contract: `pop(n, q: Queue<{n + 1}>) -> Queue<n>`
+cannot be called on an empty queue (the obligation
+`len(Nil) == 1` is UNSAT), and `head(q: NonEmpty)` cannot
+be called on `Nil`. Index arithmetic is bitvector
+arithmetic and wraps, so an indexed invariant should
+bound its index (as `N <= 1024` above, with the index
+argument itself a refined `Small` type) or the successor
+obligation is false at the wrap point. Combinator form:
+`InvariantType::new(name, base, index, invariant)` +
+`obligation(value, index)` (sort/free-variable checked).
+Lean route: `vcgen::refined_to_lean` emits the subtype
+`def Queue (N : BitVec 32) := { self : List__.. // .. }`,
+whose values carry the invariant proof. Boundaries:
+dependent types live in specs/contracts only — property
+predicates refuse refined specs by name (no obligation
+channel there), recursive specs refuse refined
+parameters/returns (no obligation at a recursive call),
+captured-leaf specs refuse refined returns, generic
+(type-parameter) and named-field dependent types refuse
+by name, and there is no dependent quantification binder
+(`forall` over the base type plus the invariant predicate
+spells it). This is a refinement/indexed surface over the
+existing sorts, not a dependent type theory: indices are
+integer expressions over spec parameters, and proof terms
+are the discharged obligations (SMT) / subtype proofs
+(Lean), not terms in the spec language.
+
 Ghost state: `#[ghost(default = 0)]` field, updates only via
 `ghost!(self.hist = ...)`; excluded from SV/FST/KDB
 (byte-identical asserted); model read/write outside

@@ -456,3 +456,49 @@ fn guide_spec_datatype_example() {
     assert!(text.contains("declare-datatypes"), "{text}");
     assert!(text.contains("define-fun-rec"), "{text}");
 }
+
+#[test]
+fn guide_spec_refined_example() {
+    // docs/FORMAL_GUIDE.md "Dependent (refinement) types".
+    use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
+    use ratchet_formal::spec::parse_specs;
+    let src = r#"
+        #[spec(datatype)]
+        pub enum List { Nil, Cons(u32, Box<List>) }
+        #[spec(recursive)]
+        pub fn len(xs: List) -> u32 {
+            match xs {
+                List::Nil => 0,
+                List::Cons(_, t) => 1 + len(*t),
+            }
+        }
+        #[spec(invariant = "len(self) == N && N <= 1024")]
+        pub struct Queue<const N: u32>(pub List);
+        #[spec(invariant = "self < 1024")]
+        pub struct Small(pub u32);
+        #[spec]
+        pub fn empty() -> Queue<0> { List::Nil }
+        #[spec]
+        pub fn push(n: Small, x: u32, q: Queue<n>) -> Queue<{n + 1}> {
+            List::Cons(x, Box::new(q))
+        }
+        #[spec]
+        pub fn pop(n: Small, q: Queue<{n + 1}>) -> Queue<n> {
+            match q {
+                List::Nil => List::Nil,
+                List::Cons(_, t) => *t,
+            }
+        }
+    "#;
+    let file: syn::File = syn::parse_str(src).unwrap();
+    let specs = parse_specs(&[file]).unwrap();
+    assert!(specs.refined_type("Queue").is_some());
+    let census = ContractCensus { specs, ..Default::default() };
+    let expr: syn::Expr =
+        syn::parse_str("len(pop(0, push(0, 7, empty()))) == 0").unwrap();
+    let (_pred, _defs, _used, obligations, _dts) =
+        lower_contract_expr(&expr, &census, true, "guide").unwrap();
+    // Return well-typedness obligations plus Small index
+    // obligations; Queue arguments are by construction.
+    assert!(!obligations.is_empty());
+}
