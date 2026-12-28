@@ -28,7 +28,7 @@ pub mod syn_parse;
 pub mod ts;
 pub mod vcgen;
 
-pub use cex::{CexFstQuery, CexSignal, CexTrace};
+pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;
 pub use encode::{
     encode, transcription_details, ActionFaults, ActionProgram, BodyInfer, BodyTySite, CallerSite,

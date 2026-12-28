@@ -1505,6 +1505,35 @@ the solver actually made against the replay; a mismatch
 means the model is not a trace of this system (wrong depth
 or stale encoding) and the waveform would mislead.
 
+Solver witnesses are rarely minimal: idle cycles, junk
+inputs, and cycles after the violation ride along.
+`minimize_counterexample(model, depth, bad)` delta-debugs
+the witness by concrete replay (no solver calls): truncate
+after the first violation, remove whole cycles in chunks
+then singly, and simplify input values toward zero,
+accepting a move only when replay still fires the same
+violation — same obligation classes at the first violating
+cycle, legal prefix preserved when the original was legal.
+A model-supplied cycle-0 state is replaced by the encoded
+init only wholesale and only when the violation survives
+(then the witness is reachable from init); it is never
+edited piecemeal. The result carries the minimized trace,
+a model map feedable to the FST APIs, and statistics;
+`complete` means 1-minimal for the enabled moves (no single
+cycle removal or input simplification preserves the
+violation — a local minimum, not global minimality), and
+budget exhaustion (`CexMinimizeOptions::max_trials`)
+reports `complete == false` instead of claiming it. A
+model that does not replay to a violation refuses by name.
+`write_minimized_counterexample_fst_in_dir` minimizes and
+writes the auto-named FST in one call:
+
+```rust
+let min = ts.minimize_counterexample(&model, depth, Some(&bad));
+assert!(min.complete);
+assert_eq!(min.trace.violation_cycle, Some(3));
+```
+
 ## Probe layers
 
 `#[probe(layer = "debug", expr = ...)]` fields are

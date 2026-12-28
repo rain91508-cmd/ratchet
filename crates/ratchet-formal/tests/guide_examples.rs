@@ -365,6 +365,12 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
     assert!(ts
         .counterexample_replay_mismatches(&model, &trace)
         .is_empty());
+    // Guide minimization snippet: this witness is already
+    // 1-minimal, so minimization keeps its shape.
+    let min = ts.minimize_counterexample(&model, depth, Some(&bad));
+    assert!(min.complete);
+    assert_eq!(min.trace.violation_cycle, Some(3));
+    assert_eq!(min.depth, 4);
     Ok(())
 }
 
