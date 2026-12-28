@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
+    types, AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Signature, StackSlotData,
+    StackSlotKind,
     Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
@@ -569,6 +570,13 @@ pub struct CodegenOutput {
     pub cl_new_comps: BTreeSet<String>,
     #[serde(default)]
     pub plain_call_shims: BTreeMap<String, PlainCallShim>,
+    /// Frontend-emitted pure functions this entry calls
+    /// (`__cl_bits_*`, `__cl_i128/u128_*`): emit_object /
+    /// capture_model compile one synthetic definition per
+    /// name after all model entries (batch 2,
+    /// docs/FRONTEND_RUNTIME_EMIT.md).
+    #[serde(default)]
+    pub pure_ops: BTreeSet<String>,
 }
 
 struct Shared<'a> {
@@ -605,6 +613,7 @@ struct Shared<'a> {
     bind_shims: BTreeMap<String, (Ty, String, String)>,
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
+    pure_ops: BTreeSet<String>,
     closure_counter: usize,
     str_lit_counter: usize,
     /// Wasm capture bookkeeping (also harmless natively):
@@ -1398,7 +1407,7 @@ fn param_mutated(body: &syn::Block, name: &str) -> bool {
 
 fn bind_params_copy(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     args: &[(String, Ty)],
@@ -1430,7 +1439,7 @@ fn bind_params_copy(
             // truncates types it only guesses at
             // (Unknown/Opaque), corrupting pointer params.
             let len = size_of_ty(builder, shared, state, aty)?;
-            emit_copy(builder, module, shared, slot, *aptr, len)?;
+            emit_copy(builder, state, slot, *aptr, len)?;
             state.bind(aname.clone(), Local { ty: aty.clone(), addr: slot });
         } else {
             state.bind(aname.clone(), Local { ty: aty.clone(), addr: *aptr });
@@ -1556,6 +1565,17 @@ fn call_extern(
     returns: &[Type],
     args: &[Value],
 ) -> Result<Vec<Value>, String> {
+    // Pure-family functions are frontend-emitted synthetic
+    // definitions, not stub shims: record the use so the
+    // emit compiles the definition once (see
+    // compile_one_pure). The call itself is an ordinary
+    // cross-object call, like a helper call.
+    if name.starts_with("__cl_bits_")
+        || name.starts_with("__cl_i128_")
+        || name.starts_with("__cl_u128_")
+    {
+        shared.pure_ops.insert(name.to_string());
+    }
     let fid = declare_extern(module, shared, name, params, returns)?;
     let fref = module.declare_func_in_func(fid, builder.func);
     let call = builder.ins().call(fref, args);
@@ -1697,23 +1717,143 @@ fn free_temp_guards(
     Ok(())
 }
 
+/// Inline memmove lowering (batch 2: no `__cl_copy` shim).
+/// Constant lengths up to 256 bytes load every chunk into
+/// SSA values before storing any of them, which is exact
+/// memmove semantics at any overlap and keeps the common
+/// small-aggregate copy loop-free. Dynamic lengths use one
+/// directional word loop plus a byte tail: forward unless
+/// `dst` lies strictly inside `(src, src + len)`, i.e.
+/// forward iff `dst - src` (wrapping) >= `len` unsigned.
+/// Chunked copies in the chosen direction are overlap-safe
+/// at any gap: a chunk store never overwrites a chunk not
+/// yet loaded.
 fn emit_copy(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
-    shared: &mut Shared,
+    state: &mut State,
     dst: Value,
     src: Value,
     len: Value,
 ) -> Result<(), String> {
-    call_extern(
-        builder,
-        module,
-        shared,
-        "__cl_copy",
-        &[types::I64, types::I64, types::I64],
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    if let ValueDef::Result(inst, _) = builder.func.dfg.value_def(len) {
+        if builder.func.dfg.insts[inst].opcode() == Opcode::Iconst {
+            if let InstructionData::UnaryImm { imm, .. } = builder.func.dfg.insts[inst] {
+                let n = i64::from(imm);
+                if (0..=256).contains(&n) {
+                    let n = n as usize;
+                    let mut words = Vec::new();
+                    let mut off = 0usize;
+                    while off + 8 <= n {
+                        words.push(builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            src,
+                            off as i32,
+                        ));
+                        off += 8;
+                    }
+                    let mut tail = Vec::new();
+                    while off < n {
+                        tail.push(builder.ins().load(
+                            types::I8,
+                            MemFlagsData::trusted(),
+                            src,
+                            off as i32,
+                        ));
+                        off += 1;
+                    }
+                    for (i, w) in words.iter().enumerate() {
+                        builder
+                            .ins()
+                            .store(MemFlagsData::trusted(), *w, dst, (i * 8) as i32);
+                    }
+                    let tail_start = n - tail.len();
+                    for (i, b) in tail.iter().enumerate() {
+                        builder.ins().store(
+                            MemFlagsData::trusted(),
+                            *b,
+                            dst,
+                            (tail_start + i) as i32,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let zero = builder.ins().iconst(types::I64, 0);
+    let eight = builder.ins().iconst(types::I64, 8);
+    let neg_eight = builder.ins().iconst(types::I64, -8);
+    let one = builder.ins().iconst(types::I64, 1);
+    let neg_one = builder.ins().iconst(types::I64, -1);
+    let diff = builder.ins().isub(dst, src);
+    let fwd = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, diff, len);
+    let step = builder.ins().select(fwd, eight, neg_eight);
+    let step1 = builder.ins().select(fwd, one, neg_one);
+    let pos0 = builder.ins().select(fwd, zero, len);
+    let word_head = new_block(builder, state);
+    builder.append_block_param(word_head, types::I64);
+    builder.append_block_param(word_head, types::I64);
+    let word_body = new_block(builder, state);
+    let tail_head = new_block(builder, state);
+    builder.append_block_param(tail_head, types::I64);
+    builder.append_block_param(tail_head, types::I64);
+    let tail_body = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().jump(
+        word_head,
+        &[BlockArg::Value(pos0), BlockArg::Value(len)],
+    );
+    state.terminated = true;
+
+    switch_block(builder, state, word_head);
+    let pos = builder.block_params(word_head)[0];
+    let rem = builder.block_params(word_head)[1];
+    let word_ok = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, rem, eight);
+    builder.ins().brif(
+        word_ok,
+        word_body,
         &[],
-        &[dst, src, len],
-    )?;
+        tail_head,
+        &[BlockArg::Value(pos), BlockArg::Value(rem)],
+    );
+    state.terminated = true;
+    switch_block(builder, state, word_body);
+    let pos2 = builder.ins().iadd(pos, step);
+    let off = builder.ins().select(fwd, pos, pos2);
+    let saddr = builder.ins().iadd(src, off);
+    let daddr = builder.ins().iadd(dst, off);
+    let w = builder.ins().load(types::I64, MemFlagsData::trusted(), saddr, 0);
+    builder.ins().store(MemFlagsData::trusted(), w, daddr, 0);
+    let rem2 = builder.ins().isub(rem, eight);
+    builder.ins().jump(
+        word_head,
+        &[BlockArg::Value(pos2), BlockArg::Value(rem2)],
+    );
+    state.terminated = true;
+
+    switch_block(builder, state, tail_head);
+    let pos = builder.block_params(tail_head)[0];
+    let rem = builder.block_params(tail_head)[1];
+    let tail_ok = builder.ins().icmp(IntCC::NotEqual, rem, zero);
+    builder.ins().brif(tail_ok, tail_body, &[], merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, tail_body);
+    let pos2 = builder.ins().iadd(pos, step1);
+    let off = builder.ins().select(fwd, pos, pos2);
+    let saddr = builder.ins().iadd(src, off);
+    let daddr = builder.ins().iadd(dst, off);
+    let b = builder.ins().load(types::I8, MemFlagsData::trusted(), saddr, 0);
+    builder.ins().store(MemFlagsData::trusted(), b, daddr, 0);
+    let rem2 = builder.ins().isub(rem, one);
+    builder.ins().jump(
+        tail_head,
+        &[BlockArg::Value(pos2), BlockArg::Value(rem2)],
+    );
+    state.terminated = true;
+
+    switch_block(builder, state, merge_block);
     Ok(())
 }
 
@@ -2027,7 +2167,7 @@ fn store_value_state(
         }
         ValKind::Addr(src) => {
             // Self-copy (destination-hint result already in
-            // place): __cl_copy is memmove, but skip the
+            // place): emit_copy is memmove, but skip the
             // call entirely. Thin references are excluded:
             // there Addr is the pointee and the store must
             // write the pointer itself.
@@ -2038,14 +2178,14 @@ fn store_value_state(
             }
             if is_fat_ref(&val.ty) {
                 let len = builder.ins().iconst(types::I64, 16);
-                return emit_copy(builder, module, shared, dst, *src, len);
+                return emit_copy(builder, state, dst, *src, len);
             }
             if matches!(val.ty, Ty::Ref(_) | Ty::RefMut(_)) {
                 builder.ins().store(MemFlagsData::trusted(), *src, dst, 0);
                 return Ok(());
             }
             let len = size_of_ty(builder, shared, state, &val.ty)?;
-            emit_copy(builder, module, shared, dst, *src, len)
+            emit_copy(builder, state, dst, *src, len)
         }
     }
 }
@@ -2988,7 +3128,7 @@ fn lower_let(
                         for (i, ety) in elems.iter().enumerate() {
                             let eaddr = builder.ins().iadd(src, offsets[i]);
                             let len = size_of_ty(builder, shared, state, ety)?;
-                            emit_copy(builder, module, shared, laddrs[i], eaddr, len)?;
+                            emit_copy(builder, state, laddrs[i], eaddr, len)?;
                         }
                         state.next_local_idx = checkpoint;
                         for (i, ep) in tp.elems.iter().enumerate() {
@@ -3091,7 +3231,7 @@ fn lower_let(
                 let eaddr = builder.ins().iadd(src, offsets[i]);
                 let laddr = alloc_local(builder, state, &ety, shared.model)?;
                 let len = size_of_ty(builder, shared, state, &ety)?;
-                emit_copy(builder, module, shared, laddr, eaddr, len)?;
+                emit_copy(builder, state, laddr, eaddr, len)?;
                 bind_pat_at(builder, module, shared, state, ep, &ety, laddr)?;
             }
             Ok(())
@@ -4686,7 +4826,7 @@ fn lower_binary(
                     &[addr, rhs_ptr, out_addr],
                 )?;
                 let len64 = builder.ins().iconst(types::I64, 64);
-                emit_copy(builder, module, shared, addr, out_addr, len64)?;
+                emit_copy(builder, state, addr, out_addr, len64)?;
                 return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
             }
             let cur = builder
@@ -7587,14 +7727,22 @@ fn lower_call(
                 } else {
                     alloc_local(builder, state, &concrete_ret, shared.model)?
                 };
-                let params = vec![types::I64; arg_ptrs.len() + 1];
+                // Call the compiled pure function directly,
+                // passing desc (batch 2): no stub forwarder.
+                // A helper the frontend did not compile is
+                // defined by the stub under this same pure
+                // name/signature (rustc body, desc ignored),
+                // so the call site is uniform.
+                let pure_name = pure_fn_name(&wrapper_name);
+                let params = vec![types::I64; arg_ptrs.len() + 2];
                 let mut call_args = arg_ptrs;
                 call_args.push(out_ptr);
+                call_args.push(state.desc);
                 let res = call_extern(
                     builder,
                     module,
                     shared,
-                    &wrapper_name,
+                    &pure_name,
                     &params,
                     &[types::I32],
                     &call_args,
@@ -7838,7 +7986,7 @@ fn lower_collect_seq(
                 let elen = size_of_ty(builder, shared, state, &cur_ty)?;
                 let edst = builder.ins().iadd(tuple_addr, offsets[1]);
                 let esrc = val_ptr(builder, module, shared, state, &cur_val)?;
-                emit_copy(builder, module, shared, edst, esrc, elen)?;
+                emit_copy(builder, state, edst, esrc, elen)?;
                 cur_val = Val { ty: tuple_ty.clone(), kind: ValKind::Addr(tuple_addr) };
                 cur_ty = tuple_ty;
             }
@@ -11789,7 +11937,7 @@ fn lower_for_seq_loop(
         builder.ins().store(MemFlagsData::trusted(), idx_v, iaddr, 0);
         let elen = size_of_ty(builder, shared, state, elem)?;
         let edst = builder.ins().iadd(tuple_addr, offsets[1]);
-        emit_copy(builder, module, shared, edst, eaddr, elen)?;
+        emit_copy(builder, state, edst, eaddr, elen)?;
         bind_pat_at(builder, module, shared, state, &f.pat, &tuple_ty, tuple_addr)?;
     } else {
         bind_pat_at(builder, module, shared, state, &f.pat, elem, eaddr)?;
@@ -13431,7 +13579,7 @@ fn lower_match(
     // allocates no temps and its bindings must alias the
     // place). The copy destination lies within the extent
     // the scrutinee evaluation already allocated, so no
-    // live outer slot is touched; __cl_copy is memmove,
+    // live outer slot is touched; emit_copy is memmove,
     // so overlap with the source temp is defined.
     let mut scrut_compacted: Option<usize> = None;
     {
@@ -14519,7 +14667,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "36";
+pub(crate) const CACHE_VERSION: &str = "37";
 
 
 
@@ -16068,6 +16216,7 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.fallback_actions.extend(part.fallback_actions);
     global.cl_new_comps.extend(part.cl_new_comps);
     global.plain_call_shims.extend(part.plain_call_shims);
+    global.pure_ops.extend(part.pure_ops);
 }
 
 
@@ -16131,6 +16280,7 @@ pub fn capture_model(
         fallback_actions: BTreeSet::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
     };
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
@@ -16260,6 +16410,26 @@ pub fn capture_model(
             }
         }
     }
+    // Synthetic pure definitions for every recorded use.
+    // A failure here is a frontend bug, not an honest
+    // fallback: the name would become a shim import.
+    let pure_names: Vec<String> = global.pure_ops.iter().cloned().collect();
+    for name in pure_names {
+        let job = Job {
+            kind: JobKind::Pure { name: name.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 0,
+            fault_salt: 0,
+        };
+        let before = fallbacks.len();
+        run(&job, name.clone(), &mut global, &mut fallbacks);
+        if fallbacks.len() != before {
+            return Err(format!(
+                "synthetic pure function {name} failed: {}",
+                fallbacks.last().map(|(_, e)| e.as_str()).unwrap_or("")
+            ));
+        }
+    }
     let captured = crate::wasm::capture_end();
     Ok((captured, global, fallbacks))
 }
@@ -16284,6 +16454,754 @@ fn result_helper(shared: &mut Shared, res_ty: &Ty, op: &str) -> Result<String, S
     let key = res_ty.key();
     shared.result_helpers.entry(key.clone()).or_insert(res_ty.clone());
     Ok(format!("__cl_res_{op}_{key}"))
+}
+
+// ---- synthetic pure functions (batch 2) ----
+//
+// `__cl_bits_<n>_<op>` and `__cl_i128/u128_div|rem` are
+// frontend-emitted definitions, one object per used name,
+// compiled after all model entries from the recorded
+// `pure_ops` set. Signatures and semantics are exactly the
+// stub shims they replace (Bits is `[u64; 8]` little-endian
+// words, bits >= n zero; div/rem are wrapping, trapping on
+// a zero divisor like the hardware op / wrapping panic).
+// Only i64/i32 ops are emitted, so the wasm translator
+// accepts every body (it rejects i128 div/rem).
+
+fn parse_bits_name(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("__cl_bits_")?;
+    let (w, op) = rest.split_once('_')?;
+    let n: usize = w.parse().ok()?;
+    if !(1..=512).contains(&n) {
+        return None;
+    }
+    Some((n, op))
+}
+
+fn pure_sig(name: &str) -> Result<(Vec<Type>, Vec<Type>), String> {
+    let i64s = |n: usize| vec![types::I64; n];
+    match name {
+        "__cl_i128_div" | "__cl_i128_rem" | "__cl_u128_div" | "__cl_u128_rem" => {
+            return Ok((i64s(5), Vec::new()));
+        }
+        _ => {}
+    }
+    let (_, op) = parse_bits_name(name).ok_or_else(|| format!("unknown pure function {name}"))?;
+    let sig = match op {
+        "zero" | "ones" => (i64s(1), Vec::new()),
+        "from_u64" | "neg" | "not" => (i64s(2), Vec::new()),
+        "from_u128" | "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "shr" => {
+            (i64s(3), Vec::new())
+        }
+        "from_bool" => (vec![types::I32, types::I64], Vec::new()),
+        "to_u64" => (i64s(1), i64s(1)),
+        "is_zero" | "to_bool" => (i64s(1), vec![types::I32]),
+        "get" => (i64s(2), vec![types::I32]),
+        "set" => (vec![types::I64, types::I64, types::I32], vec![types::I32]),
+        "cmp" => (i64s(2), vec![types::I32]),
+        _ if op.starts_with("slice_") => (i64s(3), vec![types::I32]),
+        _ if op.starts_with("concat_") => (i64s(3), Vec::new()),
+        _ if op.starts_with("zext_") || op.starts_with("sext_") => (i64s(2), Vec::new()),
+        _ => return Err(format!("unknown pure function {name}")),
+    };
+    Ok(sig)
+}
+
+fn iconst64(builder: &mut FunctionBuilder, v: i64) -> Value {
+    builder.ins().iconst(types::I64, v)
+}
+
+fn load_words(builder: &mut FunctionBuilder, ptr: Value) -> [Value; 8] {
+    let mut words = [ptr; 8];
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ptr, (i * 8) as i32);
+    }
+    words
+}
+
+fn store_words(builder: &mut FunctionBuilder, ptr: Value, words: &[Value; 8]) {
+    for (i, w) in words.iter().enumerate() {
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), *w, ptr, (i * 8) as i32);
+    }
+}
+
+/// Zero bits >= n (the Bits invariant every op maintains).
+fn mask_words(builder: &mut FunctionBuilder, mut words: [Value; 8], n: usize) -> [Value; 8] {
+    for (i, w) in words.iter_mut().enumerate() {
+        if i * 64 >= n {
+            *w = iconst64(builder, 0);
+        } else if (i + 1) * 64 > n {
+            let mask = iconst64(builder, ((1u64 << (n % 64)) - 1) as i64);
+            *w = builder.ins().band(*w, mask);
+        }
+    }
+    words
+}
+
+fn ones_words(builder: &mut FunctionBuilder, n: usize) -> [Value; 8] {
+    let all = iconst64(builder, -1);
+    mask_words(builder, [all; 8], n)
+}
+
+fn add_words(builder: &mut FunctionBuilder, a: [Value; 8], b: [Value; 8]) -> [Value; 8] {
+    let mut out = a;
+    let mut carry = iconst64(builder, 0);
+    for i in 0..8 {
+        let (s1, c1) = builder.ins().uadd_overflow(a[i], b[i]);
+        let (s2, c2) = builder.ins().uadd_overflow(s1, carry);
+        let c1 = builder.ins().uextend(types::I64, c1);
+        let c2 = builder.ins().uextend(types::I64, c2);
+        carry = builder.ins().iadd(c1, c2);
+        out[i] = s2;
+    }
+    out
+}
+
+fn sub_words(builder: &mut FunctionBuilder, a: [Value; 8], b: [Value; 8]) -> [Value; 8] {
+    let mut out = a;
+    let mut borrow = iconst64(builder, 0);
+    for i in 0..8 {
+        let (d1, b1) = builder.ins().usub_overflow(a[i], b[i]);
+        let (d2, b2) = builder.ins().usub_overflow(d1, borrow);
+        let b1 = builder.ins().uextend(types::I64, b1);
+        let b2 = builder.ins().uextend(types::I64, b2);
+        borrow = builder.ins().iadd(b1, b2);
+        out[i] = d2;
+    }
+    out
+}
+
+fn mul_words(builder: &mut FunctionBuilder, a: [Value; 8], b: [Value; 8]) -> [Value; 8] {
+    // Schoolbook low 8 words; carry is the true high word
+    // of each column sum, so the wrapping iadd for it is
+    // exact (it never exceeds u64::MAX).
+    let zero = iconst64(builder, 0);
+    let mut out = [zero; 8];
+    for i in 0..8 {
+        let mut carry = zero;
+        for j in 0..(8 - i) {
+            let idx = i + j;
+            let p_lo = builder.ins().imul(a[i], b[j]);
+            let p_hi = builder.ins().umulhi(a[i], b[j]);
+            let (s1, c1) = builder.ins().uadd_overflow(p_lo, out[idx]);
+            let (s2, c2) = builder.ins().uadd_overflow(s1, carry);
+            let c1 = builder.ins().uextend(types::I64, c1);
+            let c2 = builder.ins().uextend(types::I64, c2);
+            let hi = builder.ins().iadd(p_hi, c1);
+            carry = builder.ins().iadd(hi, c2);
+            out[idx] = s2;
+        }
+    }
+    out
+}
+
+/// Dynamic logical shift of the 8-word value; a shift
+/// amount >= width (unsigned, so negative amounts count)
+/// yields zero, matching `Bits` Shl/Shr.
+fn shift_words(
+    builder: &mut FunctionBuilder,
+    words: [Value; 8],
+    sh: Value,
+    left: bool,
+    width: usize,
+) -> [Value; 8] {
+    let zero = iconst64(builder, 0);
+    let width_v = iconst64(builder, width as i64);
+    let valid = builder.ins().icmp(IntCC::UnsignedLessThan, sh, width_v);
+    let six = iconst64(builder, 6);
+    let word_sh = builder.ins().ushr(sh, six);
+    let mask63 = iconst64(builder, 63);
+    let bit_sh = builder.ins().band(sh, mask63);
+    let sixty_four = iconst64(builder, 64);
+    let rev = builder.ins().isub(sixty_four, bit_sh);
+    let bit_zero = builder.ins().icmp(IntCC::Equal, bit_sh, zero);
+    let mut out = [zero; 8];
+    for i in 0..8 {
+        let mut v = zero;
+        let ks: Vec<usize> = if left { (0..=i).collect() } else { (i..8).collect() };
+        for k in ks {
+            let cand = if left {
+                let hi = builder.ins().ishl(words[k], bit_sh);
+                if k > 0 {
+                    let cross = builder.ins().ushr(words[k - 1], rev);
+                    let cross = builder.ins().select(bit_zero, zero, cross);
+                    builder.ins().bor(hi, cross)
+                } else {
+                    hi
+                }
+            } else {
+                let lo = builder.ins().ushr(words[k], bit_sh);
+                if k < 7 {
+                    let cross = builder.ins().ishl(words[k + 1], rev);
+                    let cross = builder.ins().select(bit_zero, zero, cross);
+                    builder.ins().bor(lo, cross)
+                } else {
+                    lo
+                }
+            };
+            let delta = if left { i - k } else { k - i };
+            let delta_v = iconst64(builder, delta as i64);
+            let cond = builder.ins().icmp(IntCC::Equal, word_sh, delta_v);
+            v = builder.ins().select(cond, cand, v);
+        }
+        out[i] = builder.ins().select(valid, v, zero);
+    }
+    mask_words(builder, out, width)
+}
+
+fn neg128(builder: &mut FunctionBuilder, lo: Value, hi: Value) -> (Value, Value) {
+    let zero = iconst64(builder, 0);
+    let nlo = builder.ins().isub(zero, lo);
+    let borrow = builder.ins().icmp(IntCC::NotEqual, lo, zero);
+    let borrow = builder.ins().uextend(types::I64, borrow);
+    let nhi = builder.ins().isub(zero, hi);
+    let nhi = builder.ins().isub(nhi, borrow);
+    (nlo, nhi)
+}
+
+/// Unsigned 128/128 divmod by aligned shift-subtract:
+/// iterations = bitlen(a) - bitlen(b) + 1 (<= 128, small
+/// when the operands are narrow, the common sail case).
+/// Traps on a zero divisor.
+fn emit_divmod128(
+    builder: &mut FunctionBuilder,
+    a_lo: Value,
+    a_hi: Value,
+    b_lo: Value,
+    b_hi: Value,
+) -> (Value, Value, Value, Value) {
+    let zero = iconst64(builder, 0);
+    let b_lo_zero = builder.ins().icmp(IntCC::Equal, b_lo, zero);
+    let b_hi_zero = builder.ins().icmp(IntCC::Equal, b_hi, zero);
+    let b_zero = builder.ins().band(b_lo_zero, b_hi_zero);
+    builder
+        .ins()
+        .trapnz(b_zero, cranelift_codegen::ir::TrapCode::INTEGER_DIVISION_BY_ZERO);
+    let hi_lt = builder.ins().icmp(IntCC::UnsignedLessThan, a_hi, b_hi);
+    let hi_eq = builder.ins().icmp(IntCC::Equal, a_hi, b_hi);
+    let lo_lt = builder.ins().icmp(IntCC::UnsignedLessThan, a_lo, b_lo);
+    let eq_lt = builder.ins().band(hi_eq, lo_lt);
+    let a_lt_b = builder.ins().bor(hi_lt, eq_lt);
+
+    let done = builder.create_block();
+    for _ in 0..4 {
+        builder.append_block_param(done, types::I64);
+    }
+    let init = builder.create_block();
+    builder
+        .ins()
+        .brif(a_lt_b, done, &[BlockArg::Value(zero), BlockArg::Value(zero), BlockArg::Value(a_lo), BlockArg::Value(a_hi)], init, &[]);
+    builder.seal_block(init);
+
+    // init: shift = clz(b) - clz(a) >= 0; bs = b << shift.
+    builder.switch_to_block(init);
+    let clz128 = |builder: &mut FunctionBuilder, lo: Value, hi: Value| {
+        let clz_hi = builder.ins().clz(hi);
+        let clz_lo = builder.ins().clz(lo);
+        let sixty_four = iconst64(builder, 64);
+        let clz_lo = builder.ins().iadd(clz_lo, sixty_four);
+        let hi_zero = builder.ins().icmp(IntCC::Equal, hi, zero);
+        builder.ins().select(hi_zero, clz_lo, clz_hi)
+    };
+    let clz_a = clz128(builder, a_lo, a_hi);
+    let clz_b = clz128(builder, b_lo, b_hi);
+    let shift = builder.ins().isub(clz_b, clz_a);
+    let sixty_four = iconst64(builder, 64);
+    let ge64 = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, shift, sixty_four);
+    let mask63 = iconst64(builder, 63);
+    let amt = builder.ins().band(shift, mask63);
+    let lo_shifted = builder.ins().ishl(b_lo, amt);
+    let hi_shifted = builder.ins().ishl(b_hi, amt);
+    let rev = builder.ins().isub(sixty_four, amt);
+    let carry = builder.ins().ushr(b_lo, rev);
+    let amt_zero = builder.ins().icmp(IntCC::Equal, amt, zero);
+    let no_carry = builder.ins().bor(amt_zero, ge64);
+    let carry = builder.ins().select(no_carry, zero, carry);
+    let bs_lo = builder.ins().select(ge64, zero, lo_shifted);
+    let bs_hi_wide = builder.ins().bor(hi_shifted, carry);
+    let bs_hi = builder.ins().select(ge64, lo_shifted, bs_hi_wide);
+
+    let loop_block = builder.create_block();
+    for _ in 0..7 {
+        builder.append_block_param(loop_block, types::I64);
+    }
+    builder.ins().jump(
+        loop_block,
+        &[BlockArg::Value(shift), BlockArg::Value(a_lo), BlockArg::Value(a_hi), BlockArg::Value(zero), BlockArg::Value(zero), BlockArg::Value(bs_lo), BlockArg::Value(bs_hi)],
+    );
+
+    builder.switch_to_block(loop_block);
+    let p = builder.block_params(loop_block).to_vec();
+    let (i, r_lo, r_hi, q_lo, q_hi, bs_lo, bs_hi) = (p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+    let hi_gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, r_hi, bs_hi);
+    let hi_eq = builder.ins().icmp(IntCC::Equal, r_hi, bs_hi);
+    let lo_ge = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, r_lo, bs_lo);
+    let eq_ge = builder.ins().band(hi_eq, lo_ge);
+    let ge = builder.ins().bor(hi_gt, eq_ge);
+    let (d_lo, borrow) = builder.ins().usub_overflow(r_lo, bs_lo);
+    let borrow = builder.ins().uextend(types::I64, borrow);
+    let d_hi = builder.ins().isub(r_hi, bs_hi);
+    let d_hi = builder.ins().isub(d_hi, borrow);
+    let r_lo2 = builder.ins().select(ge, d_lo, r_lo);
+    let r_hi2 = builder.ins().select(ge, d_hi, r_hi);
+    // q |= 1 << i when ge.
+    let amt = builder.ins().band(i, mask63);
+    let one = iconst64(builder, 1);
+    let bit = builder.ins().ishl(one, amt);
+    let i_lt64 = builder.ins().icmp(IntCC::UnsignedLessThan, i, sixty_four);
+    let bit_lo = builder.ins().select(i_lt64, bit, zero);
+    let bit_hi = builder.ins().select(i_lt64, zero, bit);
+    let q_lo_or = builder.ins().bor(q_lo, bit_lo);
+    let q_hi_or = builder.ins().bor(q_hi, bit_hi);
+    let q_lo2 = builder.ins().select(ge, q_lo_or, q_lo);
+    let q_hi2 = builder.ins().select(ge, q_hi_or, q_hi);
+    // bs >>= 1.
+    let bs_lo2 = builder.ins().ushr(bs_lo, one);
+    let bs_carry = builder.ins().ishl(bs_hi, mask63);
+    let bs_lo2 = builder.ins().bor(bs_lo2, bs_carry);
+    let bs_hi2 = builder.ins().ushr(bs_hi, one);
+    let i1 = builder.ins().iadd_imm_s(i, -1);
+    let last = builder.ins().icmp(IntCC::Equal, i, zero);
+    builder.ins().brif(
+        last,
+        done,
+        &[BlockArg::Value(q_lo2), BlockArg::Value(q_hi2), BlockArg::Value(r_lo2), BlockArg::Value(r_hi2)],
+        loop_block,
+        &[BlockArg::Value(i1), BlockArg::Value(r_lo2), BlockArg::Value(r_hi2), BlockArg::Value(q_lo2), BlockArg::Value(q_hi2), BlockArg::Value(bs_lo2), BlockArg::Value(bs_hi2)],
+    );
+    builder.seal_block(loop_block);
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+    let p = builder.block_params(done).to_vec();
+    (p[0], p[1], p[2], p[3])
+}
+
+fn emit_pure_body(
+    builder: &mut FunctionBuilder,
+    name: &str,
+    params: &[Value],
+) -> Result<(), String> {
+    let zero = iconst64(builder, 0);
+    // i128/u128 div/rem: (a_lo, a_hi, b_lo, b_hi, out).
+    if let Some(rest) = name
+        .strip_prefix("__cl_u128_")
+        .map(|r| (false, r))
+        .or_else(|| name.strip_prefix("__cl_i128_").map(|r| (true, r)))
+    {
+        let (signed, op) = rest;
+        let (a_lo, a_hi, b_lo, b_hi, out) = (params[0], params[1], params[2], params[3], params[4]);
+        let (q_lo, q_hi, r_lo, r_hi) = if signed {
+            let sign_a = builder.ins().icmp_imm_s(IntCC::SignedLessThan, a_hi, 0);
+            let sign_b = builder.ins().icmp_imm_s(IntCC::SignedLessThan, b_hi, 0);
+            let (na_lo, na_hi) = neg128(builder, a_lo, a_hi);
+            let (nb_lo, nb_hi) = neg128(builder, b_lo, b_hi);
+            let aa_lo = builder.ins().select(sign_a, na_lo, a_lo);
+            let aa_hi = builder.ins().select(sign_a, na_hi, a_hi);
+            let ab_lo = builder.ins().select(sign_b, nb_lo, b_lo);
+            let ab_hi = builder.ins().select(sign_b, nb_hi, b_hi);
+            let (q_lo, q_hi, r_lo, r_hi) = emit_divmod128(builder, aa_lo, aa_hi, ab_lo, ab_hi);
+            let (nq_lo, nq_hi) = neg128(builder, q_lo, q_hi);
+            let (nr_lo, nr_hi) = neg128(builder, r_lo, r_hi);
+            let q_sign = builder.ins().bxor(sign_a, sign_b);
+            (
+                builder.ins().select(q_sign, nq_lo, q_lo),
+                builder.ins().select(q_sign, nq_hi, q_hi),
+                builder.ins().select(sign_a, nr_lo, r_lo),
+                builder.ins().select(sign_a, nr_hi, r_hi),
+            )
+        } else {
+            emit_divmod128(builder, a_lo, a_hi, b_lo, b_hi)
+        };
+        let (res_lo, res_hi) = if op == "div" { (q_lo, q_hi) } else { (r_lo, r_hi) };
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), res_lo, out, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), res_hi, out, 8);
+        builder.ins().return_(&[]);
+        return Ok(());
+    }
+
+    let (n, op) = parse_bits_name(name).ok_or_else(|| format!("unknown pure function {name}"))?;
+    let parse_width = |s: &str| -> Result<usize, String> {
+        let w: usize = s
+            .parse()
+            .map_err(|_| format!("bad width in pure function {name}"))?;
+        if !(1..=512).contains(&w) {
+            return Err(format!("width out of range in pure function {name}"));
+        }
+        Ok(w)
+    };
+    match op {
+        "zero" => {
+            store_words(builder, params[0], &[zero; 8]);
+        }
+        "ones" => {
+            let words = ones_words(builder, n);
+            store_words(builder, params[0], &words);
+        }
+        "from_u64" => {
+            let mut words = [zero; 8];
+            words[0] = params[0];
+            let words = mask_words(builder, words, n);
+            store_words(builder, params[1], &words);
+        }
+        "from_u128" => {
+            let mut words = [zero; 8];
+            words[0] = params[0];
+            words[1] = params[1];
+            let words = mask_words(builder, words, n);
+            store_words(builder, params[2], &words);
+        }
+        "from_bool" => {
+            let is_true = builder.ins().icmp_imm_s(IntCC::NotEqual, params[0], 0);
+            let one = iconst64(builder, 1);
+            let mut words = [zero; 8];
+            words[0] = builder.ins().select(is_true, one, zero);
+            let words = mask_words(builder, words, n);
+            store_words(builder, params[1], &words);
+        }
+        "to_u64" => {
+            let w = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), params[0], 0);
+            builder.ins().return_(&[w]);
+            return Ok(());
+        }
+        "is_zero" => {
+            let words = load_words(builder, params[0]);
+            let mut acc = zero;
+            for w in words {
+                acc = builder.ins().bor(acc, w);
+            }
+            let is_zero = builder.ins().icmp(IntCC::Equal, acc, zero);
+            let r = builder.ins().uextend(types::I32, is_zero);
+            builder.ins().return_(&[r]);
+            return Ok(());
+        }
+        "to_bool" => {
+            // Stub semantics: to_u64() != 0 (low word only).
+            let w = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), params[0], 0);
+            let nz = builder.ins().icmp(IntCC::NotEqual, w, zero);
+            let r = builder.ins().uextend(types::I32, nz);
+            builder.ins().return_(&[r]);
+            return Ok(());
+        }
+        "get" => {
+            let (ptr, idx) = (params[0], params[1]);
+            let n_v = iconst64(builder, n as i64);
+            let valid = builder.ins().icmp(IntCC::UnsignedLessThan, idx, n_v);
+            let words = load_words(builder, ptr);
+            let six = iconst64(builder, 6);
+            let word_idx = builder.ins().ushr(idx, six);
+            let mask63 = iconst64(builder, 63);
+            let bit_idx = builder.ins().band(idx, mask63);
+            let mut word = zero;
+            for (k, w) in words.iter().enumerate() {
+                let k_v = iconst64(builder, k as i64);
+                let cond = builder.ins().icmp(IntCC::Equal, word_idx, k_v);
+                word = builder.ins().select(cond, *w, word);
+            }
+            let shifted = builder.ins().ushr(word, bit_idx);
+            let one = iconst64(builder, 1);
+            let bit = builder.ins().band(shifted, one);
+            let neg_one = iconst64(builder, -1);
+            let r = builder.ins().select(valid, bit, neg_one);
+            let r = builder.ins().ireduce(types::I32, r);
+            builder.ins().return_(&[r]);
+            return Ok(());
+        }
+        "set" => {
+            let (ptr, idx, val) = (params[0], params[1], params[2]);
+            let n_v = iconst64(builder, n as i64);
+            let valid = builder.ins().icmp(IntCC::UnsignedLessThan, idx, n_v);
+            let ok_block = builder.create_block();
+            let bad_block = builder.create_block();
+            builder.ins().brif(valid, ok_block, &[], bad_block, &[]);
+            builder.seal_block(ok_block);
+            builder.seal_block(bad_block);
+            builder.switch_to_block(bad_block);
+            let one32 = builder.ins().iconst(types::I32, 1);
+            builder.ins().return_(&[one32]);
+            builder.switch_to_block(ok_block);
+            let mut words = load_words(builder, ptr);
+            let six = iconst64(builder, 6);
+            let word_idx = builder.ins().ushr(idx, six);
+            let mask63 = iconst64(builder, 63);
+            let bit_idx = builder.ins().band(idx, mask63);
+            let one = iconst64(builder, 1);
+            let mask = builder.ins().ishl(one, bit_idx);
+            let not_mask = builder.ins().bnot(mask);
+            let val_true = builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0);
+            for (k, w) in words.iter_mut().enumerate() {
+                let set_w = builder.ins().bor(*w, mask);
+                let clr_w = builder.ins().band(*w, not_mask);
+                let new_w = builder.ins().select(val_true, set_w, clr_w);
+                let k_v = iconst64(builder, k as i64);
+                let cond = builder.ins().icmp(IntCC::Equal, word_idx, k_v);
+                *w = builder.ins().select(cond, new_w, *w);
+            }
+            store_words(builder, ptr, &words);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            builder.ins().return_(&[zero32]);
+            return Ok(());
+        }
+        "add" | "sub" | "mul" | "and" | "or" | "xor" => {
+            let a = load_words(builder, params[0]);
+            let b = load_words(builder, params[1]);
+            let out = match op {
+                "add" => add_words(builder, a, b),
+                "sub" => sub_words(builder, a, b),
+                "mul" => mul_words(builder, a, b),
+                _ => {
+                    let mut out = a;
+                    for i in 0..8 {
+                        out[i] = match op {
+                            "and" => builder.ins().band(a[i], b[i]),
+                            "or" => builder.ins().bor(a[i], b[i]),
+                            _ => builder.ins().bxor(a[i], b[i]),
+                        };
+                    }
+                    out
+                }
+            };
+            let out = mask_words(builder, out, n);
+            store_words(builder, params[2], &out);
+        }
+        "neg" => {
+            let a = load_words(builder, params[0]);
+            let out = sub_words(builder, [zero; 8], a);
+            let out = mask_words(builder, out, n);
+            store_words(builder, params[1], &out);
+        }
+        "not" => {
+            let a = load_words(builder, params[0]);
+            let mut out = a;
+            for w in out.iter_mut() {
+                *w = builder.ins().bnot(*w);
+            }
+            let out = mask_words(builder, out, n);
+            store_words(builder, params[1], &out);
+        }
+        "shl" | "shr" => {
+            let a = load_words(builder, params[0]);
+            let out = shift_words(builder, a, params[1], op == "shl", n);
+            store_words(builder, params[2], &out);
+        }
+        "cmp" => {
+            let a = load_words(builder, params[0]);
+            let b = load_words(builder, params[1]);
+            // Low to high: higher words override.
+            let mut r = zero;
+            let neg_one = iconst64(builder, -1);
+            let one = iconst64(builder, 1);
+            for i in 0..8 {
+                let lt = builder.ins().icmp(IntCC::UnsignedLessThan, a[i], b[i]);
+                let gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, a[i], b[i]);
+                let r1 = builder.ins().select(gt, one, r);
+                r = builder.ins().select(lt, neg_one, r1);
+            }
+            let r = builder.ins().ireduce(types::I32, r);
+            builder.ins().return_(&[r]);
+            return Ok(());
+        }
+        _ if op.starts_with("slice_") => {
+            let dst = parse_width(&op["slice_".len()..])?;
+            let (ptr, lo, out) = (params[0], params[1], params[2]);
+            // Valid iff 0 <= lo and lo + dst <= n (stub).
+            let lo_nonneg = builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lo, 0);
+            let limit = iconst64(builder, (n as i64) - (dst as i64));
+            let lo_ok = builder.ins().icmp(IntCC::SignedLessThanOrEqual, lo, limit);
+            let valid = builder.ins().band(lo_nonneg, lo_ok);
+            let ok_block = builder.create_block();
+            let bad_block = builder.create_block();
+            builder.ins().brif(valid, ok_block, &[], bad_block, &[]);
+            builder.seal_block(ok_block);
+            builder.seal_block(bad_block);
+            builder.switch_to_block(bad_block);
+            let one32 = builder.ins().iconst(types::I32, 1);
+            builder.ins().return_(&[one32]);
+            builder.switch_to_block(ok_block);
+            let a = load_words(builder, ptr);
+            let shifted = shift_words(builder, a, lo, false, n);
+            let out_words = mask_words(builder, shifted, dst);
+            store_words(builder, out, &out_words);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            builder.ins().return_(&[zero32]);
+            return Ok(());
+        }
+        _ if op.starts_with("concat_") => {
+            let rest = &op["concat_".len()..];
+            let (m_s, dst_s) = rest
+                .split_once('_')
+                .ok_or_else(|| format!("bad concat pure function {name}"))?;
+            let m = parse_width(m_s)?;
+            let dst = parse_width(dst_s)?;
+            if dst != n + m {
+                return Err(format!(
+                    "concat width mismatch in pure function {name}: {n} + {m} != {dst}"
+                ));
+            }
+            let a = load_words(builder, params[0]);
+            let b = load_words(builder, params[1]);
+            let m_v = iconst64(builder, m as i64);
+            let hi = shift_words(builder, a, m_v, true, dst);
+            let mut out = hi;
+            for i in 0..8 {
+                out[i] = builder.ins().bor(hi[i], b[i]);
+            }
+            let out = mask_words(builder, out, dst);
+            store_words(builder, params[2], &out);
+        }
+        _ if op.starts_with("zext_") || op.starts_with("sext_") => {
+            let is_sext = op.starts_with("sext_");
+            let dst = parse_width(&op[5..])?;
+            if dst < n {
+                return Err(format!(
+                    "extension narrows in pure function {name}: {n} -> {dst}"
+                ));
+            }
+            let a = load_words(builder, params[0]);
+            let mut out = mask_words(builder, a, dst);
+            if is_sext {
+                // Fill bits >= n when the sign bit is set.
+                let sign_word = a[(n - 1) / 64];
+                let sign = builder
+                    .ins()
+                    .ushr_imm_s(sign_word, ((n - 1) % 64) as i64);
+                let one = iconst64(builder, 1);
+                let sign = builder.ins().band(sign, one);
+                let sign_set = builder.ins().icmp(IntCC::NotEqual, sign, zero);
+                for (i, w) in out.iter_mut().enumerate() {
+                    let fill: u64 = if (i + 1) * 64 <= n {
+                        0
+                    } else if i * 64 >= n {
+                        u64::MAX
+                    } else {
+                        u64::MAX << (n % 64)
+                    };
+                    if fill != 0 {
+                        let fill_v = iconst64(builder, fill as i64);
+                        let filled = builder.ins().bor(*w, fill_v);
+                        *w = builder.ins().select(sign_set, filled, *w);
+                    }
+                }
+                out = mask_words(builder, out, dst);
+            }
+            store_words(builder, params[1], &out);
+        }
+        _ => return Err(format!("unknown pure function {name}")),
+    }
+    builder.ins().return_(&[]);
+    Ok(())
+}
+
+fn compile_one_pure(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    name: &str,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("pure:{name}"),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let (params, returns) = pure_sig(name)?;
+    let sig = sysv_sig(&params, &returns);
+    let fid = module
+        .declare_function(name, Linkage::Export, &sig)
+        .map_err(|e| format!("declare {name}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), name.to_string()));
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let entry_params = builder.block_params(entry).to_vec();
+    emit_pure_body(&mut builder, name, &entry_params)?;
+    builder.seal_block(entry);
+    builder.finalize(module.target_config());
+    if !capture_fn(name, &ctx.func, &shared) {
+        if let Err(e) = module.define_function(fid, &mut ctx) {
+            return Err(format!("define {name}: {e:?}\n--- IR ---\n{}", ctx.func));
+        }
+    }
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+    };
+    Ok((bytes, out))
 }
 
 fn compile_one_action(
@@ -16323,6 +17241,7 @@ fn compile_one_action(
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -16359,6 +17278,7 @@ fn compile_one_action(
         fallback_actions: BTreeSet::new(),
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
     };
     Ok((bytes, out))
 }
@@ -16707,6 +17627,7 @@ fn compile_one_helper(
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -16753,6 +17674,7 @@ fn compile_one_helper(
         fallback_actions: BTreeSet::new(),
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
     };
     Ok((bytes, out))
 }
@@ -16862,6 +17784,7 @@ fn compile_one_plain_method(
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -16900,6 +17823,7 @@ fn compile_one_plain_method(
         fallback_actions: BTreeSet::new(),
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
     };
     Ok((bytes, out))
 }
@@ -16992,6 +17916,9 @@ enum JobKind {
         ret: Ty,
     },
     Instance { inst: HelperInstance, fname: String },
+    /// Synthetic pure function (`__cl_bits_*`,
+    /// `__cl_i128/u128_*`), frontend-emitted (batch 2).
+    Pure { name: String },
 }
 
 #[derive(Clone)]
@@ -17109,6 +18036,7 @@ fn run_job_once(
                 FastMap::default(),
             )
         }
+        JobKind::Pure { name } => compile_one_pure(isa, model, layouts, name),
         JobKind::Instance { inst, fname } => {
             let h = find_helper_def(model, inst)
                 .ok_or_else(|| format!("worker model: unknown helper instance {}", inst.name))?;
@@ -17164,6 +18092,7 @@ fn run_job(
             JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
+            JobKind::Pure { name } => format!("pure {name}"),
         };
         eprintln!(
             "job {:.4} {} stack={} ok={}",
@@ -17856,6 +18785,7 @@ pub fn emit_object(
             fallback_actions: BTreeSet::new(),
             cl_new_comps: BTreeSet::new(),
             plain_call_shims: BTreeMap::new(),
+            pure_ops: BTreeSet::new(),
         },
         expected_objects: FastSet::default(),
         objects_changed: false,
@@ -18106,6 +19036,50 @@ pub fn emit_object(
         ec.process(entries, false)?;
     }
     if timing { eprintln!("timing codegen helper-instances: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Synthetic pure definitions (batch 2): one object per
+    // recorded `__cl_bits_*` / `__cl_i128/u128_*` use. A
+    // failure is a frontend bug, not an honest fallback.
+    let t_sec = std::time::Instant::now();
+    let pure_names: Vec<String> = ec.global.pure_ops.iter().cloned().collect();
+    let mut entries: Vec<Entry> = Vec::new();
+    for name in &pure_names {
+        let obj_name = format!("model_pure_{}.o", safe_name(name));
+        let key = format!(
+            "{:016x}",
+            crate::hash::fast_hash_str(&format!("pure|{}|{name}", cache_version_tag()))
+        );
+        let job = Job {
+            kind: JobKind::Pure { name: name.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 0,
+            fault_salt: 0,
+        };
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        };
+        entries.push(Entry {
+            fname: Some(obj_name),
+            key: Some(key),
+            job: Some(job),
+            fault_id: format!("pure:{name}"),
+            wrapper: None,
+            fallback: None,
+            warn_label: Some(format!("pure function failed: {name}")),
+            init,
+        });
+    }
+    ec.process(entries, false)?;
+    for name in &pure_names {
+        let obj_name = format!("model_pure_{}.o", safe_name(name));
+        if !ec.expected_objects.contains(&obj_name) {
+            return Err(format!("synthetic pure function {name} failed to compile"));
+        }
+    }
+    if timing { eprintln!("timing codegen pure: {:.3}s", t_sec.elapsed().as_secs_f64()); }
     // Shut the pool down before returning (workers hold
     // parsed models; join explicitly rather than at drop
     // of the whole context).

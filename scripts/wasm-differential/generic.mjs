@@ -83,75 +83,6 @@ function bitsWrite(ptr, w, v) {
   mem().fill(0, ptr, ptr + 64);
   for (let i = 0; i < 8; i++) { dv().setBigUint64(ptr + i * 8, v & 0xffffffffffffffffn, true); v >>= 64n; }
 }
-function bitsShim(name) {
-  let m = name.match(/^__cl_bits_(\d+)_(slice|sext|zext)_(\d+)$/);
-  if (m) {
-    const [, ws, op, ds] = m, w = +ws, d = +ds;
-    if (op === 'slice') return (ptr, lo, out) => {
-      lo = Number(lo);
-      if (lo < 0 || lo + d > w) return 1;
-      bitsWrite(Number(out), d, bitsRead(Number(ptr), w) >> BigInt(lo));
-      return 0;
-    };
-    return (ptr, out) => {
-      let v = bitsRead(Number(ptr), w);
-      if (op === 'sext' && w > 0 && (v >> BigInt(w - 1)) & 1n)
-        v |= ((1n << BigInt(d)) - 1n) ^ ((1n << BigInt(w)) - 1n);
-      bitsWrite(Number(out), d, v);
-    };
-  }
-  m = name.match(/^__cl_bits_(\d+)_concat_(\d+)_(\d+)$/);
-  if (m) {
-    const [, ws, ms, ds] = m;
-    return (a, b, out) => bitsWrite(Number(out), +ds,
-      (bitsRead(Number(a), +ws) << BigInt(+ms)) | bitsRead(Number(b), +ms));
-  }
-  m = name.match(/^__cl_bits_(\d+)_(\w+)$/);
-  if (!m) return null;
-  const w = +m[1], op = m[2];
-  const bin = (f) => (a, b, out) => bitsWrite(Number(out), w, f(bitsRead(Number(a), w), bitsRead(Number(b), w)));
-  switch (op) {
-    case 'zero': return (out) => bitsWrite(Number(out), w, 0n);
-    case 'ones': return (out) => bitsWrite(Number(out), w, (1n << BigInt(w)) - 1n);
-    case 'from_u64': return (v, out) => bitsWrite(Number(out), w, BigInt.asUintN(64, v));
-    case 'from_u128': return (lo, hi, out) => bitsWrite(Number(out), w,
-      (BigInt.asUintN(64, hi) << 64n) | BigInt.asUintN(64, lo));
-    case 'from_bool': return (v, out) => bitsWrite(Number(out), w, v ? 1n : 0n);
-    case 'to_u64': return (ptr) => BigInt.asIntN(64, bitsRead(Number(ptr), w));
-    case 'is_zero': return (ptr) => bitsRead(Number(ptr), w) === 0n ? 1 : 0;
-    case 'to_bool': return (ptr) => bitsRead(Number(ptr), w) !== 0n ? 1 : 0;
-    case 'get': return (ptr, idx) => {
-      idx = Number(idx);
-      if (idx < 0 || idx >= w) return -1;
-      return Number((bitsRead(Number(ptr), w) >> BigInt(idx)) & 1n);
-    };
-    case 'set': return (ptr, idx, val) => {
-      idx = Number(idx); ptr = Number(ptr);
-      if (idx < 0 || idx >= w) return 1;
-      let v = bitsRead(ptr, w);
-      v = val ? v | (1n << BigInt(idx)) : v & ~(1n << BigInt(idx));
-      bitsWrite(ptr, w, v);
-      return 0;
-    };
-    case 'add': return bin((a, b) => a + b);
-    case 'sub': return bin((a, b) => a - b);
-    case 'mul': return bin((a, b) => a * b);
-    case 'and': return bin((a, b) => a & b);
-    case 'or': return bin((a, b) => a | b);
-    case 'xor': return bin((a, b) => a ^ b);
-    case 'neg': return (a, out) => bitsWrite(Number(out), w, -bitsRead(Number(a), w));
-    case 'not': return (a, out) => bitsWrite(Number(out), w, ~bitsRead(Number(a), w));
-    case 'shl': return (a, sh, out) => bitsWrite(Number(out), w,
-      Number(sh) >= 512 ? 0n : bitsRead(Number(a), w) << BigInt(Number(sh)));
-    case 'shr': return (a, sh, out) => bitsWrite(Number(out), w,
-      Number(sh) >= 512 ? 0n : bitsRead(Number(a), w) >> BigInt(Number(sh)));
-    case 'cmp': return (a, b) => {
-      const x = bitsRead(Number(a), w), y = bitsRead(Number(b), w);
-      return x < y ? -1 : x > y ? 1 : 0;
-    };
-  }
-  return null;
-}
 function optShim(key, op) {
   // key is o_<payload>
   const payload = key.slice(2), size = tySize(key), psize = tySize(payload);
@@ -204,18 +135,10 @@ function makeShim(name) {
     return (out) => { bitsWrite(Number(out), ov.width, BigInt(ov.value)); return 0; };
   if (ov?.kind === 'noop_count')
     return (...args) => { dv().setBigUint64(spec.counter, dv().getBigUint64(spec.counter, true) + 1n, true); return 0; };
-  if (name === '__cl_copy') return (dst, src, len) =>
-    mem().copyWithin(Number(dst), Number(src), Number(src) + Number(len));
   let m;
   if ((m = name.match(/^__cl_cl_new_(.+)$/))) {
     const size = tySize(`s_${m[1]}`) || 0;
     return (out) => mem().fill(0, Number(out), Number(out) + size);
-  }
-  if (name.startsWith('__cl_helper_')) {
-    const pure = '__cl_pure_' + name.slice('__cl_helper_'.length);
-    // Helper ABI is the pure ABI minus the trailing desc;
-    // resolved lazily (exports exist after instantiation).
-    return (...args) => ex[pure](...args.map(Number), DESC);
   }
   if ((m = matchKey(name, 'pending', ['set', 'valid', 'consume', 'peek', 'consumed', 'try_consume']))) {
     const [key, op] = m, payload = key.slice(2), size = tySize(payload), po = payloadOff(payload);
@@ -322,22 +245,6 @@ function makeShim(name) {
     const op = m[2];
     if (op === 'from_tag') return (tag, out) => { mem()[Number(out)] = Number(tag) & 0xff; return 0; };
     return (ptr) => BigInt(mem()[Number(ptr)]);
-  }
-  const bits = bitsShim(name);
-  if (bits) return bits;
-  if (name === '__cl_i128_div' || name === '__cl_i128_rem'
-      || name === '__cl_u128_div' || name === '__cl_u128_rem') {
-    const signed = name.includes('i128');
-    return (aLo, aHi, bLo, bHi, out) => {
-      const join = (lo, hi) => signed
-        ? BigInt.asIntN(128, (BigInt.asUintN(64, hi) << 64n) | BigInt.asUintN(64, lo))
-        : (BigInt.asUintN(64, hi) << 64n) | BigInt.asUintN(64, lo);
-      const a = join(aLo, aHi), b = join(bLo, bHi);
-      const r = name.endsWith('div') ? a / b : a % b;
-      const u = BigInt.asUintN(128, r);
-      dv().setBigUint64(Number(out), u & 0xffffffffffffffffn, true);
-      dv().setBigUint64(Number(out) + 8, u >> 64n, true);
-    };
   }
   throw new Error('no shim for ' + name);
 }

@@ -2070,6 +2070,12 @@ fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
     extern_block(&items)
 }
 
+/// Fallback helper definitions only (batch 2): compiled
+/// helpers are called directly as `__cl_pure_*` with desc,
+/// so no forwarder is emitted for them. A helper the
+/// frontend did not compile is defined here under that
+/// same pure name/signature (rustc body, desc ignored),
+/// keeping the call site uniform.
 fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
@@ -2130,24 +2136,10 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         };
         let wname = format!("__cl_helper_{module_prefix}{}_{}", h.name, h.args.len());
         if cg.compiled_helpers.contains_key(&wname) {
-            let pure = codegen::pure_fn_name(&wname);
-            let mut call_args: Vec<String> = (0..h.args.len())
-                .map(|i| format!("arg{i} as *const u8"))
-                .collect();
-            call_args.push("out".to_string());
-            call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
-            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
-                format!("    eprintln!(\"helper {wname}\");\n")
-            } else {
-                String::new()
-            };
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
-                params = params.join(", "),
-                args = call_args.join(", "),
-            ));
             continue;
         }
+        let pure = codegen::pure_fn_name(&wname);
+        params.push("_desc: *const Layouts".to_string());
         let path = match &h.module {
             Some(m) if m.starts_with("impl::") => format!("{}::{}", &m[6..], h.name),
             Some(m) => format!("{m}::{}", h.name),
@@ -2161,7 +2153,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
+            "#[no_mangle]\npub extern \"C\" fn {pure}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
             params = params.join(", "),
             lets = lets.join("\n    "),
             body = body,
@@ -2201,25 +2193,10 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         }
         params.push("out: *mut u8".to_string());
         if cg.compiled_helpers.contains_key(&inst.wrapper_name) {
-            let pure = codegen::pure_fn_name(&inst.wrapper_name);
-            let mut call_args: Vec<String> = (0..inst.args.len())
-                .map(|i| format!("arg{i} as *const u8"))
-                .collect();
-            call_args.push("out".to_string());
-            call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
-            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
-                format!("    eprintln!(\"helper {}\", \"{}\");\n", inst.wrapper_name, inst.wrapper_name)
-            } else {
-                String::new()
-            };
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
-                name = inst.wrapper_name,
-                params = params.join(", "),
-                args = call_args.join(", "),
-            ));
             continue;
         }
+        let pure = codegen::pure_fn_name(&inst.wrapper_name);
+        params.push("_desc: *const Layouts".to_string());
         let path = match &inst.module {
             Some(m) if m.starts_with("impl::") => format!("{}::{}", &m[6..], inst.name),
             Some(m) => format!("{m}::{}", inst.name),
@@ -2239,7 +2216,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
-            name = inst.wrapper_name,
+            name = pure,
             params = params.join(", "),
             lets = lets.join("\n    "),
             body = body,
@@ -2270,7 +2247,7 @@ fn ty_has_param(ty: &Ty) -> bool {
     }
 }
 
-fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
+fn wrappers_source(layouts: &LayoutPlan, model: &Model, _cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut emitted_consts: FastSet<String> = FastSet::default();
     for (name, _c) in &model.const_items {
@@ -2289,228 +2266,8 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOut
             "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rt}, {path}); }}\n}}\n\n"
         ));
     }
-    s.push_str(
-        r#"#[no_mangle]
-pub extern "C" fn __cl_u128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
-    let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
-    let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { std::ptr::write(out as *mut u128, a.wrapping_div(b)); }
-}
-
-#[no_mangle]
-pub extern "C" fn __cl_u128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
-    let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
-    let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { std::ptr::write(out as *mut u128, a.wrapping_rem(b)); }
-}
-
-#[no_mangle]
-pub extern "C" fn __cl_i128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
-    let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
-    let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { std::ptr::write(out as *mut i128, a.wrapping_div(b)); }
-}
-
-#[no_mangle]
-pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
-    let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
-    let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { std::ptr::write(out as *mut i128, a.wrapping_rem(b)); }
-}
-
-"#,
-    );
-    let mut widths: std::collections::BTreeSet<usize> = cg.bits_widths.clone();
-    for ty in layouts.types.values() {
-        if ty_has_param(ty) {
-            continue;
-        }
-        if let Ty::Struct(name) = ty {
-            if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
-                continue;
-            }
-        }
-        if let Ty::Bits(crate::types::ArrayLen::Const(n)) = ty {
-            widths.insert(*n);
-        }
-    }
-    for n in widths {
-        s.push_str(&format!(
-            r#"#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_zero(out: *mut u8) {{
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ZERO); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_ones(out: *mut u8) {{
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ONES); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_from_u64(v: i64, out: *mut u8) {{
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64(v as u64)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_from_u128(lo: i64, hi: i64, out: *mut u8) {{
-    let v = ((hi as u64 as u128) << 64) | (lo as u64 as u128);
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u128(v)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_from_bool(v: i32, out: *mut u8) {{
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64((v != 0) as u64)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_to_u64(ptr: *const u8) -> i64 {{
-    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
-    v.to_u64() as i64
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_is_zero(ptr: *const u8) -> i32 {{
-    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
-    if v.is_zero() {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_to_bool(ptr: *const u8) -> i32 {{
-    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
-    if v.to_u64() != 0 {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_get(ptr: *const u8, idx: i64) -> i32 {{
-    if idx < 0 || idx >= {n} as i64 {{ return -1; }}
-    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
-    if v.get(idx as usize) {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_set(ptr: *mut u8, idx: i64, val: i32) -> i32 {{
-    if idx < 0 || idx >= {n} as i64 {{ return 1; }}
-    let v = unsafe {{ &mut *(ptr as *mut Bits<{n}>) }};
-    v.set(idx as usize, val != 0);
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_add(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_add(y)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_sub(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_sub(y)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_mul(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_mul(y)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_neg(a: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_neg()); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_and(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x & y); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_or(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x | y); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_xor(a: *const u8, b: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x ^ y); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_not(a: *const u8, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, !x); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_shl(a: *const u8, sh: i64, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x << (sh as usize)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_shr(a: *const u8, sh: i64, out: *mut u8) {{
-    let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x >> (sh as usize)); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_bits_{n}_cmp(a: *const u8, b: *const u8) -> i32 {{
-    let x = unsafe {{ &*(a as *const Bits<{n}>) }};
-    let y = unsafe {{ &*(b as *const Bits<{n}>) }};
-    match x.cmp(y) {{
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }}
-}}
-
-"#
-        ));
-    }
-    for (src, dst) in &cg.bits_slices {
-        s.push_str(&format!(
-            r#"#[no_mangle]
-pub extern "C" fn __cl_bits_{src}_slice_{dst}(ptr: *const u8, lo: i64, out: *mut u8) -> i32 {{
-    if lo < 0 || lo + {dst} as i64 > {src} as i64 {{ return 1; }}
-    let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.slice::<{dst}>(lo as usize)); }}
-    0
-}}
-
-"#
-        ));
-    }
-    for (src, m, dst) in &cg.bits_concat {
-        let _ = (src, m, dst);
-        s.push_str(&format!(r#"#[no_mangle]
-pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, out: *mut u8) {{
-    let a = unsafe {{ &*(a as *const Bits<{src}>) }};
-    let b = unsafe {{ &*(b as *const Bits<{m}>) }};
-    let v: Bits<{dst}> = a.concat::<{m}, {dst}>(*b);
-    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v); }}
-}}
-"#));
-    }
-    for (src, dst, is_sext) in &cg.bits_exts {
-        let op = if *is_sext { "sext" } else { "zext" };
-        s.push_str(&format!(
-            r#"#[no_mangle]
-pub extern "C" fn __cl_bits_{src}_{op}_{dst}(ptr: *const u8, out: *mut u8) {{
-    let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.{op}::<{dst}>()); }}
-}}
-
-"#
-        ));
-    }
+    // Bits ops and i128/u128 div/rem are frontend-emitted
+    // synthetic definitions (batch 2), not stub shims.
     for ty in layouts.types.values() {
         match ty {
             Ty::Pending(elem) => {
@@ -2943,21 +2700,6 @@ pub extern "C" fn __cl_enum_{key}_from_tag(tag: usize, out: *mut u8) -> i32 {{
         ));
     }
     s
-}
-
-fn copy_source() -> String {
-    r#"#[no_mangle]
-pub extern "C" fn __cl_copy(dst: *mut u8, src: *const u8, len: usize) {
-    unsafe {
-        // memmove, not memcpy: scrutinee compaction copies a
-        // value down over its own evaluation temps, and
-        // destination-hint results may self-copy.
-        std::ptr::copy(src, dst, len);
-    }
-}
-
-"#
-    .to_string()
 }
 
 fn fault_message_source(dynamic: &[(i32, String)]) -> String {
@@ -4207,7 +3949,6 @@ pub fn emit_stub(
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&enum_make_wrappers_source(model, cg));
     out.push_str(&enum_from_tag_source(model));
-    out.push_str(&copy_source());
     out.push_str(&fault_message_source(&cg.faults));
     if timing {
         eprintln!("timing stub wrappers: {:.3}s", t.elapsed().as_secs_f64());
@@ -5511,7 +5252,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 23;
+const STUB_SIGNATURE_VERSION: u64 = 24;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6066,6 +5807,12 @@ fn classify_import(name: &str) -> (&'static str, String) {
     if let Some(rest) = name.strip_prefix("__cl_helper_") {
         let _ = rest;
         return ("pure", "helper_forward".to_string());
+    }
+    if name.starts_with("__cl_pure_") {
+        // Compiled helpers are defined cross-object and
+        // never import; a __cl_pure_ import is a helper the
+        // frontend did not compile (rustc fallback body).
+        return ("driver", "pure_fallback".to_string());
     }
     if let Some(rest) = name.strip_prefix("__cl_enum_") {
         let op = if rest.contains("_make_") {
@@ -7574,7 +7321,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 16;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 17;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -8702,7 +8449,6 @@ fn emit_split_crates(
     wrap_raw.push_str(&struct_binop_wrappers_source(model, cg));
     wrap_raw.push_str(&enum_make_wrappers_source(model, cg));
     wrap_raw.push_str(&enum_from_tag_source(model));
-    wrap_raw.push_str(&copy_source());
     let mut wrap_crate_names: Vec<String> = Vec::new();
     if wrap_raw.len() < SPLIT_CHUNK_TARGET * 2 {
         wrap_crate_names.push(WRAP_CRATE.to_string());
@@ -10224,6 +9970,7 @@ mod runtime_abi_tests {
     fn classify_import_classes() {
         let cases = [
             ("__cl_helper_cl_foo_pure_bar_2", "pure", "helper_forward"),
+            ("__cl_pure_cl_foo_pure_bar_2", "driver", "pure_fallback"),
             ("__cl_bits_400_shl", "pure", "shl"),
             ("__cl_u128_div", "pure", "div"),
             ("__cl_copy", "pure", "copy"),

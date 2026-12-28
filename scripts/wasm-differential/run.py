@@ -180,7 +180,7 @@ case("lfsr", "crates/ratchet-stdlib/src/lfsr.rs",
       ("PrimLfsrCL__8__0__8__8__0", [], [])],
      lfsr_stim,
      overrides={
-         "__cl_helper_table_coeffs__8":
+         "__cl_pure_table_coeffs__8":
              {"kind": "bits_const", "width": 8, "value": 0xB8},
          "__cl_method_PrimLfsrCL__8__0__8__8__0_check_params":
              {"kind": "noop_count"},
@@ -439,20 +439,10 @@ def gen_shims(sidecar, L, overrides):
         elif ov and ov["kind"] == "noop_count":
             body = ("unsafe { wr64(at(COUNTER), rd64(at(COUNTER)) + 1); } "
                     + ("0" if returns else ""))
-        elif name == "__cl_copy":
-            body = ("unsafe { std::ptr::copy_nonoverlapping("
-                    "a1 as usize as *const u8, a0 as usize as *mut u8, a2 as usize); }")
         elif name.startswith("__cl_cl_new_"):
             comp = name[len("__cl_cl_new_"):]
             size = L.get(f"ty.s_{comp}.size", 0)
             body = f"unsafe {{ std::ptr::write_bytes(a0 as usize as *mut u8, 0, {size}); }}"
-        elif name.startswith("__cl_helper_"):
-            pure = "__cl_pure_" + name[len("__cl_helper_"):]
-            pure_params = params + ["i64"]
-            pps, pret = rust_sig(pure, pure_params, returns)
-            out.append(f'extern "C" {{ fn {pure}({pps}){pret}; }}')
-            call = ", ".join(a + ["at(DESC) as i64"])
-            body = f"unsafe {{ {pure}({call}) }}"
         elif (m := match_key(L, name, "pending",
                              ["set", "valid", "consume", "peek",
                               "consumed", "try_consume"])):
@@ -537,100 +527,10 @@ def gen_shims(sidecar, L, overrides):
                 body = "unsafe { *(a1 as usize as *mut u8) = a0 as u8; } 0"
             else:
                 body = "unsafe { *(a0 as usize as *const u8) as i64 }"
-        elif name.startswith("__cl_bits_"):
-            body = gen_bits_shim(name)
-        elif name in ("__cl_i128_div", "__cl_i128_rem",
-                      "__cl_u128_div", "__cl_u128_rem"):
-            ty = "i128" if "i128" in name else "u128"
-            oper = "/" if name.endswith("div") else "%"
-            body = (f"unsafe {{ let a = (((a1 as u64 as u128) << 64) | "
-                    f"(a0 as u64 as u128)) as {ty}; "
-                    f"let b = (((a3 as u64 as u128) << 64) | "
-                    f"(a2 as u64 as u128)) as {ty}; "
-                    f"let r = (a {oper} b) as u128; "
-                    f"wr64(a4 as usize as *mut u8, r as u64); "
-                    f"wr64((a4 as usize as *mut u8).add(8), (r >> 64) as u64); }}")
         if body is None:
             raise SystemExit(f"no shim generator for import {name}")
         out.append(f"{head} {{ {body} }}")
     return "\n".join(out)
-
-
-def gen_bits_shim(name):
-    m = re.match(r"^__cl_bits_(\d+)_(slice|sext|zext)_(\d+)$", name)
-    if m:
-        w, op, d = int(m.group(1)), m.group(2), int(m.group(3))
-        if op == "slice":
-            return (f"if a1 < 0 || a1 + {d} > {w} {{ return 1; }} "
-                    f"unsafe {{ let v = bits_read(a0 as usize as *const u8, {w}); "
-                    f"bits_write(a2 as usize as *mut u8, {d}, "
-                    f"bits_shift(v, a1 as usize, false)); }} 0")
-        sext = ""
-        if op == "sext":
-            sext = (f"if {w} > 0 && (v[{(w - 1) // 64}] >> {(w - 1) % 64}) & 1 == 1 "
-                    f"{{ for i in 0..8 {{ v[i] |= if i * 64 + 64 <= {w} {{ 0 }} "
-                    f"else if i * 64 >= {w} {{ u64::MAX }} "
-                    f"else {{ u64::MAX << ({w} % 64) }}; }} }} ")
-        return (f"unsafe {{ let mut v = bits_read(a0 as usize as *const u8, {w}); "
-                f"{sext}bits_write(a1 as usize as *mut u8, {d}, v); }}")
-    m = re.match(r"^__cl_bits_(\d+)_concat_(\d+)_(\d+)$", name)
-    if m:
-        w, mm, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        return (f"unsafe {{ let a = bits_read(a0 as usize as *const u8, {w}); "
-                f"let b = bits_read(a1 as usize as *const u8, {mm}); "
-                f"bits_write(a2 as usize as *mut u8, {d}, "
-                f"bits_bin(bits_shift(a, {mm}, true), b, 4)); }}")
-    m = re.match(r"^__cl_bits_(\d+)_(\w+)$", name)
-    if not m:
-        return None
-    w, op = int(m.group(1)), m.group(2)
-    rd = lambda x: f"bits_read({x} as usize as *const u8, {w})"
-    wr = lambda x, v: f"bits_write({x} as usize as *mut u8, {w}, {v})"
-    binops = {"add": 0, "sub": 1, "mul": 2, "and": 3, "or": 4, "xor": 5}
-    if op == "zero":
-        return f"unsafe {{ {wr('a0', '[0; 8]')}; }}"
-    if op == "ones":
-        return f"unsafe {{ {wr('a0', '[u64::MAX; 8]')}; }}"
-    if op == "from_u64":
-        return f"unsafe {{ let mut v = [0u64; 8]; v[0] = a0 as u64; {wr('a1', 'v')}; }}"
-    if op == "from_u128":
-        return (f"unsafe {{ let mut v = [0u64; 8]; v[0] = a0 as u64; "
-                f"v[1] = a1 as u64; {wr('a2', 'v')}; }}")
-    if op == "from_bool":
-        return f"unsafe {{ let mut v = [0u64; 8]; v[0] = (a0 != 0) as u64; {wr('a1', 'v')}; }}"
-    if op == "to_u64":
-        return f"unsafe {{ {rd('a0')}[0] as i64 }}"
-    if op == "is_zero":
-        return f"unsafe {{ if {rd('a0')}.iter().all(|&x| x == 0) {{ 1 }} else {{ 0 }} }}"
-    if op == "to_bool":
-        return f"unsafe {{ if {rd('a0')}.iter().any(|&x| x != 0) {{ 1 }} else {{ 0 }} }}"
-    if op == "get":
-        return (f"if a1 < 0 || a1 >= {w} {{ return -1; }} "
-                f"unsafe {{ (({rd('a0')}[(a1 / 64) as usize] >> (a1 % 64)) & 1) as i32 }}")
-    if op == "set":
-        return (f"if a1 < 0 || a1 >= {w} {{ return 1; }} "
-                f"unsafe {{ let mut v = {rd('a0')}; "
-                f"if a2 != 0 {{ v[(a1 / 64) as usize] |= 1u64 << (a1 % 64); }} "
-                f"else {{ v[(a1 / 64) as usize] &= !(1u64 << (a1 % 64)); }} "
-                f"{wr('a0', 'v')}; }} 0")
-    if op in binops:
-        return (f"unsafe {{ let a = {rd('a0')}; let b = {rd('a1')}; "
-                f"{wr('a2', f'bits_bin(a, b, {binops[op]})')}; }}")
-    if op == "neg":
-        return (f"unsafe {{ let a = {rd('a0')}; "
-                f"{wr('a1', 'bits_bin([0; 8], a, 1)')}; }}")
-    if op == "not":
-        return (f"unsafe {{ let mut a = {rd('a0')}; "
-                f"for x in a.iter_mut() {{ *x = !*x; }} {wr('a1', 'a')}; }}")
-    if op in ("shl", "shr"):
-        left = "true" if op == "shl" else "false"
-        return (f"unsafe {{ let a = {rd('a0')}; "
-                f"{wr('a2', f'bits_shift(a, a1 as usize, {left})')}; }}")
-    if op == "cmp":
-        return (f"unsafe {{ let a = {rd('a0')}; let b = {rd('a1')}; "
-                f"for i in (0..8).rev() {{ "
-                f"if a[i] != b[i] {{ return if a[i] < b[i] {{ -1 }} else {{ 1 }}; }} }} 0 }}")
-    return None
 
 
 # ---------------------------------------------------------------- driver

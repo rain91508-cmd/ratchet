@@ -1,7 +1,7 @@
 # Frontend runtime emit — removing rustc from the frontend path
 
 Date: 2026-12-28 (batch 1: shim inventory + layout ABI design
-+ bounded first slice)
++ bounded first slice; batch 2: pure family -> 0)
 Base: ratchet `48dc4c6` (0 native + 0 wasm fallbacks),
 Nova `2a6896b`, `O3CoreBareMetalTb`.
 
@@ -351,6 +351,79 @@ and native objects are unchanged in behavior; descriptor
 values are identical, only their stored width is now
 target-independent.
 
+## Batch 2 slice (implemented)
+
+Pure family 1,579 -> 0; Nova wasm imports 5,565 -> 3,988,
+0 fallbacks native + wasm. No layout change.
+
+1. **Helper call sites pass `desc` directly** to the
+   compiled `__cl_pure_*` function (codegen cache version
+   36 -> 37); the stub emits no forwarder for a compiled
+   helper. A helper the frontend did not compile is defined
+   by the stub under that same pure name/signature
+   `(args..., out, _desc)` with its rustc body, keeping the
+   call site uniform; the classifier reports such an import
+   as `driver/pure_fallback`, not pure. Nova has two:
+   `__cl_pure_cl_lsq_v2_config_ceil_log2_1` and
+   `__cl_pure_tb_bare_metal_tb_parse_elf64_1` (driver class
+   4 -> 6; these bodies were rustc before, under the helper
+   name). The other 1,559 helper imports resolve
+   cross-object.
+2. **Bits ops and i128/u128 div/rem are frontend-emitted
+   synthetic definitions**, one per recorded use
+   (`pure_ops` in `CodegenOutput`, compiled after helper
+   instances in both `emit_object` and wasm capture; a
+   failure is a hard emit error, never a silent import).
+   Same names/signatures/semantics as the stub shims they
+   replace: `Bits<N>` is `[u64; 8]` little-endian, bits
+   >= N zero, get/set/slice fault codes unchanged,
+   `to_bool` keeps stub semantics (low word != 0);
+   div/rem are wrapping (signed `MIN / -1` wraps, zero
+   divisor traps) and use only i64 ops — aligned
+   shift-subtract divmod — because the wasm translator
+   rejects i128 div/rem. Nova: 17 synthetic definitions
+   (13 Bits<400/512> + 4 div/rem), objects 2,460 -> 2,477,
+   wasm defined 2,463 -> 2,480, exports +17. Stub Bits /
+   div/rem shim generation deleted; stub-signature and
+   split-render cache versions bumped (24 / 17).
+3. **`__cl_copy` is inline memmove lowering** at every
+   aggregate copy site: constant lengths <= 256 B load all
+   chunks into SSA values before storing (exact memmove at
+   any overlap, loop-free); dynamic lengths use one
+   directional word loop + byte tail (forward unless `dst`
+   lies strictly inside `(src, src + len)`). No
+   `memory_copy` libcall, so no new import on either
+   target. Cost, measured: Nova wasm 10,436,153 ->
+   16,643,672 bytes (+60%) and native objects 9,587,776 ->
+   11,994,640 bytes (+25%) from inlining at ~18k copy
+   sites; clean emit 12.9s native / 7.5s wasm on the
+   measurement VM (baseline ~11.2s / ~6.2s). A shared
+   frontend memmove definition would reclaim most of the
+   size if a later batch wants it; batch 2 keeps the
+   lowering inline as specified.
+4. **Wasm-differential harness** no longer invents
+   helper/Bits/div/rem/copy shims on either side, so a pure
+   import is a hard failure there; the LFSR override now
+   names `__cl_pure_table_coeffs__8`.
+
+Verification: `frontend-bench.py --verify`,
+`frontend-oracle.py`, `frontend-oracle.py --split`, and
+`wasm-differential/run.py` (9/9 cases) green; synthetic
+pure differential over 167 generated symbols (Bits widths
+1/7/37/64/65/128/400/512, all ops incl. slice/concat/
+zext/sext and out-of-range get/set/slice, i128/u128
+div/rem incl. `MIN / -1`) vs a big-int reference,
+6,120 checks; Nova driver spot differential vs the
+pre-batch emit (exit-42, branch+mem with latencies and
+randomized I-cache, 100-iteration sum loop, timeout)
+byte-identical in rc/cycles/committed/registers/memory.
+Not covered: zero-divisor trap execution (semantics by
+construction), `from_bool`/`to_bool` synthetic bodies
+(no Nova/stdlib call site reaches them; the differential
+fixture's `Bits<1>` helper honest-fell-back before this
+batch too), full 482-ELF sweep (spot set only, as in the
+status doc).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
@@ -360,7 +433,7 @@ summary shows the family at 0), commit + push. Order is
 by dependency: layout ownership unlocks most families.
 
 1. **Inventory + ABI + sidecar export** (this batch).
-2. **Pure family**: call sites pass `desc` to
+2. **Pure family** (implemented, above): call sites pass `desc` to
    `__cl_pure_*` directly (delete 1,561 helper forwarders);
    emit Bits ops and i128/u128 div/rem as frontend
    functions (generic over width, from the `[u64; 8]`
