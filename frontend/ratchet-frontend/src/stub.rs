@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "43";
+const STUB_MODULE_CACHE_VERSION: &str = "44";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2670,112 +2670,8 @@ pub extern "C" fn __cl_vec_{key}_clear(ptr: *mut u8) {{
 "#
                 ));
             }
-            Ty::Enum(name) | Ty::EnumInst(name, _) => {
-                let key = ty.key();
-                let rty = rust_type(ty, &model.structs);
-                let eexpr = enum_expr_path(ty, model);
-                let ed = model.enums.get(name);
-                let mut arms = String::new();
-                if let Some(ed) = ed {
-                    for (i, v) in ed.variants.iter().enumerate() {
-                        let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
-                        let named = ed.variant_named.get(v).copied().unwrap_or(false);
-                        let pat = if fields == 0 {
-                            format!("{eexpr}::{v}")
-                        } else if named {
-                            format!("{eexpr}::{v} {{ .. }}")
-                        } else {
-                            format!("{eexpr}::{v}({})", vec!["_"; fields].join(", "))
-                        };
-                        arms.push_str(&format!("        {pat} => {i}usize,\n"));
-                    }
-                }
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_enum_{key}_tag(ptr: *const u8) -> usize {{
-    let v = unsafe {{ &*(ptr as *const {rty}) }};
-    match v {{
-{arms}    }}
-}}
-
-"#
-                ));
-                // Discriminant shim for enum -> int casts. Only
-                // fieldless enums can be cast in Rust, and only
-                // they get a disc shim (`variant as i64`).
-                let fieldless = ed
-                    .map(|ed| {
-                        !ed.variants.is_empty()
-                            && ed
-                                .variants
-                                .iter()
-                                .all(|v| ed.variant_fields.get(v).map(|f| f.is_empty()).unwrap_or(true))
-                    })
-                    .unwrap_or(false);
-                if fieldless {
-                    let mut disc_arms = String::new();
-                    if let Some(ed) = ed {
-                        for v in &ed.variants {
-                            disc_arms.push_str(&format!(
-                                "        {eexpr}::{v} => {eexpr}::{v} as i64,\n"
-                            ));
-                        }
-                    }
-                    s.push_str(&format!(
-                        r#"#[no_mangle]
-pub extern "C" fn __cl_enum_{key}_disc(ptr: *const u8) -> i64 {{
-    let v = unsafe {{ &*(ptr as *const {rty}) }};
-    match v {{
-{disc_arms}    }}
-}}
-
-"#
-                    ));
-                }
-            }
             _ => {}
         }
-    }
-    s
-}
-
-fn enum_from_tag_source(model: &Model) -> String {
-    let mut s = String::new();
-    for ed in model.enums.values() {
-        if ed.is_generic {
-            continue;
-        }
-        let name = &ed.name;
-        let rty = &ed.rust_path;
-        let key = format!("e_{name}");
-        let mut body = String::new();
-        let mut first = true;
-        for (i, v) in ed.variants.iter().enumerate() {
-            let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
-            if fields != 0 {
-                continue;
-            }
-            let kw = if first { "if" } else { "else if" };
-            first = false;
-            body.push_str(&format!(
-                "    {kw} tag == {i}usize {{\n        {rty}::{v}\n    }} "
-            ));
-        }
-        if first {
-            body.push_str("    return 1;");
-        } else {
-            body.push_str("else {\n        return 1;\n    }");
-        }
-        s.push_str(&format!(
-            r#"#[no_mangle]
-pub extern "C" fn __cl_enum_{key}_from_tag(tag: usize, out: *mut u8) -> i32 {{
-    let v = {body};
-    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}
-    0
-}}
-
-"#
-        ));
     }
     s
 }
@@ -5117,8 +5013,6 @@ pub fn emit_stub(
     out.push_str(&result_helpers_source(cg, model));
     out.push_str(&format_shims_source(cg, model));
     out.push_str(&struct_binop_wrappers_source(model, cg));
-    out.push_str(&enum_make_wrappers_source(model, cg));
-    out.push_str(&enum_from_tag_source(model));
     out.push_str(&fault_message_source(&cg.faults));
     if timing {
         eprintln!("timing stub wrappers: {:.3}s", t.elapsed().as_secs_f64());
@@ -5127,103 +5021,6 @@ pub fn emit_stub(
     ec.save();
     ec.resident_stash();
     Ok(out)
-}
-
-fn enum_expr_path(ty: &Ty, model: &Model) -> String {
-    match ty {
-        Ty::EnumInst(n, ts) => {
-            let base = rust_type(&Ty::Enum(n.clone()), &model.structs);
-            let args: Vec<String> = ts.iter().map(|t| rust_type(t, &model.structs)).collect();
-            format!("{base}::<{}>", args.join(", "))
-        }
-        _ => rust_type(ty, &model.structs),
-    }
-}
-
-fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
-    let mut s = String::new();
-    for (key, (ty, variant, fields)) in &cg.enum_makes {
-        let tykey = ty.key();
-        let rty = rust_type(ty, &model.structs);
-        let eexpr = enum_expr_path(ty, model);
-        let mut params = Vec::new();
-        let mut lets = Vec::new();
-        let mut args = Vec::new();
-        for (i, fty) in fields.iter().enumerate() {
-            let ft = rust_type(fty, &model.structs);
-            params.push(format!("arg{i}: *const u8"));
-            lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {ft}) }};"));
-            args.push(format!("a{i}"));
-        }
-        params.push("out: *mut u8".to_string());
-        let _ = key;
-        let ename = match ty {
-            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
-            _ => None,
-        };
-        let named = ename
-            .and_then(|n| model.enums.get(n))
-            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
-            .unwrap_or(false);
-        let field_names: Vec<String> = ename
-            .and_then(|n| model.enums.get(n))
-            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
-            .unwrap_or_default();
-        let ctor = if fields.is_empty() {
-            format!("{eexpr}::{variant}")
-        } else if named {
-            let named_args: Vec<String> = field_names
-                .iter()
-                .zip(args.iter())
-                .map(|(n, a)| format!("{n}: {a}"))
-                .collect();
-            format!("{eexpr}::{variant} {{ {} }}", named_args.join(", "))
-        } else {
-            format!("{eexpr}::{variant}({})", args.join(", "))
-        };
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n",
-            params.join(", "),
-            lets.join("\n    ")
-        ));
-    }
-    for (key, (ty, variant, fields)) in &cg.enum_fields {
-        let tykey = ty.key();
-        let rty = rust_type(ty, &model.structs);
-        let eexpr = enum_expr_path(ty, model);
-        let _ = key;
-        let binders: Vec<String> = (0..fields.len()).map(|i| format!("f{i}")).collect();
-        let ename = match ty {
-            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
-            _ => None,
-        };
-        let named = ename
-            .and_then(|n| model.enums.get(n))
-            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
-            .unwrap_or(false);
-        let field_names: Vec<String> = ename
-            .and_then(|n| model.enums.get(n))
-            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
-            .unwrap_or_default();
-        let pat = if fields.is_empty() {
-            format!("{eexpr}::{variant}")
-        } else if named {
-            let named_binders: Vec<String> = field_names
-                .iter()
-                .zip(binders.iter())
-                .map(|(n, b)| format!("{n}: {b}"))
-                .collect();
-            format!("{eexpr}::{variant} {{ {} }}", named_binders.join(", "))
-        } else {
-            format!("{eexpr}::{variant}({})", binders.join(", "))
-        };
-        for (i, _) in fields.iter().enumerate() {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_field_{variant}_{i}(ptr: *const u8) -> i64 {{\n    let v = unsafe {{ &*(ptr as *const {rty}) }};\n    match v {{\n        {pat} => f{i} as *const _ as i64,\n        _ => 0,\n    }}\n}}\n\n"
-            ));
-        }
-    }
-    s
 }
 
 fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
@@ -6363,9 +6160,11 @@ fn format_shims_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
 fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for (tykey, op) in &cg.struct_binops {
-        // Struct binops, plus large payload-enum equality
-        // shims (see lower_eq_at): both delegate to the
-        // type's own PartialEq in the stub.
+        // Equality inlines in codegen (batch 4d); arithmetic
+        // struct binops still delegate to the stub.
+        if op == "eq" || op == "ne" {
+            continue;
+        }
         let rt_owned: String;
         let rt = if let Some(sd) = model
             .structs
@@ -8557,7 +8356,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 48;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 49;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -9683,8 +9482,6 @@ fn emit_split_crates(
     wrap_raw.push_str(&result_helpers_source(cg, model));
     wrap_raw.push_str(&format_shims_source(cg, model));
     wrap_raw.push_str(&struct_binop_wrappers_source(model, cg));
-    wrap_raw.push_str(&enum_make_wrappers_source(model, cg));
-    wrap_raw.push_str(&enum_from_tag_source(model));
     let mut wrap_crate_names: Vec<String> = Vec::new();
     if wrap_raw.len() < SPLIT_CHUNK_TARGET * 2 {
         wrap_crate_names.push(WRAP_CRATE.to_string());

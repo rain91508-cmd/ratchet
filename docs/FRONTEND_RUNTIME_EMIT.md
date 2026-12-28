@@ -715,6 +715,38 @@ byte-identical.
    type definitions and the Option descriptor expr
    lagging the flip.
 
+### 4d: enum + op_eq inline (implemented)
+
+Enum layout shims and equality shims are gone. Nova
+imports 3,988 -> 2,270 (layout 2,529 -> 811, the
+remaining layout imports are exactly Option/Result;
+runtime 1,099, construction 269, alloc 85, driver 6
+unchanged), 0 fallbacks native + wasm. Layout
+differential divergence stays 0; driver spot
+differential byte-identical.
+
+1. **Enum ops inline**: tag = u32 load at offset 0,
+   discriminant cast = sign-extended tag, field address
+   = scrutinee + canonical field offset (descriptor
+   align formula for uncovered enums), make/from_tag =
+   zero the value, store the descriptor tag, copy fields
+   to canonical offsets. Stub generation for
+   `__cl_enum_*_{tag,disc,from_tag,make,field}` deleted;
+   wasm-differential harness enum shim generators
+   deleted so a regression import fails loudly.
+2. **Equality inline**: struct eq is fieldwise at
+   descriptor offsets; payload-enum eq is tag equality
+   plus per-variant field equality guarded by the tag.
+   This is derived-`PartialEq` semantics — a manual
+   `PartialEq` impl would diverge (none in Nova or the
+   stdlib; named caveat). Inline expansion recurses into
+   field types at each comparison site; Nova's eq types
+   are small, but a model comparing large payload enums
+   in many places would see codegen growth (the earlier
+   4.4 s -> 48 s helper-lowering blowup was exactly
+   this expansion before the shim). No budget/shim
+   remainder is kept: `__cl_op_eq_*` generation deleted.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

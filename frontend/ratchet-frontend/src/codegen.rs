@@ -1887,6 +1887,206 @@ fn emit_copy(
     Ok(())
 }
 
+
+/// Inline zero fill (batch 4): constant lengths unroll,
+/// dynamic lengths use a word loop + byte tail.
+fn emit_zero(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    dst: Value,
+    len: Value,
+) -> Result<(), String> {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    if let ValueDef::Result(inst, _) = builder.func.dfg.value_def(len) {
+        if builder.func.dfg.insts[inst].opcode() == Opcode::Iconst {
+            if let InstructionData::UnaryImm { imm, .. } = builder.func.dfg.insts[inst] {
+                let n = i64::from(imm);
+                if (0..=512).contains(&n) {
+                    let n = n as usize;
+                    let zero64 = builder.ins().iconst(types::I64, 0);
+                    let mut off = 0usize;
+                    while off + 8 <= n {
+                        builder
+                            .ins()
+                            .store(MemFlagsData::trusted(), zero64, dst, off as i32);
+                        off += 8;
+                    }
+                    if off < n {
+                        let zero8 = builder.ins().iconst(types::I8, 0);
+                        while off < n {
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), zero8, dst, off as i32);
+                            off += 1;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let zero = builder.ins().iconst(types::I64, 0);
+    let eight = builder.ins().iconst(types::I64, 8);
+    let one = builder.ins().iconst(types::I64, 1);
+    let word_head = new_block(builder, state);
+    builder.append_block_param(word_head, types::I64);
+    let word_body = new_block(builder, state);
+    let tail_head = new_block(builder, state);
+    builder.append_block_param(tail_head, types::I64);
+    let tail_body = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().jump(word_head, &[BlockArg::Value(zero)]);
+    state.terminated = true;
+    switch_block(builder, state, word_head);
+    let pos = builder.block_params(word_head)[0];
+    let rem = builder.ins().isub(len, pos);
+    let word_ok = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, rem, eight);
+    builder.ins().brif(word_ok, word_body, &[], tail_head, &[BlockArg::Value(pos)]);
+    state.terminated = true;
+    switch_block(builder, state, word_body);
+    let daddr = builder.ins().iadd(dst, pos);
+    builder.ins().store(MemFlagsData::trusted(), zero, daddr, 0);
+    let pos2 = builder.ins().iadd(pos, eight);
+    builder.ins().jump(word_head, &[BlockArg::Value(pos2)]);
+    state.terminated = true;
+    switch_block(builder, state, tail_head);
+    let pos = builder.block_params(tail_head)[0];
+    let tail_ok = builder.ins().icmp(IntCC::UnsignedLessThan, pos, len);
+    builder.ins().brif(tail_ok, tail_body, &[], merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, tail_body);
+    let daddr = builder.ins().iadd(dst, pos);
+    let zero8 = builder.ins().iconst(types::I8, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero8, daddr, 0);
+    let pos2 = builder.ins().iadd(pos, one);
+    builder.ins().jump(tail_head, &[BlockArg::Value(pos2)]);
+    state.terminated = true;
+    switch_block(builder, state, merge_block);
+    Ok(())
+}
+
+/// Canonical tagged-union tag load: u32 at offset 0,
+/// zero-extended to i64.
+fn load_tag(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    let t = builder.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+    builder.ins().uextend(types::I64, t)
+}
+
+/// Discriminant load: tag sign-extended from i32.
+fn load_disc(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    let t = builder.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+    builder.ins().sextend(types::I64, t)
+}
+
+fn store_tag(builder: &mut FunctionBuilder, dst: Value, tag: Value) {
+    let t = builder.ins().ireduce(types::I32, tag);
+    builder.ins().store(MemFlagsData::trusted(), t, dst, 0);
+}
+
+/// Canonical variant layout (tag, field offsets) if covered.
+fn enum_variant_layout(shared: &Shared, ety: &Ty, vname: &str) -> Option<(u64, Vec<u64>)> {
+    let cl = shared.layouts.canonical.get(&ety.key())?;
+    let v = cl.variants.iter().find(|v| v.name == vname)?;
+    Some((v.tag, v.field_offsets.clone()))
+}
+
+/// Payload offset for an uncovered tagged union:
+/// align_up(4, max field align across variants), computed
+/// from descriptor aligns.
+fn tagged_payload_off_dynamic(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    variant_field_tys: &[Vec<Ty>],
+) -> Result<Value, String> {
+    let mut max_al = builder.ins().iconst(types::I64, 4);
+    for fields in variant_field_tys {
+        for fty in fields {
+            let al = align_of_ty(builder, shared, state, fty)?;
+            let gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, al, max_al);
+            max_al = builder.ins().select(gt, al, max_al);
+        }
+    }
+    let four = builder.ins().iconst(types::I64, 4);
+    let one = builder.ins().iconst(types::I64, 1);
+    let al_m1 = builder.ins().isub(max_al, one);
+    let sum = builder.ins().iadd(four, al_m1);
+    let neg = builder.ins().ineg(max_al);
+    Ok(builder.ins().band(sum, neg))
+}
+
+/// All variants' field types for an enum type (substituted).
+fn enum_all_variant_fields(shared: &Shared, ety: &Ty) -> Vec<(String, Vec<Ty>)> {
+    let (ename, args) = match ety {
+        Ty::Enum(n) => (n.clone(), Vec::new()),
+        Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+        _ => return Vec::new(),
+    };
+    let Some(ed) = shared.model.enums.get(&ename) else {
+        return Vec::new();
+    };
+    let mut map = FastMap::default();
+    for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
+        map.insert(tp.clone(), arg.clone());
+    }
+    ed.variants
+        .iter()
+        .map(|v| {
+            let fields = ed
+                .variant_fields
+                .get(v)
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|t| subst_ty_simple(t, &map))
+                .collect();
+            (v.clone(), fields)
+        })
+        .collect()
+}
+
+/// Inline enum construction (batch 4d): zero the value,
+/// store the discriminant tag, copy fields to canonical
+/// offsets. No layout shim import.
+fn enum_make_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ety: &Ty,
+    vname: &str,
+    fields: &[Ty],
+    ptrs: &[Value],
+    out_addr: Value,
+) -> Result<(), String> {
+    let size = size_of_ty(builder, shared, state, ety)?;
+    emit_zero(builder, state, out_addr, size)?;
+    let tag_key = format!("ty.{}.v.{vname}.tag", ety.key());
+    let tag = load_layout(builder, shared, state, &tag_key)?;
+    store_tag(builder, out_addr, tag);
+    if let Some((_, offsets)) = enum_variant_layout(shared, ety, vname) {
+        for (i, fty) in fields.iter().enumerate() {
+            let off = builder.ins().iconst(types::I64, offsets[i] as i64);
+            let dst = builder.ins().iadd(out_addr, off);
+            let len = size_of_ty(builder, shared, state, fty)?;
+            emit_copy(builder, state, dst, ptrs[i], len)?;
+        }
+    } else {
+        let all: Vec<Vec<Ty>> = enum_all_variant_fields(shared, ety)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        let payload_off = tagged_payload_off_dynamic(builder, shared, state, &all)?;
+        let offsets = tuple_offsets_dynamic(builder, shared, state, fields)?;
+        for (i, fty) in fields.iter().enumerate() {
+            let off = builder.ins().iadd(payload_off, offsets[i]);
+            let dst = builder.ins().iadd(out_addr, off);
+            let len = size_of_ty(builder, shared, state, fty)?;
+            emit_copy(builder, state, dst, ptrs[i], len)?;
+        }
+    }
+    Ok(())
+}
+
 fn load_scalar(builder: &mut FunctionBuilder, val: &Val) -> Result<Value, String> {
     match &val.kind {
         ValKind::Scalar(v) => Ok(*v),
@@ -2140,7 +2340,7 @@ fn coerce_val_state(
 
 fn enum_tag_with_state(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &State,
     enum_key: &str,
@@ -2151,26 +2351,14 @@ fn enum_tag_with_state(
             let key = format!("ty.{enum_key}.v.{variant}.tag");
             load_layout(builder, shared, state, &key)
         }
-        ValKind::Addr(addr) => {
-            let name = format!("__cl_enum_{enum_key}_tag");
-            let res = call_extern(
-                builder,
-                module,
-                shared,
-                &name,
-                &[types::I64],
-                &[types::I64],
-                &[*addr],
-            )?;
-            Ok(res[0])
-        }
+        ValKind::Addr(addr) => Ok(load_tag(builder, *addr)),
         _ => Err(format!("expected enum value, got {}", val.ty.key())),
     }
 }
 
 fn store_value_state(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     val: &Val,
@@ -2180,19 +2368,11 @@ fn store_value_state(
         ValKind::Unit => Ok(()),
         ValKind::Scalar(_) => store_scalar(builder, val, dst),
         ValKind::EnumConst { enum_key, variant } => {
+            let size = size_of_ty(builder, shared, state, &val.ty)?;
+            emit_zero(builder, state, dst, size)?;
             let tag_key = format!("ty.{enum_key}.v.{variant}.tag");
             let tag = load_layout(builder, shared, state, &tag_key)?;
-            let fname = format!("__cl_enum_{enum_key}_from_tag");
-            let res = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64, types::I64],
-                &[types::I32],
-                &[tag, dst],
-            )?;
-            emit_dynamic_fault(builder, state, res[0]);
+            store_tag(builder, dst, tag);
             Ok(())
         }
         ValKind::Addr(src) => {
@@ -4538,27 +4718,26 @@ fn lower_eq_at(
         }
         Ty::Unit => Ok(builder.ins().iconst(types::I8, 1)),
         Ty::Struct(name) => {
-            if !shared.model.structs.contains_key(name) {
-                return Err(format!("comparison on unknown struct {name}"));
+            // Fieldwise equality at canonical offsets
+            // (batch 4d). Derived PartialEq semantics; a
+            // manual PartialEq impl would diverge (none in
+            // Nova/stdlib; documented caveat).
+            let sd = shared
+                .model
+                .structs
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("comparison on unknown struct {name}"))?;
+            let mut acc = builder.ins().iconst(types::I8, 1);
+            for fd in &sd.fields {
+                let key = format!("ty.{}.f.{}.off", ty.key(), fd.name);
+                let off = load_layout(builder, shared, state, &key)?;
+                let la = builder.ins().iadd(laddr, off);
+                let ra = builder.ins().iadd(raddr, off);
+                let c = lower_eq_at(builder, module, shared, state, &fd.ty, la, ra)?;
+                acc = builder.ins().band(acc, c);
             }
-            let tykey = ty.key();
-            shared
-                .struct_binops
-                .insert((tykey.clone(), "eq".to_string()));
-            let fname = format!("__cl_op_eq_{tykey}");
-            let out_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64, types::I64, types::I64],
-                &[],
-                &[laddr, raddr, out_addr],
-            )?;
-            Ok(builder
-                .ins()
-                .load(types::I8, MemFlagsData::trusted(), out_addr, 0))
+            Ok(acc)
         }
         Ty::Tuple(elems) => {
             let elems = elems.clone();
@@ -4676,64 +4855,72 @@ fn lower_eq_at(
             lower_eq_at(builder, module, shared, state, &inner, lp, rp)
         }
         Ty::Enum(name) | Ty::EnumInst(name, _) => {
-            // Fieldless enums compare by tag. Payload-enum
-            // equality delegates to a stub PartialEq shim,
-            // like struct equality: tag-only comparison
-            // miscompiled sail encdec guards (`rsd != zreg`)
-            // once those helpers stopped being rustc
-            // fallbacks, and inline field expansion is a
-            // branch chain per comparison site recursing
-            // into field enums, which dominated helper
-            // lowering time on Nova (helpers 4.4 s -> 48 s).
+            // Tag equality plus per-variant field equality
+            // (batch 4d), guarded by the tag so payload
+            // fields of other variants are never compared.
+            // Inline expansion at a comparison site recurses
+            // into field enums; Nova's eq types are small
+            // (ExceptionType/PeekCursor/Regidx), and the
+            // branch chain only covers payload variants.
             let ed = shared
                 .model
                 .enums
                 .get(name)
                 .cloned()
                 .ok_or_else(|| format!("comparison on unknown enum {}", ty.key()))?;
-            let ekey = ty.key();
+            let lt = load_tag(builder, laddr);
+            let rt = load_tag(builder, raddr);
+            let same_tag = builder.ins().icmp(IntCC::Equal, lt, rt);
             if ed.variant_fields.values().all(|fs| fs.is_empty()) {
-                let lt = enum_tag_with_state(
-                    builder,
-                    module,
-                    shared,
-                    state,
-                    &ekey,
-                    &Val { ty: ty.clone(), kind: ValKind::Addr(laddr) },
-                )?;
-                let rt = enum_tag_with_state(
-                    builder,
-                    module,
-                    shared,
-                    state,
-                    &ekey,
-                    &Val { ty: ty.clone(), kind: ValKind::Addr(raddr) },
-                )?;
-                return Ok(builder.ins().icmp(IntCC::Equal, lt, rt));
+                return Ok(same_tag);
             }
-            if matches!(ty, Ty::EnumInst(_, _)) {
-                return Err(format!(
-                    "comparison on generic payload enum {}",
-                    ty.key()
-                ));
+            let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), same_tag, res_addr, 0);
+            let merge_block = new_block(builder, state);
+            let variants = enum_all_variant_fields(shared, ty);
+            for (vname, fields) in &variants {
+                if fields.is_empty() {
+                    continue;
+                }
+                let tag_key = format!("ty.{}.v.{vname}.tag", ty.key());
+                let tag = load_layout(builder, shared, state, &tag_key)?;
+                let is_variant = builder.ins().icmp(IntCC::Equal, lt, tag);
+                let both = builder.ins().band(same_tag, is_variant);
+                let variant_block = new_block(builder, state);
+                let next_block = new_block(builder, state);
+                builder.ins().brif(both, variant_block, &[], next_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, variant_block);
+                let mut acc = builder.ins().iconst(types::I8, 1);
+                for (i, fty) in fields.iter().enumerate() {
+                    let la = enum_field_addr(
+                        builder, module, shared, state, &ty.key(), vname, i, laddr,
+                    )?;
+                    let ra = enum_field_addr(
+                        builder, module, shared, state, &ty.key(), vname, i, raddr,
+                    )?;
+                    let c = lower_eq_at(builder, module, shared, state, fty, la, ra)?;
+                    acc = builder.ins().band(acc, c);
+                }
+                if !state.terminated {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), acc, res_addr, 0);
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, next_block);
             }
-            shared
-                .struct_binops
-                .insert((ekey.clone(), "eq".to_string()));
-            let fname = format!("__cl_op_eq_{ekey}");
-            let out_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64, types::I64, types::I64],
-                &[],
-                &[laddr, raddr, out_addr],
-            )?;
+            if !state.terminated {
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+            }
+            switch_block(builder, state, merge_block);
             Ok(builder
                 .ins()
-                .load(types::I8, MemFlagsData::trusted(), out_addr, 0))
+                .load(types::I8, MemFlagsData::trusted(), res_addr, 0))
         }
         _ => Err(format!("comparison on unsupported type {}", ty.key())),
     }
@@ -5635,41 +5822,16 @@ fn lower_cast(
 ) -> Result<Val, String> {
     let v = lower_expr(builder, module, shared, state, &c.expr, None)?;
     let target = resolve_state_ty(&c.ty, shared, state)?;
-    // Fieldless enum -> int cast is the discriminant, not the
-    // variant index the tag shim returns; the disc shim matches
-    // on the variant and yields `variant as i64`.
+    // Fieldless enum -> int cast is the discriminant: the
+    // canonical tag sign-extended from i32 (batch 4b/4d).
     if matches!(v.ty, Ty::Enum(_) | Ty::EnumInst(_, _)) && target.is_int() {
-        let ekey = v.ty.key();
         let disc = match &v.kind {
-            ValKind::Addr(addr) => {
-                let name = format!("__cl_enum_{ekey}_disc");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &name,
-                    &[types::I64],
-                    &[types::I64],
-                    &[*addr],
-                )?;
-                res[0]
-            }
-            ValKind::EnumConst { variant, .. } => {
-                // Materialize the variant, then take its disc.
-                let addr = alloc_local(builder, state, &v.ty, shared.model)?;
-                store_value_state(builder, module, shared, state, &v, addr)?;
-                let _ = variant;
-                let name = format!("__cl_enum_{ekey}_disc");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &name,
-                    &[types::I64],
-                    &[types::I64],
-                    &[addr],
-                )?;
-                res[0]
+            ValKind::Addr(addr) => load_disc(builder, *addr),
+            ValKind::EnumConst { enum_key, variant } => {
+                let tag_key = format!("ty.{enum_key}.v.{variant}.tag");
+                let tag = load_layout(builder, shared, state, &tag_key)?;
+                let t = builder.ins().ireduce(types::I32, tag);
+                builder.ins().sextend(types::I64, t)
             }
             _ => return Err(format!("cast of non-enum value {}", v.ty.key())),
         };
@@ -5747,20 +5909,12 @@ fn lower_struct_lit(
             if s.rest.is_some() {
                 return Err("struct literal with ..rest is not supported".to_string());
             }
-            let mut ptrs: Vec<Value> = ptrs
+            let ptrs: Vec<Value> = ptrs
                 .into_iter()
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| format!("missing field in {vname} literal"))?;
             let out_addr = alloc_local(builder, state, &ety, shared.model)?;
-            let tykey = ety.key();
-            let key = format!("{tykey}_{vname}");
-            shared
-                .enum_makes
-                .insert(key, (ety.clone(), vname.clone(), fields.clone()));
-            let fname = format!("__cl_enum_{tykey}_make_{vname}");
-            let params = vec![types::I64; ptrs.len() + 1];
-            ptrs.push(out_addr);
-            let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+            enum_make_inline(builder, shared, state, &ety, &vname, &fields, &ptrs, out_addr)?;
             return Ok(Val { ty: ety, kind: ValKind::Addr(out_addr) });
         }
     }
@@ -7392,13 +7546,7 @@ fn lower_call(
                 ptrs.push(ap);
             }
             let out_addr = alloc_local(builder, state, &ety, shared.model)?;
-            let tykey = ety.key();
-            let key = format!("{tykey}_{vname}");
-            shared.enum_makes.insert(key, (ety.clone(), vname.clone(), fields.clone()));
-            let fname = format!("__cl_enum_{tykey}_make_{vname}");
-            let params = vec![types::I64; ptrs.len() + 1];
-            ptrs.push(out_addr);
-            let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+            enum_make_inline(builder, shared, state, &ety, &vname, &fields, &ptrs, out_addr)?;
             return Ok(Val { ty: ety, kind: ValKind::Addr(out_addr) });
         }
         // Tuple struct construction.
@@ -12802,25 +12950,43 @@ fn enum_variant_fields(
     }
     let fields: Vec<Ty> = raw_fields.iter().map(|t| subst_ty_simple(t, &map)).collect();
     let ekey = scrut_ty.key();
-    shared
-        .enum_fields
-        .insert(format!("{ekey}_{vname}"), (scrut_ty.clone(), vname.to_string(), fields.clone()));
     Some((ekey, fields, field_names))
 }
 
-/// Address of enum variant field `i` via its extraction helper.
+/// Address of enum variant field `i` at its canonical
+/// offset (batch 4d). Callers guard testing subpatterns
+/// with the discriminant test, as before.
 fn enum_field_addr(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
+    state: &State,
     ekey: &str,
     vname: &str,
     i: usize,
     scrut_addr: Value,
 ) -> Result<Value, String> {
-    let fname = format!("__cl_enum_{ekey}_field_{vname}_{i}");
-    let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I64], &[scrut_addr])?;
-    Ok(res[0])
+    let ety = shared
+        .layouts
+        .types
+        .get(ekey)
+        .cloned()
+        .ok_or_else(|| format!("enum field of unknown type {ekey}"))?;
+    if let Some((_, offsets)) = enum_variant_layout(shared, &ety, vname) {
+        let off = builder.ins().iconst(types::I64, offsets[i] as i64);
+        return Ok(builder.ins().iadd(scrut_addr, off));
+    }
+    let all = enum_all_variant_fields(shared, &ety);
+    let fields = all
+        .iter()
+        .find(|(v, _)| v == vname)
+        .map(|(_, f)| f.clone())
+        .unwrap_or_default();
+    let all_tys: Vec<Vec<Ty>> = all.into_iter().map(|(_, f)| f).collect();
+    let payload_off = tagged_payload_off_dynamic(builder, shared, state, &all_tys)?;
+    let offsets = tuple_offsets_dynamic(builder, shared, state, &fields)?;
+    let off = builder.ins().iadd(payload_off, offsets[i]);
+    Ok(builder.ins().iadd(scrut_addr, off))
 }
 
 /// Plain-struct definition for a pattern scrutinee type, if any.
@@ -13201,7 +13367,7 @@ fn pat_cond_inner(
                                 }
                                 let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
                                 let faddr = enum_field_addr(
-                                    builder, module, shared, &ekey, &vname, i, addr,
+                                    builder, module, shared, state, &ekey, &vname, i, addr,
                                 )?;
                                 if let Some(c) =
                                     pat_cond(builder, module, shared, state, ep, &fty, faddr)?
@@ -13223,7 +13389,7 @@ fn pat_cond_inner(
                         continue;
                     }
                     let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                    let faddr = enum_field_addr(builder, module, shared, &ekey, &vname, i, addr)?;
+                    let faddr = enum_field_addr(builder, module, shared, state, &ekey, &vname, i, addr)?;
                     if let Some(c) = pat_cond(builder, module, shared, state, ep, &fty, faddr)? {
                         acc = builder.ins().band(acc, c);
                     }
@@ -13301,7 +13467,7 @@ fn pat_cond_inner(
                             let mut inner: Option<Value> = None;
                             for (i, fty, pat) in &resolved {
                                 let faddr = enum_field_addr(
-                                    builder, module, shared, &ekey, &vname, *i, addr,
+                                    builder, module, shared, state, &ekey, &vname, *i, addr,
                                 )?;
                                 if let Some(c) =
                                     pat_cond(builder, module, shared, state, pat, fty, faddr)?
@@ -13320,7 +13486,7 @@ fn pat_cond_inner(
                 let mut acc = acc;
                 for (i, fty, pat) in &resolved {
                     let faddr =
-                        enum_field_addr(builder, module, shared, &ekey, &vname, *i, addr)?;
+                        enum_field_addr(builder, module, shared, state, &ekey, &vname, *i, addr)?;
                     if let Some(c) = pat_cond(builder, module, shared, state, pat, fty, faddr)? {
                         acc = builder.ins().band(acc, c);
                     }
@@ -14351,7 +14517,7 @@ fn bind_pat_at(
                         continue;
                     }
                     let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                    let faddr = enum_field_addr(builder, module, shared, &ekey, &vname, i, addr)?;
+                    let faddr = enum_field_addr(builder, module, shared, state, &ekey, &vname, i, addr)?;
                     bind_pat_at(builder, module, shared, state, ep, &fty, faddr)?;
                 }
                 return Ok(());
@@ -14394,7 +14560,7 @@ fn bind_pat_at(
                         continue;
                     }
                     let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                    let faddr = enum_field_addr(builder, module, shared, &ekey, &vname, i, addr)?;
+                    let faddr = enum_field_addr(builder, module, shared, state, &ekey, &vname, i, addr)?;
                     bind_pat_at(builder, module, shared, state, &fp.pat, &fty, faddr)?;
                 }
                 return Ok(());
@@ -14542,24 +14708,13 @@ fn bind_match_pat(
                     .iter()
                     .map(|t| subst_ty_simple(t, &map))
                     .collect();
-                let key = format!("{ekey}_{vname}");
-                shared
-                    .enum_fields
-                    .insert(key.clone(), (scrut_ty.clone(), vname.clone(), fields.clone()));
                 for (i, ep) in ts.elems.iter().enumerate() {
                     if !matches!(ep, syn::Pat::Wild(_)) {
-                        let fname = format!("__cl_enum_{ekey}_field_{vname}_{i}");
-                        let res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64],
-                            &[types::I64],
-                            &[scrut_addr],
+                        let faddr = enum_field_addr(
+                            builder, module, shared, state, &ekey, &vname, i, scrut_addr,
                         )?;
                         let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                        bind_pat_at(builder, module, shared, state, ep, &fty, res[0])?;
+                        bind_pat_at(builder, module, shared, state, ep, &fty, faddr)?;
                     }
                 }
             }
@@ -14597,10 +14752,6 @@ fn bind_match_pat(
                     .iter()
                     .map(|t| subst_ty_simple(t, &map))
                     .collect();
-                let key = format!("{ekey}_{vname}");
-                shared
-                    .enum_fields
-                    .insert(key.clone(), (scrut_ty.clone(), vname.clone(), fields.clone()));
                 for fp in &ps.fields {
                     let member = match &fp.member {
                         syn::Member::Named(id) => id.to_string(),
@@ -14610,18 +14761,11 @@ fn bind_match_pat(
                         return Err(format!("unknown field `{member}` in variant `{vname}`"));
                     };
                     if !matches!(&*fp.pat, syn::Pat::Wild(_)) {
-                        let fname = format!("__cl_enum_{ekey}_field_{vname}_{i}");
-                        let res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64],
-                            &[types::I64],
-                            &[scrut_addr],
+                        let faddr = enum_field_addr(
+                            builder, module, shared, state, &ekey, &vname, i, scrut_addr,
                         )?;
                         let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                        bind_pat_at(builder, module, shared, state, &fp.pat, &fty, res[0])?;
+                        bind_pat_at(builder, module, shared, state, &fp.pat, &fty, faddr)?;
                     }
                 }
             }
@@ -14697,7 +14841,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "40";
+pub(crate) const CACHE_VERSION: &str = "41";
 
 
 

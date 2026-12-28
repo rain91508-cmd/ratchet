@@ -537,11 +537,6 @@ def gen_shims(sidecar, L, overrides):
                 body = "unsafe { rd64(a0 as usize as *const u8) as i64 }"
             else:
                 body = "unsafe { wr64((a0 as usize as *mut u8).add(16), 0); }"
-        elif (m := re.match(r"^__cl_enum_(e_.+?)_(from_tag|tag|disc)$", name)):
-            if m.group(2) == "from_tag":
-                body = "unsafe { *(a1 as usize as *mut u8) = a0 as u8; } 0"
-            else:
-                body = "unsafe { *(a0 as usize as *const u8) as i64 }"
         if body is None:
             raise SystemExit(f"no shim generator for import {name}")
         out.append(f"{head} {{ {body} }}")

@@ -258,11 +258,6 @@ function makeShim(name) {
       dv().setBigUint64(ptr + 16, 0n, true);
     };
   }
-  if ((m = name.match(/^__cl_enum_(e_.+?)_(from_tag|tag|disc)$/))) {
-    const op = m[2];
-    if (op === 'from_tag') return (tag, out) => { mem()[Number(out)] = Number(tag) & 0xff; return 0; };
-    return (ptr) => BigInt(mem()[Number(ptr)]);
-  }
   throw new Error('no shim for ' + name);
 }
 const env = { memory };
