@@ -86,8 +86,20 @@ fn sva_missing_constructs_refuse_by_name() {
             "no declared local variable",
         ),
         (
-            "sequence s; local int v; (req, v = count) ##[1:3] (count == v); endsequence",
+            "sequence s; local int v; (req, v = count) ##[1:$] (count == v); endsequence",
             "variable-length delay",
+        ),
+        (
+            "sequence s; local int v; first_match((req, v = count) ##[1:3] grant) ##1 (count == v); endsequence",
+            "first_match/always/until/iff",
+        ),
+        (
+            "sequence s; local int v; (req, v = count)[*0:2] ##1 grant; endsequence",
+            "zero-admitting repetition",
+        ),
+        (
+            "sequence s; local int v; ((req, v = count) ##[1:2] grant)[->2] ##1 (count == v); endsequence",
+            "goto/non-consecutive repetition operand",
         ),
         (
             "sequence s; local int v; (req, foo(count)) ##1 grant; endsequence",
@@ -713,6 +725,12 @@ fn sva_supported_near_misses_still_parse() {
         "let: assert property (@(posedge clk) req);",
         "default: assert property (@(posedge clk) req);",
         "clocking: assert property (@(posedge clk) req);",
+        // Variable-length local capture/use landed
+        // 2026-12-28.
+        "sequence s; local int v; (req, v = count) ##[1:3] (count == v); endsequence assert property (@(posedge clk) s);",
+        "property p; local int v; ((req, v = count) ##[1:3] grant) |-> (count == v); endproperty assert property (@(posedge clk) p);",
+        "sequence s; local int v; (req ##[1:3] grant, v = count) ##1 (count == v); endsequence assert property (@(posedge clk) s);",
+        "sequence s; local int v; (grant[->2], v = count) ##1 (count == v); endsequence assert property (@(posedge clk) s);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))
