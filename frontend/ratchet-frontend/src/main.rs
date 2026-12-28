@@ -37,6 +37,8 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend emit-wasm <model.rs> <out.wasm> [extra.rs]");
     eprintln!("       ratchet-frontend emit-tree-wasm <lib.rs> <out.wasm>");
+    eprintln!("       ratchet-frontend emit-tb-wasm <model.rs> <out.wasm> [extra.rs]");
+    eprintln!("       ratchet-frontend emit-tree-tb-wasm <lib.rs> <out.wasm>");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -375,12 +377,17 @@ fn main() {
             }
             println!("emitted {}", out_dir.display());
         }
-        "emit-wasm" | "emit-tree-wasm" => {
-            if let Err(e) = check::check_paths(&paths) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
+        "emit-wasm" | "emit-tree-wasm" | "emit-tb-wasm" | "emit-tree-tb-wasm" => {
+            let tree = cmd.starts_with("emit-tree");
+            let tb = cmd.contains("-tb-");
+            // Mirror native: TB emits skip the driver checks.
+            if !tb {
+                if let Err(e) = check::check_paths(&paths) {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
             }
-            if let Err(e) = stub::emit_wasm(&paths, &out_dir, cmd == "emit-tree-wasm") {
+            if let Err(e) = stub::emit_wasm(&paths, &out_dir, tree, tb) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

@@ -2946,7 +2946,10 @@ fn copy_source() -> String {
     r#"#[no_mangle]
 pub extern "C" fn __cl_copy(dst: *mut u8, src: *const u8, len: usize) {
     unsafe {
-        std::ptr::copy_nonoverlapping(src, dst, len);
+        // memmove, not memcpy: scrutinee compaction copies a
+        // value down over its own evaluation temps, and
+        // destination-hint results may self-copy.
+        std::ptr::copy(src, dst, len);
     }
 }
 
@@ -5441,14 +5444,29 @@ fn format_shims_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
 fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for (tykey, op) in &cg.struct_binops {
-        let Some(Ty::Struct(name)) = model.structs.values().find(|sd| {
-            let t = Ty::Struct(sd.name.clone());
-            &t.key() == tykey
-        }).map(|sd| Ty::Struct(sd.name.clone())) else {
+        // Struct binops, plus large payload-enum equality
+        // shims (see lower_eq_at): both delegate to the
+        // type's own PartialEq in the stub.
+        let rt_owned: String;
+        let rt = if let Some(sd) = model
+            .structs
+            .values()
+            .find(|sd| &Ty::Struct(sd.name.clone()).key() == tykey)
+        {
+            &sd.rust_path
+        } else if let Some(ed) = model
+            .enums
+            .values()
+            .find(|ed| &Ty::Enum(ed.name.clone()).key() == tykey)
+        {
+            if op != "eq" && op != "ne" {
+                continue;
+            }
+            rt_owned = ed.rust_path.clone();
+            &rt_owned
+        } else {
             continue;
         };
-        let Some(sd) = model.structs.get(&name) else { continue; };
-        let rt = &sd.rust_path;
         let sym = match op.as_str() {
             "add" => "+",
             "sub" => "-",
@@ -6013,13 +6031,15 @@ fn stub_signature(
 /// selection as emit) and translate to one wasm module
 /// plus a JSON sidecar (imports, exports, layout keys in
 /// descriptor order, faults, fallbacks). `out` is the
-/// .wasm path; sidecar is `<out>.json`.
-pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), String> {
+/// .wasm path; sidecar is `<out>.json`. With `tb`, plain
+/// (non-CL) methods are compiled too, mirroring
+/// emit-tree-tb's M3 testbench tier.
+pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Result<(), String> {
     let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let model = crate::model::parse_model_cached(model_paths, tree, false, &cache_dir)?;
+    let model = crate::model::parse_model_cached(model_paths, tree, tb, &cache_dir)?;
     let model = if model.body_lookup_failed {
-        crate::model::parse_model_full_cached(model_paths, tree, false, &cache_dir)?
+        crate::model::parse_model_full_cached(model_paths, tree, tb, &cache_dir)?
     } else {
         model
     };
@@ -6041,6 +6061,8 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), St
     }
     let sidecar = serde_json::json!({
         "version": 1,
+        "tree": tree,
+        "tb": tb,
         "stack_top": crate::wasm::STACK_TOP,
         "data_base": crate::wasm::DATA_BASE,
         "data_end": report.data_end,

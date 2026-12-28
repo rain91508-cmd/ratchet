@@ -61,7 +61,23 @@ in [PERF.md](PERF.md).
   `emit-tree-wasm <lib.rs> <out.wasm>` translate the captured CLIF to one
   WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports
   with internal signatures, layout keys in descriptor order, faults,
-  fallbacks, op histogram).
+  fallbacks, op histogram). `emit-tb-wasm` / `emit-tree-tb-wasm` are the
+  same with the M3 testbench tier (plain methods compiled too, driver
+  checks skipped, mirroring `emit-tree-tb`). Nova `2a6896b`
+  `O3CoreBareMetalTb` via `emit-tree-tb-wasm`: 10,436,153-byte module
+  (3,496,089 gzip -9), 2,463 defined (2,460 exported, matching the
+  native object count, plus 3 closures), 5,565 imports, 0 fallbacks,
+  `WebAssembly.validate` ok, ~6 s emit. The CL-only
+  `emit-tree-wasm` module is 10,176,354 bytes (3,383,714 gzip -9),
+  2,363 defined, 5,341 imports, 5 fallbacks, also valid. Huge
+  functions (the sail `encdec` pair, ~80k CLIF values) reuse wasm
+  locals by CFG liveness instead of one local per value, which
+  exceeded engine local-count limits. Imports are
+  the native shim surface (helper wrappers, enum/opt/res accessors,
+  pending/next/batch/caller, consts, `cl_new`/`bind`/`Sim`, heap
+  types); executing the full TB needs those semantics in the host or
+  a stub built for the wasm memory/layout ABI, which does not exist
+  yet.
   Dispatch-loop control flow (`br_table` on a pc local), i64-internal
   values with i32 wrap at load/store boundaries, i128 as i64 pairs,
   native floats, explicit stack frames in linear memory under the
@@ -245,8 +261,9 @@ to point it at vendored sources instead.
 ## Not yet implemented
 
 - Shim bodies (`O3Core::build`, `cl_new`, Sim facade, `bind`,
-  `format!`, Result helpers, and on Nova the 2 remaining `encdec`
-  helper fallbacks) remain rustc-compiled in the stub;
+  `format!`, Result helpers) remain rustc-compiled in the stub;
+  on Nova there are no helper/action fallbacks left (the sail
+  `encdec` pair compiles in both native and wasm), but
   fallback count 0 does not mean rustc share 0. See the status doc
   for caveats (big stack frames, name-based
   patch-cache dependencies, manual cache-version bumps).

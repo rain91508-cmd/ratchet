@@ -926,6 +926,9 @@ struct Emitter<'a> {
     cur_block: usize,
     used: BTreeSet<Value>,
     nest: usize,
+    /// Call sites whose CLIF arg/result count differed
+    /// from the callee slot signature (adjusted below).
+    call_adjusts: usize,
 }
 
 impl Emitter<'_> {
@@ -995,6 +998,55 @@ impl Emitter<'_> {
     fn ty_of(&self, v: Value) -> Type {
         self.f.func.dfg.value_type(v)
     }
+    fn push_zero(&mut self, wt: WT) {
+        match wt {
+            WT::I32 => self.const_i32(0),
+            WT::I64 => self.const_i64(0),
+            WT::F32 => {
+                self.op(0x43);
+                self.code.extend_from_slice(&0f32.to_le_bytes());
+            }
+            WT::F64 => {
+                self.op(0x44);
+                self.code.extend_from_slice(&0f64.to_le_bytes());
+            }
+        }
+    }
+    /// Reconcile the stack after a call: the callee slot
+    /// pushed `pushed` components, the CLIF call site
+    /// keeps `results`. Native SysV tolerates a call site
+    /// discarding a return (e.g. an action's i32 fault
+    /// code called void) or declaring fewer returns than
+    /// the symbol's first declaration; wasm does not, so
+    /// drop trailing extras and zero-fill trailing
+    /// missing results (native would read a garbage
+    /// register; a correct program cannot depend on it).
+    /// A non-trailing type mismatch is an honest error.
+    fn adjust_call_results(
+        &mut self,
+        pushed: &[WT],
+        results: &[Value],
+    ) -> Result<(), String> {
+        let mut want: Vec<WT> = Vec::new();
+        for v in results {
+            want.extend(internal_tys(self.ty_of(*v))?);
+        }
+        if pushed.iter().zip(&want).any(|(a, b)| a != b) {
+            return Err(format!(
+                "call result type mismatch: callee {pushed:?} vs site {want:?}"
+            ));
+        }
+        if pushed.len() != want.len() {
+            self.call_adjusts += 1;
+        }
+        for _ in want.len()..pushed.len() {
+            self.op(0x1a); // drop
+        }
+        for wt in &want[pushed.len().min(want.len())..] {
+            self.push_zero(*wt);
+        }
+        self.set_results(results)
+    }
     fn mask_w(&mut self, w: u32) {
         if w < 64 {
             self.const_i64(mask(w));
@@ -1062,6 +1114,13 @@ impl Emitter<'_> {
         Ok(())
     }
     fn do_return(&mut self, args: &[Value]) -> Result<(), String> {
+        let n: usize = args.iter().map(|a| self.locals[a].len()).sum();
+        if n != self.ret_locals.len() {
+            return Err(format!(
+                "return arg components {n} != signature {}",
+                self.ret_locals.len()
+            ));
+        }
         for (i, a) in args.iter().enumerate() {
             let ls = self.locals[a].clone();
             for (j, l) in ls.iter().enumerate() {
@@ -1093,6 +1152,202 @@ impl Emitter<'_> {
             uleb(&mut self.code, 0);
         }
     }
+}
+
+
+/// Local reuse for huge functions: one wasm local per CLIF
+/// value exceeds engine local-count limits (V8 rejects
+/// encdec_backwards, ~80k values). Compute CFG liveness,
+/// build a conservative layout-order live interval per
+/// value (extended over every block it is live into/out
+/// of, so non-overlapping intervals are never
+/// simultaneously live at runtime), and linear-scan assign
+/// locals per wasm type. Entry params keep their fixed
+/// indices; other values may reuse a param local once the
+/// param's interval has expired.
+fn alloc_locals_reuse(
+    f: &CapturedFn,
+    blocks: &[Block],
+    block_index: &HashMap<Block, u32>,
+    params: &[Type],
+    locals: &mut HashMap<Value, Vec<u32>>,
+    local_tys: &mut Vec<WT>,
+) -> Result<(), String> {
+    let func = &f.func;
+    // Block layout ranges (doubled positions: block params
+    // def at 2*start, instruction j at 2*(start+j)+1).
+    let mut block_start: Vec<usize> = Vec::with_capacity(blocks.len());
+    let mut pos = 0usize;
+    let mut block_insts: Vec<Vec<cranelift_codegen::ir::Inst>> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        block_start.push(pos);
+        let insts: Vec<_> = func.layout.block_insts(*b).collect();
+        pos += insts.len();
+        block_insts.push(insts);
+    }
+    let block_end = |bi: usize| -> usize {
+        block_start[bi] + block_insts[bi].len()
+    };
+    // Defs, upward-exposed uses, successors per block.
+    let mut defs: Vec<std::collections::HashSet<Value>> = Vec::with_capacity(blocks.len());
+    let mut upward: Vec<std::collections::HashSet<Value>> = Vec::with_capacity(blocks.len());
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    let mut interval: HashMap<Value, (usize, usize)> = HashMap::new();
+    let note_def = |interval: &mut HashMap<Value, (usize, usize)>, v: Value, p: usize| {
+        let e = interval.entry(v).or_insert((p, p));
+        e.0 = e.0.min(p);
+        e.1 = e.1.max(p);
+    };
+    for (bi, b) in blocks.iter().enumerate() {
+        let mut def: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        let mut up: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        for v in func.dfg.block_params(*b) {
+            def.insert(*v);
+            note_def(&mut interval, *v, 2 * block_start[bi]);
+        }
+        let mut succ: Vec<usize> = Vec::new();
+        for (j, inst) in block_insts[bi].iter().enumerate() {
+            let p = 2 * (block_start[bi] + j) + 1;
+            for a in func.dfg.inst_args(*inst) {
+                if !def.contains(a) {
+                    up.insert(*a);
+                }
+                let e = interval.entry(*a).or_insert((p, p));
+                e.1 = e.1.max(p);
+            }
+            for bc in func.dfg.insts[*inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = bc.block(&func.dfg.value_lists);
+                if let Some(ti) = block_index.get(&target) {
+                    succ.push(*ti as usize);
+                }
+                for a in bc.args(&func.dfg.value_lists) {
+                    if let cranelift_codegen::ir::BlockArg::Value(v) = a {
+                        if !def.contains(&v) {
+                            up.insert(v);
+                        }
+                        let e = interval.entry(v).or_insert((p, p));
+                        e.1 = e.1.max(p);
+                    }
+                }
+            }
+            for v in func.dfg.inst_results(*inst) {
+                def.insert(*v);
+                note_def(&mut interval, *v, p);
+            }
+        }
+        defs.push(def);
+        upward.push(up);
+        succs.push(succ);
+    }
+    // Liveness fixpoint, reverse layout order.
+    let mut live_in: Vec<std::collections::HashSet<Value>> =
+        (0..blocks.len()).map(|_| std::collections::HashSet::new()).collect();
+    let mut live_out: Vec<std::collections::HashSet<Value>> =
+        (0..blocks.len()).map(|_| std::collections::HashSet::new()).collect();
+    loop {
+        let mut changed = false;
+        for bi in (0..blocks.len()).rev() {
+            let mut out: std::collections::HashSet<Value> = std::collections::HashSet::new();
+            for si in &succs[bi] {
+                out.extend(live_in[*si].iter().copied());
+            }
+            let mut inn: std::collections::HashSet<Value> = upward[bi].clone();
+            for v in &out {
+                if !defs[bi].contains(v) {
+                    inn.insert(*v);
+                }
+            }
+            if inn != live_in[bi] || out != live_out[bi] {
+                changed = true;
+                live_in[bi] = inn;
+                live_out[bi] = out;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Extend intervals over blocks the value is live
+    // into/out of.
+    for bi in 0..blocks.len() {
+        for v in live_in[bi].iter().chain(live_out[bi].iter()) {
+            let e = interval.entry(*v).or_insert((2 * block_start[bi], 2 * block_end(bi) + 1));
+            e.0 = e.0.min(2 * block_start[bi]);
+            e.1 = e.1.max(2 * block_end(bi) + 1);
+        }
+    }
+    // Linear scan. Entry params are pre-assigned in
+    // `locals`/`local_tys` and enter as active intervals
+    // holding their fixed indices.
+    let entry = blocks[0];
+    let entry_params: std::collections::HashSet<Value> =
+        func.dfg.block_params(entry).iter().copied().collect();
+    let mut items: Vec<(usize, usize, Value)> = interval
+        .iter()
+        .filter(|(v, _)| !entry_params.contains(v))
+        .map(|(v, (a, b))| (*a, *b, *v))
+        .collect();
+    items.sort_by_key(|(a, b, _)| (*a, *b));
+    // Active: (end, local indices with types).
+    let mut active: Vec<(usize, Vec<(u32, WT)>)> = Vec::new();
+    for v in func.dfg.block_params(entry) {
+        if let Some((_, end)) = interval.get(v) {
+            let tys = internal_tys(func.dfg.value_type(*v))?;
+            let ls: Vec<(u32, WT)> = locals[v].iter().copied().zip(tys).collect();
+            active.push((*end, ls));
+        }
+    }
+    let _ = params;
+    let mut free: HashMap<WT, Vec<u32>> = HashMap::new();
+    let mut next_local = local_tys.len() as u32;
+    for (start, end, v) in items {
+        // Expire intervals ending at or before this start:
+        // a value last used by an instruction frees its
+        // local for that instruction's results (args are
+        // read before results are stored), and a block
+        // param may reuse a branch arg's local (parallel
+        // copy stages through temps).
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].0 <= start {
+                let (_, ls) = active.swap_remove(i);
+                for (l, wt) in ls {
+                    free.entry(wt).or_default().push(l);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let tys = internal_tys(func.dfg.value_type(v))?;
+        let mut ls: Vec<u32> = Vec::with_capacity(tys.len());
+        for wt in &tys {
+            let l = match free.get_mut(wt).and_then(|v| v.pop()) {
+                Some(l) => l,
+                None => {
+                    let l = next_local;
+                    next_local += 1;
+                    l
+                }
+            };
+            ls.push(l);
+        }
+        active.push((end, ls.iter().copied().zip(tys.iter().copied()).collect()));
+        locals.insert(v, ls);
+    }
+    // Size local_tys to the highest assigned index and
+    // fill types from assignments.
+    if (next_local as usize) > local_tys.len() {
+        local_tys.resize(next_local as usize, WT::I64);
+    }
+    for (v, ls) in locals.iter() {
+        let tys = internal_tys(func.dfg.value_type(*v))?;
+        for (l, wt) in ls.iter().zip(tys) {
+            local_tys[*l as usize] = wt;
+        }
+    }
+    Ok(())
 }
 
 fn translate_fn(
@@ -1187,13 +1442,32 @@ fn translate_fn(
         local_tys.extend(tys);
         Ok(())
     };
-    for b in &blocks {
-        for v in func.dfg.block_params(*b) {
-            alloc_value(*v, &mut locals, &mut local_tys)?;
-        }
-        for inst in func.layout.block_insts(*b) {
-            for v in func.dfg.inst_results(inst) {
+    // Huge functions (sail encdec) exceed engine
+    // local-count limits with one local per value; reuse
+    // locals by liveness there. RATCHET_WASM_LOCAL_REUSE=1
+    // forces reuse for differential testing.
+    let est_locals: usize = blocks
+        .iter()
+        .map(|b| {
+            func.dfg.block_params(*b).len()
+                + func
+                    .layout
+                    .block_insts(*b)
+                    .map(|inst| func.dfg.inst_results(inst).len())
+                    .sum::<usize>()
+        })
+        .sum();
+    if est_locals > 30_000 || std::env::var_os("RATCHET_WASM_LOCAL_REUSE").is_some() {
+        alloc_locals_reuse(f, &blocks, &block_index, &params, &mut locals, &mut local_tys)?;
+    } else {
+        for b in &blocks {
+            for v in func.dfg.block_params(*b) {
                 alloc_value(*v, &mut locals, &mut local_tys)?;
+            }
+            for inst in func.layout.block_insts(*b) {
+                for v in func.dfg.inst_results(inst) {
+                    alloc_value(*v, &mut locals, &mut local_tys)?;
+                }
             }
         }
     }
@@ -1255,6 +1529,7 @@ fn translate_fn(
         cur_block: 0,
         used: used_values,
         nest: 0,
+        call_adjusts: 0,
     };
     // Prologue: allocate frame.
     if frame_size > 0 {
@@ -1315,6 +1590,9 @@ fn translate_fn(
             e.inst(*inst, last)?;
         }
         let _ = i;
+    }
+    if e.call_adjusts > 0 {
+        *histogram.entry("CallSigAdjust".to_string()).or_insert(0) += e.call_adjusts;
     }
     e.op(0x0b); // end loop
     e.op(0x00); // unreachable (loop only exits via $exit)
@@ -1469,26 +1747,47 @@ impl Emitter<'_> {
                     let s = &self.ctx.slots[slot as usize];
                     (s.params.clone(), s.returns.clone())
                 };
+                // A name may be declared at several call
+                // sites with different signatures (native
+                // declare_extern caches by name; SysV
+                // tolerates extra/discarded regs). The slot
+                // keeps one signature: drop trailing extra
+                // args, zero-fill trailing missing ones.
                 if params.len() != args.len() {
-                    return Err(format!(
-                        "call arg count {} != sig {} for slot {slot}",
-                        args.len(),
-                        params.len()
-                    ));
+                    self.call_adjusts += 1;
                 }
                 for (a, t) in args.iter().zip(&params) {
+                    if internal_tys(self.ty_of(*a))? != internal_tys(*t)? {
+                        return Err(format!(
+                            "call arg type mismatch for slot {slot}"
+                        ));
+                    }
                     self.get(*a)?;
                     if is_import && matches!(*t, types::I8 | types::I16 | types::I32) {
                         self.op(0xa7); // wrap narrow
                     }
                 }
+                for t in &params[args.len().min(params.len())..] {
+                    let tys = if is_import {
+                        import_tys(*t)?
+                    } else {
+                        internal_tys(*t)?
+                    };
+                    for wt in tys {
+                        self.push_zero(wt);
+                    }
+                }
                 self.op(0x10);
                 uleb(&mut self.code, slot as u64);
+                // Components now on the stack, in internal
+                // types (narrow import returns converted
+                // when kept; a discarded narrow return is
+                // dropped as i32 by adjust_call_results
+                // only if reported as such, so convert
+                // first unless it is the sole return and
+                // the site keeps nothing).
+                let mut pushed: Vec<WT> = Vec::new();
                 if is_import {
-                    // Convert narrow i32 returns (on stack,
-                    // in order) — only sound for a single
-                    // return or trailing narrow returns;
-                    // shim returns are single in practice.
                     let narrow: Vec<bool> = returns
                         .iter()
                         .map(|t| matches!(*t, types::I8 | types::I16 | types::I32))
@@ -1497,13 +1796,20 @@ impl Emitter<'_> {
                         return Err("multi-return shim with narrow returns".into());
                     }
                     for (t, n) in returns.iter().zip(&narrow) {
-                        if *n {
+                        if *n && !results.is_empty() {
                             self.op(0xad); // i64.extend_i32_u
                             self.mask_w(t.bits());
+                            pushed.push(WT::I64);
+                        } else {
+                            pushed.extend(import_tys(*t)?);
                         }
                     }
+                } else {
+                    for t in &returns {
+                        pushed.extend(internal_tys(*t)?);
+                    }
                 }
-                self.set_results(&results)
+                self.adjust_call_results(&pushed, &results)
             }
             Opcode::CallIndirect => {
                 let InstructionData::CallIndirect { sig_ref, .. } = data else {
@@ -1529,7 +1835,12 @@ impl Emitter<'_> {
                 self.op(0x11);
                 uleb(&mut self.code, type_idx as u64);
                 uleb(&mut self.code, 0); // table 0
-                self.set_results(&results)
+                let pushed: Vec<WT> = sig
+                    .returns
+                    .iter()
+                    .flat_map(|p| internal_tys(p.value_type).unwrap_or_default())
+                    .collect();
+                self.adjust_call_results(&pushed, &results)
             }
             Opcode::FuncAddr => {
                 let InstructionData::FuncAddr { func_ref, .. } = data else {
@@ -1936,6 +2247,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::Umulhi | Opcode::Smulhi => {
+                if rt == types::I128 {
+                    return Err("umulhi/smulhi i128 unsupported".into());
+                }
                 if w != 64 {
                     // Narrow: full product in i64, shift.
                     let signed = opcode == Opcode::Smulhi;
@@ -2004,13 +2318,13 @@ impl Emitter<'_> {
                         IntCC::Equal => 0x51,
                         IntCC::NotEqual => 0x52,
                         IntCC::SignedLessThan => 0x53,
-                        IntCC::SignedGreaterThanOrEqual => 0x5a,
+                        IntCC::SignedGreaterThanOrEqual => 0x59,
                         IntCC::SignedGreaterThan => 0x55,
-                        IntCC::SignedLessThanOrEqual => 0x58,
+                        IntCC::SignedLessThanOrEqual => 0x57,
                         IntCC::UnsignedLessThan => 0x54,
-                        IntCC::UnsignedGreaterThanOrEqual => 0x59,
+                        IntCC::UnsignedGreaterThanOrEqual => 0x5a,
                         IntCC::UnsignedGreaterThan => 0x56,
-                        IntCC::UnsignedLessThanOrEqual => 0x57,
+                        IntCC::UnsignedLessThanOrEqual => 0x58,
                     });
                     self.op(0xad);
                 }
@@ -2067,6 +2381,9 @@ impl Emitter<'_> {
                         }
                         _ => return Err("cls i128 unsupported".into()),
                     }
+                    // Result type is i128 (pair); the count
+                    // fits in lo, hi is zero.
+                    self.const_i64(0);
                 } else {
                     let aw = at.bits();
                     match opcode {
@@ -2477,9 +2794,9 @@ impl Emitter<'_> {
                         (if signed { 0x55 } else { 0x56 }, 0x56)
                     }
                     IntCC::SignedLessThanOrEqual | IntCC::UnsignedLessThanOrEqual => {
-                        (if signed { 0x53 } else { 0x54 }, 0x57)
+                        (if signed { 0x53 } else { 0x54 }, 0x58)
                     }
-                    _ => (if signed { 0x55 } else { 0x56 }, 0x59),
+                    _ => (if signed { 0x55 } else { 0x56 }, 0x5a),
                 };
                 // hi_cmp || (hi_eq && lo_cmp)
                 self.get_comp(args[0], 1)?;
@@ -2877,6 +3194,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::FcvtToSint | Opcode::FcvtToUint => {
+                if rt == types::I128 {
+                    return Err("fcvt to i128 unsupported".into());
+                }
                 let at = self.ty_of(args[0]);
                 self.get_comp(args[0], 0)?;
                 self.op(match (at, opcode) {
@@ -2889,6 +3209,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::FcvtToSintSat | Opcode::FcvtToUintSat => {
+                if rt == types::I128 {
+                    return Err("fcvt_sat to i128 unsupported".into());
+                }
                 let at = self.ty_of(args[0]);
                 self.get_comp(args[0], 0)?;
                 self.op(0xfc);
@@ -2903,6 +3226,9 @@ impl Emitter<'_> {
             }
             Opcode::FcvtFromSint | Opcode::FcvtFromUint => {
                 let at = self.ty_of(args[0]);
+                if at == types::I128 {
+                    return Err("fcvt from i128 unsupported".into());
+                }
                 self.get_comp(args[0], 0)?;
                 if opcode == Opcode::FcvtFromSint {
                     self.sext_w(at.bits());
