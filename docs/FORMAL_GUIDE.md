@@ -452,18 +452,29 @@ and deferred `assert #0 (expr)` / `assert final (expr)`
 (boolean window-0 expression only, attempted every
 cycle in the declarative block; temporal expressions,
 sequence references, and `.triggered` refuse by name),
-action blocks (pass statement and/or `else` fail
-statement, each a single severity call
-`$display/$info/$warning/$error/$fatal` with an
-optional string message and `$fatal` finish number,
-optionally `begin .. end`-wrapped; other statements,
-multiple statements, and message format arguments
-refuse by name; cover takes a pass action only), and
+action blocks (pass and/or `else` fail statement
+lists: display tasks `$display/$write/$strobe` and
+radix variants, severity calls
+`$info/$warning/$error/$fatal`, and `$finish/$stop`,
+with format-string arguments evaluated at the
+deciding cycle — `%d %b %h %x %o %c %s %t`, `%%`,
+string and `$time/$realtime` arguments — multiple
+statements under `begin .. end` (optional label),
+and `if`/`case` guards flattened onto the statements
+they control, first-match for overlapping case
+items; assignments, user task calls, loops,
+fork/join, and continuous `$monitor` refuse by name;
+cover takes a pass action only, deferred immediate a
+single unguarded call per side), and
 `expect (@(posedge clk) prop)` (single blocking
 attempt at cycle 0, pass/fail action at the deciding
 cycle). `NamedProp::action_events` executes action
 blocks concretely over a trace at exact deciding
-cycles (disable-aborted attempts execute nothing);
+cycles, rendering format arguments there
+(`ActionEvent::rendered`; `$time` renders the
+deciding cycle, `$fatal`/`$finish` end the event
+stream; disable-aborted attempts execute nothing);
+`bind_named_prop` binds action-argument leaves too;
 `NamedProp::first_violation` is kind-aware
 (cover/restrict never violate in simulation). Monitor
 action execution is opt-in under
@@ -802,8 +813,10 @@ array instance ranges,
 directional/packed-dimension/unused checker formals,
 `bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,
-restrict action blocks, non-severity/multiple/format-arg
-action statements;
+restrict action blocks, action assignments/user task
+calls/loops/fork-join/continuous `$monitor`, deferred
+multiple/guarded action statements, unsupported
+action format conversions;
 clocking — omitted clock with no default clocking
 declared, undeclared `@name` clocking events,
 clocking-event expressions, sequence event control
