@@ -849,6 +849,78 @@ pub fn bind_prop(
         .collect()
 }
 
+/// Bind every leaf of a named statement, including
+/// action format arguments and if/case guards.
+pub fn bind_named_prop(
+    enc: &Encoded,
+    signals: &[VersionSignal],
+    ports: &[PortGroup],
+    named: &NamedProp,
+) -> Result<Vec<BoundLeaf>, String> {
+    let mut leaves = std::collections::BTreeSet::new();
+    named.leaves(&mut leaves);
+    leaves
+        .iter()
+        .map(|leaf| bind_leaf(enc, signals, ports, leaf))
+        .collect()
+}
+
+/// One action statement as SV, format arguments bound
+/// to leaf expressions at the deciding cycle. `base`
+/// is the attempt-relative deciding offset (monitor:
+/// window; native: 0, `$past` spells history).
+fn action_stmt_sv(
+    stmt: &crate::prop::ActionStmt,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+    base: i64,
+    native: bool,
+    guard_text: Option<String>,
+) -> Result<String, String> {
+    use crate::prop::ActionArg;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(f) = stmt.finish {
+        parts.push(f.to_string());
+    }
+    if let Some(message) = &stmt.message {
+        parts.push(format!(
+            "\"{}\"",
+            message.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    for arg in &stmt.args {
+        parts.push(match arg {
+            ActionArg::Expr(e) => {
+                arith_expr_sv(e, by_leaf, leaf_expr, None, base, native)?
+                    .0
+            }
+            ActionArg::String(text) => format!(
+                "\"{}\"",
+                text.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+            ActionArg::Time => {
+                if native {
+                    "$time".to_string()
+                } else {
+                    "cycle_count".to_string()
+                }
+            }
+            ActionArg::Realtime => {
+                if native {
+                    "$realtime".to_string()
+                } else {
+                    "cycle_count".to_string()
+                }
+            }
+        });
+    }
+    let call = format!("{}({})", stmt.severity.name(), parts.join(", "));
+    Ok(match guard_text {
+        Some(guard) => format!("if ({guard}) {call}"),
+        None => call,
+    })
+}
+
 /// Leaf comparison SV expression, unsigned, mirroring the
 /// SMT monitor compiler (the concrete evaluator casts to
 /// i128; they agree below 2^127).
@@ -875,6 +947,418 @@ fn leaf_cmp_expr(
     }
 }
 
+fn arith_expr_sv(
+    e: &crate::prop::PropExpr,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+    ctx: Option<(bool, u32)>,
+    off: i64,
+    native: bool,
+) -> Result<(String, u32, bool), String> {
+    use crate::prop::PropExpr;
+    match e {
+        PropExpr::Leaf(name) => {
+            let b = by_leaf.get(name.as_str()).ok_or_else(|| {
+                format!("leaf `{name}` has no binding (refused by name)")
+            })?;
+            // Census leaves are unsigned (binding
+            // widths); signedness enters through
+            // casts/sized literals, not the context.
+            Ok((leaf_expr(name, off)?, b.width, false))
+        }
+        PropExpr::CountOnes(name) => {
+            if !by_leaf.contains_key(name.as_str()) {
+                return Err(format!(
+                    "leaf `{name}` has no binding (refused by name)"
+                ));
+            }
+            // $countones is exact in both routes: the
+            // monitor evaluates it on the attempt-relative
+            // leaf value, native SVA on the sampled leaf.
+            Ok((
+                format!("$countones({})", leaf_expr(name, off)?),
+                ctx.map(|(_, w)| w).unwrap_or(32),
+                false,
+            ))
+        }
+        PropExpr::Const(v) => {
+            let w = ctx.map(|(_, w)| w).unwrap_or(64);
+            Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
+        }
+        PropExpr::Neg(inner) => {
+            let (x, w, signed) =
+                arith_expr_sv(inner, by_leaf, leaf_expr, ctx, off, native)?;
+            // Negation at the context width: resize
+            // the operand first.
+            let (x, w) = match ctx {
+                Some((cs, cw)) if cw > w => (
+                    if cs {
+                        format!("{cw}'($signed({x}))")
+                    } else {
+                        format!("{cw}'($unsigned({x}))")
+                    },
+                    cw,
+                ),
+                _ => (x, w),
+            };
+            Ok((format!("(-{x})"), w, signed))
+        }
+        PropExpr::Typed(inner, signed, w) => {
+            let (x, xw, xsigned) = arith_expr_sv(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
+            let text = if xw < *w {
+                // Widening cast extends per the
+                // operand's signedness, not the
+                // result type: an unsigned leaf cast
+                // to a signed type zero-extends.
+                if xsigned {
+                    format!("{w}'($signed({x}))")
+                } else {
+                    format!("{w}'($unsigned({x}))")
+                }
+            } else if xw != *w {
+                format!("{w}'({x})")
+            } else {
+                x
+            };
+            Ok((text, *w, *signed))
+        }
+        PropExpr::SizedConst(v, w, signed) => {
+            let mask = if *w >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << w) - 1
+            };
+            let text = if *signed {
+                format!("{w}'sh{:x}", (*v as u128) & mask)
+            } else {
+                lit(*v as u128, *w)
+            };
+            Ok((text, *w, *signed))
+        }
+        PropExpr::BitNot(inner) => {
+            let (x, w, signed) = arith_expr_sv(inner, by_leaf, leaf_expr, ctx, off, native)?;
+            // Bitwise not at the context width:
+            // resize the operand first, then invert
+            // (a cast around ~x would zero-extend
+            // the narrow inversion).
+            let text = match ctx {
+                Some((cs, cw)) if cw > w => {
+                    if cs {
+                        format!("(~{cw}'($signed({x})))")
+                    } else {
+                        format!("(~{cw}'($unsigned({x})))")
+                    }
+                }
+                Some((_, cw)) if cw < w => format!("{cw}'(~{x})"),
+                _ => format!("(~{x})"),
+            };
+            Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
+        }
+        PropExpr::Reduce(op, inner) => {
+            let (x, _, _) = arith_expr_sv(inner, by_leaf, leaf_expr, None, off, native)?;
+            Ok((format!("({op}{x})"), 1, false))
+        }
+        PropExpr::Ternary(c, a, b) => {
+            fn bool_text(
+                prop: &Prop,
+                by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+                off: i64,
+                native: bool,
+            ) -> Result<String, String> {
+                Ok(match prop {
+                    Prop::Leaf { name, op, value } => {
+                        let bound = by_leaf.get(name.as_str()).ok_or_else(|| {
+                            format!(
+                                "leaf `{name}` has no binding (refused by name)"
+                            )
+                        })?;
+                        leaf_cmp_expr(
+                            op,
+                            *value,
+                            &format!("({})", leaf_expr(name, off)?),
+                            bound.width,
+                        )?
+                    }
+                    Prop::ArithCmp { lhs, op, rhs } => {
+                        arith_cmp_expr(lhs, op, rhs, by_leaf, leaf_expr, off, native)?
+                    }
+                    Prop::Not(p) => {
+                        format!("(!{})", bool_text(p, by_leaf, leaf_expr, off, native)?)
+                    }
+                    Prop::And(v) => {
+                        let parts: Result<Vec<_>, _> = v
+                            .iter()
+                            .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
+                            .collect();
+                        format!("({})", parts?.join(" && "))
+                    }
+                    Prop::Or(v) => {
+                        let parts: Result<Vec<_>, _> = v
+                            .iter()
+                            .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
+                            .collect();
+                        format!("({})", parts?.join(" || "))
+                    }
+                    Prop::Implies(a, b) => format!(
+                        "(!{} || {})",
+                        bool_text(a, by_leaf, leaf_expr, off, native)?,
+                        bool_text(b, by_leaf, leaf_expr, off, native)?
+                    ),
+                    Prop::Iff(a, b) => format!(
+                        "({} == {})",
+                        bool_text(a, by_leaf, leaf_expr, off, native)?,
+                        bool_text(b, by_leaf, leaf_expr, off, native)?
+                    ),
+                    _ => {
+                        return Err(
+                            "ternary ?: condition is not a boolean expression (named refusal; temporal/liveness/sampled-value condition)"
+                                .to_string(),
+                        )
+                    }
+                })
+            }
+            let cond = bool_text(c, by_leaf, leaf_expr, off, native)?;
+            let (x, wx, sx) = arith_expr_sv(a, by_leaf, leaf_expr, ctx, off, native)?;
+            let (y, wy, sy) = arith_expr_sv(b, by_leaf, leaf_expr, ctx, off, native)?;
+            Ok((
+                format!("({cond} ? {x} : {y})"),
+                wx.max(wy),
+                sx && sy,
+            ))
+        }
+        PropExpr::Select(base, lo, width) => {
+            if *width == 0 || *width > 128 {
+                return Err(format!(
+                    "select width {width} outside 1..=128 (named refusal)"
+                ));
+            }
+            let (x, _, _) = arith_expr_sv(base, by_leaf, leaf_expr, None, off, native)?;
+            let (lo_text, _, _) = arith_expr_sv(lo, by_leaf, leaf_expr, None, off, native)?;
+            let mask = if *width >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << width) - 1
+            };
+            Ok((
+                format!(
+                    "((($signed({lo_text}) < 0) ? ($unsigned({x}) << $unsigned(-({lo_text}))) : ($unsigned({x}) >> $unsigned({lo_text}))) & {})",
+                    lit(mask, *width)
+                ),
+                *width,
+                false,
+            ))
+        }
+        PropExpr::PastEnabled(inner, n, en) => {
+            if native {
+                let (x, w, signed) =
+                    arith_expr_sv(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                let en_text = sva_bool_expr(en, by_leaf)?.ok_or_else(|| {
+                    "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
+                })?;
+                Ok((format!("$past({x}, {n}, {en_text})"), w, signed))
+            } else {
+                Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into())
+            }
+        }
+        PropExpr::Past(inner, n) => {
+            if native {
+                let (x, w, signed) =
+                    arith_expr_sv(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                Ok((format!("$past({x}, {n})"), w, signed))
+            } else {
+                arith_expr_sv(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
+            }
+        }
+        PropExpr::Concat(v) => {
+            if v.is_empty() {
+                return Err(
+                    "empty concatenation {} (named refusal)".to_string()
+                );
+            }
+            // Operand width at the binding, mirroring
+            // the SMT compiler's bound_width.
+            fn bound_width(
+                e: &PropExpr,
+                by_leaf: &BTreeMap<&str, &BoundLeaf>,
+            ) -> Result<u32, String> {
+                if let Some(w) = e.static_width() {
+                    return Ok(w);
+                }
+                match e {
+                    PropExpr::Leaf(name) => by_leaf
+                        .get(name.as_str())
+                        .map(|b| b.width)
+                        .ok_or_else(|| {
+                            format!(
+                                "leaf `{name}` has no binding (refused by name)"
+                            )
+                        }),
+                    PropExpr::Const(_) => Err(
+                        "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
+                            .to_string(),
+                    ),
+                    PropExpr::Neg(x)
+                    | PropExpr::BitNot(x)
+                    | PropExpr::Past(x, _)
+                    | PropExpr::PastEnabled(x, ..) => {
+                        bound_width(x, by_leaf)
+                    }
+                    PropExpr::Ternary(_, a, b)
+                    | PropExpr::Bin(_, a, b)
+                        if !matches!(
+                            e,
+                            PropExpr::Bin("<<" | ">>" | ">>>", ..)
+                        ) =>
+                    {
+                        match (bound_width(a, by_leaf), bound_width(b, by_leaf)) {
+                            (Ok(x), Ok(y)) => Ok(x.max(y)),
+                            (Ok(x), Err(_)) => Ok(x),
+                            (Err(_), Ok(y)) => Ok(y),
+                            (Err(e), _) => Err(e),
+                        }
+                    }
+                    PropExpr::Bin(_, a, _) => bound_width(a, by_leaf),
+                    PropExpr::Concat(inner)
+                    | PropExpr::StreamConcat(_, _, inner) => {
+                        let mut total = 0u32;
+                        for operand in inner {
+                            total += bound_width(operand, by_leaf)?;
+                        }
+                        Ok(total)
+                    }
+                    other => other.static_width().ok_or_else(|| {
+                        "concatenation operand has no known width (named refusal)"
+                            .to_string()
+                    }),
+                }
+            }
+            let mut parts = Vec::new();
+            let mut total = 0u32;
+            for operand in v {
+                let w = bound_width(operand, by_leaf)?;
+                if w == 0 || total + w > 128 {
+                    return Err(format!(
+                        "concatenation width {} exceeds 128 (named refusal)",
+                        total + w
+                    ));
+                }
+                let (x, xw, _) = arith_expr_sv(
+                    operand,
+                    by_leaf,
+                    leaf_expr,
+                    Some((false, w)),
+                    off,
+                    native,
+                )?;
+                // Resize to the operand width: a cast
+                // truncates a wider mathematical form
+                // (shift amount wider than the lhs) and
+                // zero-extends a narrower one, matching
+                // the SMT extract/zext.
+                let x = if xw != w {
+                    format!("{w}'({x})")
+                } else {
+                    x
+                };
+                parts.push(x);
+                total += w;
+            }
+            Ok((format!("({{{}}})", parts.join(", ")), total, false))
+        }
+        PropExpr::StreamConcat(reverse, slice, v) => {
+            if *slice == 0 || *slice > 128 {
+                return Err(format!(
+                    "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                ));
+            }
+            let (text, total, _) = arith_expr_sv(
+                &PropExpr::Concat(v.clone()),
+                by_leaf,
+                leaf_expr,
+                None,
+                off,
+                native,
+            )?;
+            if native {
+                // Spell the IEEE streaming form over
+                // the resized operand list. A size
+                // cast is required: streaming
+                // concatenation in an implicitly cast
+                // context (comparison operand) is
+                // illegal (IEEE 1800 11.4.14,
+                // Verilator-checked).
+                let inner = text
+                    .strip_prefix('(')
+                    .and_then(|t| t.strip_suffix(')'))
+                    .unwrap_or(&text);
+                let op = if *reverse { "<<" } else { ">>" };
+                Ok((
+                    format!("({total}'({{{op}{slice}{inner}}}))"),
+                    total,
+                    false,
+                ))
+            } else if !*reverse {
+                Ok((text, total, false))
+            } else {
+                // Monitor expansion: slice blocks
+                // from the right, low block first.
+                let mut parts = Vec::new();
+                let mut lo = 0u32;
+                while lo < total {
+                    let w = (*slice).min(total - lo);
+                    let mask = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
+                    };
+                    parts.push(format!(
+                        "{w}'(({text} >> {lo}) & {})",
+                        lit(mask, w)
+                    ));
+                    lo += w;
+                }
+                Ok((
+                    format!("({{{}}})", parts.join(", ")),
+                    total,
+                    false,
+                ))
+            }
+        }
+        PropExpr::Bin(bop, a, b) => {
+            let (x, wx, sx) = arith_expr_sv(a, by_leaf, leaf_expr, ctx, off, native)?;
+            let (y, wy, sy) = arith_expr_sv(b, by_leaf, leaf_expr, ctx, off, native)?;
+            // IEEE signedness: signed only when every
+            // operand is signed (shift: the left
+            // operand alone); one unsigned operand
+            // zero-extends both.
+            let signed = if matches!(*bop, "<<" | ">>" | ">>>") {
+                sx
+            } else {
+                sx && sy
+            };
+            let (x, y) = if signed {
+                (format!("$signed({x})"), format!("$signed({y})"))
+            } else {
+                (x, y)
+            };
+            // Resize operands to the context width,
+            // matching the SMT compiler: at a binding
+            // that is the IEEE sizing width, so
+            // results truncate there; unbound forms
+            // widen to 128.
+            let target = ctx
+                .map(|(_, w)| w)
+                .unwrap_or(128)
+                .max(wx)
+                .max(wy);
+            let x = format!("{target}'({x})");
+            let y = format!("{target}'({y})");
+            Ok((format!("({x} {bop} {y})"), target, signed))
+        }
+    }
+}
+
 /// Arithmetic comparison SV expression (Tier 2): SV
 /// arithmetic truncates like Rust; signed context
 /// (value-spec return type / cast) spells $signed so
@@ -893,419 +1377,8 @@ fn arith_cmp_expr(
     base: i64,
     native: bool,
 ) -> Result<String, String> {
-    fn arith(
-        e: &crate::prop::PropExpr,
-        by_leaf: &BTreeMap<&str, &BoundLeaf>,
-        leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
-        ctx: Option<(bool, u32)>,
-        off: i64,
-        native: bool,
-    ) -> Result<(String, u32, bool), String> {
-        use crate::prop::PropExpr;
-        match e {
-            PropExpr::Leaf(name) => {
-                let b = by_leaf.get(name.as_str()).ok_or_else(|| {
-                    format!("leaf `{name}` has no binding (refused by name)")
-                })?;
-                // Census leaves are unsigned (binding
-                // widths); signedness enters through
-                // casts/sized literals, not the context.
-                Ok((leaf_expr(name, off)?, b.width, false))
-            }
-            PropExpr::CountOnes(name) => {
-                if !by_leaf.contains_key(name.as_str()) {
-                    return Err(format!(
-                        "leaf `{name}` has no binding (refused by name)"
-                    ));
-                }
-                // $countones is exact in both routes: the
-                // monitor evaluates it on the attempt-relative
-                // leaf value, native SVA on the sampled leaf.
-                Ok((
-                    format!("$countones({})", leaf_expr(name, off)?),
-                    ctx.map(|(_, w)| w).unwrap_or(32),
-                    false,
-                ))
-            }
-            PropExpr::Const(v) => {
-                let w = ctx.map(|(_, w)| w).unwrap_or(64);
-                Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
-            }
-            PropExpr::Neg(inner) => {
-                let (x, w, signed) =
-                    arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
-                // Negation at the context width: resize
-                // the operand first.
-                let (x, w) = match ctx {
-                    Some((cs, cw)) if cw > w => (
-                        if cs {
-                            format!("{cw}'($signed({x}))")
-                        } else {
-                            format!("{cw}'($unsigned({x}))")
-                        },
-                        cw,
-                    ),
-                    _ => (x, w),
-                };
-                Ok((format!("(-{x})"), w, signed))
-            }
-            PropExpr::Typed(inner, signed, w) => {
-                let (x, xw, xsigned) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
-                let text = if xw < *w {
-                    // Widening cast extends per the
-                    // operand's signedness, not the
-                    // result type: an unsigned leaf cast
-                    // to a signed type zero-extends.
-                    if xsigned {
-                        format!("{w}'($signed({x}))")
-                    } else {
-                        format!("{w}'($unsigned({x}))")
-                    }
-                } else if xw != *w {
-                    format!("{w}'({x})")
-                } else {
-                    x
-                };
-                Ok((text, *w, *signed))
-            }
-            PropExpr::SizedConst(v, w, signed) => {
-                let mask = if *w >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << w) - 1
-                };
-                let text = if *signed {
-                    format!("{w}'sh{:x}", (*v as u128) & mask)
-                } else {
-                    lit(*v as u128, *w)
-                };
-                Ok((text, *w, *signed))
-            }
-            PropExpr::BitNot(inner) => {
-                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
-                // Bitwise not at the context width:
-                // resize the operand first, then invert
-                // (a cast around ~x would zero-extend
-                // the narrow inversion).
-                let text = match ctx {
-                    Some((cs, cw)) if cw > w => {
-                        if cs {
-                            format!("(~{cw}'($signed({x})))")
-                        } else {
-                            format!("(~{cw}'($unsigned({x})))")
-                        }
-                    }
-                    Some((_, cw)) if cw < w => format!("{cw}'(~{x})"),
-                    _ => format!("(~{x})"),
-                };
-                Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
-            }
-            PropExpr::Reduce(op, inner) => {
-                let (x, _, _) = arith(inner, by_leaf, leaf_expr, None, off, native)?;
-                Ok((format!("({op}{x})"), 1, false))
-            }
-            PropExpr::Ternary(c, a, b) => {
-                fn bool_text(
-                    prop: &Prop,
-                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
-                    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
-                    off: i64,
-                    native: bool,
-                ) -> Result<String, String> {
-                    Ok(match prop {
-                        Prop::Leaf { name, op, value } => {
-                            let bound = by_leaf.get(name.as_str()).ok_or_else(|| {
-                                format!(
-                                    "leaf `{name}` has no binding (refused by name)"
-                                )
-                            })?;
-                            leaf_cmp_expr(
-                                op,
-                                *value,
-                                &format!("({})", leaf_expr(name, off)?),
-                                bound.width,
-                            )?
-                        }
-                        Prop::ArithCmp { lhs, op, rhs } => {
-                            arith_cmp_expr(lhs, op, rhs, by_leaf, leaf_expr, off, native)?
-                        }
-                        Prop::Not(p) => {
-                            format!("(!{})", bool_text(p, by_leaf, leaf_expr, off, native)?)
-                        }
-                        Prop::And(v) => {
-                            let parts: Result<Vec<_>, _> = v
-                                .iter()
-                                .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
-                                .collect();
-                            format!("({})", parts?.join(" && "))
-                        }
-                        Prop::Or(v) => {
-                            let parts: Result<Vec<_>, _> = v
-                                .iter()
-                                .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
-                                .collect();
-                            format!("({})", parts?.join(" || "))
-                        }
-                        Prop::Implies(a, b) => format!(
-                            "(!{} || {})",
-                            bool_text(a, by_leaf, leaf_expr, off, native)?,
-                            bool_text(b, by_leaf, leaf_expr, off, native)?
-                        ),
-                        Prop::Iff(a, b) => format!(
-                            "({} == {})",
-                            bool_text(a, by_leaf, leaf_expr, off, native)?,
-                            bool_text(b, by_leaf, leaf_expr, off, native)?
-                        ),
-                        _ => {
-                            return Err(
-                                "ternary ?: condition is not a boolean expression (named refusal; temporal/liveness/sampled-value condition)"
-                                    .to_string(),
-                            )
-                        }
-                    })
-                }
-                let cond = bool_text(c, by_leaf, leaf_expr, off, native)?;
-                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
-                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
-                Ok((
-                    format!("({cond} ? {x} : {y})"),
-                    wx.max(wy),
-                    sx && sy,
-                ))
-            }
-            PropExpr::Select(base, lo, width) => {
-                if *width == 0 || *width > 128 {
-                    return Err(format!(
-                        "select width {width} outside 1..=128 (named refusal)"
-                    ));
-                }
-                let (x, _, _) = arith(base, by_leaf, leaf_expr, None, off, native)?;
-                let (lo_text, _, _) = arith(lo, by_leaf, leaf_expr, None, off, native)?;
-                let mask = if *width >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << width) - 1
-                };
-                Ok((
-                    format!(
-                        "((($signed({lo_text}) < 0) ? ($unsigned({x}) << $unsigned(-({lo_text}))) : ($unsigned({x}) >> $unsigned({lo_text}))) & {})",
-                        lit(mask, *width)
-                    ),
-                    *width,
-                    false,
-                ))
-            }
-            PropExpr::PastEnabled(inner, n, en) => {
-                if native {
-                    let (x, w, signed) =
-                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
-                    let en_text = sva_bool_expr(en, by_leaf)?.ok_or_else(|| {
-                        "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
-                    })?;
-                    Ok((format!("$past({x}, {n}, {en_text})"), w, signed))
-                } else {
-                    Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into())
-                }
-            }
-            PropExpr::Past(inner, n) => {
-                if native {
-                    let (x, w, signed) =
-                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
-                    Ok((format!("$past({x}, {n})"), w, signed))
-                } else {
-                    arith(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
-                }
-            }
-            PropExpr::Concat(v) => {
-                if v.is_empty() {
-                    return Err(
-                        "empty concatenation {} (named refusal)".to_string()
-                    );
-                }
-                // Operand width at the binding, mirroring
-                // the SMT compiler's bound_width.
-                fn bound_width(
-                    e: &PropExpr,
-                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
-                ) -> Result<u32, String> {
-                    if let Some(w) = e.static_width() {
-                        return Ok(w);
-                    }
-                    match e {
-                        PropExpr::Leaf(name) => by_leaf
-                            .get(name.as_str())
-                            .map(|b| b.width)
-                            .ok_or_else(|| {
-                                format!(
-                                    "leaf `{name}` has no binding (refused by name)"
-                                )
-                            }),
-                        PropExpr::Const(_) => Err(
-                            "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
-                                .to_string(),
-                        ),
-                        PropExpr::Neg(x)
-                        | PropExpr::BitNot(x)
-                        | PropExpr::Past(x, _)
-                        | PropExpr::PastEnabled(x, ..) => {
-                            bound_width(x, by_leaf)
-                        }
-                        PropExpr::Ternary(_, a, b)
-                        | PropExpr::Bin(_, a, b)
-                            if !matches!(
-                                e,
-                                PropExpr::Bin("<<" | ">>" | ">>>", ..)
-                            ) =>
-                        {
-                            match (bound_width(a, by_leaf), bound_width(b, by_leaf)) {
-                                (Ok(x), Ok(y)) => Ok(x.max(y)),
-                                (Ok(x), Err(_)) => Ok(x),
-                                (Err(_), Ok(y)) => Ok(y),
-                                (Err(e), _) => Err(e),
-                            }
-                        }
-                        PropExpr::Bin(_, a, _) => bound_width(a, by_leaf),
-                        PropExpr::Concat(inner)
-                        | PropExpr::StreamConcat(_, _, inner) => {
-                            let mut total = 0u32;
-                            for operand in inner {
-                                total += bound_width(operand, by_leaf)?;
-                            }
-                            Ok(total)
-                        }
-                        other => other.static_width().ok_or_else(|| {
-                            "concatenation operand has no known width (named refusal)"
-                                .to_string()
-                        }),
-                    }
-                }
-                let mut parts = Vec::new();
-                let mut total = 0u32;
-                for operand in v {
-                    let w = bound_width(operand, by_leaf)?;
-                    if w == 0 || total + w > 128 {
-                        return Err(format!(
-                            "concatenation width {} exceeds 128 (named refusal)",
-                            total + w
-                        ));
-                    }
-                    let (x, xw, _) = arith(
-                        operand,
-                        by_leaf,
-                        leaf_expr,
-                        Some((false, w)),
-                        off,
-                        native,
-                    )?;
-                    // Resize to the operand width: a cast
-                    // truncates a wider mathematical form
-                    // (shift amount wider than the lhs) and
-                    // zero-extends a narrower one, matching
-                    // the SMT extract/zext.
-                    let x = if xw != w {
-                        format!("{w}'({x})")
-                    } else {
-                        x
-                    };
-                    parts.push(x);
-                    total += w;
-                }
-                Ok((format!("({{{}}})", parts.join(", ")), total, false))
-            }
-            PropExpr::StreamConcat(reverse, slice, v) => {
-                if *slice == 0 || *slice > 128 {
-                    return Err(format!(
-                        "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
-                    ));
-                }
-                let (text, total, _) = arith(
-                    &PropExpr::Concat(v.clone()),
-                    by_leaf,
-                    leaf_expr,
-                    None,
-                    off,
-                    native,
-                )?;
-                if native {
-                    // Spell the IEEE streaming form over
-                    // the resized operand list. A size
-                    // cast is required: streaming
-                    // concatenation in an implicitly cast
-                    // context (comparison operand) is
-                    // illegal (IEEE 1800 11.4.14,
-                    // Verilator-checked).
-                    let inner = text
-                        .strip_prefix('(')
-                        .and_then(|t| t.strip_suffix(')'))
-                        .unwrap_or(&text);
-                    let op = if *reverse { "<<" } else { ">>" };
-                    Ok((
-                        format!("({total}'({{{op}{slice}{inner}}}))"),
-                        total,
-                        false,
-                    ))
-                } else if !*reverse {
-                    Ok((text, total, false))
-                } else {
-                    // Monitor expansion: slice blocks
-                    // from the right, low block first.
-                    let mut parts = Vec::new();
-                    let mut lo = 0u32;
-                    while lo < total {
-                        let w = (*slice).min(total - lo);
-                        let mask = if w >= 128 {
-                            u128::MAX
-                        } else {
-                            (1u128 << w) - 1
-                        };
-                        parts.push(format!(
-                            "{w}'(({text} >> {lo}) & {})",
-                            lit(mask, w)
-                        ));
-                        lo += w;
-                    }
-                    Ok((
-                        format!("({{{}}})", parts.join(", ")),
-                        total,
-                        false,
-                    ))
-                }
-            }
-            PropExpr::Bin(bop, a, b) => {
-                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
-                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
-                // IEEE signedness: signed only when every
-                // operand is signed (shift: the left
-                // operand alone); one unsigned operand
-                // zero-extends both.
-                let signed = if matches!(*bop, "<<" | ">>" | ">>>") {
-                    sx
-                } else {
-                    sx && sy
-                };
-                let (x, y) = if signed {
-                    (format!("$signed({x})"), format!("$signed({y})"))
-                } else {
-                    (x, y)
-                };
-                // Resize operands to the context width,
-                // matching the SMT compiler: at a binding
-                // that is the IEEE sizing width, so
-                // results truncate there; unbound forms
-                // widen to 128.
-                let target = ctx
-                    .map(|(_, w)| w)
-                    .unwrap_or(128)
-                    .max(wx)
-                    .max(wy);
-                let x = format!("{target}'({x})");
-                let y = format!("{target}'({y})");
-                Ok((format!("({x} {bop} {y})"), target, signed))
-            }
-        }
-    }
-    let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None, base, native)?;
-    let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None, base, native)?;
+    let (x, _, sx) = arith_expr_sv(lhs, by_leaf, leaf_expr, None, base, native)?;
+    let (y, _, sy) = arith_expr_sv(rhs, by_leaf, leaf_expr, None, base, native)?;
     let (x, y) = if sx && sy {
         (format!("$signed({x})"), format!("$signed({y})"))
     } else {
@@ -1492,8 +1565,9 @@ pub fn emit_monitor(
         return Err(format!("monitor: {e}"));
     }
     // IEEE expression sizing at this binding.
-    let bound_prop = named.prop.bind_leaf_widths(&binding_widths(bindings));
-    let prop = &bound_prop;
+    let bound_named = named.bind_leaf_widths(&binding_widths(bindings));
+    let named = &bound_named;
+    let prop = &named.prop;
     if let Some(e) = prop.breadth_error() {
         return Err(format!("monitor: {e}"));
     }
@@ -1503,7 +1577,7 @@ pub fn emit_monitor(
     let by_leaf: BTreeMap<&str, &BoundLeaf> =
         bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
     let mut leaves = std::collections::BTreeSet::new();
-    prop.leaves(&mut leaves);
+    named.leaves(&mut leaves);
     for leaf in &leaves {
         if !by_leaf.contains_key(leaf.as_str()) {
             return Err(format!(
@@ -3836,19 +3910,52 @@ pub fn emit_monitor(
     // Action-block execution in simulation, opt-in so
     // formal synthesis never sees severity calls.
     if let Some(action) = &named.action {
+        let leaf_expr = |leaf: &str, _off: i64| {
+            Ok(leaf_at(leaf, window as i64))
+        };
+        let render_side = |stmts: &[crate::prop::ActionStmt]|
+         -> Result<Vec<String>, String> {
+            let mut lines = Vec::new();
+            for stmt in stmts {
+                let guard_text = match &stmt.guard {
+                    Some(guard) => Some(prop_expr(
+                        guard,
+                        window as i64,
+                        &by_leaf,
+                        &leaf_at,
+                    )?),
+                    None => None,
+                };
+                lines.push(action_stmt_sv(
+                    stmt,
+                    &by_leaf,
+                    &leaf_expr,
+                    window as i64,
+                    false,
+                    guard_text,
+                )?);
+            }
+            Ok(lines)
+        };
+        let pass_lines = render_side(&action.pass)
+            .map_err(|e| format!("monitor: {e}"))?;
+        let fail_lines = render_side(&action.fail)
+            .map_err(|e| format!("monitor: {e}"))?;
         sv.push_str("`ifdef RATCHET_MONITOR_ACTION\n");
         sv.push_str("    always_ff @(posedge clk) begin\n");
-        if let Some(pass) = &action.pass {
-            sv.push_str(&format!(
-                "        if (!rst && hit) {};\n",
-                pass.to_sv()
-            ));
+        if !pass_lines.is_empty() {
+            sv.push_str("        if (!rst && hit) begin\n");
+            for line in &pass_lines {
+                sv.push_str(&format!("            {line};\n"));
+            }
+            sv.push_str("        end\n");
         }
-        if let Some(fail) = &action.fail {
-            sv.push_str(&format!(
-                "        if (!rst && bad) {};\n",
-                fail.to_sv()
-            ));
+        if !fail_lines.is_empty() {
+            sv.push_str("        if (!rst && bad) begin\n");
+            for line in &fail_lines {
+                sv.push_str(&format!("            {line};\n"));
+            }
+            sv.push_str("        end\n");
         }
         sv.push_str("    end\n`endif\n");
     }
@@ -6242,10 +6349,7 @@ fn emit_native_parts(
         .validate_form()
         .map_err(|e| format!("native SVA: {e}"))?;
     // IEEE expression sizing at this binding.
-    let bound_named = NamedProp {
-        prop: named.prop.bind_leaf_widths(&binding_widths(bindings)),
-        ..named.clone()
-    };
+    let bound_named = named.bind_leaf_widths(&binding_widths(bindings));
     let named = &bound_named;
     // Checker packaging + statement clock unwrap
     // (authoring/native-only forms): `InChecker(name,
@@ -6432,7 +6536,7 @@ fn emit_native_parts(
     let by_leaf: BTreeMap<&str, &BoundLeaf> =
         bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
     let mut leaves = std::collections::BTreeSet::new();
-    named.prop.leaves(&mut leaves);
+    named.leaves(&mut leaves);
     for leaf in &leaves {
         if !by_leaf.contains_key(leaf.as_str()) {
             return Err(format!(
@@ -6682,18 +6786,50 @@ fn emit_native_parts(
     // begin/end, IEEE 1800 16.4); pass+else deferred
     // is Verilator-5.055-unparseable (checked), the
     // text is for external tools there.
-    let user_pass = named
-        .action
-        .as_ref()
-        .and_then(|a| a.pass.as_ref())
-        .map(|a| format!("            {};\n", a.to_sv()))
-        .unwrap_or_default();
-    let user_fail = named
-        .action
-        .as_ref()
-        .and_then(|a| a.fail.as_ref())
-        .map(|a| format!("            {};\n", a.to_sv()))
-        .unwrap_or_default();
+    let action_leaf_expr = |leaf: &str, _off: i64| {
+        Ok(format!("leaf_{}", sanitize(leaf)))
+    };
+    let render_action_side =
+        |stmts: &[crate::prop::ActionStmt]|
+         -> Result<Vec<String>, String> {
+            let mut lines = Vec::new();
+            for stmt in stmts {
+                let guard_text = match &stmt.guard {
+                    Some(guard) => Some(
+                        sva_bool_expr(guard, &by_leaf)?.ok_or_else(|| {
+                            "native SVA: action block if/case guard is not a boolean SVA expression (named refusal)"
+                                .to_string()
+                        })?,
+                    ),
+                    None => None,
+                };
+                lines.push(action_stmt_sv(
+                    stmt,
+                    &by_leaf,
+                    &action_leaf_expr,
+                    0,
+                    true,
+                    guard_text,
+                )?);
+            }
+            Ok(lines)
+        };
+    let pass_lines = match &named.action {
+        Some(a) => render_action_side(&a.pass)?,
+        None => Vec::new(),
+    };
+    let fail_lines = match &named.action {
+        Some(a) => render_action_side(&a.fail)?,
+        None => Vec::new(),
+    };
+    let user_pass = pass_lines
+        .iter()
+        .map(|line| format!("            {line};\n"))
+        .collect::<String>();
+    let user_fail = fail_lines
+        .iter()
+        .map(|line| format!("            {line};\n"))
+        .collect::<String>();
     let pass_block = format!(
         "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n{user_pass}        end"
     );
@@ -6780,17 +6916,13 @@ fn emit_native_parts(
                 }
             } else {
                 // Deferred: single-call actions only.
-                let pass_call = named
-                    .action
-                    .as_ref()
-                    .and_then(|a| a.pass.as_ref())
-                    .map(|a| format!(" {}", a.to_sv()))
+                let pass_call = pass_lines
+                    .first()
+                    .map(|line| format!(" {line}"))
                     .unwrap_or_default();
-                let fail_call = named
-                    .action
-                    .as_ref()
-                    .and_then(|a| a.fail.as_ref())
-                    .map(|a| format!(" else {}", a.to_sv()))
+                let fail_call = fail_lines
+                    .first()
+                    .map(|line| format!(" else {line}"))
                     .unwrap_or_default();
                 sv.push_str(&format!(
                     "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: {kind_name}{deferred} ({property}){pass_call}{fail_call};\n        end\n    end\n"
@@ -6880,7 +7012,7 @@ pub fn append_native_sva(
             }
             let mut leaves = std::collections::BTreeSet::new();
             for (n, _) in &group {
-                n.prop.leaves(&mut leaves);
+                n.leaves(&mut leaves);
             }
             let by_leaf: BTreeMap<&str, &BoundLeaf> = checker
                 .bindings
@@ -6910,7 +7042,7 @@ pub fn append_native_sva(
             out.push_str(&format!(", .{c}({c})"));
         }
         let mut leaves = std::collections::BTreeSet::new();
-        named.prop.leaves(&mut leaves);
+        named.leaves(&mut leaves);
         let by_leaf: BTreeMap<&str, &BoundLeaf> =
             bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
         for leaf in &leaves {

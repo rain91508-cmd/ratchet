@@ -1,7 +1,8 @@
 //! SVA statement forms (2026-12-27 syntax audit):
 //! `restrict property`, `cover sequence`, immediate and
 //! deferred (`#0`/`final`) assertions, action blocks
-//! (single severity call pass/`else` fail), `expect`.
+//! (statement lists with format arguments and
+//! if/case guards), `expect`.
 //! Differential gates: sva! surface kind/form/action,
 //! evaluator action events at exact deciding cycles with
 //! mutation controls (restrict vs assert, expect single
@@ -15,13 +16,10 @@
 //! skip-with-lines (failure under
 //! RATCHET_FORMAL_REQUIRE_TOOLS=1).
 
-use ratchet_formal::prop::{
-    ActionOutcome, ActionSeverity, NamedProp, Prop, PropKind, StmtForm,
-};
+use ratchet_formal::prop::{ActionOutcome, ActionSeverity, NamedProp, Prop, PropKind, StmtForm};
 use ratchet_formal::smt::Sort;
 use ratchet_formal::sv::{
-    emit_monitor, emit_native_sva, run_tool, tool_gate, BoundClass, BoundLeaf,
-    Timing,
+    emit_monitor, emit_native_sva, run_tool, tool_gate, BoundClass, BoundLeaf, Timing,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -111,18 +109,18 @@ fn stmt_surface_kinds_forms_actions() {
     );
     assert!(props[0].action.is_none(), "restrict takes no action");
     let cs = props[1].action.as_ref().unwrap();
-    assert_eq!(cs.pass.as_ref().unwrap().severity, ActionSeverity::Display);
-    assert_eq!(cs.pass.as_ref().unwrap().message.as_deref(), Some("hit"));
-    assert!(cs.fail.is_none());
+    assert_eq!(cs.pass[0].severity, ActionSeverity::Display);
+    assert_eq!(cs.pass[0].message.as_deref(), Some("hit"));
+    assert!(cs.fail.is_empty());
     let ia = props[2].action.as_ref().unwrap();
-    assert_eq!(ia.pass.as_ref().unwrap().severity, ActionSeverity::Info);
-    assert_eq!(ia.fail.as_ref().unwrap().severity, ActionSeverity::Error);
+    assert_eq!(ia.pass[0].severity, ActionSeverity::Info);
+    assert_eq!(ia.fail[0].severity, ActionSeverity::Error);
     let df = props[6].action.as_ref().unwrap();
-    assert_eq!(df.fail.as_ref().unwrap().severity, ActionSeverity::Fatal);
-    assert_eq!(df.fail.as_ref().unwrap().finish, Some(1));
+    assert_eq!(df.fail[0].severity, ActionSeverity::Fatal);
+    assert_eq!(df.fail[0].finish, Some(1));
     let ae = props[8].action.as_ref().unwrap();
-    assert!(ae.pass.is_none());
-    assert_eq!(ae.fail.as_ref().unwrap().message, None);
+    assert!(ae.pass.is_empty());
+    assert_eq!(ae.fail[0].message, None);
     for p in &props {
         p.validate_form().unwrap();
     }
@@ -199,7 +197,10 @@ fn stmt_evaluator_action_events_and_mutations() {
     // -- the per-cycle assert above fails there.
     let ex = props[4].action_events(&trace);
     assert_eq!(ex.len(), 1);
-    assert_eq!((ex[0].attempt, ex[0].cycle, ex[0].outcome), (0, 1, ActionOutcome::Pass));
+    assert_eq!(
+        (ex[0].attempt, ex[0].cycle, ex[0].outcome),
+        (0, 1, ActionOutcome::Pass)
+    );
     assert_eq!(props[4].first_violation(&trace), None);
     // Expect mutation: grant never comes within range.
     let bad = rows(&[(1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 1, 0)]);
@@ -224,6 +225,130 @@ fn stmt_evaluator_action_events_and_mutations() {
 }
 
 #[test]
+fn stmt_action_breadth_events_and_mutations() {
+    let props = ratchet::sva! {
+        census(req, grant, count);
+        ap: assert property (@(posedge clk) req |-> ##1 grant)
+            begin
+                $display("pass count=%0d req=%b t=%t eq=%0d", count, req, $time, count == 2);
+                if (count == 2) $info("two");
+                else $warning("notwo %h", count);
+                case (count)
+                    1: $display("one");
+                    2, 3: $display("small");
+                    2: $display("overlap");
+                    default: $display("big");
+                endcase
+            end
+            else begin
+                $error("fail count=%0d", count);
+                $write("tail");
+            end
+        ia: assert (req)
+            begin
+                $display("ia count=%0d", count);
+                if (count == 1) $info("ia-one");
+                else $info("ia-notone");
+            end
+            else begin
+                $warning("ia-fail %0d", count);
+                $display("ia-tail");
+            end
+        cv: cover (req) $displayh(count);
+        fin: assert (req) $info("fin-pass")
+            else begin
+                $error("fin-fail");
+                $finish(1);
+                $display("unreachable");
+            end
+    };
+    // Surface: statement lists, format args, guards.
+    let ap = props[0].action.as_ref().unwrap();
+    assert_eq!(ap.pass.len(), 7, "display + if/else + case items");
+    assert_eq!(ap.fail.len(), 2);
+    assert_eq!(ap.pass[0].args.len(), 4);
+    assert!(ap.pass[1].guard.is_some() && ap.pass[2].guard.is_some());
+    for p in &props {
+        p.validate_form().unwrap();
+    }
+    let trace: Vec<BTreeMap<String, u128>> = [(1, 0, 1), (0, 1, 2), (1, 0, 3), (0, 0, 4)]
+        .iter()
+        .map(|(req, grant, count)| {
+            BTreeMap::from([
+                ("req".to_string(), *req),
+                ("grant".to_string(), *grant),
+                ("count".to_string(), *count),
+            ])
+        })
+        .collect();
+    // Immediate: exact rendered sequence. Cycle 0 pass
+    // count=1/one, cycle 1 fail count=2 + tail,
+    // cycle 2 pass count=3/notone, cycle 3 fail + tail.
+    let ia: Vec<Option<String>> = props[1]
+        .action_events(&trace)
+        .iter()
+        .map(|e| e.rendered.clone())
+        .collect();
+    assert_eq!(
+        ia,
+        vec![
+            Some("ia count=1".into()),
+            Some("ia-one".into()),
+            Some("ia-fail 2".into()),
+            Some("ia-tail".into()),
+            Some("ia count=3".into()),
+            Some("ia-notone".into()),
+            Some("ia-fail 4".into()),
+            Some("ia-tail".into()),
+        ],
+        "immediate action breadth rendered"
+    );
+    // Cover $displayh: hex of count at req cycles.
+    let cv: Vec<Option<String>> = props[2]
+        .action_events(&trace)
+        .iter()
+        .map(|e| e.rendered.clone())
+        .collect();
+    assert_eq!(cv, vec![Some("1".into()), Some("3".into())]);
+    // Concurrent pass at deciding cycle 1 renders the
+    // deciding-cycle count/req/time, if and case pick
+    // exactly one branch (first-match: no "overlap").
+    let ap_events = props[0].action_events(&trace);
+    let at1: Vec<Option<String>> = ap_events
+        .iter()
+        .filter(|e| e.attempt == 0)
+        .map(|e| e.rendered.clone())
+        .collect();
+    assert_eq!(
+        at1,
+        vec![
+            Some("pass count=2 req=0 t=1 eq=1".into()),
+            Some("two".into()),
+            Some("small".into()),
+        ],
+        "concurrent action breadth at deciding cycle"
+    );
+    // Fail attempt 2 decides cycle 3: error + write.
+    let fail: Vec<Option<String>> = ap_events
+        .iter()
+        .filter(|e| e.outcome == ActionOutcome::Fail)
+        .map(|e| e.rendered.clone())
+        .collect();
+    assert_eq!(fail, vec![Some("fail count=4".into()), Some("tail".into())]);
+    // $finish ends the event stream: no unreachable
+    // statement, no later attempts.
+    let fin = props[3].action_events(&trace);
+    let fin_rendered: Vec<Option<String>> = fin.iter().map(|e| e.rendered.clone()).collect();
+    assert_eq!(
+        fin_rendered,
+        vec![Some("fin-pass".into()), Some("fin-fail".into()), None,],
+        "finish truncates action events: {fin:?}"
+    );
+    assert_eq!(fin.last().unwrap().stmt.severity, ActionSeverity::Finish);
+    println!("action breadth events/render/guards exact");
+}
+
+#[test]
 fn stmt_named_refusals() {
     fn expand(src: &str) -> Result<String, String> {
         let ts: proc_macro2::TokenStream = src.parse().expect("tokenizes");
@@ -234,26 +359,71 @@ fn stmt_named_refusals() {
     let census = "census(req, grant, reset, count); ";
     let cases: &[(&str, &str)] = &[
         ("assert (req ##1 grant);", "temporal ## delay in immediate"),
-        ("assert (req |-> grant);", "temporal |-> implication in immediate"),
+        (
+            "assert (req |-> grant);",
+            "temporal |-> implication in immediate",
+        ),
         ("cover (req[*2]);", "temporal [*n] repetition in immediate"),
-        ("assert (s_eventually grant);", "temporal `s_eventually` in immediate"),
+        (
+            "assert (s_eventually grant);",
+            "temporal `s_eventually` in immediate",
+        ),
         (
             "sequence hs; req ##1 grant; endsequence assert (hs);",
             "sequence `hs` in immediate",
         ),
         ("assert #1 (req);", "deferred assert #1"),
         ("restrict (req);", "immediate restrict"),
-        ("restrict property (@(posedge clk) req) $error(\"x\");", "restrict property action block"),
-        ("cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");", "cover action block else"),
-        ("cover sequence (@(posedge clk) req |-> grant);", "cover sequence operand is a property form"),
-        ("cover sequence (@(posedge clk) disable iff (reset) req);", "disable iff in cover sequence"),
+        (
+            "restrict property (@(posedge clk) req) $error(\"x\");",
+            "restrict property action block",
+        ),
+        (
+            "cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");",
+            "cover action block else",
+        ),
+        (
+            "cover sequence (@(posedge clk) req |-> grant);",
+            "cover sequence operand is a property form",
+        ),
+        (
+            "cover sequence (@(posedge clk) disable iff (reset) req);",
+            "disable iff in cover sequence",
+        ),
         ("assert sequence (@(posedge clk) req);", "assert sequence"),
         ("expect (req) $display(\"x\");", "omitted clocking"),
-        ("assert property (@(posedge clk) req) count = 1;", "action block statement"),
-        ("assert property (@(posedge clk) req) begin $info(\"a\"); $info(\"b\"); end", "multiple statements"),
-        ("assert property (@(posedge clk) req) else $error(\"x %0d\", count);", "format arguments"),
-        ("assert property (@(posedge clk) req) else $finish;", "action block $finish"),
-        ("assert property (@(posedge clk) req) else $fatal(3, \"x\");", "$fatal finish number"),
+        (
+            "assert property (@(posedge clk) req) count = 1;",
+            "action block statement",
+        ),
+        (
+            "assert property (@(posedge clk) req) else $monitor(\"x\");",
+            "continuous $monitor",
+        ),
+        (
+            "assert property (@(posedge clk) req) else while (req) $info(\"x\");",
+            "while loop",
+        ),
+        (
+            "assert property (@(posedge clk) req) else $error(\"%m\");",
+            "format conversion `%m`",
+        ),
+        (
+            "assert property (@(posedge clk) req) else $error(\"%0d %0d\", count);",
+            "format string takes 2",
+        ),
+        (
+            "assert property (@(posedge clk) req) else $finish(1, \"x\");",
+            "$finish message/format",
+        ),
+        (
+            "assert #0 (req) begin $info(\"a\"); $info(\"b\"); end",
+            "deferred immediate action block with multiple",
+        ),
+        (
+            "assert property (@(posedge clk) req) else $fatal(3, \"x\");",
+            "$fatal finish number",
+        ),
     ];
     for (src, needle) in cases {
         let e = expand(&format!("{census}{src}"))
@@ -269,14 +439,17 @@ fn stmt_named_refusals() {
         name: None,
         prop: Prop::leaf("a"),
         action: Some(ratchet_formal::prop::ActionBlock {
-            pass: None,
-            fail: Some(ratchet_formal::prop::ActionStmt::new(
+            pass: Vec::new(),
+            fail: vec![ratchet_formal::prop::ActionStmt::new(
                 ActionSeverity::Error,
                 None,
-            )),
+            )],
         }),
     };
-    assert!(bad.validate_form().unwrap_err().contains("pass statement only"));
+    assert!(bad
+        .validate_form()
+        .unwrap_err()
+        .contains("pass statement only"));
     let temporal_imm = NamedProp {
         kind: PropKind::Assert,
         form: StmtForm::Immediate,
@@ -292,10 +465,7 @@ fn stmt_named_refusals() {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ratchet-stmt-{tag}-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("ratchet-stmt-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -320,16 +490,16 @@ fn stmt_monitor_native_differential() {
     let texts: Vec<String> = props
         .iter()
         .map(|p| {
-            emit_native_sva(
-                &format!("chk_{}", p.name.as_deref().unwrap()),
-                p,
-                &binds,
-            )
+            emit_native_sva(&format!("chk_{}", p.name.as_deref().unwrap()), p, &binds)
             .unwrap()
             .sv
         })
         .collect();
-    assert!(texts[0].contains("assert property") && texts[0].contains("$info(\"userpass\")"), "{}", texts[0]);
+    assert!(
+        texts[0].contains("assert property") && texts[0].contains("$info(\"userpass\")"),
+        "{}",
+        texts[0]
+    );
     assert!(texts[1].contains("cover sequence"), "{}", texts[1]);
     assert!(texts[2].contains("ia: assert ("), "{}", texts[2]);
     assert!(texts[3].contains("assert #0 ("), "{}", texts[3]);
@@ -368,15 +538,12 @@ fn stmt_monitor_native_differential() {
         (0, 0, 0),
         (0, 1, 0),
     ];
-    let mut tb = String::from(
-        "module tb;\n    logic clk = 0, rst = 1, a = 0, b = 0, c = 0;\n",
-    );
+    let mut tb = String::from("module tb;\n    logic clk = 0, rst = 1, a = 0, b = 0, c = 0;\n");
     for i in 0..props.len() {
         tb.push_str(&format!("    logic bad{i}, hit{i}, valid{i};\n"));
         let mut leaves = BTreeSet::new();
         props[i].prop.leaves(&mut leaves);
-        let conns: Vec<String> =
-            leaves.iter().map(|l| format!(".in_{l}({l})")).collect();
+        let conns: Vec<String> = leaves.iter().map(|l| format!(".in_{l}({l})")).collect();
         let conns = conns.join(", ");
         tb.push_str(&format!(
             "    mon{i} u_mon{i} (.clk(clk), .rst(rst), {conns}, .bad(bad{i}), .hit(hit{i}), .attempt_valid(valid{i}));\n"
@@ -423,9 +590,17 @@ fn stmt_monitor_native_differential() {
         &dir,
         Duration::from_secs(300),
     );
-    assert!(build.success, "verilator build failed:\n{}\n{}", build.stdout, build.stderr);
+    assert!(
+        build.success,
+        "verilator build failed:\n{}\n{}",
+        build.stdout, build.stderr
+    );
     let run = run_tool(&dir.join("obj/Vtb"), &[], &dir, Duration::from_secs(60));
-    assert!(run.success, "verilator run failed:\n{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.success,
+        "verilator run failed:\n{}\n{}",
+        run.stdout, run.stderr
+    );
     let stdout = format!("{}\n{}", run.stdout, run.stderr);
 
     // Monitor bad/hit deciding cycles per case.
@@ -464,7 +639,11 @@ fn stmt_monitor_native_differential() {
     assert_eq!(mon_bad[2], BTreeSet::from([4]), "ia monitor bad");
     assert_eq!(mon_bad[3], BTreeSet::from([4]), "d0 monitor bad");
     assert_eq!(mon_bad[4], mon_bad[0], "rp monitor bad = ap");
-    assert!(mon_bad[5].is_empty(), "ex monitor bad gated: {:?}", mon_bad[5]);
+    assert!(
+        mon_bad[5].is_empty(),
+        "ex monitor bad gated: {:?}",
+        mon_bad[5]
+    );
     assert_eq!(mon_hit[5], BTreeSet::from([3]), "ex monitor hit gated");
 
     // Native report cycles match monitor for ap/cs/ia.
@@ -480,8 +659,115 @@ fn stmt_monitor_native_differential() {
     assert_eq!(report("FAIL", "ia"), mon_bad[2], "ia native fail = monitor");
     assert!(report("FAIL", "rp").is_empty(), "restrict native silent");
     // User action messages executed.
-    for msg in ["userpass", "userfail", "userhit", "iapass", "iafail", "d0fail"] {
-        assert!(stdout.contains(msg), "action message {msg} missing:\n{stdout}");
+    for msg in [
+        "userpass", "userfail", "userhit", "iapass", "iafail", "d0fail",
+    ] {
+        assert!(
+            stdout.contains(msg),
+            "action message {msg} missing:\n{stdout}"
+        );
     }
     println!("statement monitor/native differential exact");
+}
+
+#[test]
+fn stmt_action_breadth_monitor_native_differential() {
+    // Action-only leaf `count` (not in the property)
+    // must bind and render at the deciding cycle on
+    // both monitor and native routes. Immediate form
+    // decides at the attempt cycle on both routes.
+    let props = ratchet::sva! {
+        census(a, b, count);
+        ia: assert (a)
+            begin
+                $display("ACT pass count=%0d", count);
+                if (count == 1) $display("ACT one");
+                else $display("ACT notone");
+            end
+            else begin
+                $warning("ACT fail count=%0d", count);
+                $display("ACT tail");
+            end
+    };
+    let mut count_bind = binding("count");
+    count_bind.sort = Sort::Bv(4);
+    count_bind.width = 4;
+    let binds = vec![binding("a"), binding("b"), count_bind];
+    let mon = emit_monitor("mon_act", &props[0], &binds).unwrap();
+    let nat = emit_native_sva("chk_act", &props[0], &binds).unwrap();
+    assert!(mon.sv.contains("in_count"), "{}", mon.sv);
+    assert!(nat.sv.contains("in_count"), "{}", nat.sv);
+    assert!(
+        nat.sv
+            .contains("$display(\"ACT pass count=%0d\", leaf_count)"),
+        "{}",
+        nat.sv
+    );
+    let Some(verilator) = tool_gate(
+        "stmt_action_breadth_monitor_native_differential",
+        "RATCHET_FORMAL_VERILATOR",
+        "verilator",
+    ) else {
+        return;
+    };
+    let design = format!("{}{}", mon.sv, nat.sv);
+    // Rows (a,b,count): pass 1/one, fail 2, pass
+    // 3/notone, fail 4.
+    let trace: [(u128, u128, u128); 4] = [(1, 0, 1), (0, 1, 2), (1, 0, 3), (0, 0, 4)];
+    let mut tb = String::from(
+        "module tb;\n    logic clk = 0, rst = 1, a = 0, b = 0;\n    logic [3:0] count = 0;\n    logic bad, hit, valid;\n    mon_act u_mon (.clk(clk), .rst(rst), .in_a(a), .in_count(count), .bad(bad), .hit(hit), .attempt_valid(valid));\n    chk_act u_chk (.clk(clk), .rst(rst), .in_a(a), .in_count(count));\n    initial begin\n        #2 clk = 1; #5 clk = 0; rst = 0;\n",
+    );
+    for (a, b, count) in trace {
+        tb.push_str(&format!(
+            "        a = {a}; b = {b}; count = {count};\n        #4; #1 clk = 1; #5 clk = 0;\n"
+        ));
+    }
+    tb.push_str("        $finish;\n    end\nendmodule\n");
+    let dir = temp_dir("actdiff");
+    std::fs::write(dir.join("design.sv"), &design).unwrap();
+    std::fs::write(dir.join("tb.sv"), &tb).unwrap();
+    let build = run_tool(
+        &verilator,
+        &[
+            "--binary",
+            "--assert",
+            "-Wno-fatal",
+            "-DRATCHET_MONITOR_ACTION",
+            "-j",
+            "2",
+            "--top-module",
+            "tb",
+            "-Mdir",
+            "obj",
+            "design.sv",
+            "tb.sv",
+        ],
+        &dir,
+        Duration::from_secs(300),
+    );
+    assert!(
+        build.success,
+        "verilator build failed:\n{}\n{}",
+        build.stdout, build.stderr
+    );
+    let run = run_tool(&dir.join("obj/Vtb"), &[], &dir, Duration::from_secs(60));
+    assert!(
+        run.success,
+        "verilator run failed:\n{}\n{}",
+        run.stdout, run.stderr
+    );
+    let stdout = format!("{}\n{}", run.stdout, run.stderr);
+    // Monitor + native: every message twice.
+    for (msg, n) in [
+        ("ACT pass count=1", 2),
+        ("ACT one", 2),
+        ("ACT pass count=3", 2),
+        ("ACT notone", 2),
+        ("ACT fail count=2", 2),
+        ("ACT fail count=4", 2),
+        ("ACT tail", 4),
+    ] {
+        assert_eq!(stdout.matches(msg).count(), n, "{msg} count in:\n{stdout}");
+    }
+    println!("action breadth monitor/native differential exact");
 }
