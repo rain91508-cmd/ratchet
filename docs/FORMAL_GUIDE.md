@@ -727,8 +727,27 @@ clocking events `req |-> @(negedge clk2) grant` /
 default clocking on other clocks, `seq.matched`, and
 checker declarations `checker name [(input formals)];
 statements endchecker [: name]` (formals are census
-ports for the body; statements flatten wrapped in
-`Prop::InChecker`). Combinators: `Prop::clocked(edge,
+ports for the body, with optional default actuals
+`b = grant`), and checker instantiation
+`chk u1 (.a(req), .b(grant)), u2 (reset, req);`
+(positional / named / empty = default actuals;
+port connections may be omitted when every formal
+has a default). Instantiation expands the body by
+formal substitution in the declaration scope,
+identical to the inline spelling on every route —
+a single-clock instance evaluates, proves, and
+monitors like the inline statements, statement
+names prefixed `instance.` (nested instantiation,
+a checker instantiating an earlier checker,
+expands the same way, prefix per level; a clock
+formal actual substitutes the clock signal, so a
+multi-clock instance stays native-only). A checker
+never instantiated in the block keeps the
+declaration packaging (statements flatten wrapped
+in `Prop::InChecker`); an instantiated checker's
+packaging is suppressed, since the instance is
+what executes and emitting both would double every
+statement natively. Combinators: `Prop::clocked(edge,
 signal, p)`, `Prop::matched(seq)`,
 `Prop::in_checker(name, p)`; `@(posedge clk)` spelled
 anywhere is the identity and keeps every route.
@@ -739,12 +758,14 @@ declaration (`emit_native_checker`, grouped by
 `append_native_sva`), and the checker/statement-clock
 spelling is Verilator-differential. Nested clocking
 events and `.matched` are Verilator-5.055 unsupported
-(checked) — external formal-tool text. Checker
-instantiation inside sva!, nested checkers,
-output/inout/ref or packed-dimension checker
-formals, clocking-event expressions, and a `$past`
-history guard under a non-single-tick statement
-clock refuse by name.
+(checked) — external formal-tool text. Nested
+checker declarations, recursive checker
+instantiation, unnamed checker instantiation,
+checker parameter overrides and array instance
+ranges, output/inout/ref or packed-dimension
+checker formals, clocking-event expressions, and a
+`$past` history guard under a non-single-tick
+statement clock refuse by name.
 
 ```rust
 let multiclock = ratchet::sva! {
@@ -758,6 +779,14 @@ let multiclock = ratchet::sva! {
         p4: cover property (@(posedge clk) grant);
     endchecker : chk
 };
+let checker_inst = ratchet::sva! {
+    census(req, grant, reset, busy);
+    checker hs(input logic a, b = grant, input c);
+        p_resp: assert property (@(posedge clk) disable iff (c) a |-> ##1 b);
+    endchecker
+    hs u1 (.a(req), .c(reset));
+    hs u2 (busy, req, reset);
+};
 ```
 
 Named-refusal catalogue (outside the fragment, refused
@@ -767,7 +796,9 @@ match-item subroutine calls, local use after a
 variable-length delay, recursive/shadowing `let`,
 `.triggered` on a let, second default clocking /
 default disable, clocking block items, nested
-checker declarations, checker instantiation in sva!,
+checker declarations, recursive/unnamed checker
+instantiation, checker parameter overrides and
+array instance ranges,
 directional/packed-dimension/unused checker formals,
 `bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,

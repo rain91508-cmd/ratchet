@@ -129,9 +129,52 @@ fn sva_missing_constructs_refuse_by_name() {
             "checker chk(unused); assert property (@(posedge clk) req); endchecker",
             "unused checker formal",
         ),
+        // Checker instantiation landed 2026-12-27
+        // (expansion identical to inline; supported
+        // forms below); malformed instances refuse.
         (
             "checker chk; assert property (@(posedge clk) req); endchecker chk(req);",
-            "checker instantiation",
+            "unnamed checker instantiation",
+        ),
+        (
+            "chk u1 (req);",
+            "no checker `chk` declared",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (req, grant);",
+            "too many actuals",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (.b(req));",
+            "has no formal",
+        ),
+        (
+            "checker chk(a, b); assert property (@(posedge clk) a |-> b); endchecker chk u1 (req);",
+            "has no actual and no default",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (req), u1 (grant);",
+            "duplicates an instance name",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk req (grant);",
+            "shadows an existing binding",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk #(1) u1 (req);",
+            "checker parameter override",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 [2] (req);",
+            "checker array instance range",
+        ),
+        (
+            "checker chk(a); chk u_in (a); endchecker",
+            "recursive checker instantiation",
+        ),
+        (
+            "checker chk(a = ); assert property (@(posedge clk) a); endchecker",
+            "default actual missing",
         ),
         (
             "assert property (@(posedge clk + grant) req);",
@@ -660,6 +703,12 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk2) (req ##1 grant).matched |-> grant);",
         "checker chk(input logic clk2, req, grant); assert property (@(posedge clk2) req |-> grant); endchecker",
         "checker chk; p1: assert property (@(posedge clk) req); cover property (@(posedge clk2) grant); endchecker : chk",
+        "checker chk(a, b = grant); assert property (@(posedge clk) a |-> b); endchecker chk u1 (req);",
+        "checker chk(a, b); assert property (@(posedge clk) a |-> b); endchecker chk u1 (.b(grant), .a(req)), u2 (busy, done);",
+        "checker chk(a = req, b = grant); assert property (@(posedge clk) a |-> b); endchecker chk u1;",
+        "checker inner(a, b); assert property (@(posedge clk) a |-> b); endchecker checker outer(x, y); inner u_in (x, y); endchecker outer u_out (req, grant);",
+        "checker chk(fclk, a); assert property (@(posedge fclk) a); endchecker chk u1 (clk2, req);",
+        "checker chk(a); assert property (@(posedge clk) a); endchecker chk: assert property (@(posedge clk) req);",
         "checker: assert property (@(posedge clk) req);",
         "let: assert property (@(posedge clk) req);",
         "default: assert property (@(posedge clk) req);",

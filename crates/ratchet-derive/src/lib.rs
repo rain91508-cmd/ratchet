@@ -10152,6 +10152,57 @@ struct SvaDecl {
     body: Vec<proc_macro2::TokenTree>,
 }
 
+/// A checker declaration template (IEEE 1800 17):
+/// formals + body tokens + the declaration-time scope
+/// (census / sequences / specs / lets / parameters /
+/// clocking blocks / earlier checkers). A declaration
+/// that is never instantiated in the block emits its
+/// statements wrapped in `Prop::InChecker` (native
+/// checker packaging, the pre-instantiation surface);
+/// an instantiation expands the body by formal
+/// substitution in the declaration scope (actuals
+/// resolve in the instance scope), identical to the
+/// inline spelling, and the declaration packaging is
+/// suppressed -- declaration alone is inert in IEEE,
+/// the instance is what executes, so emitting both
+/// would double every statement natively.
+#[derive(Clone)]
+struct SvaChecker {
+    formals: Vec<SvaFormal>,
+    body: Vec<proc_macro2::TokenTree>,
+    census: Vec<String>,
+    sequences: std::collections::HashMap<String, SvaDecl>,
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    lets: std::collections::HashMap<String, SvaDecl>,
+    params: std::collections::HashMap<String, i128>,
+    clockings: std::collections::HashMap<String, (String, String)>,
+    checkers: std::collections::HashMap<String, SvaChecker>,
+}
+
+/// Scope threaded into a nested sva! expansion
+/// (checker body / checker instance body).
+#[derive(Clone, Default)]
+struct SvaContext {
+    census: Vec<String>,
+    sequences: std::collections::HashMap<String, SvaDecl>,
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    lets: std::collections::HashMap<String, SvaDecl>,
+    params: std::collections::HashMap<String, i128>,
+    clockings: std::collections::HashMap<String, (String, String)>,
+    checkers: std::collections::HashMap<String, SvaChecker>,
+    checker_stack: Vec<String>,
+    default_clocking: Option<(String, String)>,
+    default_disable: Option<Vec<proc_macro2::TokenTree>>,
+}
+
+struct SvaExpandOut {
+    props: Vec<TokenStream2>,
+    /// Checkers instantiated anywhere in this expansion
+    /// (declaration packaging for these is suppressed
+    /// by the scope that declared them).
+    instantiated: std::collections::HashSet<String>,
+}
+
 struct SvaParser {
     toks: Vec<proc_macro2::TokenTree>,
     pos: usize,
@@ -16958,16 +17009,23 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
 }
 
 fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
+    Ok(expand_sva_props_ctx(input, SvaContext::default())?.props)
+}
+
+fn expand_sva_props_ctx(
+    input: TokenStream2,
+    ctx: SvaContext,
+) -> syn::Result<SvaExpandOut> {
     let mut p = SvaParser {
         toks: input.into_iter().collect(),
         pos: 0,
-        census: Vec::new(),
-        sequences: std::collections::HashMap::new(),
-        specs: std::collections::HashMap::new(),
-        lets: std::collections::HashMap::new(),
+        census: ctx.census.clone(),
+        sequences: ctx.sequences.clone(),
+        specs: ctx.specs.clone(),
+        lets: ctx.lets.clone(),
         spec_stack: Vec::new(),
-        params: std::collections::HashMap::new(),
-        clockings: std::collections::HashMap::new(),
+        params: ctx.params.clone(),
+        clockings: ctx.clockings.clone(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
     // Default clocking / clocking blocks / default
@@ -16979,10 +17037,21 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
     // disable applies to later concurrent statements
     // without an explicit `disable iff` (explicit
     // overrides, IEEE 1800 16.15, Verilator-checked).
-    let mut default_clocking: Option<(String, String)> = None;
-    let mut checkers: std::collections::HashSet<String> =
+    let mut default_clocking: Option<(String, String)> =
+        ctx.default_clocking.clone();
+    let mut checkers: std::collections::HashMap<String, SvaChecker> =
+        ctx.checkers.clone();
+    let checker_stack: Vec<String> = ctx.checker_stack.clone();
+    let mut default_disable: Option<Vec<proc_macro2::TokenTree>> =
+        ctx.default_disable.clone();
+    let mut instantiated: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    let mut default_disable: Option<Vec<proc_macro2::TokenTree>> = None;
+    // (checker name, out range) of declaration
+    // packaging emitted in this scope; suppressed at
+    // the end for checkers instantiated in this block.
+    let mut decl_ranges: Vec<(String, usize, usize)> = Vec::new();
+    let mut instance_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     while p.peek().is_some() {
         if p.eat_punct(';') {
             continue;
@@ -16992,7 +17061,15 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             while sub.peek().is_some() {
                 match sub.next() {
                     Some(proc_macro2::TokenTree::Ident(id)) => {
-                        p.census.push(id.to_string())
+                        let nm = id.to_string();
+                        if checkers.contains_key(&nm)
+                            || instance_names.contains(&nm)
+                        {
+                            return Err(p.err(format!(
+                                "sva!: census leaf `{nm}` shadows a checker/instance binding (named refusal)"
+                            )));
+                        }
+                        p.census.push(nm)
                     }
                     Some(proc_macro2::TokenTree::Punct(punct))
                         if punct.as_char() == ',' => {}
@@ -17072,6 +17149,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.specs.contains_key(&name)
                     || p.lets.contains_key(&name)
                     || p.clockings.contains_key(&name)
+                    || checkers.contains_key(&name)
+                    || instance_names.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` shadows an existing binding (named refusal)"
@@ -17149,6 +17228,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 || p.specs.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || checkers.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: let `{name}` shadows an existing binding (named refusal)"
@@ -17321,6 +17402,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.specs.contains_key(name)
                     || p.lets.contains_key(name)
                     || p.params.contains_key(name)
+                    || checkers.contains_key(name)
+                    || instance_names.contains(name)
                 {
                     return Err(p.err(format!(
                         "sva!: clocking `{name}` shadows an existing binding (named refusal)"
@@ -17387,15 +17470,19 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             continue;
         }
         // Checker declaration (IEEE 1800 17, 2026-12-27
-        // multi-clock/checker authoring): `checker name
-        // [(formals)]; statements endchecker [: name]`.
-        // Formals are census ports for the body
-        // (`input logic clk2`, `req`, ...); body
+        // multi-clock/checker authoring; instantiation
+        // same day): `checker name [(formals)];
+        // statements endchecker [: name]`. Formals are
+        // census ports for the body (`input logic clk2`,
+        // `req`, `b = grant` default actual); body
         // statements expand by the ordinary sva! grammar
-        // (own census/clocking/sequence scope seeded with
-        // the outer census + formals) and flatten wrapped
-        // in Prop::InChecker (native-SVA only packaging).
-        // Checker instantiation in sva! refuses by name.
+        // in the declaration scope + formals. The
+        // declaration is stored as a template for
+        // instantiation (below); if never instantiated
+        // in this block its statements flatten wrapped
+        // in Prop::InChecker (native-SVA only packaging),
+        // if instantiated the packaging is suppressed
+        // and each instance expands inline.
         if p.peek_ident("checker")
             && !matches!(p.toks.get(p.pos + 1),
                 Some(proc_macro2::TokenTree::Punct(punct))
@@ -17411,20 +17498,20 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     ))
                 }
             };
-            if checkers.contains(&name)
+            if checkers.contains_key(&name)
                 || p.census.contains(&name)
                 || p.sequences.contains_key(&name)
                 || p.specs.contains_key(&name)
                 || p.lets.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: checker `{name}` shadows an existing binding (named refusal)"
                 )));
             }
-            checkers.insert(name.clone());
-            let mut formals: Vec<String> = Vec::new();
+            let mut formals: Vec<SvaFormal> = Vec::new();
             if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
                 if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
             {
@@ -17436,7 +17523,43 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 };
                 if !arg_toks.is_empty() {
                     for part in SvaParser::split_commas(&arg_toks) {
-                        let idents: Vec<String> = part
+                        if part.is_empty() {
+                            return Err(p.err(format!(
+                                "sva!: empty formal in checker `{name}` port list (named refusal)"
+                            )));
+                        }
+                        // [input] [type] name [= default];
+                        // output/inout/ref and packed
+                        // dimensions refuse by name.
+                        let eq = part.iter().position(|t| {
+                            matches!(t, proc_macro2::TokenTree::Punct(punct)
+                                if punct.as_char() == '=')
+                        });
+                        let (head, default) = match eq {
+                            Some(k)
+                                if !matches!(part.get(k + 1),
+                                    Some(proc_macro2::TokenTree::Punct(punct))
+                                        if punct.as_char() == '=') =>
+                            {
+                                let d = part[k + 1..].to_vec();
+                                if d.is_empty() {
+                                    return Err(p.err(format!(
+                                        "sva!: checker formal default actual missing in checker `{name}` (named refusal)"
+                                    )));
+                                }
+                                (&part[..k], Some(d))
+                            }
+                            _ => (&part[..], None),
+                        };
+                        if head.iter().any(|t| matches!(t,
+                            proc_macro2::TokenTree::Group(g)
+                                if g.delimiter() == proc_macro2::Delimiter::Bracket))
+                        {
+                            return Err(p.refused(&format!(
+                                "packed-dimension checker formal in checker `{name}` (scalar ports only; widths come from the binding)"
+                            )));
+                        }
+                        let idents: Vec<String> = head
                             .iter()
                             .filter_map(|t| match t {
                                 proc_macro2::TokenTree::Ident(id) => {
@@ -17445,16 +17568,6 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                 _ => None,
                             })
                             .collect();
-                        // [input] [type] name; output/inout/
-                        // ref and packed dimensions refuse.
-                        if part.iter().any(|t| matches!(t,
-                            proc_macro2::TokenTree::Group(g)
-                                if g.delimiter() == proc_macro2::Delimiter::Bracket))
-                        {
-                            return Err(p.refused(&format!(
-                                "packed-dimension checker formal in checker `{name}` (scalar ports only; widths come from the binding)"
-                            )));
-                        }
                         if idents.iter().any(|i| {
                             matches!(i.as_str(), "output" | "inout" | "ref")
                         }) {
@@ -17462,11 +17575,12 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                 "directional checker formal (output/inout/ref) in checker `{name}` (input ports only)"
                             )));
                         }
-                        let formal = idents.last().cloned().ok_or_else(|| {
-                            p.err(format!(
-                                "sva!: checker formal name expected in checker `{name}` (named refusal)"
-                            ))
-                        })?;
+                        if head.len() != idents.len() || idents.is_empty() {
+                            return Err(p.refused(&format!(
+                                "checker formal form in checker `{name}` (spell [input] [logic] name [= default])"
+                            )));
+                        }
+                        let formal = idents.last().cloned().unwrap();
                         if idents.len() > 3
                             || idents[..idents.len() - 1].iter().any(|i| {
                                 !matches!(
@@ -17478,15 +17592,19 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                             })
                         {
                             return Err(p.refused(&format!(
-                                "checker formal form in checker `{name}` (spell [input] [logic] name)"
+                                "checker formal form in checker `{name}` (spell [input] [logic] name [= default])"
                             )));
                         }
-                        if formals.contains(&formal) {
+                        if formals.iter().any(|f| f.name == formal) {
                             return Err(p.err(format!(
                                 "sva!: checker formal `{formal}` declared twice in checker `{name}` (named refusal)"
                             )));
                         }
-                        formals.push(formal);
+                        formals.push(SvaFormal {
+                            name: formal,
+                            kind: "data",
+                            default,
+                        });
                     }
                 }
             }
@@ -17496,7 +17614,9 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 )));
             }
             // Body tokens up to endchecker; nested checker
-            // declarations refuse by name.
+            // declarations refuse by name (instantiating
+            // an earlier checker in the body is supported
+            // and expands inline).
             let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
             loop {
                 match p.peek().cloned() {
@@ -17518,7 +17638,7 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                     if punct.as_char() == ':') =>
                     {
                         return Err(p.refused(&format!(
-                            "nested checker declaration inside checker `{name}` (checker statements are top-level only)"
+                            "nested checker declaration inside checker `{name}` (declare checkers at block level; instantiating an earlier checker in the body is supported)"
                         )));
                     }
                     Some(t) => {
@@ -17541,7 +17661,9 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             }
             p.eat_punct(';');
             // An unused formal would silently drop from
-            // the emitted checker ports: refuse by name.
+            // the emitted checker ports / instance
+            // actuals: refuse by name. Use in another
+            // formal's default counts.
             fn tok_mentions(
                 toks: &[proc_macro2::TokenTree],
                 name: &str,
@@ -17558,38 +17680,76 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 })
             }
             for formal in &formals {
-                if !tok_mentions(&body, formal) {
+                let used = tok_mentions(&body, &formal.name)
+                    || formals.iter().any(|f| {
+                        f.default
+                            .as_ref()
+                            .is_some_and(|d| tok_mentions(d, &formal.name))
+                    });
+                if !used {
                     return Err(p.refused(&format!(
-                        "unused checker formal `{formal}` in checker `{name}` (formals are census ports; an unused formal would drop from the emitted checker)"
+                        "unused checker formal `{}` in checker `{name}` (formals are census ports; an unused formal would drop from the emitted checker)",
+                        formal.name
                     )));
                 }
             }
-            // Seed body census with outer census + formals.
-            let mut seed: Vec<proc_macro2::TokenTree> = Vec::new();
-            let census_names: Vec<String> = p
-                .census
-                .iter()
-                .cloned()
-                .chain(formals.iter().cloned())
-                .collect();
-            if !census_names.is_empty() {
-                let names: Vec<TokenStream2> = census_names
-                    .iter()
-                    .map(|n| {
-                        let id = syn::Ident::new(n, proc_macro2::Span::call_site());
-                        quote!(#id)
-                    })
-                    .collect();
-                seed.extend(quote!(census(#(#names),*);).into_iter());
+            // Store the template (declaration scope; the
+            // checker sees itself so recursive
+            // instantiation refuses by name, and earlier
+            // checkers so nested instantiation expands).
+            let mut template = SvaChecker {
+                formals,
+                body: body.clone(),
+                census: p.census.clone(),
+                sequences: p.sequences.clone(),
+                specs: p.specs.clone(),
+                lets: p.lets.clone(),
+                params: p.params.clone(),
+                clockings: p.clockings.clone(),
+                checkers: checkers.clone(),
+            };
+            template
+                .checkers
+                .insert(name.clone(), template.clone());
+            checkers.insert(name.clone(), template.clone());
+            // Expand the body in the declaration scope +
+            // formals for the declaration packaging
+            // (suppressed later if instantiated). The
+            // outer default clocking/disable do not leak
+            // into the checker scope.
+            let mut census = template.census.clone();
+            for f in &template.formals {
+                if !census.contains(&f.name) {
+                    census.push(f.name.clone());
+                }
             }
-            seed.extend(body);
-            let inner = expand_sva_props(seed.into_iter().collect())?;
-            if inner.is_empty() {
+            let inner = expand_sva_props_ctx(
+                body.into_iter().collect(),
+                SvaContext {
+                    census,
+                    sequences: template.sequences.clone(),
+                    specs: template.specs.clone(),
+                    lets: template.lets.clone(),
+                    params: template.params.clone(),
+                    clockings: template.clockings.clone(),
+                    checkers: template.checkers.clone(),
+                    checker_stack: {
+                        let mut st = checker_stack.clone();
+                        st.push(name.clone());
+                        st
+                    },
+                    default_clocking: None,
+                    default_disable: None,
+                },
+            )?;
+            if inner.props.is_empty() {
                 return Err(p.err(format!(
                     "sva!: checker `{name}` body has no statements (named refusal)"
                 )));
             }
-            for np in inner {
+            instantiated.extend(inner.instantiated);
+            let start = out.len();
+            for np in inner.props {
                 out.push(quote!(::ratchet_formal::prop::NamedProp {
                     prop: ::ratchet_formal::prop::Prop::InChecker(
                         #name.to_string(),
@@ -17598,6 +17758,7 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     ..#np
                 }));
             }
+            decl_ranges.push((name.clone(), start, out.len()));
             continue;
         }
         if p.eat_ident("spec") {
@@ -17642,6 +17803,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 || p.sequences.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || checkers.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: spec `{name}` shadows an existing binding (named refusal)"
@@ -17677,6 +17840,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.lets.contains_key(&name)
                     || p.params.contains_key(&name)
                     || p.clockings.contains_key(&name)
+                    || checkers.contains_key(&name)
+                    || instance_names.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` defined twice (named refusal)"
@@ -17922,14 +18087,221 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 "${fname} assertion control/system task at statement level"
             )));
         }
-        // Checker instantiation in sva! refuses by name
-        // (the declaration is native-emission packaging;
-        // instantiate the emitted checker in SV / bind).
+        // Checker instantiation (IEEE 1800 17):
+        // `chk u1 (.a(req), .b(grant)), u2 (reset, req);`
+        // Positional / named `.formal(expr)` / empty =
+        // default actuals, formal defaults; the body
+        // expands by formal substitution in the
+        // declaration scope (actuals resolve against the
+        // instance scope census), identical to the
+        // inline spelling on every route, statement
+        // names prefixed `instance.`. A label spelled
+        // with the checker name (`chk: assert ...`)
+        // stays a label. Parameter overrides and array
+        // instance ranges refuse by name.
         if let Some(proc_macro2::TokenTree::Ident(id)) = p.peek().cloned() {
             let nm = id.to_string();
-            if checkers.contains(&nm) {
+            let label_form = matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':');
+            if checkers.contains_key(&nm) && !label_form {
+                if checker_stack.iter().any(|n| n == &nm) {
+                    return Err(p.err(format!(
+                        "sva!: recursive checker instantiation `{nm}` (expansion cycle {} -> {nm}; named refusal)",
+                        checker_stack.join(" -> ")
+                    )));
+                }
+                if checker_stack.len() >= 16 {
+                    return Err(p.err(format!(
+                        "sva!: checker instantiation depth cap 16 exceeded at `{nm}` (named refusal)"
+                    )));
+                }
+                let template = checkers.get(&nm).cloned().unwrap();
+                p.pos += 1;
+                if p.peek_punct('#') {
+                    return Err(p.refused(&format!(
+                        "checker parameter override `#{nm}(..)` / `{nm} #(..)` (checker parameters are in-block parameter declarations; no override surface)"
+                    )));
+                }
+                loop {
+                    let inst = match p.next() {
+                        Some(proc_macro2::TokenTree::Ident(id)) => {
+                            id.to_string()
+                        }
+                        Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Parenthesis =>
+                        {
+                            return Err(p.refused(&format!(
+                                "unnamed checker instantiation `{nm}(..)` (spell `{nm} instance_name (..)`)"
+                            )));
+                        }
+                        other => {
+                            return Err(p.err(format!(
+                                "sva!: checker instance name expected after `{nm}`, got {:?} (named refusal)",
+                                other.map(|t| t.to_string())
+                            )));
+                        }
+                    };
+                    if instance_names.contains(&inst)
+                        || checkers.contains_key(&inst)
+                        || p.census.contains(&inst)
+                        || p.sequences.contains_key(&inst)
+                        || p.specs.contains_key(&inst)
+                        || p.lets.contains_key(&inst)
+                        || p.params.contains_key(&inst)
+                        || p.clockings.contains_key(&inst)
+                    {
+                        return Err(p.err(format!(
+                            "sva!: checker instance `{inst}` shadows an existing binding or duplicates an instance name (named refusal)"
+                        )));
+                    }
+                    instance_names.insert(inst.clone());
+                    if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Bracket)
+                    {
+                        return Err(p.refused(&format!(
+                            "checker array instance range `{nm} {inst} [..]` (instantiate each element by name)"
+                        )));
+                    }
+                    // Port connections optional when every
+                    // formal has a default (or none).
+                    let actuals: Vec<Vec<proc_macro2::TokenTree>> =
+                        if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Parenthesis)
+                        {
+                            let arg_toks: Vec<proc_macro2::TokenTree> =
+                                match p.next() {
+                                    Some(proc_macro2::TokenTree::Group(g)) => {
+                                        g.stream().into_iter().collect()
+                                    }
+                                    _ => unreachable!(),
+                                };
+                            if arg_toks.is_empty() {
+                                Vec::new()
+                            } else {
+                                SvaParser::split_commas(&arg_toks)
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    let decl = SvaDecl {
+                        property: false,
+                        formals: template.formals.clone(),
+                        locals: Vec::new(),
+                        body: template.body.clone(),
+                    };
+                    let args =
+                        p.resolve_actuals(&nm, &decl, Some(actuals))?;
+                    let mut expanded = Vec::new();
+                    p.substitute_formals(
+                        &nm,
+                        &template.body,
+                        &template.formals,
+                        &args,
+                        &mut expanded,
+                    )?;
+                    // Declaration scope for the body,
+                    // instance scope for the actuals:
+                    // census union; sequences/specs/lets/
+                    // params/clockings merge with the
+                    // declaration scope winning conflicts.
+                    let mut census = template.census.clone();
+                    for c in &p.census {
+                        if !census.contains(c) {
+                            census.push(c.clone());
+                        }
+                    }
+                    let mut sequences = p.sequences.clone();
+                    sequences.extend(template.sequences.clone());
+                    let mut specs = p.specs.clone();
+                    specs.extend(template.specs.clone());
+                    let mut lets = p.lets.clone();
+                    lets.extend(template.lets.clone());
+                    let mut params = p.params.clone();
+                    params.extend(template.params.clone());
+                    let mut clockings = p.clockings.clone();
+                    clockings.extend(template.clockings.clone());
+                    let inner = expand_sva_props_ctx(
+                        expanded.into_iter().collect(),
+                        SvaContext {
+                            census,
+                            sequences,
+                            specs,
+                            lets,
+                            params,
+                            clockings,
+                            checkers: template.checkers.clone(),
+                            checker_stack: {
+                                let mut st = checker_stack.clone();
+                                st.push(nm.clone());
+                                st
+                            },
+                            default_clocking: None,
+                            default_disable: None,
+                        },
+                    )?;
+                    instantiated.insert(nm.clone());
+                    instantiated.extend(inner.instantiated);
+                    let total = inner.props.len();
+                    for (i, np) in inner.props.into_iter().enumerate() {
+                        out.push(quote!({
+                            let __ratchet_np = #np;
+                            ::ratchet_formal::prop::NamedProp {
+                                name: Some(match __ratchet_np.name {
+                                    Some(__n) => format!("{}.{}", #inst, __n),
+                                    None if #total > 1 => {
+                                        format!("{}.{}", #inst, #i)
+                                    }
+                                    None => #inst.to_string(),
+                                }),
+                                ..__ratchet_np
+                            }
+                        }));
+                    }
+                    if p.eat_punct(',') {
+                        continue;
+                    }
+                    p.expect_punct(';')?;
+                    break;
+                }
+                continue;
+            }
+            // Instantiation-shaped statement naming no
+            // declared checker: refuse by name rather
+            // than a generic expected-assert error.
+            let inst_shaped = !label_form
+                && p.keyword_refusal(&nm).is_none()
+                && !matches!(
+                    nm.as_str(),
+                    "assert" | "assume" | "cover" | "restrict"
+                        | "expect" | "sequence" | "property"
+                        | "checker" | "let" | "spec" | "census"
+                        | "clocking" | "default" | "parameter"
+                        | "localparam" | "function" | "bind"
+                        | "module" | "interface" | "program"
+                        | "package" | "class" | "typedef"
+                        | "enum" | "struct" | "union" | "generate"
+                        | "initial" | "always" | "always_ff"
+                        | "always_comb" | "always_latch" | "assign"
+                        | "task" | "import" | "export" | "extends"
+                        | "implements" | "virtual" | "static"
+                        | "const" | "var" | "genvar" | "wire"
+                        | "logic" | "bit" | "reg" | "int"
+                        | "integer" | "time" | "event" | "input"
+                        | "output" | "inout" | "ref" | "local"
+                        | "untyped" | "signed" | "unsigned"
+                )
+                && matches!(p.toks.get(p.pos + 1),
+                    Some(proc_macro2::TokenTree::Ident(_)))
+                && matches!(p.toks.get(p.pos + 2),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter()
+                            == proc_macro2::Delimiter::Parenthesis);
+            if inst_shaped {
                 return Err(p.refused(&format!(
-                    "checker instantiation `{nm}(..)` in sva! (declare the checker and instantiate the emitted native checker in SV, or append_native_sva bind)"
+                    "checker instantiation `{nm} ..` with no checker `{nm}` declared earlier in this sva! block (declare the checker before instantiating it)"
                 )));
             }
         }
@@ -18234,7 +18606,25 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             action: #action_ts,
         }));
     }
-    Ok(out)
+    // Suppress declaration packaging for checkers
+    // instantiated in this block (the instance
+    // expansion is what executes; emitting both would
+    // double every statement natively).
+    let suppressed: std::collections::HashSet<usize> = decl_ranges
+        .iter()
+        .filter(|(name, _, _)| instantiated.contains(name))
+        .flat_map(|(_, lo, hi)| *lo..*hi)
+        .collect();
+    let props = out
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !suppressed.contains(i))
+        .map(|(_, np)| np)
+        .collect();
+    Ok(SvaExpandOut {
+        props,
+        instantiated,
+    })
 }
 
 

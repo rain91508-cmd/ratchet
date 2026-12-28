@@ -213,6 +213,20 @@ fn guide_multiclock_checker_examples() {
     assert!(multiclock
         .iter()
         .all(|p| p.prop.native_only_error().is_some()));
+    let checker_inst = ratchet::sva! {
+        census(req, grant, reset, busy);
+        checker hs(input logic a, b = grant, input c);
+            p_resp: assert property (@(posedge clk) disable iff (c) a |-> ##1 b);
+        endchecker
+        hs u1 (.a(req), .c(reset));
+        hs u2 (busy, req, reset);
+    };
+    assert_eq!(checker_inst.len(), 2);
+    assert_eq!(checker_inst[0].name.as_deref(), Some("u1.p_resp"));
+    assert_eq!(checker_inst[1].name.as_deref(), Some("u2.p_resp"));
+    assert!(checker_inst
+        .iter()
+        .all(|p| p.prop.native_only_error().is_none()));
 }
 
 #[test]
