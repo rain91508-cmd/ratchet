@@ -400,6 +400,38 @@ let abort_ranged = ratchet::sva! {
 };
 ```
 
+Followed-by (IEEE 1800 16.12.9): `seq #-# p` starts
+the property `p` at a `seq` match end, `seq #=# p`
+the cycle after. It is the existential dual of
+implication — true iff some match end has `p` holding
+there; no `seq` match is false, never vacuous
+(equivalently `not (seq |-> not p)`, where implication
+requires `p` at every match end). The left operand
+must be a sequence (a property-form or empty-match
+left operand refuses by name); the right operand is
+any property, and the operators are right-associative
+with `|->`/`|=>` (`a |-> b #-# c |-> d` is
+`a |-> (b #-# (c |-> d))`). Combinators
+`followed_by(seq, p)` / `followed_by_next(seq, p)`.
+Bounded forms are exact on evaluator/SMT/monitor and
+native emission is the deciding-cycle expansion
+(Verilator 5.055 rejects a sequence antecedent of
+followed-by, checked); a liveness sequence or
+property refuses SMT/monitor by name and native
+spells `seq #-# p` / `seq #=# p` for external formal
+tools. A disable/abort over a bounded followed-by
+refuses native by name (deciding-cycle expansion
+body; monitor/SMT/evaluator exact).
+
+```rust
+let followed = ratchet::sva! {
+    census(req, grant, busy, done);
+    f1: assert property (@(posedge clk) req ##1 grant #-# busy);
+    f2: assert property (@(posedge clk) req #=# grant);
+    f3: cover property (@(posedge clk) req |-> grant #-# busy |-> done);
+};
+```
+
 Statement forms: `restrict property` (formal-only
 directive: ignored in simulation evaluation — never a
 violation, no action block — and a legality constraint
@@ -468,24 +500,50 @@ not Rust: equality binds tighter than `&`, so
 `(count & 2) == 2` for the other reading. Bare `x[3]`
 stays the const family index, not a bit select; spell a
 bit select `x[3:3]`, `x[i]`, or `(x)[3]`. Width
-semantics, named: property arithmetic is mathematical —
-add/shift/bitwise results do not truncate to a leaf
-width — and the width-carrying forms are sized literals,
-selects, and casts `(x as u8)`. Bare `~x` and reduction
-`&x`/`~&x` need the leaf width trace rows do not carry,
-so the concrete evaluator is undecided for them (exact
-under `& const`, a select, or a cast for `~x`) while
-SMT/monitor/native are exact at the bound width; a
-signed sized literal compared against a leaf is likewise
-evaluator-undecided and exact on the bound routes.
+semantics are IEEE-true at a binding: a comparison
+sizes both sides to the wider operand and truncates
+there (`count + count == 4'd14` holds at count 15 on a
+4-bit leaf), an unsized constant is 32-bit signed (so
+`count + 1 == 0` does not wrap at the leaf width, and
+`count == 20` is false, never `count == 4`), signedness
+holds only when every operand is signed (one unsigned
+operand makes the expression unsigned and zero-extends:
+`count == 4'sb1111` holds at count 15, `count > -1` is
+false), shifts take the left operand's size with a
+self-determined shift amount, a bare arithmetic
+expression is self-determined (`count + count` as a
+boolean wraps at 4 bits), and select/concat/reduction
+operands are self-determined. SMT compilation, monitor
+RTL, and native SVA apply the sizing from the census /
+bound leaves automatically; the concrete evaluator
+takes it through `eval_with_widths` /
+`check_trace_with_widths` (unbound `eval` has no leaf
+widths in its trace rows, so bare `~x`, `&x`/`~&x`,
+signed-sized-vs-leaf, and bare-leaf concat stay
+undecided there, never a wrong pass). Int-sorted
+(count-like) leaves keep mathematical arithmetic at
+every route: the census carries no SV width for them.
 Concatenation `{a, b}` and replication `{n{a}}` are
 width-carrying: operand widths sum (leaf width at the
 binding, static width for sized literals/selects/casts),
-an unsized constant operand refuses by name (IEEE), and
-streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
-evaluator is exact when every operand width is static
-and undecided for a bare-leaf operand, SMT/monitor/
-native exact at the bound width. `e inside {v, [lo:hi]}`
+and an unsized constant operand refuses by name (IEEE).
+Streaming concatenation `{>>[slice]{..}}` /
+`{<<[slice]{..}}` packs the operand bits MSB-first;
+`<<` reverses the order of `slice`-bit blocks sliced
+from the right (the leftmost block may be short, no
+padding — `{<<4{6'b110101}}` is `6'b010111`), the
+default slice is 1 bit (bare `{<<{x}}` bit-reverses),
+and `>>` ignores the slice. The slice size is a
+constant expression (in-block `parameter` included) or
+a simple type (`byte`/`shortint`/`int`/`longint`/...);
+zero/negative slice, a non-constant slice, and the
+`with [..]` dynamic-array clause refuse by name.
+Native SVA spells the streaming form under a size
+cast (streaming in an implicitly cast context is
+illegal, IEEE 1800 11.4.14); monitor RTL expands the
+block reversal. The evaluator is exact
+when every operand width is static or bound, and
+undecided for a bare-leaf operand unbound. `e inside {v, [lo:hi]}`
 desugars to the equality/range disjunction (native
 emission spells the expansion; a pattern item
 `4'b10xx` matches don't-care bits). Case equality
@@ -508,6 +566,8 @@ let expr = ratchet::sva! {
     e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
     e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
     e7: cover property (@(posedge clk) count ==? 4'b10??);
+        e8: assert property (@(posedge clk) count + count == 4'd14 |-> count == 4'd7 || count == 4'd15);
+    e9: cover property (@(posedge clk) {<<4{count, mask}} == {mask, count});
 };
 ```
 
@@ -557,35 +617,124 @@ let ports = ratchet::sva! {
 };
 ```
 
+Pure helper functions (IEEE 1800 13.4, restricted):
+`function [automatic] [return-type] name [(formals)];
+[local declarations / assignments] return expr;
+endfunction [: name]` at sva! block level, called as
+`name(actuals)` in boolean or arithmetic position.
+Formals are `input [type] name` (a bare name inherits
+the previous type; the non-ANSI header `name;` with
+`input` declarations in the body also spells). Types
+are bit/logic/reg/wire (optionally signed/unsigned and
+packed `[hi:lo]`), byte, shortint, int/integer,
+longint, and time; an omitted return type is 1-bit
+logic. Typed formals, locals, and the return value
+truncate in their assignment context, so
+`function logic [3:0] low(...)` returns the low four
+bits and an `int` return is signed. Expansion is token
+substitution (the in-block spec mechanism), so the AST
+is identical to the inline expression on every route
+(evaluator/SMT/monitor/native) and helpers may call
+earlier helpers/specs. The pure fragment refuses by
+name: output/inout/ref formals, formal defaults,
+static functions/locals, void returns, statements
+beyond local declarations/assignments/one final return
+(if/case/loops/task calls), timing or temporal
+operators, global leaf reads (sampled values enter
+through formals), undeclared identifiers/calls, and
+recursion (depth cap 16). An uninitialized local
+starts at zero (IEEE x is outside the 2-state model);
+assign before use.
+
+```rust
+let funcs = ratchet::sva! {
+    census(req, count, cap);
+    function automatic int room(input int count, input int cap);
+        return cap - count;
+    endfunction
+    function bit full(input int count, input int cap);
+        return count >= cap;
+    endfunction
+    f1: assert property (@(posedge clk) req |-> room(count, cap) > 0);
+    f2: cover property (@(posedge clk) full(count, cap));
+};
+```
+
+`let` declarations, clocking blocks, and defaults
+(IEEE 1800 11.12/14.12/16.15): `let name[(formals)] =
+expression;` at sva! block level, with the same
+formals as sequence/property ports (typed/untyped/
+`sequence`/`property`, defaults, named/empty actuals,
+bare reference when every formal has a default).
+Expansion is formal substitution + ordinary parse, so
+the AST is identical to the inline spelling in
+boolean/sequence/property and arithmetic position
+(`let total = count + 1;` then `total == 3`); a let is
+an expression, so `.triggered` on a let refuses by
+name, as do recursive lets and shadowing an existing
+binding. `clocking [name] @(posedge clk); endclocking`
+and `default clocking [name] @(posedge clk);
+endclocking` declare the single tick: a named block
+spells `@name` / `@(name)` in the clock position, and
+after a default clocking a concurrent statement may
+omit the clock entirely (explicit `@(posedge clk)`
+stays legal). `default disable iff <expr>;` (bare or
+parenthesized) applies to later concurrent statements
+with no explicit `disable iff` — an explicit disable
+overrides the default, it does not merge with it
+(Verilator-checked); cover sequence takes the default
+too. Only one default clocking and one default
+disable per block (IEEE), second declarations refuse
+by name. Clocking block items (input/output skews,
+signal lists) refuse by name: the single tick has no
+skew/sampling model.
+
+```rust
+let let_clocking = ratchet::sva! {
+    census(req, grant, count, reset);
+    let ready = req && grant;
+    let room(n = 4) = count < n;
+    default clocking cb @(posedge clk); endclocking
+    default disable iff (reset);
+    p1: assert property (ready |-> ##1 grant);
+    p2: assert property (@cb room(2) |-> grant);
+    p3: assert property (disable iff (!reset) req |-> grant);
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
 match-item subroutine calls, local use after a
-variable-length delay, `let`,
-`checker`, `default clocking`/`default disable iff`,
-`bind` in the surface, `$asserton`-family control tasks,
+variable-length delay, recursive/shadowing `let`,
+`.triggered` on a let, second default clocking /
+default disable, clocking block items,
+`checker`, `bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,
 restrict action blocks, non-severity/multiple/format-arg
 action statements;
-clocking — omitted/default clock, non-`@(posedge clk)`
-edges, nested/multi-clock events, sequence event
-control `@(seq)`; sequence operators — `[*+]` (not IEEE;
+clocking — omitted clock with no default clocking
+declared, non-`@(posedge clk)` edges, undeclared
+`@name` clocking events, nested/multi-clock events,
+sequence event control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 undeclared parameter bounds (declare
 `parameter`/`localparam` in-block); property operators —
-followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
+IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
 system functions — non-`@(posedge clk)` sampled-value
 clock arguments, constant-expression `$past` depth,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-streaming concatenation `{>>{..}}`, unsized constant
+streaming `with [..]` array-range clause and
+zero/negative/non-constant slice size, unsized constant
 concat operands, pattern literals outside
 `==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
-expression position only), function calls (in-block
-`spec` calls only), string literals, sized literals
+expression position only), undeclared function calls
+and impure function forms (pure helper section above),
+string literals, sized literals
 with x/z digits or width outside 1..=128, part-select
 bounds that are not constant, and indexed-part width
 that is not constant. Cast spellings that do not
@@ -613,7 +762,8 @@ nested combinator), and a disable over a deciding-cycle
 expansion body (bounded until with boolean sides, bounded
 goto/non-consecutive/intersect/throughout/within/
 first_match, bounded repetition/concatenation/sequence
-and-or, bounded sequence implication) refuses because
+and-or, bounded sequence implication, bounded
+followed-by) refuses because
 that SVA attempt stays
 pending until attempt+window — monitor/SMT/evaluator are
 exact for those bodies. SMT/monitor disable expansion

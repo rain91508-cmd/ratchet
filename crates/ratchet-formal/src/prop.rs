@@ -189,27 +189,47 @@
 //! in arithmetic predicates, at SV precedence (equality
 //! binds tighter than `&`, unlike Rust). Bare `x[3]` stays
 //! the const family index; a bit select spells `x[3:3]`,
-//! `x[i]`, or `(x)[3]`. Width boundary, named: property
-//! arithmetic is mathematical (no leaf-width truncation)
-//! except the width-carrying forms (sized literal, select,
-//! cast/`Typed`); bare `~x` and reduction `&x`/`~&x` need
-//! the leaf width the trace rows do not carry, so the
-//! evaluator is undecided for them unmasked (exact under
-//! `& const`, a select, or a cast; `&x`/`~&x` always
-//! undecided) while SMT/monitor/
-//! native are exact at the bound width -- the same shape
-//! as the `$isunknown` boundary. A signed sized literal
-//! compared against a leaf-width-dependent side is
-//! likewise evaluator-undecided. Concatenation
+//! `x[i]`, or `(x)[3]`. Width-true semantics
+//! (2026-12-27): at a binding (transition-system census
+//! for SMT, bound leaves for monitor/native,
+//! `eval_with_widths` for the concrete evaluator)
+//! arithmetic expressions take IEEE 1800 sizing -- a
+//! comparison sizes both sides to the wider operand, an
+//! unsized constant is 32-bit signed, binary/ternary
+//! results truncate to the context width, signedness
+//! holds only when every operand is signed (one
+//! unsigned operand makes the expression unsigned and
+//! zero-extends), shifts take the left operand's size
+//! with a self-determined shift amount, and
+//! select/concat/reduction operands are
+//! self-determined. `Prop::bind_leaf_widths` spells the
+//! sizing as `Typed` contexts so every route evaluates
+//! the same bits; bare `~x`, `&x`/`~&x`,
+//! signed-sized-vs-leaf, and bare-leaf concat are exact
+//! bound. Unbound concrete evaluation has no leaf
+//! widths in its trace rows, so those forms stay
+//! undecided there (never a wrong pass), and Int-sorted
+//! (count-like) leaves keep mathematical arithmetic at
+//! every route -- the census carries no SV width for
+//! them. Concatenation
 //! `{a, b}` / replication `{n{a}}` (2026-12-27) is a
 //! width-carrying form: operand widths sum, an unsized
-//! constant operand refuses by name (IEEE), streaming
-//! `{>>{..}}` refuses by name; the evaluator is exact
+//! constant operand refuses by name (IEEE); streaming
+//! concatenation `{>>[slice]{..}}` / `{<<[slice]{..}}`
+//! (IEEE 1800 11.4.14) packs the operand bits MSB-first
+//! and, for `<<`, reverses the order of `slice`-bit
+//! blocks sliced from the right (the leftmost block may
+//! be short, no padding; default slice 1 bit, so bare
+//! `{<<{x}}` bit-reverses; `>>` ignores the slice).
+//! Slice size is a constant expression or a simple type
+//! (`byte`/`shortint`/`int`/`longint`/...); zero or
+//! negative refuses by name (IEEE), as does a `with`
+//! array-range clause (dynamic-array streaming has no
+//! fixed-width operand here). The evaluator is exact
 //! when every operand width is static (sized literal /
 //! select / cast / nested concat) and undecided for a
-//! bare-leaf operand (trace rows carry no leaf width),
-//! while SMT/monitor/native are exact at the bound
-//! width. `x inside {v, [lo:hi]}` desugars to the
+//! bare-leaf operand unbound, and exact at a binding
+//! (operand widths from the census). `x inside {v, [lo:hi]}` desugars to the
 //! equality/range disjunction (native emission spells
 //! the expansion). Case equality `===`/`!==` is
 //! `==`/`!=` in this 2-state model (named boundary,
@@ -233,6 +253,12 @@ use crate::smt::Expr;
 use crate::spec::{substitute_params, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
 use crate::ts::TransitionSystem;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Leaf widths at a binding: name -> (signed, width).
+/// Census leaves are unsigned (Bool = 1 bit, BV = its
+/// width); Int-sorted leaves are absent and keep
+/// mathematical arithmetic (named boundary).
+pub type LeafWidths = BTreeMap<String, (bool, u32)>;
 
 /// Arithmetic expression over property leaves (Tier 2
 /// value specs / guarded division in invariant and
@@ -294,6 +320,11 @@ pub enum PropExpr {
     /// widths sum; each operand contributes its low
     /// width bits, first operand most significant.
     Concat(Vec<PropExpr>),
+    /// Streaming concatenation `{>>[slice]{..}}` /
+    /// `{<<[slice]{..}}`: (reverse, slice bits,
+    /// operands). Operand widths sum like `Concat`;
+    /// `reverse` (`<<`) reverses slice-block order.
+    StreamConcat(bool, u32, Vec<PropExpr>),
 }
 
 impl PropExpr {
@@ -324,7 +355,7 @@ impl PropExpr {
                 e.leaves(out);
                 en.leaves(out);
             }
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 for e in v {
                     e.leaves(out);
                 }
@@ -362,7 +393,7 @@ impl PropExpr {
             PropExpr::Typed(_, _, w) => Some(*w),
             PropExpr::CountOnes(_) => Some(32),
             PropExpr::Reduce(..) => Some(1),
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 let mut total = 0u32;
                 for e in v {
                     total = total.checked_add(e.static_width()?)?;
@@ -396,6 +427,182 @@ impl PropExpr {
             },
             PropExpr::Leaf(_) | PropExpr::Const(_) => None,
         }
+    }
+    /// IEEE 1800 self-determined size/signedness of this
+    /// expression at a leaf-width binding. None when a
+    /// leaf has no bound width (Int-sorted / unknown):
+    /// such expressions keep mathematical arithmetic.
+    pub fn sv_size(&self, widths: &LeafWidths) -> Option<(bool, u32)> {
+        match self {
+            PropExpr::Leaf(name) => widths.get(name).copied(),
+            PropExpr::Const(v) => {
+                // Unsized constant: at least 32-bit signed.
+                let bits = if *v >= 0 {
+                    128 - (*v as u128).leading_zeros() + 1
+                } else {
+                    128 - ((!*v) as u128).leading_zeros() + 1
+                };
+                Some((true, bits.max(32).min(128)))
+            }
+            PropExpr::SizedConst(_, w, signed) => Some((*signed, *w)),
+            PropExpr::Typed(_, signed, w) => Some((*signed, *w)),
+            PropExpr::CountOnes(name) => {
+                widths.get(name).map(|_| (true, 32))
+            }
+            PropExpr::Reduce(_, e) => e.sv_size(widths).map(|_| (false, 1)),
+            PropExpr::Select(base, lo, w) => {
+                base.sv_size(widths)?;
+                lo.sv_size(widths)?;
+                Some((false, *w))
+            }
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
+                let mut total = 0u32;
+                for e in v {
+                    total = total.checked_add(e.sv_size(widths)?.1)?;
+                }
+                Some((false, total))
+            }
+            PropExpr::Neg(e)
+            | PropExpr::BitNot(e)
+            | PropExpr::Past(e, _)
+            | PropExpr::PastEnabled(e, ..) => e.sv_size(widths),
+            PropExpr::Ternary(_, a, b) => {
+                let (sa, wa) = a.sv_size(widths)?;
+                let (sb, wb) = b.sv_size(widths)?;
+                Some((sa && sb, wa.max(wb)))
+            }
+            PropExpr::Bin(op, a, b) => {
+                let (sa, wa) = a.sv_size(widths)?;
+                if matches!(*op, "<<" | ">>" | ">>>") {
+                    b.sv_size(widths)?;
+                    Some((sa, wa))
+                } else {
+                    let (sb, wb) = b.sv_size(widths)?;
+                    Some((sa && sb, wa.max(wb)))
+                }
+            }
+        }
+    }
+    /// Spell IEEE sizing inside this expression as
+    /// `Typed` contexts at the self-determined positions
+    /// (reduction/select/concat operands, shift amount);
+    /// context-determined positions take the comparison
+    /// context `Prop::bind_leaf_widths` wraps around the
+    /// whole side. Idempotent.
+    pub fn bind_widths(&self, widths: &LeafWidths) -> PropExpr {
+        fn typed(e: PropExpr, size: Option<(bool, u32)>) -> PropExpr {
+            match size {
+                Some((signed, w))
+                    if !matches!(&e, PropExpr::Typed(_, s, x) if *s == signed && *x == w) =>
+                {
+                    PropExpr::Typed(Box::new(e), signed, w)
+                }
+                _ => e,
+            }
+        }
+        match self {
+            PropExpr::Neg(e) => {
+                PropExpr::Neg(Box::new(e.bind_widths(widths)))
+            }
+            PropExpr::Typed(e, signed, w) => PropExpr::Typed(
+                Box::new(e.bind_widths(widths)),
+                *signed,
+                *w,
+            ),
+            PropExpr::BitNot(e) => {
+                PropExpr::BitNot(Box::new(e.bind_widths(widths)))
+            }
+            PropExpr::Reduce(op, e) => PropExpr::Reduce(
+                op,
+                Box::new(typed(e.bind_widths(widths), e.sv_size(widths))),
+            ),
+            PropExpr::Ternary(c, a, b) => PropExpr::Ternary(
+                Box::new(c.bind_leaf_widths(widths)),
+                Box::new(a.bind_widths(widths)),
+                Box::new(b.bind_widths(widths)),
+            ),
+            PropExpr::Select(base, lo, w) => PropExpr::Select(
+                Box::new(typed(
+                    base.bind_widths(widths),
+                    base.sv_size(widths),
+                )),
+                Box::new(typed(lo.bind_widths(widths), lo.sv_size(widths))),
+                *w,
+            ),
+            PropExpr::Past(e, n) => {
+                PropExpr::Past(Box::new(e.bind_widths(widths)), *n)
+            }
+            PropExpr::PastEnabled(e, n, en) => PropExpr::PastEnabled(
+                Box::new(e.bind_widths(widths)),
+                *n,
+                Box::new(en.bind_leaf_widths(widths)),
+            ),
+            PropExpr::Concat(v) => PropExpr::Concat(
+                v.iter()
+                    .map(|e| typed(e.bind_widths(widths), e.sv_size(widths)))
+                    .collect(),
+            ),
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                PropExpr::StreamConcat(
+                    *reverse,
+                    *slice,
+                    v.iter()
+                        .map(|e| {
+                            typed(e.bind_widths(widths), e.sv_size(widths))
+                        })
+                        .collect(),
+                )
+            }
+            PropExpr::Bin(op, a, b) => {
+                let b = if matches!(*op, "<<" | ">>" | ">>>") {
+                    typed(b.bind_widths(widths), b.sv_size(widths))
+                } else {
+                    b.bind_widths(widths)
+                };
+                PropExpr::Bin(
+                    op,
+                    Box::new(a.bind_widths(widths)),
+                    Box::new(b),
+                )
+            }
+            _ => self.clone(),
+        }
+    }
+    /// Streaming concatenation constructor (combinator
+    /// surface): `reverse` is `<<`, else `>>`; `slice`
+    /// is the block size in bits (1 = default).
+    pub fn stream_concat(
+        reverse: bool,
+        slice: u32,
+        operands: Vec<PropExpr>,
+    ) -> PropExpr {
+        PropExpr::StreamConcat(reverse, slice, operands)
+    }
+    /// Reverse the order of `slice`-bit blocks of the
+    /// low `total` bits, blocks sliced from the right
+    /// (leftmost block may be short; IEEE 1800
+    /// streaming `<<` re-ordering, no padding).
+    pub(crate) fn reverse_slices(
+        acc: u128,
+        total: u32,
+        slice: u32,
+    ) -> u128 {
+        if slice == 0 || total == 0 {
+            return acc;
+        }
+        let mut out: u128 = 0;
+        let mut lo = 0u32;
+        while lo < total {
+            let w = slice.min(total - lo);
+            let mask = if w >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << w) - 1
+            };
+            out = (out << w) | ((acc >> lo) & mask);
+            lo += w;
+        }
+        out
     }
     /// Concrete evaluation; None on division by zero (the
     /// guard conjunct/disjunct decides the property then)
@@ -438,12 +645,24 @@ impl PropExpr {
                     "~|" => (e.eval(row, None)? == 0) as i128,
                     "^" => (e.eval(row, None)?.count_ones() % 2) as i128,
                     "~^" => (e.eval(row, None)?.count_ones() % 2 == 0) as i128,
-                    // & / ~& need the operand width, which
-                    // no evaluator context carries (a cast
-                    // width is the result width, not the
-                    // operand's): undecided, exact on the
-                    // bound routes.
-                    "&" | "~&" => return None,
+                    // & / ~& need the operand width: exact
+                    // when it is static (the bound form
+                    // wraps the operand in its Typed width),
+                    // undecided unbound.
+                    "&" | "~&" => {
+                        let w = e.static_width()?;
+                        if w == 0 || w > 128 {
+                            return None;
+                        }
+                        let x = e.eval(row, Some((false, w)))? as u128;
+                        let mask = if w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        let all = x & mask == mask;
+                        (if *op == "&" { all } else { !all }) as i128
+                    }
                     _ => unreachable!(),
                 };
                 Some(Self::wrap(v, ctx))
@@ -513,6 +732,23 @@ impl PropExpr {
                     };
                     acc = (acc << w) | (x & mask);
                 }
+                Some(Self::wrap(acc as i128, ctx))
+            }
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                if *slice == 0 || *slice > 128 {
+                    return None;
+                }
+                let total = self.static_width()?;
+                if total == 0 || total > 128 {
+                    return None;
+                }
+                let acc = PropExpr::Concat(v.clone()).eval(row, None)?
+                    as u128;
+                let acc = if *reverse {
+                    Self::reverse_slices(acc, total, *slice)
+                } else {
+                    acc
+                };
                 Some(Self::wrap(acc as i128, ctx))
             }
             PropExpr::Bin(op, a, b) => {
@@ -727,7 +963,21 @@ impl PropExpr {
                         (e.eval_hist(rows, t, None)?.count_ones() % 2
                             == 0) as i128
                     }
-                    "&" | "~&" => return None,
+                    "&" | "~&" => {
+                        let w = e.static_width()?;
+                        if w == 0 || w > 128 {
+                            return None;
+                        }
+                        let x = e.eval_hist(rows, t, Some((false, w)))?
+                            as u128;
+                        let mask = if w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        let all = x & mask == mask;
+                        (if *op == "&" { all } else { !all }) as i128
+                    }
                     _ => unreachable!(),
                 };
                 Some(Self::wrap(v, ctx))
@@ -780,6 +1030,23 @@ impl PropExpr {
                 }
                 Some(Self::wrap(acc as i128, ctx))
             }
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                if *slice == 0 || *slice > 128 {
+                    return None;
+                }
+                let total = self.static_width()?;
+                if total == 0 || total > 128 {
+                    return None;
+                }
+                let acc = PropExpr::Concat(v.clone())
+                    .eval_hist(rows, t, None)? as u128;
+                let acc = if *reverse {
+                    Self::reverse_slices(acc, total, *slice)
+                } else {
+                    acc
+                };
+                Some(Self::wrap(acc as i128, ctx))
+            }
             _ => self.eval(rows.get(t)?, ctx),
         }
     }
@@ -801,7 +1068,7 @@ impl PropExpr {
             PropExpr::Select(base, lo, _) => {
                 base.past_depth().max(lo.past_depth())
             }
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 v.iter().map(|e| e.past_depth()).max().unwrap_or(0)
             }
             _ => 0,
@@ -910,6 +1177,14 @@ pub enum Prop {
     Overlap(Box<Prop>, Box<Prop>),
     /// a |=> b : a at t implies b at t+1.
     NonOverlap(Box<Prop>, Box<Prop>),
+    /// Followed-by (IEEE 1800 16.12.9): `seq #-# p`
+    /// (overlap=true, p starts at a seq match end) /
+    /// `seq #=# p` (overlap=false, p starts the cycle
+    /// after a match end). Existential dual of
+    /// implication: true iff some seq match end has p
+    /// holding there -- no seq match is false, never
+    /// vacuous (equivalently `not (seq |-> not p)`).
+    FollowedBy(bool, Box<Prop>, Box<Prop>),
     DisableIf(Box<Prop>, Box<Prop>),
     /// Abort family: `accept_on (c) p` etc. (see
     /// `AbortKind`); c is a boolean (window-0) condition.
@@ -1125,6 +1400,14 @@ impl Prop {
     pub fn iff(a: Prop, b: Prop) -> Prop {
         Prop::Iff(Box::new(a), Box::new(b))
     }
+    /// `seq #-# p`: overlapping followed-by.
+    pub fn followed_by(seq: Prop, p: Prop) -> Prop {
+        Prop::FollowedBy(true, Box::new(seq), Box::new(p))
+    }
+    /// `seq #=# p`: non-overlapping followed-by.
+    pub fn followed_by_next(seq: Prop, p: Prop) -> Prop {
+        Prop::FollowedBy(false, Box::new(seq), Box::new(p))
+    }
     pub fn nexttime(n: u32, p: Prop) -> Prop {
         Prop::NextTime(n, false, Box::new(p))
     }
@@ -1217,6 +1500,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -1301,6 +1585,10 @@ impl Prop {
                 } else {
                     Some(a.window()?.max(b.window()? + 1))
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                let shift = if *overlap { 0 } else { 1 };
+                Some(a.window()? + shift + b.window()?)
             }
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
             Prop::Abort(_, c, p) => Some(c.window()?.max(p.window()?)),
@@ -1820,6 +2108,20 @@ impl Prop {
                 }
                 a.breadth_error().or_else(|| b.breadth_error())
             }
+            Prop::FollowedBy(overlap, a, b) => {
+                let op = if *overlap { "#-#" } else { "#=#" };
+                if !seq_ok(a) {
+                    return Some(format!(
+                        "followed-by {op} left operand is not a sequence (named refusal; IEEE 1800 16.12.9 followed-by takes a sequence expression on the left and a property on the right -- property forms have no match end)"
+                    ));
+                }
+                if a.admits_empty() {
+                    return Some(format!(
+                        "followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                a.breadth_error().or_else(|| b.breadth_error())
+            }
             Prop::Implies(a, b) | Prop::Iff(a, b) => {
                 a.breadth_error().or_else(|| b.breadth_error())
             }
@@ -1853,7 +2155,10 @@ impl Prop {
                         PropExpr::Select(base, lo, _) => {
                             has_div(base) || has_div(lo)
                         }
-                        PropExpr::Concat(v) => v.iter().any(has_div),
+                        PropExpr::Concat(v)
+                        | PropExpr::StreamConcat(_, _, v) => {
+                            v.iter().any(has_div)
+                        }
                         _ => false,
                     }
                 }
@@ -1912,7 +2217,16 @@ impl Prop {
                         PropExpr::Bin(_, a, b) => {
                             expr_error(a).or_else(|| expr_error(b))
                         }
-                        PropExpr::Concat(v) => {
+                        PropExpr::Concat(v)
+                        | PropExpr::StreamConcat(_, _, v) => {
+                            if let PropExpr::StreamConcat(_, slice, _) = e
+                            {
+                                if *slice == 0 || *slice > 128 {
+                                    return Some(format!(
+                                        "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                                    ));
+                                }
+                            }
                             if v.is_empty() {
                                 return Some(
                                     "empty concatenation {} (named refusal)"
@@ -1997,6 +2311,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -2056,6 +2371,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
@@ -2114,6 +2430,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
@@ -2171,6 +2488,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -2196,6 +2514,20 @@ impl Prop {
     /// (attempt still in flight at trace end; never a pass).
     pub fn eval(&self, rows: &[BTreeMap<String, u128>], t: usize) -> Option<bool> {
         self.eval_inner(rows, t, true)
+    }
+
+    /// Concrete evaluation at a leaf-width binding: IEEE
+    /// expression sizing (see `bind_leaf_widths`), exact
+    /// for the width forms unbound `eval` leaves
+    /// undecided (bare `~x`, `&x`, signed-sized-vs-leaf,
+    /// bare-leaf concat, truncating arithmetic).
+    pub fn eval_with_widths(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+        widths: &LeafWidths,
+    ) -> Option<bool> {
+        self.bind_leaf_widths(widths).eval(rows, t)
     }
 
     /// Evaluator with an explicit end-of-time flag:
@@ -2354,6 +2686,32 @@ impl Prop {
                         Some(true) => b.eval_inner(rows, t + shift, final_trace),
                         None => None,
                     }
+                }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential match end: true iff p holds
+                // at (overlap) / the cycle after (non-
+                // overlap) some seq match end. No match
+                // decided is false; a possible future
+                // match or undecided p at a match end is
+                // undecided. Dual of implication.
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                let shift = if *overlap { 0 } else { 1 };
+                let (ends, _empty, undecided) = a.match_ends2(rows, t);
+                let mut und = undecided;
+                for end in ends {
+                    match b.eval_inner(rows, end + shift, final_trace) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => und = true,
+                    }
+                }
+                if und {
+                    None
+                } else {
+                    Some(false)
                 }
             }
             Prop::DisableIf(c, p) => {
@@ -3920,6 +4278,147 @@ impl Prop {
         }
     }
 
+
+    /// Bind leaf widths: spell IEEE 1800 expression
+    /// sizing as `Typed` contexts (comparison sides sized
+    /// to the wider operand, signed only when both sides
+    /// are signed; case scrutinee/items likewise;
+    /// self-determined positions inside expressions via
+    /// `PropExpr::bind_widths`). Expressions over leaves
+    /// with no bound width (Int-sorted) are unchanged and
+    /// keep mathematical arithmetic. Idempotent; every
+    /// bound route (SMT compile, monitor/native emission,
+    /// `eval_with_widths`) applies it so all routes
+    /// evaluate the same bits.
+    pub fn bind_leaf_widths(&self, widths: &LeafWidths) -> Prop {
+        fn typed(e: PropExpr, size: (bool, u32)) -> PropExpr {
+            if matches!(&e, PropExpr::Typed(_, s, w) if *s == size.0 && *w == size.1) {
+                e
+            } else {
+                PropExpr::Typed(Box::new(e), size.0, size.1)
+            }
+        }
+        match self {
+            Prop::Leaf { name, op, value } => match widths.get(name) {
+                // In-range leaf comparison is already
+                // width-exact on every route; an
+                // out-of-range / negative constant takes
+                // the unsized-constant width.
+                Some((_, w))
+                    if *value < 0
+                        || (*w < 128 && *value as u128 >= (1u128 << w)) =>
+                {
+                    let ctx = (false, (*w).max(32));
+                    Prop::ArithCmp {
+                        lhs: typed(PropExpr::Leaf(name.clone()), ctx),
+                        op,
+                        rhs: typed(PropExpr::Const(*value), ctx),
+                    }
+                }
+                _ => self.clone(),
+            },
+            Prop::ArithCmp { lhs, op, rhs } => {
+                match (lhs.sv_size(widths), rhs.sv_size(widths)) {
+                    (Some((sl, wl)), Some((sr, wr))) => {
+                        let ctx = (sl && sr, wl.max(wr));
+                        Prop::ArithCmp {
+                            lhs: typed(lhs.bind_widths(widths), ctx),
+                            op,
+                            rhs: typed(rhs.bind_widths(widths), ctx),
+                        }
+                    }
+                    _ => self.clone(),
+                }
+            }
+            Prop::Case(e, items, default) => {
+                let mut sizes = vec![e.sv_size(widths)];
+                for (vs, _) in items {
+                    for v in vs {
+                        sizes.push(v.sv_size(widths));
+                    }
+                }
+                let bound_default = default
+                    .as_ref()
+                    .map(|q| Box::new(q.bind_leaf_widths(widths)));
+                if sizes.iter().all(|x| x.is_some()) {
+                    let ctx = (
+                        sizes.iter().all(|x| x.unwrap().0),
+                        sizes.iter().map(|x| x.unwrap().1).max().unwrap_or(32),
+                    );
+                    Prop::Case(
+                        typed(e.bind_widths(widths), ctx),
+                        items
+                            .iter()
+                            .map(|(vs, p)| {
+                                (
+                                    vs.iter()
+                                        .map(|v| typed(v.bind_widths(widths), ctx))
+                                        .collect(),
+                                    p.bind_leaf_widths(widths),
+                                )
+                            })
+                            .collect(),
+                        bound_default,
+                    )
+                } else {
+                    Prop::Case(
+                        e.clone(),
+                        items
+                            .iter()
+                            .map(|(vs, p)| (vs.clone(), p.bind_leaf_widths(widths)))
+                            .collect(),
+                        bound_default,
+                    )
+                }
+            }
+            Prop::Not(p) => Prop::Not(Box::new(p.bind_leaf_widths(widths))),
+            Prop::Next(p) => Prop::Next(Box::new(p.bind_leaf_widths(widths))),
+            Prop::Always(p) => Prop::Always(Box::new(p.bind_leaf_widths(widths))),
+            Prop::StrongEventually(p) => Prop::StrongEventually(Box::new(p.bind_leaf_widths(widths))),
+            Prop::StrongAlways(p) => Prop::StrongAlways(Box::new(p.bind_leaf_widths(widths))),
+            Prop::Past(p) => Prop::Past(Box::new(p.bind_leaf_widths(widths))),
+            Prop::FirstMatch(p) => Prop::FirstMatch(Box::new(p.bind_leaf_widths(widths))),
+            Prop::Triggered(p) => Prop::Triggered(Box::new(p.bind_leaf_widths(widths))),
+            Prop::Delay(n, p) => Prop::Delay(*n, Box::new(p.bind_leaf_widths(widths))),
+            Prop::Eventually(n, p) => Prop::Eventually(*n, Box::new(p.bind_leaf_widths(widths))),
+            Prop::GotoUnbounded(p, n) => Prop::GotoUnbounded(Box::new(p.bind_leaf_widths(widths)), *n),
+            Prop::DelayRange(lo, hi, p) => Prop::DelayRange(*lo, *hi, Box::new(p.bind_leaf_widths(widths))),
+            Prop::Overlap(a, b) => Prop::Overlap(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::NonOverlap(a, b) => Prop::NonOverlap(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::DisableIf(a, b) => Prop::DisableIf(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::StrongUntil(a, b) => Prop::StrongUntil(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::WeakUntil(a, b) => Prop::WeakUntil(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::UntilWith(a, b) => Prop::UntilWith(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::StrongUntilWith(a, b) => Prop::StrongUntilWith(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Implies(a, b) => Prop::Implies(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Iff(a, b) => Prop::Iff(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Intersect(a, b) => Prop::Intersect(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Throughout(a, b) => Prop::Throughout(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Within(a, b) => Prop::Within(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::SeqAnd(a, b) => Prop::SeqAnd(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::SeqOr(a, b) => Prop::SeqOr(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Until(a, b, n) => Prop::Until(Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths)), *n),
+            Prop::Abort(kind, a, b) => Prop::Abort(*kind, Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::SeqStrength(x, p) => Prop::SeqStrength(*x, Box::new(p.bind_leaf_widths(widths))),
+            Prop::RangedAlways(m, n, x, p) => Prop::RangedAlways(*m, *n, *x, Box::new(p.bind_leaf_widths(widths))),
+            Prop::RangedEventually(m, n, x, p) => Prop::RangedEventually(*m, *n, *x, Box::new(p.bind_leaf_widths(widths))),
+            Prop::If(c, p, q) => Prop::If(Box::new(c.bind_leaf_widths(widths)), Box::new(p.bind_leaf_widths(widths)), q.as_ref().map(|q| Box::new(q.bind_leaf_widths(widths)))),
+            Prop::NextTime(n, x, p) => Prop::NextTime(*n, *x, Box::new(p.bind_leaf_widths(widths))),
+            Prop::PastEnabled(p, n, en) => Prop::PastEnabled(Box::new(p.bind_leaf_widths(widths)), *n, Box::new(en.bind_leaf_widths(widths))),
+            Prop::SysFn(..) => self.clone(),
+            Prop::Goto(p, a, b) => Prop::Goto(Box::new(p.bind_leaf_widths(widths)), *a, *b),
+            Prop::GotoRange(p, a, b) => Prop::GotoRange(Box::new(p.bind_leaf_widths(widths)), *a, *b),
+            Prop::NonConsecutive(p, a, b) => Prop::NonConsecutive(Box::new(p.bind_leaf_widths(widths)), *a, *b),
+            Prop::NonConsecutiveRange(p, a, b) => Prop::NonConsecutiveRange(Box::new(p.bind_leaf_widths(widths)), *a, *b),
+            Prop::Repeat(p, lo, hi) => Prop::Repeat(Box::new(p.bind_leaf_widths(widths)), *lo, *hi),
+            Prop::NonConsecutiveUnbounded(p, lo, hi) => Prop::NonConsecutiveUnbounded(Box::new(p.bind_leaf_widths(widths)), *lo, *hi),
+            Prop::Concat(a, lo, hi, b) => Prop::Concat(Box::new(a.bind_leaf_widths(widths)), *lo, *hi, Box::new(b.bind_leaf_widths(widths))),
+            Prop::And(v) => Prop::And(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
+            Prop::Or(v) => Prop::Or(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
+            Prop::FollowedBy(x, a, b) => Prop::FollowedBy(*x, Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+        }
+    }
+
     /// Evaluate over a whole trace: first violating attempt
     /// cycle, if any. Attempts whose window runs past the trace
     /// end are undecided, not passes (reported separately by
@@ -3931,6 +4430,14 @@ impl Prop {
             }
         }
         None
+    }
+    /// `check_trace` at a leaf-width binding.
+    pub fn check_trace_with_widths(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        widths: &LeafWidths,
+    ) -> Option<usize> {
+        self.bind_leaf_widths(widths).check_trace(rows)
     }
     pub fn undecided_attempts(&self, rows: &[BTreeMap<String, u128>]) -> usize {
         (0..rows.len())
@@ -3972,6 +4479,20 @@ impl Prop {
         self.eval(rows, t).map(|v| (rows.len() - 1, v))
     }
 
+    /// Leaf widths of a transition-system census (Bool =
+    /// 1 bit unsigned, BV = its width unsigned, Int
+    /// absent: mathematical arithmetic).
+    pub fn ts_leaf_widths(ts: &TransitionSystem) -> LeafWidths {
+        ts.leaves
+            .iter()
+            .filter_map(|(name, e)| match e.sort() {
+                crate::smt::Sort::Bool => Some((name.clone(), (false, 1))),
+                crate::smt::Sort::Bv(w) => Some((name.clone(), (false, w))),
+                crate::smt::Sort::Int => None,
+            })
+            .collect()
+    }
+
     /// Census validation against a transition system's leaves.
     pub fn validate(&self, ts: &TransitionSystem) -> Result<(), String> {
         let mut leaves = BTreeSet::new();
@@ -4004,7 +4525,8 @@ impl Prop {
         depth: usize,
     ) -> Result<Expr, String> {
         self.validate(ts)?;
-        self.compile_inner(ts, t, depth)
+        self.bind_leaf_widths(&Self::ts_leaf_widths(ts))
+            .compile_inner(ts, t, depth)
     }
 
     /// SMT expression meaning "the attempt starting at cycle
@@ -4026,7 +4548,8 @@ impl Prop {
         if let Some(e) = self.breadth_error() {
             return Err(e);
         }
-        match self {
+        let bound = self.bind_leaf_widths(&Self::ts_leaf_widths(ts));
+        match &bound {
             Prop::Always(inner) => return inner.compile_hit_at(ts, t, depth),
             Prop::DisableIf(c, p) => {
                 if let Prop::Always(inner) = p.as_ref() {
@@ -4042,11 +4565,11 @@ impl Prop {
             }
             _ => {}
         }
-        let w = self.window().ok_or_else(|| {
+        let w = bound.window().ok_or_else(|| {
             "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / unbounded non-consecutive [=n]/[=n:$] / unbounded repetition [*m:$]/[*]/[+] / unbounded delay ##[*]/##[+]/##[m:$]) has no finite cover-hit window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
                 .to_string()
         })?;
-        Ok(self.compile_decided(ts, t, t + w as usize, depth)?.0)
+        Ok(bound.compile_decided(ts, t, t + w as usize, depth)?.0)
     }
 
     /// Three-valued decided pair at attempt cycle `t` as of
@@ -4180,6 +4703,46 @@ impl Prop {
                         Expr::and(vec![at, bf]),
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential dual of the implication pair
+                // above: decided true iff some match end
+                // has p decided true there; decided false
+                // iff every offset is decided no-match or
+                // p decided false there.
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    let (et, ef) = a.compile_match_end_decided(
+                        ts,
+                        t,
+                        t + o as usize,
+                        horizon,
+                        depth,
+                    )?;
+                    let (bt, bf) = b.compile_decided(
+                        ts,
+                        t + o as usize + shift,
+                        horizon,
+                        depth,
+                    )?;
+                    terms.push((
+                        Expr::and(vec![et, bt]),
+                        Expr::or(vec![ef, bf]),
+                    ));
+                }
+                pair_or(terms)
             }
             Prop::Implies(a, b) => {
                 let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
@@ -5971,6 +6534,20 @@ impl Prop {
                 }
                 PropExpr::Neg(inner) => {
                     let (expr, c) = compile_arith(inner, ts, t, ctx, depth)?;
+                    // Negation evaluates at the context
+                    // width: widen the operand first
+                    // (-count at 32 bits is not the 4-bit
+                    // negation zero-extended).
+                    let expr = match (expr.sort(), ctx) {
+                        (Sort::Bv(xw), Some((signed, w))) if xw < w => {
+                            if signed {
+                                expr.sext(w)
+                            } else {
+                                expr.zext(w)
+                            }
+                        }
+                        _ => expr,
+                    };
                     let expr = match expr.sort() {
                         Sort::Int => Expr::sub(Expr::int(0), expr),
                         Sort::Bv(_) => Expr::BvNeg(Box::new(expr)),
@@ -5986,12 +6563,45 @@ impl Prop {
                 PropExpr::Typed(inner, signed, w) => {
                     let (expr, _) =
                         compile_arith(inner, ts, t, Some((*signed, *w)), depth)?;
+                    // Widening cast extension follows the
+                    // operand's signedness, not the result
+                    // type: an unsigned 4-bit leaf cast to
+                    // i32 zero-extends (cap=8 stays 8).
+                    fn operand_signed(e: &PropExpr) -> bool {
+                        match e {
+                            PropExpr::Leaf(_) => false,
+                            PropExpr::Const(_) => true,
+                            PropExpr::SizedConst(_, _, s) => *s,
+                            PropExpr::Typed(_, s, _) => *s,
+                            PropExpr::CountOnes(_) => true,
+                            PropExpr::Select(..)
+                            | PropExpr::Concat(_)
+                            | PropExpr::StreamConcat(..)
+                            | PropExpr::Reduce(..) => false,
+                            PropExpr::Neg(x)
+                            | PropExpr::BitNot(x)
+                            | PropExpr::Past(x, _)
+                            | PropExpr::PastEnabled(x, ..) => {
+                                operand_signed(x)
+                            }
+                            PropExpr::Ternary(_, a, b) => {
+                                operand_signed(a) && operand_signed(b)
+                            }
+                            PropExpr::Bin(op, a, b) => {
+                                if matches!(*op, "<<" | ">>" | ">>>") {
+                                    operand_signed(a)
+                                } else {
+                                    operand_signed(a) && operand_signed(b)
+                                }
+                            }
+                        }
+                    }
                     let expr = match expr.sort() {
                         Sort::Bv(xw) if xw > *w => {
                             Expr::Extract(Box::new(expr), w - 1, 0)
                         }
                         Sort::Bv(xw) if xw < *w => {
-                            if *signed {
+                            if operand_signed(inner) {
                                 expr.sext(*w)
                             } else {
                                 expr.zext(*w)
@@ -6056,6 +6666,20 @@ impl Prop {
                 }
                 PropExpr::BitNot(inner) => {
                     let (expr, c) = compile_arith(inner, ts, t, ctx, depth)?;
+                    // Bitwise not evaluates at the context
+                    // width: widen the operand first
+                    // (~count at 32 bits inverts the
+                    // extended bits too).
+                    let expr = match (expr.sort(), ctx) {
+                        (Sort::Bv(xw), Some((signed, w))) if xw < w => {
+                            if signed {
+                                expr.sext(w)
+                            } else {
+                                expr.zext(w)
+                            }
+                        }
+                        _ => expr,
+                    };
                     let expr = match expr.sort() {
                         Sort::Bool => bool_to_bv(expr.not()),
                         Sort::Bv(_) => Expr::BvNot(Box::new(expr)),
@@ -6312,7 +6936,8 @@ impl Prop {
                                     (_, Err(e)) => Err(e),
                                 },
                             },
-                            PropExpr::Concat(inner) => {
+                            PropExpr::Concat(inner)
+                            | PropExpr::StreamConcat(_, _, inner) => {
                                 let mut total = 0u32;
                                 for operand in inner {
                                     total += bound_width(operand, ts)?;
@@ -6366,12 +6991,73 @@ impl Prop {
                     }
                     Ok((acc.expect("non-empty"), ctx.or(Some((false, total)))))
                 }
+                PropExpr::StreamConcat(reverse, slice, v) => {
+                    if *slice == 0 || *slice > 128 {
+                        return Err(format!(
+                            "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                        ));
+                    }
+                    let (expr, _) = compile_arith(
+                        &PropExpr::Concat(v.clone()),
+                        ts,
+                        t,
+                        None,
+                        depth,
+                    )?;
+                    let total = match expr.sort() {
+                        Sort::Bv(w) => w,
+                        _ => {
+                            return Err(
+                                "streaming concatenation operand is Int-sorted and has no width (named refusal; streaming needs Bool/BV leaves)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    if !*reverse {
+                        return Ok((expr, ctx.or(Some((false, total)))));
+                    }
+                    // Reverse slice-block order: blocks
+                    // sliced from the right, low block
+                    // first in the result (IEEE).
+                    let mut acc: Option<Expr> = None;
+                    let mut lo = 0u32;
+                    while lo < total {
+                        let w = (*slice).min(total - lo);
+                        let block = Expr::Extract(
+                            Box::new(expr.clone()),
+                            lo + w - 1,
+                            lo,
+                        );
+                        acc = Some(match acc {
+                            None => block,
+                            Some(prev) => Expr::Concat(
+                                Box::new(prev),
+                                Box::new(block),
+                            ),
+                        });
+                        lo += w;
+                    }
+                    Ok((
+                        acc.expect("non-empty stream"),
+                        ctx.or(Some((false, total))),
+                    ))
+                }
                 PropExpr::Bin(op, a, b) => {
                     let (x, cx) = compile_arith(a, ts, t, ctx, depth)?;
                     let (y, cy) = compile_arith(b, ts, t, ctx, depth)?;
-                    let signed = cx.map(|(s, _)| s).unwrap_or(false)
-                        || cy.map(|(s, _)| s).unwrap_or(false)
-                        || ctx.map(|(s, _)| s).unwrap_or(false);
+                    // IEEE signedness: signed only when
+                    // every operand is signed; a known
+                    // unsigned operand makes the whole
+                    // expression unsigned (zero-extension).
+                    // Unknown signedness (mathematical
+                    // spec forms) is neutral.
+                    let signed = [cx, cy, ctx]
+                        .iter()
+                        .filter_map(|c| c.map(|(s, _)| s))
+                        .all(|x| x)
+                        && [cx, cy, ctx]
+                            .iter()
+                            .any(|c| c.map(|(s, _)| s).unwrap_or(false));
                     let bitwise = matches!(*op, "&" | "|" | "^");
                     let shift = matches!(*op, "<<" | ">>" | ">>>");
                     let (x, y) = if bitwise {
@@ -6386,12 +7072,12 @@ impl Prop {
                             "bool leaf in property arithmetic (named refusal)".to_string()
                         );
                     }
-                    // Mathematical arithmetic: widen both
-                    // operands (128, or the cast width) so
-                    // leaf-width truncation never leaks
-                    // into add/shift/bitwise results; the
-                    // width-carrying forms are sized
-                    // literals, selects, and casts.
+                    // Widen both operands to the context
+                    // width: at a binding the comparison
+                    // context is the IEEE sizing width
+                    // (bind_leaf_widths Typed), so results
+                    // truncate there; unbound mathematical
+                    // forms widen to 128.
                     let (x, y) = match (x.sort(), y.sort()) {
                         (Sort::Bv(wx), Sort::Bv(wy)) => {
                             let target = ctx
@@ -6446,7 +7132,12 @@ impl Prop {
                         "<<" => Expr::shl(x, y),
                         ">>" => Expr::lshr(x, y),
                         ">>>" => {
-                            if signed {
+                            // Shift signedness is the left
+                            // operand's alone.
+                            if cx.map(|(s, _)| s).unwrap_or(false)
+                                || (cx.is_none()
+                                    && ctx.map(|(s, _)| s).unwrap_or(false))
+                            {
                                 Expr::ashr(x, y)
                             } else {
                                 Expr::lshr(x, y)
@@ -6485,8 +7176,13 @@ impl Prop {
                 } else {
                     y
                 };
-                let signed = cx.map(|(s, _)| s).unwrap_or(false)
-                    || cy.map(|(s, _)| s).unwrap_or(false);
+                let signed = [cx, cy]
+                    .iter()
+                    .filter_map(|c| c.map(|(s, _)| s))
+                    .all(|x| x)
+                    && [cx, cy]
+                        .iter()
+                        .any(|c| c.map(|(s, _)| s).unwrap_or(false));
                 // Bool leaves compare as booleans only under
                 // ==/!= against a constant.
                 if x.sort() == crate::smt::Sort::Bool
@@ -6613,6 +7309,34 @@ impl Prop {
                         b.compile_inner(ts, t + shift, depth)?,
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                if a.admits_empty() {
+                    return Err(format!(
+                        "followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                // Some match end with p holding there.
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(Expr::and(vec![
+                        a.compile_match_end(ts, t, o, depth)?,
+                        b.compile_inner(ts, t + o as usize + shift, depth)?,
+                    ]));
+                }
+                Expr::or(terms)
             }
             Prop::Implies(a, b) => Expr::implies(
                 a.compile_inner(ts, t, depth)?,
@@ -7069,18 +7793,18 @@ fn parse_prop_inner(
                     "unguarded division in property predicate: division is admitted only inside an arithmetic comparison with a const divisor or a syntactic nonzero guard (d != 0 && x / d == q), or in a contract/spec predicate with a named guard obligation (named refusal)"
                         .to_string(),
                 ),
-                Add(_) | Sub(_) | Mul(_) => Err(
-                    "arithmetic expression in property predicate must be inside a comparison (named refusal)"
-                        .to_string(),
-                ),
-                BitAnd(_) | BitOr(_) | BitXor(_) | Shl(_) | Shr(_) => {
-                    // Bare bitwise/shift expression as a
-                    // boolean: nonzero, SV reading.
+                Add(_) | Sub(_) | Mul(_) | BitAnd(_) | BitOr(_)
+                | BitXor(_) | Shl(_) | Shr(_) => {
+                    // Bare arithmetic/bitwise/shift
+                    // expression as a boolean: nonzero,
+                    // self-determined SV reading (the
+                    // 1-bit zero keeps the expression at
+                    // its own width at a binding).
                     let lhs = parse_prop_expr(e, specs, spec_stack, guards)?;
                     Ok(Prop::ArithCmp {
                         lhs,
                         op: "!=",
-                        rhs: PropExpr::Const(0),
+                        rhs: PropExpr::SizedConst(0, 1, false),
                     })
                 }
                 _other => Err("binary op in property".to_string()),
@@ -7116,6 +7840,17 @@ fn parse_prop_inner(
                 "overlap" => Ok(Prop::Overlap(prop_arg(0)?, prop_arg(1)?)),
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
+                "followed_by" | "followed_by_next" => {
+                    let prop = Prop::FollowedBy(
+                        fname == "followed_by",
+                        prop_arg(0)?,
+                        prop_arg(1)?,
+                    );
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
                 "accept_on" | "reject_on" | "sync_accept_on"
                 | "sync_reject_on" => {
                     let kind = match fname.as_str() {
@@ -7741,6 +8476,7 @@ impl NamedProp {
                         | Prop::Iff(a, b)
                         | Prop::Overlap(a, b)
                         | Prop::NonOverlap(a, b)
+                        | Prop::FollowedBy(_, a, b)
                         | Prop::DisableIf(a, b)
                         | Prop::Abort(_, a, b)
                         | Prop::Intersect(a, b)
@@ -7794,6 +8530,8 @@ impl NamedProp {
                 match p {
                     Prop::Overlap(..) => Some("|-> implication"),
                     Prop::NonOverlap(..) => Some("|=> implication"),
+                    Prop::FollowedBy(true, ..) => Some("#-# followed-by"),
+                    Prop::FollowedBy(false, ..) => Some("#=# followed-by"),
                     Prop::Implies(..) => Some("implies"),
                     Prop::Iff(..) => Some("iff"),
                     Prop::If(..) => Some("property if"),
@@ -8547,7 +9285,7 @@ impl SvVal {
             SvVal::Expr(e) => Prop::ArithCmp {
                 lhs: e,
                 op: "!=",
-                rhs: PropExpr::Const(0),
+                rhs: PropExpr::SizedConst(0, 1, false),
             },
         }
     }
@@ -8584,6 +9322,23 @@ fn sv_const_fold(e: &PropExpr) -> Option<i128> {
                 };
                 acc = (acc << w) | (x & mask);
             }
+            Some(acc as i128)
+        }
+        PropExpr::StreamConcat(reverse, slice, v) => {
+            if *slice == 0 || *slice > 128 {
+                return None;
+            }
+            let total = e.static_width()?;
+            if total == 0 || total > 128 {
+                return None;
+            }
+            let acc =
+                sv_const_fold(&PropExpr::Concat(v.clone()))? as u128;
+            let acc = if *reverse {
+                PropExpr::reverse_slices(acc, total, *slice)
+            } else {
+                acc
+            };
             Some(acc as i128)
         }
         PropExpr::Bin(op, a, b) => {
@@ -8650,6 +9405,13 @@ fn subst_prop_expr(
         PropExpr::Concat(v) => PropExpr::Concat(
             v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
         ),
+        PropExpr::StreamConcat(reverse, slice, v) => {
+            PropExpr::StreamConcat(
+                *reverse,
+                *slice,
+                v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
+            )
+        }
         _ => e.clone(),
     }
 }
@@ -8838,7 +9600,8 @@ impl SvExprParser<'_> {
                                 conds(base, out);
                                 conds(lo, out);
                             }
-                            PropExpr::Concat(v) => {
+                            PropExpr::Concat(v)
+                            | PropExpr::StreamConcat(_, _, v) => {
                                 for operand in v {
                                     conds(operand, out);
                                 }
@@ -9599,13 +10362,81 @@ impl SvExprParser<'_> {
             ),
             Some(SvTok::Punct("{")) => {
                 self.pos += 1;
-                // Streaming concatenation {>>{..}} /
-                // {<<{..}} stays refused by name.
+                // Streaming concatenation
+                // {>>[slice]{..}} / {<<[slice]{..}}
+                // (IEEE 1800 11.4.14): optional slice
+                // size is a constant expression or a
+                // simple type name; default 1 bit.
                 if self.peek_punct(">>") || self.peek_punct("<<") {
-                    return Err(
-                        "streaming concatenation {>>{..}}/{<<{..}} (named refusal)"
-                            .into(),
-                    );
+                    let reverse = self.peek_punct("<<");
+                    self.pos += 1;
+                    let slice = if self.peek_punct("{") {
+                        1
+                    } else if let Some(w) = match self.peek_ident() {
+                        Some("bit" | "logic" | "reg") => Some(1),
+                        Some("byte") => Some(8),
+                        Some("shortint") => Some(16),
+                        Some("int" | "integer") => Some(32),
+                        Some("longint" | "time") => Some(64),
+                        Some(
+                            "shortreal" | "real" | "realtime",
+                        ) => {
+                            return Err(
+                                "streaming concatenation slice size of non-integer type (named refusal; spell a constant slice size in bits)"
+                                    .into(),
+                            )
+                        }
+                        _ => None,
+                    } {
+                        self.pos += 1;
+                        w
+                    } else {
+                        let e = self.parse_implies()?.into_expr();
+                        match sv_const_fold(&e) {
+                            Some(v) if (1..=128).contains(&v) => {
+                                v as u32
+                            }
+                            Some(v) => {
+                                return Err(format!(
+                                    "streaming concatenation slice size {v} outside 1..=128 (IEEE: zero/negative slice size is an error; named refusal)"
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "streaming concatenation slice size is not a constant expression (declare an in-block parameter/localparam or spell a literal/simple type; named refusal)"
+                                        .into(),
+                                )
+                            }
+                        }
+                    };
+                    self.expect_punct(
+                        "{",
+                        "streaming concatenation operand list {..}",
+                    )?;
+                    if self.peek_punct("}") {
+                        return Err(
+                            "streaming concatenation with an empty operand list (named refusal)"
+                                .into(),
+                        );
+                    }
+                    let operands = self.parse_concat_operands()?;
+                    self.expect_punct(
+                        "}",
+                        "streaming concatenation operand list {..}",
+                    )?;
+                    self.expect_punct(
+                        "}",
+                        "streaming concatenation {>>[slice]{..}}",
+                    )?;
+                    if operands.is_empty() {
+                        return Err(
+                            "streaming concatenation with no operands after replication expansion (named refusal)"
+                                .into(),
+                        );
+                    }
+                    return Ok(SvVal::Expr(PropExpr::StreamConcat(
+                        reverse, slice, operands,
+                    )));
                 }
                 if self.peek_punct("}") {
                     return Err(
@@ -9678,6 +10509,12 @@ impl SvExprParser<'_> {
                     );
                 }
                 operands.push(operand);
+            }
+            if self.peek_ident() == Some("with") {
+                return Err(
+                    "streaming concatenation `with [..]` array-range clause (dynamic-array streaming; fixed-width operands only; named refusal)"
+                        .into(),
+                );
             }
             if self.eat_punct(",") {
                 if self.peek_punct("}") {
