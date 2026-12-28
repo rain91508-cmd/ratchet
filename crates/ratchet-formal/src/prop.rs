@@ -2666,6 +2666,53 @@ impl Prop {
                     if a.admits_empty() || self.breadth_error().is_some() {
                         return None;
                     }
+                    if let Some(w) = a.window() {
+                        // Bounded antecedent: decide per
+                        // match-end offset, exactly as the
+                        // SMT/monitor decided pair does. An
+                        // offset already decided no-match
+                        // (e.g. a goto count that can no
+                        // longer be reached within its
+                        // bound) or with the consequent
+                        // already true does not keep the
+                        // attempt undecided until the bound
+                        // expires, so a disable after that
+                        // cycle does not abort a decided
+                        // implication. The match-ends set
+                        // backs up forms match_end_decided
+                        // does not decide ($rose/.triggered
+                        // antecedents).
+                        let (ends, _empty, undecided) =
+                            a.match_ends2(rows, t);
+                        let mut und = false;
+                        for o in 0..=w {
+                            let end = t + o as usize;
+                            let matched = match a
+                                .match_end_decided(rows, t, end)
+                            {
+                                Some(v) => Some(v),
+                                None if ends.contains(&end) => {
+                                    Some(true)
+                                }
+                                None if !undecided => Some(false),
+                                None => None,
+                            };
+                            let cons = b.eval_inner(
+                                rows,
+                                end + shift,
+                                final_trace,
+                            );
+                            match (matched, cons) {
+                                (Some(true), Some(false)) => {
+                                    return Some(false)
+                                }
+                                (Some(false), _)
+                                | (_, Some(true)) => {}
+                                _ => und = true,
+                            }
+                        }
+                        return if und { None } else { Some(true) };
+                    }
                     let (ends, _empty, undecided) = a.match_ends2(rows, t);
                     let mut und = undecided;
                     for end in ends {
@@ -2699,6 +2746,37 @@ impl Prop {
                     return None;
                 }
                 let shift = if *overlap { 0 } else { 1 };
+                if let Some(w) = a.window() {
+                    // Bounded sequence: per-offset decision,
+                    // dual of the implication arm above and
+                    // exact against the SMT/monitor pair
+                    // under a disable/abort scan.
+                    let (ends, _empty, undecided) =
+                        a.match_ends2(rows, t);
+                    let mut und = false;
+                    for o in 0..=w {
+                        let end = t + o as usize;
+                        let matched =
+                            match a.match_end_decided(rows, t, end) {
+                                Some(v) => Some(v),
+                                None if ends.contains(&end) => {
+                                    Some(true)
+                                }
+                                None if !undecided => Some(false),
+                                None => None,
+                            };
+                        let cons =
+                            b.eval_inner(rows, end + shift, final_trace);
+                        match (matched, cons) {
+                            (Some(true), Some(true)) => {
+                                return Some(true)
+                            }
+                            (Some(false), _) | (_, Some(false)) => {}
+                            _ => und = true,
+                        }
+                    }
+                    return if und { None } else { Some(false) };
+                }
                 let (ends, _empty, undecided) = a.match_ends2(rows, t);
                 let mut und = undecided;
                 for end in ends {
@@ -3406,9 +3484,22 @@ impl Prop {
             | Prop::NonConsecutive(p, count, bound) => {
                 let goto = matches!(self, Prop::Goto(..));
                 let mut ends = BTreeSet::new();
-                let mut undecided = false;
                 let mut seen = 0u32;
                 let mut unknown = false;
+                // The end set is final once the count is
+                // reached (goto: the single end is known;
+                // non-consecutive: a further occurrence
+                // closes the end run) with no unknown
+                // operand before it, or when the bound
+                // expires fully known. Cycles past
+                // finality -- including past the trace
+                // prefix a disable-abort scan is deciding
+                // on -- must not re-open undecided: the
+                // SMT/monitor decided pair resolves every
+                // offset at that cycle, so an implication
+                // over this antecedent decides there too
+                // and a later disable does not abort it.
+                let mut final_ends = false;
                 for k in 0..=*bound {
                     let seen_before = seen;
                     match p.eval(rows, t + k as usize) {
@@ -3419,10 +3510,7 @@ impl Prop {
                             }
                         }
                         Some(false) => {}
-                        None => {
-                            unknown = true;
-                            undecided = true;
-                        }
+                        None => unknown = true,
                     }
                     // IEEE [=n]: the match ends after
                     // the n-th occurrence, never on its
@@ -3430,10 +3518,15 @@ impl Prop {
                     if !goto && seen_before >= *count && seen == *count && !unknown {
                         ends.insert(t + k as usize);
                     }
+                    if !unknown
+                        && ((goto && seen == *count)
+                            || (!goto && seen > *count))
+                    {
+                        final_ends = true;
+                        break;
+                    }
                 }
-                if unknown {
-                    undecided = true;
-                }
+                let undecided = unknown && !final_ends;
                 (ends, false, undecided)
             }
             Prop::GotoUnbounded(p, count) => {
@@ -3463,6 +3556,13 @@ impl Prop {
                 let mut ends = BTreeSet::new();
                 let mut seen = 0u32;
                 let mut unknown = false;
+                // Final once every lo..=hi end is known
+                // (goto at the hi-th occurrence) or a
+                // further occurrence closes the run, with
+                // no unknown operand before it; otherwise
+                // more ends may still come, even when
+                // some end is already known.
+                let mut final_ends = false;
                 for tt in t..rows.len() {
                     let seen_before = seen;
                     match p.eval(rows, tt) {
@@ -3471,9 +3571,6 @@ impl Prop {
                             if goto && (*lo..=*hi).contains(&seen) && !unknown {
                                 ends.insert(tt);
                             }
-                            if seen > *hi {
-                                break;
-                            }
                         }
                         Some(false) => {}
                         None => unknown = true,
@@ -3481,8 +3578,14 @@ impl Prop {
                     if !goto && seen_before >= *lo && seen <= *hi && !unknown {
                         ends.insert(tt);
                     }
+                    if !unknown
+                        && ((goto && seen == *hi) || seen > *hi)
+                    {
+                        final_ends = true;
+                        break;
+                    }
                 }
-                (ends.clone(), false, ends.is_empty() || unknown)
+                (ends, false, !final_ends)
             }
             Prop::NonConsecutiveUnbounded(p, lo, hi) => {
                 // [=n] (hi = Some(n)): ends after the
@@ -5192,6 +5295,31 @@ impl Prop {
                 }
             }
             Prop::And(v) => {
+                if v.is_empty() {
+                    // `true` sequence (the `##n` leading
+                    // operand): length 1, ends at start,
+                    // decided once start is within the
+                    // horizon. Mirrors the evaluator,
+                    // compile_match_end, and the monitor
+                    // seq-end pair; without this the combo
+                    // expansion below yields no assignment
+                    // (max of no ends) and the decided pair
+                    // reads decided-false, so
+                    // `disable iff (c) a |-> ##1 b` compiled
+                    // bad/hit wrong in SMT.
+                    return Ok(if end == start {
+                        (
+                            if end <= horizon {
+                                Expr::Bool(true)
+                            } else {
+                                Expr::Bool(false)
+                            },
+                            Expr::Bool(false),
+                        )
+                    } else {
+                        (Expr::Bool(false), Expr::Bool(true))
+                    });
+                }
                 if end < start {
                     return Ok((Expr::Bool(false), Expr::Bool(true)));
                 }

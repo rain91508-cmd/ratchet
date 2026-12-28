@@ -10,6 +10,14 @@
 //! implication fails the mid-attempt abort case, cover
 //! `(c or p)` fails the aborted-cover case, and
 //! window-abort fails the after-early-decision cases.
+//! Implication bodies are gated too (2026-12-27 fix):
+//! `a |-> ##1 b` spells the consequent as a concatenation
+//! over the empty-`And` true sequence, whose SMT decided
+//! pair once read decided-false, and a goto/non-consecutive
+//! antecedent once kept the evaluator undecided until its
+//! bound expired even when every match-end offset was
+//! already resolved -- both made SMT bad/hit disagree with
+//! the evaluator under disable.
 
 use ratchet_formal::prop::{NamedProp, Prop, PropKind};
 use ratchet_formal::smt::{Expr, Sort};
@@ -98,6 +106,64 @@ fn disable_iff_evaluator_async_abort() {
     assert_eq!(
         live.eval(&rows(&[(0, 0, 0), (0, 1, 1)]), 0),
         None
+    );
+    // Implication body, sva! consequent shape:
+    // `a |-> ##1 b` is Overlap(a, Concat(true, 1, 1, b)).
+    let impl_concat = disable(Prop::Overlap(
+        Box::new(leaf("a")),
+        Box::new(Prop::Concat(
+            Box::new(Prop::And(vec![])),
+            1,
+            Some(1),
+            Box::new(leaf("b")),
+        )),
+    ));
+    assert_eq!(
+        impl_concat.eval(&rows(&[(1, 0, 0), (0, 1, 0), (0, 0, 1)]), 0),
+        Some(true),
+        "decided at cycle 1; c at cycle 2 does not abort"
+    );
+    assert_eq!(
+        impl_concat.eval(&rows(&[(1, 0, 0), (0, 1, 1)]), 0),
+        None,
+        "c on the deciding cycle aborts"
+    );
+    assert_eq!(
+        impl_concat.eval(&rows(&[(1, 0, 0), (0, 0, 0)]), 0),
+        Some(false)
+    );
+    assert_eq!(
+        impl_concat.eval(&rows(&[(0, 0, 0), (0, 0, 1)]), 0),
+        Some(true),
+        "vacuous at cycle 0; later c does not abort"
+    );
+    // Goto antecedent: every offset resolves before the
+    // bound expires. a absent through cycle 2 makes the
+    // count unreachable within bound 3, so the implication
+    // decides true at cycle 2 -- c at 3 is too late, c at
+    // 2 aborts. A matched antecedent with the consequent
+    // true decides at the match end, cycle 1.
+    let impl_goto = disable(Prop::Overlap(
+        Box::new(Prop::Goto(Box::new(leaf("a")), 2, 3)),
+        Box::new(leaf("b")),
+    ));
+    assert_eq!(
+        impl_goto.eval(
+            &rows(&[(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 1)]),
+            0
+        ),
+        Some(true),
+        "count unreachable by cycle 2; c at 3 does not abort"
+    );
+    assert_eq!(
+        impl_goto.eval(&rows(&[(0, 0, 0), (0, 0, 0), (0, 0, 1)]), 0),
+        None,
+        "c on the early-decision cycle aborts"
+    );
+    assert_eq!(
+        impl_goto.eval(&rows(&[(1, 0, 0), (1, 1, 0), (0, 0, 1)]), 0),
+        Some(true),
+        "matched and consequent true at cycle 1"
     );
     // Nested combinator: aborted is undecided under Not.
     let nested = Prop::Not(Box::new(delay2.clone()));
@@ -198,6 +264,52 @@ fn disable_iff_smt_bad_hit_differential() {
                 3,
                 Box::new(leaf("b")),
             )))),
+        ),
+        (
+            "impl_concat_cons",
+            disable(Prop::Overlap(
+                Box::new(leaf("a")),
+                Box::new(Prop::Concat(
+                    Box::new(Prop::And(vec![])),
+                    1,
+                    Some(1),
+                    Box::new(leaf("b")),
+                )),
+            )),
+        ),
+        (
+            "impl_concat_range_cons",
+            disable(Prop::Overlap(
+                Box::new(leaf("a")),
+                Box::new(Prop::Concat(
+                    Box::new(Prop::And(vec![])),
+                    1,
+                    Some(2),
+                    Box::new(leaf("b")),
+                )),
+            )),
+        ),
+        (
+            "impl_goto_ant",
+            disable(Prop::Overlap(
+                Box::new(Prop::Goto(Box::new(leaf("a")), 2, 3)),
+                Box::new(leaf("b")),
+            )),
+        ),
+        (
+            "impl_noncons_ant",
+            disable(Prop::Overlap(
+                Box::new(Prop::NonConsecutive(Box::new(leaf("a")), 2, 3)),
+                Box::new(leaf("b")),
+            )),
+        ),
+        (
+            "followedby_goto",
+            disable(Prop::FollowedBy(
+                true,
+                Box::new(Prop::Goto(Box::new(leaf("a")), 2, 3)),
+                Box::new(leaf("b")),
+            )),
         ),
         (
             "within",
