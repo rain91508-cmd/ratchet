@@ -6896,10 +6896,59 @@ pub fn require_tools() -> bool {
         .unwrap_or(false)
 }
 
+/// Minimum Verilator version the native-SVA differentials
+/// were checked under. Older releases (e.g. Debian 5.020)
+/// reject `##[m:n]`, `s_eventually`, `always`, and
+/// `until`/`s_until` in property expressions, so presence
+/// alone is not capability: below this version the gate
+/// skips (or fails under `RATCHET_FORMAL_REQUIRE_TOOLS=1`)
+/// instead of reporting UNSUPPORTED errors as test failures.
+pub const MIN_VERILATOR_VERSION: (u32, u32) = (5, 55);
+
+/// Parse `Verilator 5.055 2025-...` (also `5.020-1` distro
+/// suffixes) into `(major, minor)`.
+pub fn parse_verilator_version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.trim().strip_prefix("Verilator")?.trim_start();
+    let (major, rest) = rest.split_once('.')?;
+    let minor: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn verilator_version(path: &PathBuf) -> Option<(u32, u32)> {
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()?;
+    parse_verilator_version(&String::from_utf8_lossy(&out.stdout))
+        .or_else(|| parse_verilator_version(&String::from_utf8_lossy(&out.stderr)))
+}
+
 /// Returns false (with a SKIP line) when the tool is absent
-/// and not required; panics when required and absent.
+/// (or, for Verilator, older than `MIN_VERILATOR_VERSION`)
+/// and not required; panics when required and absent/old.
 pub fn tool_gate(test: &str, env_var: &str, prog: &str) -> Option<PathBuf> {
     match find_tool(env_var, prog) {
+        Some(p) if prog == "verilator" => match verilator_version(&p) {
+            Some(v) if v >= MIN_VERILATOR_VERSION => Some(p),
+            other => {
+                let found = match other {
+                    Some((maj, min)) => format!("{maj}.{min:03}"),
+                    None => "unparseable --version".to_string(),
+                };
+                let (maj, min) = MIN_VERILATOR_VERSION;
+                if require_tools() {
+                    panic!(
+                        "{test}: verilator {found} at {} is below the checked minimum {maj}.{min:03} (set {env_var} to a newer verilator) and RATCHET_FORMAL_REQUIRE_TOOLS=1",
+                        p.display()
+                    );
+                }
+                println!(
+                    "SKIP: {test}: verilator {found} at {} is below the checked minimum {maj}.{min:03} (set {env_var} to a newer verilator); check not run",
+                    p.display()
+                );
+                None
+            }
+        },
         Some(p) => Some(p),
         None => {
             if require_tools() {
