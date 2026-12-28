@@ -722,3 +722,34 @@ fn guide_reg_manifest_example() {
     assert_eq!(map.registers.len(), 8);
     assert_eq!(map.exclude_b[0].0, "sticky_q");
 }
+
+#[test]
+fn guide_reg_hierarchy_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)", hierarchy paragraph.
+    use ratchet_formal::corpus::{corpus_config, stdlib_sources, STDLIB_CORPUS};
+    use ratchet_formal::reg_equiv::RegManifest;
+    use ratchet_formal::sv::emit_config_for;
+    use ratchet_sv::{emit_design, DesignConfig, SourceFile};
+    let entry = STDLIB_CORPUS
+        .iter()
+        .find(|e| e.name == "BufferValidReadyCL")
+        .unwrap();
+    let sources: Vec<SourceFile> = stdlib_sources(entry.file)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| SourceFile::new(&format!("src{i}.rs"), t))
+        .collect();
+    let mut design = DesignConfig::new("BufferValidReadyCL");
+    design.top = emit_config_for(&corpus_config("BufferValidReadyCL"));
+    let emitted_design = emit_design(&sources, &design).unwrap();
+    let design_manifest = RegManifest::from_emitted_design(&emitted_design).unwrap();
+    design_manifest.check_census(&emitted_design.sv).unwrap();
+    let design_json = design_manifest.to_json(); // ratchet.reg-manifest/2
+    assert!(design_json.contains("ratchet.reg-manifest/2"));
+    assert_eq!(design_manifest.instances.len(), 3);
+    assert_eq!(
+        design_manifest.registers[1].expr,
+        "pipe_valid.out_payload_q"
+    );
+}

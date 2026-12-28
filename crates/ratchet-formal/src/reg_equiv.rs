@@ -37,18 +37,25 @@
 //! nowhere is an unproven hypothesis).
 //!
 //! Soundness rests on map completeness, so both netlists
-//! are censused: every register (statement-start
-//! nonblocking-assignment target in the module, width from
-//! its `logic`/`reg` declaration) must be covered bit for
-//! bit by mapped slices or ledgered as an exclusion with
-//! a reason (dead unselected state, debug counters).
-//! Unmapped state, uncovered bits, overlapping slices,
-//! width mismatches, and reason-less exclusions refuse by
-//! name -- never silent. Census boundary: nonblocking
-//! targets not at statement start, unpacked arrays, and
-//! memories are not recognized; a design using them for
-//! state must spell the register so the census sees it or
-//! the map refuses as unmapped/unknown.
+//! are censused over the whole hierarchy: elaboration
+//! from the top module follows instantiations of modules
+//! defined in the same SV text, and every register
+//! (statement-start nonblocking-assignment target, width
+//! from its `logic`/`reg` declaration) is keyed by its
+//! instance path (`u_child.u_leaf.count_q`; top-module
+//! registers are unqualified). Every register bit must be
+//! covered bit for bit by mapped slices or ledgered as an
+//! exclusion with a reason (dead unselected state, debug
+//! counters). Unmapped state, uncovered bits, overlapping
+//! slices, width mismatches, and reason-less exclusions
+//! refuse by name -- never silent. Census boundaries:
+//! nonblocking targets not at statement start, unpacked
+//! arrays, memories, generate-region instantiations,
+//! instance arrays, recursive instantiation, and
+//! instantiations of modules not defined in the SV text
+//! (blackboxes) are not recognized; a design using them
+//! for state must spell it so the census sees it or the
+//! map refuses as unmapped/unknown by name.
 //!
 //! Boundaries: cycle-level equivalence under aligned
 //! edge reset and equal inputs; mid-cycle/async behavior,
@@ -62,7 +69,7 @@
 
 use crate::refine::Miter;
 use crate::sv::sanitize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One side of the equivalence: an SV module and its
 /// clock/reset port spelling.
@@ -76,11 +83,15 @@ pub struct RegEquivSide {
 }
 
 /// One mapped register pair. `a_expr`/`b_expr` are
-/// expressions in each instance scope: a register name,
-/// a bit slice `name[hi:lo]` / `name[i]`, or a sized
+/// instance-path register expressions in each design:
+/// a register name, a qualified path
+/// `u_child.u_leaf.count_q`, a bit slice of either
+/// (`...count_q[hi:lo]` / `...count_q[i]`), or a sized
 /// constant. `cond` is a miter-scope expression over
-/// observation wires `obs_a_<reg>`/`obs_b_<reg>` and map
-/// wires; equality is required only while it holds.
+/// observation wires (`obs_a_<reg>` for a top register,
+/// `obs_a_h_<encoded path>` for a qualified register)
+/// and map wires; equality is required only while it
+/// holds.
 #[derive(Clone, Debug)]
 pub struct RegPair {
     pub origin: String,
@@ -143,29 +154,51 @@ pub struct RegEquivMap {
 }
 
 fn strip_comments(sv: &str) -> String {
-    let mut out = String::with_capacity(sv.len());
+    // Length-preserving (comment bytes become spaces,
+    // newlines kept) so offsets in the stripped text are
+    // offsets in the original -- hierarchy observation
+    // injection rewrites by offset. String literals are
+    // not comment starts.
     let bytes = sv.as_bytes();
+    let mut out = bytes.to_vec();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
                 }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            i = (i + 1).min(bytes.len());
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
         } else {
-            out.push(bytes[i] as char);
             i += 1;
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|_| sv.to_string())
 }
 
 fn is_ident(s: &str) -> bool {
@@ -174,29 +207,574 @@ fn is_ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Census the registers of one module: statement-start
-/// nonblocking-assignment targets with declared widths.
-/// Returns name -> width, sorted.
-pub fn census_registers(sv: &str, module: &str) -> Result<BTreeMap<String, u32>, String> {
-    let text = strip_comments(sv);
-    let mut body: Option<&str> = None;
-    for (idx, _) in text.match_indices("module") {
-        let rest = text[idx + 6..].trim_start();
-        if rest.starts_with(module)
-            && rest[module.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-        {
-            let end = text[idx..]
-                .find("endmodule")
-                .ok_or_else(|| format!("reg_equiv census: module {module} has no endmodule"))?;
-            body = Some(&text[idx..idx + end]);
-            break;
+
+fn is_path(s: &str) -> bool {
+    !s.is_empty() && s.split('.').all(is_ident)
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+/// Encode an instance path into one SV identifier segment:
+/// `_` doubles, `.` becomes a single `_`, so distinct
+/// paths encode distinctly (`a.b_c` -> `a_b__c`,
+/// `a_b.c` -> `a__b_c`).
+fn encode_path(path: &str) -> String {
+    path.split('.')
+        .map(|seg| seg.replace('_', "__"))
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Observation wire in miter scope for one census
+/// register. Top-module registers keep the historical
+/// `obs_<side>_<reg>` spelling (hand-written conditions
+/// name them); qualified registers spell
+/// `obs_<side>_h_<encoded path>`. A collision between the
+/// two spellings refuses by name at miter emission.
+fn obs_wire_name(side: &str, path: &str) -> String {
+    if path.contains('.') {
+        format!("obs_{side}_h_{}", encode_path(path))
+    } else {
+        format!("obs_{side}_{path}")
+    }
+}
+
+fn obs_port_name(rel_path: &str) -> String {
+    // Local registers keep the historical spelling;
+    // qualified paths encode (collision-checked).
+    if rel_path.contains('.') {
+        format!("__reg_equiv_obs_{}", encode_path(rel_path))
+    } else {
+        format!("__reg_equiv_obs_{rel_path}")
+    }
+}
+
+// ---------- hierarchy elaboration ----------
+
+#[derive(Clone, Debug)]
+struct ModuleDef {
+    name: String,
+    /// Byte offset of the header `;`.
+    header_end: usize,
+    port_open: Option<usize>,
+    port_close: Option<usize>,
+    body_start: usize,
+    /// Byte offset of `endmodule`.
+    end_start: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Instantiation {
+    module: String,
+    name: String,
+    conn_open: usize,
+    conn_close: usize,
+    named: bool,
+    empty: bool,
+}
+
+fn skip_ws(text: &str, mut i: usize) -> usize {
+    while i < text.len() && text.as_bytes()[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn scan_ident(text: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    Some((&text[i..j], j))
+}
+
+/// Offset just past the `)` matching the `(` at `open`,
+/// skipping string literals.
+fn balanced_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Identifier tokens outside string literals, with byte
+/// offsets.
+fn ident_tokens(text: &str) -> Vec<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else if let Some((tok, j)) = scan_ident(text, i) {
+            out.push((i, tok));
+            i = j;
+        } else {
+            i += 1;
         }
     }
-    let body = body
-        .ok_or_else(|| format!("reg_equiv census: module {module} not found (refused by name)"))?;
+    out
+}
+
+fn parse_modules(text: &str) -> Result<BTreeMap<String, ModuleDef>, String> {
+    let mut modules: BTreeMap<String, ModuleDef> = BTreeMap::new();
+    let toks = ident_tokens(text);
+    let mut t = 0;
+    while t < toks.len() {
+        let (idx, tok) = toks[t];
+        t += 1;
+        if tok != "module" && tok != "macromodule" {
+            continue;
+        }
+        let mut i = skip_ws(text, idx + tok.len());
+        // Optional lifetime / import before the name is not
+        // in the census fragment.
+        let (name, j) = scan_ident(text, i).ok_or_else(|| {
+            "reg_equiv census: module with no name (refused by name)".to_string()
+        })?;
+        let name = name.to_string();
+        i = skip_ws(text, j);
+        if i < text.len() && text.as_bytes()[i] == b'#' {
+            i = skip_ws(text, i + 1);
+            if i >= text.len() || text.as_bytes()[i] != b'(' {
+                return Err(format!(
+                    "reg_equiv census: module {name} parameter list malformed (refused by name)"
+                ));
+            }
+            i = balanced_paren(text, i).ok_or_else(|| {
+                format!("reg_equiv census: module {name} parameter list unterminated")
+            })?;
+            i = skip_ws(text, i);
+        }
+        let (mut port_open, mut port_close) = (None, None);
+        if i < text.len() && text.as_bytes()[i] == b'(' {
+            let past = balanced_paren(text, i).ok_or_else(|| {
+                format!("reg_equiv census: module {name} port list unterminated")
+            })?;
+            port_open = Some(i);
+            port_close = Some(past - 1);
+            i = skip_ws(text, past);
+        }
+        if i >= text.len() || text.as_bytes()[i] != b';' {
+            return Err(format!(
+                "reg_equiv census: module {name} header does not end in `;` (refused by name)"
+            ));
+        }
+        let header_end = i;
+        // Body runs to the matching endmodule (modules do
+        // not nest in SV).
+        let mut end_start = None;
+        while t < toks.len() {
+            let (eidx, etok) = toks[t];
+            t += 1;
+            if etok == "endmodule" {
+                end_start = Some(eidx);
+                break;
+            }
+            if etok == "module" || etok == "macromodule" {
+                return Err(format!(
+                    "reg_equiv census: module {name} has no endmodule before the next module (refused by name)"
+                ));
+            }
+        }
+        let end_start = end_start
+            .ok_or_else(|| format!("reg_equiv census: module {name} has no endmodule"))?;
+        if modules.contains_key(&name) {
+            return Err(format!(
+                "reg_equiv census: module {name} defined twice (refused by name)"
+            ));
+        }
+        modules.insert(
+            name.clone(),
+            ModuleDef {
+                name,
+                header_end,
+                port_open,
+                port_close,
+                body_start: header_end + 1,
+                end_start,
+            },
+        );
+    }
+    Ok(modules)
+}
+
+const SV_KEYWORDS: &[&str] = &[
+    "always", "always_comb", "always_ff", "always_latch", "and", "assert", "assign",
+    "assume", "automatic", "begin", "bind", "bit", "break", "buf", "bufif0", "bufif1",
+    "byte", "case", "casex", "casez", "checker", "class", "clocking", "cmos", "const",
+    "constraint", "continue", "cover", "covergroup", "coverpoint", "cross", "deassign",
+    "default", "defparam", "disable", "do", "edge", "else", "end", "endcase",
+    "endchecker", "endclass", "endclocking", "endconfig", "endfunction", "endgenerate",
+    "endgroup", "endinterface", "endmodule", "endpackage", "endprimitive", "endprogram",
+    "endproperty", "endspecify", "endsequence", "endtable", "endtask", "enum", "event",
+    "expect", "export", "extends", "extern", "final", "for", "force", "foreach", "forever",
+    "fork", "forkjoin", "function", "generate", "genvar", "global", "highz0", "highz1",
+    "if", "iff", "ignore_bins", "illegal_bins", "implements", "implies", "import",
+    "incdir", "include", "initial", "inout", "input", "inside", "instance", "int",
+    "integer", "interconnect", "interface", "intersect", "join", "join_any", "join_none",
+    "large", "let", "liblist", "library", "local", "localparam", "logic", "longint",
+    "macromodule", "matches", "medium", "modport", "module", "nand", "negedge", "nettype",
+    "new", "nexttime", "nmos", "nor", "noshowcancelled", "not", "notif0", "notif1",
+    "null", "or", "output", "package", "packed", "parameter", "pmos", "posedge",
+    "primitive", "priority", "program", "property", "protected", "pull0", "pull1",
+    "pulldown", "pullup", "pulsestyle_ondetect", "pulsestyle_onevent", "pure", "rand",
+    "randc", "randcase", "randsequence", "rcmos", "real", "realtime", "ref", "reg",
+    "reject_on", "release", "repeat", "restrict", "return", "rnmos", "rpmos", "rtran",
+    "rtranif0", "rtranif1", "s_always", "s_eventually", "s_nexttime", "s_until",
+    "s_until_with", "scalared", "sequence", "shortint", "shortreal", "showcancelled",
+    "signed", "small", "soft", "solve", "specify", "specparam", "static", "string",
+    "strong", "strong0", "strong1", "struct", "super", "supply0", "supply1", "sync_accept_on",
+    "sync_reject_on", "table", "tagged", "task", "this", "throughout", "time",
+    "timeprecision", "timeunit", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1",
+    "triand", "trior", "trireg", "type", "typedef", "union", "unique", "unique0",
+    "until", "until_with", "untyped", "use", "uwire", "var", "vectored", "virtual",
+    "void", "wait", "wait_order", "wand", "weak", "weak0", "weak1", "while", "wildcard",
+    "wire", "with", "within", "wor", "xnor", "xor",
+];
+
+/// Parse one instantiation tail after the module name:
+/// `[#(...)] name (conns) [, name (conns)]* ;`. Returns
+/// the instances and the offset past the `;`, or None when
+/// the shape does not match (a mere mention of the name).
+fn parse_inst_tail(
+    text: &str,
+    module: &str,
+    mut i: usize,
+    parent: &str,
+) -> Result<Option<(Vec<Instantiation>, usize)>, String> {
+    i = skip_ws(text, i);
+    if i < text.len() && text.as_bytes()[i] == b'#' {
+        let j = skip_ws(text, i + 1);
+        if j >= text.len() || text.as_bytes()[j] != b'(' {
+            return Ok(None);
+        }
+        match balanced_paren(text, j) {
+            Some(past) => i = skip_ws(text, past),
+            None => return Ok(None),
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let Some((name, j)) = scan_ident(text, i) else {
+            return Ok(None);
+        };
+        if SV_KEYWORDS.contains(&name) {
+            return Ok(None);
+        }
+        let name = name.to_string();
+        i = skip_ws(text, j);
+        if i < text.len() && text.as_bytes()[i] == b'[' {
+            return Err(format!(
+                "reg_equiv census: instance array `{name}` of {module} in {parent} (refused by name; spell each instance)"
+            ));
+        }
+        if i >= text.len() || text.as_bytes()[i] != b'(' {
+            return Ok(None);
+        }
+        let conn_open = i;
+        let Some(past) = balanced_paren(text, i) else {
+            return Ok(None);
+        };
+        let conn_close = past - 1;
+        let inner = text[conn_open + 1..conn_close].trim();
+        out.push(Instantiation {
+            module: module.to_string(),
+            name,
+            conn_open,
+            conn_close,
+            named: inner.starts_with('.'),
+            empty: inner.is_empty(),
+        });
+        i = skip_ws(text, past);
+        if i < text.len() && text.as_bytes()[i] == b',' {
+            i = skip_ws(text, i + 1);
+            continue;
+        }
+        if i < text.len() && text.as_bytes()[i] == b';' {
+            return Ok(Some((out, i + 1)));
+        }
+        return Ok(None);
+    }
+}
+
+fn parse_instantiations(
+    text: &str,
+    def: &ModuleDef,
+    modules: &BTreeMap<String, ModuleDef>,
+) -> Result<Vec<Instantiation>, String> {
+    let body = &text[def.body_start..def.end_start];
+    // Generate regions: conditional elaboration is outside
+    // the census fragment.
+    let mut generate_spans: Vec<(usize, usize)> = Vec::new();
+    let mut generate_stack: Vec<usize> = Vec::new();
+    for (idx, tok) in ident_tokens(body) {
+        match tok {
+            "generate" => generate_stack.push(idx),
+            "endgenerate" => {
+                if let Some(start) = generate_stack.pop() {
+                    generate_spans.push((start, idx));
+                }
+            }
+            "bind" => {
+                return Err(format!(
+                    "reg_equiv census: bind statement in {} (refused by name; bound state is outside the census)",
+                    def.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    for start in generate_stack {
+        generate_spans.push((start, body.len()));
+    }
+    let in_generate = |pos: usize| generate_spans.iter().any(|(a, b)| pos >= *a && pos < *b);
+
+    let mut out: Vec<Instantiation> = Vec::new();
+    let toks = ident_tokens(body);
+    let mut t = 0;
+    while t < toks.len() {
+        let (idx, tok) = toks[t];
+        t += 1;
+        if SV_KEYWORDS.contains(&tok) {
+            continue;
+        }
+        // Only statement-start positions can instantiate:
+        // after `;`, `{`, `}`, a label `:`, or the start.
+        let before = body[..idx].trim_end();
+        let stmt_start = before.is_empty()
+            || before.ends_with(';')
+            || before.ends_with('{')
+            || before.ends_with('}')
+            || before.ends_with(':')
+            || ["begin", "else", "end", "generate"]
+                .iter()
+                .any(|kw| {
+                    before.ends_with(kw)
+                        && before[..before.len() - kw.len()]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                });
+        if !stmt_start {
+            continue;
+        }
+        let after = idx + tok.len();
+        if modules.contains_key(tok) {
+            if let Some((insts, past)) =
+                parse_inst_tail(body, tok, after, &def.name)?
+            {
+                if in_generate(idx) {
+                    return Err(format!(
+                        "reg_equiv census: instantiation of {tok} inside a generate region in {} (refused by name; conditional elaboration is outside the census)",
+                        def.name
+                    ));
+                }
+                for inst in insts {
+                    out.push(Instantiation {
+                        conn_open: inst.conn_open + def.body_start,
+                        conn_close: inst.conn_close + def.body_start,
+                        ..inst
+                    });
+                }
+                while t < toks.len() && toks[t].0 < past {
+                    t += 1;
+                }
+            }
+        } else if let Some((insts, _past)) =
+            parse_inst_tail(body, tok, after, &def.name)?
+        {
+            // `Ident name (conns);` with Ident undefined in
+            // this text: a blackbox whose state the census
+            // cannot see. Never silent.
+            return Err(format!(
+                "reg_equiv census: instantiation `{}` of module {tok} in {}, which is not defined in the SV text (refused by name; blackbox state is outside the census)",
+                insts[0].name, def.name
+            ));
+        }
+    }
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for inst in &out {
+        if !names.insert(inst.name.as_str()) {
+            return Err(format!(
+                "reg_equiv census: duplicate instance name `{}` in {} (refused by name)",
+                inst.name, def.name
+            ));
+        }
+    }
+    Ok(out)
+}
+
+struct Elaborated {
+    /// Qualified register path -> width, whole design.
+    census: BTreeMap<String, u32>,
+    /// (instance path, module) for every instance below
+    /// the top, in elaboration order.
+    instances: Vec<(String, String)>,
+    modules: BTreeMap<String, ModuleDef>,
+    /// Reachable module -> its relative register census
+    /// (local registers plus descendant paths).
+    relative: BTreeMap<String, BTreeMap<String, u32>>,
+    instantiations: BTreeMap<String, Vec<Instantiation>>,
+}
+
+fn elaborate(sv: &str, top: &str) -> Result<Elaborated, String> {
+    let text = strip_comments(sv);
+    let modules = parse_modules(&text)?;
+    if !modules.contains_key(top) {
+        return Err(format!(
+            "reg_equiv census: module {top} not found (refused by name)"
+        ));
+    }
+    let mut instantiations: BTreeMap<String, Vec<Instantiation>> = BTreeMap::new();
+    let mut relative: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+    fn rel_census(
+        text: &str,
+        module: &str,
+        modules: &BTreeMap<String, ModuleDef>,
+        instantiations: &mut BTreeMap<String, Vec<Instantiation>>,
+        relative: &mut BTreeMap<String, BTreeMap<String, u32>>,
+        stack: &mut Vec<String>,
+    ) -> Result<BTreeMap<String, u32>, String> {
+        if let Some(done) = relative.get(module) {
+            return Ok(done.clone());
+        }
+        if stack.iter().any(|m| m == module) {
+            return Err(format!(
+                "reg_equiv census: recursive instantiation of {module} ({}; refused by name)",
+                stack.join(" -> ")
+            ));
+        }
+        let def = &modules[module];
+        let mut census = census_module_body(&text[def.body_start..def.end_start], module)?;
+        let insts = parse_instantiations(text, def, modules)?;
+        stack.push(module.to_string());
+        for inst in &insts {
+            let child = rel_census(
+                text,
+                &inst.module,
+                modules,
+                instantiations,
+                relative,
+                stack,
+            )?;
+            for (reg, w) in child {
+                census.insert(join_path(&inst.name, &reg), w);
+            }
+        }
+        stack.pop();
+        instantiations.insert(module.to_string(), insts);
+        relative.insert(module.to_string(), census.clone());
+        Ok(census)
+    }
+    let census = rel_census(
+        &text,
+        top,
+        &modules,
+        &mut instantiations,
+        &mut relative,
+        &mut Vec::new(),
+    )?;
+    // Instance list by walking the reachable tree.
+    let mut instances = Vec::new();
+    fn walk(
+        module: &str,
+        prefix: &str,
+        instantiations: &BTreeMap<String, Vec<Instantiation>>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if let Some(insts) = instantiations.get(module) {
+            for inst in insts {
+                let path = join_path(prefix, &inst.name);
+                out.push((path.clone(), inst.module.clone()));
+                walk(&inst.module, &path, instantiations, out);
+            }
+        }
+    }
+    walk(top, "", &instantiations, &mut instances);
+    Ok(Elaborated {
+        census,
+        instances,
+        modules,
+        relative,
+        instantiations,
+    })
+}
+
+/// Census every register of a whole design, elaborating
+/// the hierarchy from `top`: qualified instance path
+/// (`u_child.u_leaf.count_q`) -> width. Top-module
+/// registers are unqualified.
+pub fn census_design_registers(
+    sv: &str,
+    top: &str,
+) -> Result<BTreeMap<String, u32>, String> {
+    Ok(elaborate(sv, top)?.census)
+}
+
+/// Every instance below the top as (instance path,
+/// module), in elaboration order.
+pub fn census_design_instances(
+    sv: &str,
+    top: &str,
+) -> Result<Vec<(String, String)>, String> {
+    Ok(elaborate(sv, top)?.instances)
+}
+
+/// Census the registers of one module (local registers
+/// only, no hierarchy): statement-start
+/// nonblocking-assignment targets with declared widths.
+/// Returns name -> width, sorted. For a whole design use
+/// `census_design_registers`.
+pub fn census_registers(sv: &str, module: &str) -> Result<BTreeMap<String, u32>, String> {
+    let text = strip_comments(sv);
+    let modules = parse_modules(&text)?;
+    let def = modules.get(module).ok_or_else(|| {
+        format!("reg_equiv census: module {module} not found (refused by name)")
+    })?;
+    census_module_body(&text[def.body_start..def.end_start], module)
+}
+
+fn census_module_body(body: &str, module: &str) -> Result<BTreeMap<String, u32>, String> {
 
     // Declarations: `logic|reg [signed] [hi:lo] name, ...;`
     let mut decls: BTreeMap<String, u32> = BTreeMap::new();
@@ -315,9 +893,9 @@ fn parse_expr(
         }
         None => (e, None),
     };
-    if !is_ident(name) {
+    if !is_path(name) {
         return Err(format!(
-            "reg_equiv map `{origin}`: {side} expression `{e}` is not a register, slice, or sized constant (refused by name)"
+            "reg_equiv map `{origin}`: {side} expression `{e}` is not a register, instance-path register, slice, or sized constant (refused by name)"
         ));
     }
     let decl_w = census.get(name).ok_or_else(|| {
@@ -438,46 +1016,125 @@ pub fn check_slice_coverage(map: &RegEquivMap, slices: &[&str]) -> Result<(), St
 
 
 /// Inject observation output ports for every census
-/// register into a copy of the design module, so the
-/// miter references registers through ports/wires, never
-/// hierarchical references. Header boundary: the port
-/// list ends at the first `);` after the module name
-/// (the Ratchet emitter and hand-written ANSI headers
-/// both spell it so); anything else refuses by name.
-fn inject_obs_ports(sv: &str, module: &str, census: &BTreeMap<String, u32>) -> Result<String, String> {
-    let text = sv;
-    let start = text
-        .match_indices("module")
-        .find(|(idx, _)| {
-            let rest = text[idx + 6..].trim_start();
-            rest.starts_with(module)
-                && rest[module.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-        })
-        .map(|(idx, _)| idx)
-        .ok_or_else(|| format!("reg_equiv obs injection: module {module} not found"))?;
-    let close = text[start..]
-        .find(");")
-        .map(|i| start + i)
-        .ok_or_else(|| format!("reg_equiv obs injection: module {module} port list not found (refused by name)"))?;
-    let mut ports = String::new();
-    for (name, w) in census {
-        ports.push_str(&format!(",\n    output {} __reg_equiv_obs_{name}", logic_decl(*w)));
+/// register into a copy of the whole design, so the miter
+/// references registers through ports/wires, never
+/// hierarchical references. Every reachable module gains
+/// an output port per register in its subtree (local
+/// registers assigned directly, descendant registers
+/// threaded through each instantiation's connection list,
+/// named or positional), so a register deep in the
+/// hierarchy surfaces at the top module under its full
+/// instance path. A module instantiated several times is
+/// rewritten once; each instantiation connects its own
+/// parent wires. Header boundary: ANSI port lists (the
+/// Ratchet emitter and hand-written ANSI headers both
+/// spell them so); a non-ANSI header or an empty
+/// positional connection list on a module with ports
+/// refuses by name.
+fn inject_obs_ports(sv: &str, top: &str, elab: &Elaborated) -> Result<String, String> {
+    let text = strip_comments(sv);
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    for (module, rel_census) in &elab.relative {
+        if rel_census.is_empty() {
+            continue;
+        }
+        let def = &elab.modules[module];
+        // Observation port names must not collide.
+        let mut port_names: BTreeMap<String, &str> = BTreeMap::new();
+        for rel in rel_census.keys() {
+            let port = obs_port_name(rel);
+            if let Some(prev) = port_names.insert(port.clone(), rel) {
+                return Err(format!(
+                    "reg_equiv obs injection: registers `{prev}` and `{rel}` in {module} encode to the same observation port `{port}` (refused by name)"
+                ));
+            }
+        }
+        let ports: Vec<String> = rel_census
+            .iter()
+            .map(|(rel, w)| format!("output {} {}", logic_decl(*w), obs_port_name(rel)))
+            .collect();
+        match (def.port_open, def.port_close) {
+            (Some(open), Some(close)) => {
+                let inner = &text[open + 1..close];
+                if inner.trim().is_empty() {
+                    edits.push((close, format!("\n    {}\n", ports.join(",\n    "))));
+                } else {
+                    if !ident_tokens(inner)
+                        .iter()
+                        .any(|(_, t)| ["input", "output", "inout", "ref"].contains(t))
+                    {
+                        return Err(format!(
+                            "reg_equiv obs injection: module {module} has a non-ANSI port header (refused by name; spell port directions in the header)"
+                        ));
+                    }
+                    edits.push((close, format!(",\n    {}", ports.join(",\n    "))));
+                }
+            }
+            _ => {
+                edits.push((
+                    def.header_end,
+                    format!(" (\n    {}\n)", ports.join(",\n    ")),
+                ));
+            }
+        }
+        // Local registers assign directly; descendant
+        // registers arrive through instantiation
+        // connections below.
+        let mut assigns = String::new();
+        for rel in rel_census.keys() {
+            if !rel.contains('.') {
+                assigns.push_str(&format!("    assign {} = {rel};\n", obs_port_name(rel)));
+            }
+        }
+        if !assigns.is_empty() {
+            edits.push((def.end_start, assigns));
+        }
+        if let Some(insts) = elab.instantiations.get(module) {
+            for inst in insts {
+                let Some(child_census) = elab.relative.get(&inst.module) else {
+                    continue;
+                };
+                if child_census.is_empty() {
+                    continue;
+                }
+                if inst.empty {
+                    let child_def = &elab.modules[&inst.module];
+                    let child_has_ports = match (child_def.port_open, child_def.port_close) {
+                        (Some(o), Some(c)) => !text[o + 1..c].trim().is_empty(),
+                        _ => false,
+                    };
+                    if child_has_ports {
+                        return Err(format!(
+                            "reg_equiv obs injection: instantiation `{}` of {} in {module} has an empty connection list (refused by name; observation ports cannot be appended positionally)",
+                            inst.name, inst.module
+                        ));
+                    }
+                }
+                let additions: Vec<String> = child_census
+                    .keys()
+                    .map(|rel| {
+                        let parent_port = obs_port_name(&join_path(&inst.name, rel));
+                        if inst.named {
+                            format!(".{}({parent_port})", obs_port_name(rel))
+                        } else {
+                            parent_port
+                        }
+                    })
+                    .collect();
+                let prefix = if inst.empty { "" } else { ", " };
+                edits.push((
+                    inst.conn_close,
+                    format!("{prefix}{}", additions.join(", ")),
+                ));
+            }
+        }
     }
-    let mut out = String::with_capacity(text.len() + ports.len() + 256);
-    out.push_str(&text[..close]);
-    out.push_str(&ports);
-    out.push_str(&text[close..]);
-    let end = out
-        .rfind("endmodule")
-        .ok_or_else(|| format!("reg_equiv obs injection: module {module} has no endmodule"))?;
-    let mut assigns = String::new();
-    for name in census.keys() {
-        assigns.push_str(&format!("    assign __reg_equiv_obs_{name} = {name};\n"));
+    let _ = top;
+    edits.sort_by_key(|(pos, _)| std::cmp::Reverse(*pos));
+    let mut out = sv.to_string();
+    for (pos, text) in edits {
+        out.insert_str(pos, &text);
     }
-    out.insert_str(end, &assigns);
     Ok(out)
 }
 
@@ -503,8 +1160,10 @@ pub fn emit_reg_equiv_miter(
     if map.registers.is_empty() {
         return Err("reg_equiv map: no register pairs (refused by name)".into());
     }
-    let census_a = census_registers(&a.sv, &a.module)?;
-    let census_b = census_registers(&b.sv, &b.module)?;
+    let elab_a = elaborate(&a.sv, &a.module)?;
+    let elab_b = elaborate(&b.sv, &b.module)?;
+    let census_a = &elab_a.census;
+    let census_b = &elab_b.census;
     let mut covered_a: BTreeMap<String, Vec<(u32, u32, String)>> = BTreeMap::new();
     let mut covered_b: BTreeMap<String, Vec<(u32, u32, String)>> = BTreeMap::new();
     let mut origins: Vec<&str> = Vec::new();
@@ -516,15 +1175,15 @@ pub fn emit_reg_equiv_miter(
             ));
         }
         origins.push(&p.origin);
-        if let Some((n, lo, hi)) = parse_expr(&p.a_expr, p.width, &census_a, "a", &p.origin)? {
+        if let Some((n, lo, hi)) = parse_expr(&p.a_expr, p.width, census_a, "a", &p.origin)? {
             covered_a.entry(n).or_default().push((lo, hi, p.origin.clone()));
         }
-        if let Some((n, lo, hi)) = parse_expr(&p.b_expr, p.width, &census_b, "b", &p.origin)? {
+        if let Some((n, lo, hi)) = parse_expr(&p.b_expr, p.width, census_b, "b", &p.origin)? {
             covered_b.entry(n).or_default().push((lo, hi, p.origin.clone()));
         }
     }
-    check_side("a", &census_a, &covered_a, &map.exclude_a)?;
-    check_side("b", &census_b, &covered_b, &map.exclude_b)?;
+    check_side("a", census_a, &covered_a, &map.exclude_a)?;
+    check_side("b", census_b, &covered_b, &map.exclude_b)?;
 
     let (assert_regs, assert_io): (Vec<&RegPair>, bool) = match slice {
         None => (map.registers.iter().collect(), true),
@@ -557,11 +1216,17 @@ pub fn emit_reg_equiv_miter(
     for (name, w) in &map.wires {
         m.push_str(&format!("    wire {} {};\n", logic_decl(*w), name));
     }
-    for (name, w) in &census_a {
-        m.push_str(&format!("    wire {} obs_a_{name};\n", logic_decl(*w)));
-    }
-    for (name, w) in &census_b {
-        m.push_str(&format!("    wire {} obs_b_{name};\n", logic_decl(*w)));
+    for (side, census) in [("a", census_a), ("b", census_b)] {
+        let mut wire_names: BTreeMap<String, &str> = BTreeMap::new();
+        for (name, w) in census {
+            let wire = obs_wire_name(side, name);
+            if let Some(prev) = wire_names.insert(wire.clone(), name) {
+                return Err(format!(
+                    "reg_equiv obs wires: registers `{prev}` and `{name}` on side {side} encode to the same wire `{wire}` (refused by name)"
+                ));
+            }
+            m.push_str(&format!("    wire {} {wire};\n", logic_decl(*w)));
+        }
     }
     let inst = |m: &mut String, side: &RegEquivSide, inst: &str, conns: &[(String, String)]| {
         m.push_str(&format!("    {} {} (\n", side.module, inst));
@@ -577,11 +1242,11 @@ pub fn emit_reg_equiv_miter(
     };
     let mut a_conns = map.a_conns.clone();
     for name in census_a.keys() {
-        a_conns.push((format!("__reg_equiv_obs_{name}"), format!("obs_a_{name}")));
+        a_conns.push((obs_port_name(name), obs_wire_name("a", name)));
     }
     let mut b_conns = map.b_conns.clone();
     for name in census_b.keys() {
-        b_conns.push((format!("__reg_equiv_obs_{name}"), format!("obs_b_{name}")));
+        b_conns.push((obs_port_name(name), obs_wire_name("b", name)));
     }
     inst(&mut m, a, "u_a", &a_conns);
     inst(&mut m, b, "u_b", &b_conns);
@@ -595,12 +1260,19 @@ pub fn emit_reg_equiv_miter(
                 Some((n, r)) => (n.trim(), format!("[{r}")),
                 None => (e, String::new()),
             };
-            format!("obs_{side}_{name}{rest}")
+            format!("{}{rest}", obs_wire_name(side, name))
         }
     };
     let mut clause_wires: Vec<String> = Vec::new();
+    let mut clause_names: BTreeMap<String, &str> = BTreeMap::new();
     for p in &map.registers {
         let wire = format!("map_{}", sanitize(&p.origin));
+        if let Some(prev) = clause_names.insert(wire.clone(), &p.origin) {
+            return Err(format!(
+                "reg_equiv map: origins `{prev}` and `{}` encode to the same clause wire `{wire}` (refused by name)",
+                p.origin
+            ));
+        }
         let eq = format!(
             "({} == {})",
             hier("a", &p.a_expr),
@@ -652,9 +1324,11 @@ pub fn emit_reg_equiv_miter(
     m.push_str("    end\n`endif\nendmodule\n");
 
     let mut notes = vec![format!(
-        "reg_equiv census: a {} registers, b {} registers, {} pairs, {} outputs, exclusions a {:?} b {:?}",
+        "reg_equiv census: a {} registers ({} instances), b {} registers ({} instances), {} pairs, {} outputs, exclusions a {:?} b {:?}",
         census_a.len(),
+        elab_a.instances.len(),
         census_b.len(),
+        elab_b.instances.len(),
         map.registers.len(),
         map.outputs.len(),
         map.exclude_a,
@@ -666,8 +1340,8 @@ pub fn emit_reg_equiv_miter(
     Ok(Miter {
         sv: format!(
             "{}\n{}\n{m}",
-            inject_obs_ports(&a.sv, &a.module, &census_a)?,
-            inject_obs_ports(&b.sv, &b.module, &census_b)?
+            inject_obs_ports(&a.sv, &a.module, &elab_a)?,
+            inject_obs_ports(&b.sv, &b.module, &elab_b)?
         ),
         top,
         notes,
@@ -701,24 +1375,32 @@ pub fn emit_reg_equiv_miter(
 // the equivalence theorem. Run per corpus design in tests
 // (`tests/reg_manifest.rs`), this is the CI census gate.
 //
-// Manifest JSON is schema `ratchet.reg-manifest/1`,
-// hand-rolled (no new dependency), deterministic field
-// order; malformed input, wrong schema, and unknown fields
-// refuse by name, never a partial manifest.
+// Hierarchy designs annotate whole: `from_emitted_design`
+// keys origins by instance-path leaf (`pipe_valid.out.valid`;
+// the top component's own leaves are unprefixed) and
+// qualifies each register expression with the SV instance
+// path (`pipe_valid.out_valid_q`, top core `core.<reg>`),
+// recording every instance so the drift gate also catches
+// renamed/removed instances and module swaps. Manifest
+// JSON is schema `ratchet.reg-manifest/1` for a flat
+// design and `ratchet.reg-manifest/2` when instances are
+// recorded, hand-rolled (no new dependency), deterministic
+// field order; malformed input, wrong schema, and unknown
+// fields refuse by name, never a partial manifest.
 //
-// Boundaries: single-module manifests (hierarchy designs
-// annotate per module; whole-design instance-path pairing
-// is not built). Plain uninit state (no init leaf) annotates
-// with `uninit` and no condition; pairing it refuses by
-// name, since its pre-first-write value is arbitrary.
+// Boundaries: externalized instances refuse by name (their
+// state is outside the SV text). Plain uninit state (no
+// init leaf) annotates with `uninit` and no condition;
+// pairing it refuses by name, since its pre-first-write
+// value is arbitrary.
 
-use ratchet_sv::{Emitted, LeafClass};
-use std::collections::BTreeSet;
+use ratchet_sv::{Emitted, EmittedDesign, LeafClass};
 
-/// One annotated register slice: origin key (leaf spelling
-/// on the Ratchet side, matched origin on the original
-/// side), the SV expression in the module scope (register,
-/// bit slice, or sized constant), width, the condition
+/// One annotated register slice: origin key (instance-path
+/// leaf spelling on the Ratchet side, matched origin on
+/// the original side), the SV expression in the design
+/// scope (register, instance-path register, bit slice of
+/// either, or sized constant), width, the condition
 /// under which this side's value is meaningful (spelled
 /// over origin names, e.g. `req.valid` or
 /// `(2 < push_batch.len)`; translated to observation wires
@@ -733,7 +1415,24 @@ pub struct RegAnnotation {
     pub uninit: bool,
 }
 
-/// Sidecar register annotation manifest for one module.
+/// One instance in a hierarchy manifest: the origin path
+/// (dot-separated field path from the top component, `""`
+/// for the top core; hand-authored manifests spell the SV
+/// path here), the SV instance path in the elaborated
+/// design (`core` for the top core, flattened `a_b` for a
+/// nested Ratchet instance, nested `u_mid.u_leaf` in a
+/// hand-written hierarchy), its module, and the component
+/// it came from (empty when hand-authored).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegInstance {
+    pub path: String,
+    pub sv_path: String,
+    pub module: String,
+    pub component: String,
+}
+
+/// Sidecar register annotation manifest for one design
+/// (flat or hierarchical).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegManifest {
     pub design: String,
@@ -741,6 +1440,10 @@ pub struct RegManifest {
     pub clock: String,
     pub reset: String,
     pub reset_active_low: bool,
+    /// Recorded instances (hierarchy manifests); empty for
+    /// a flat design. When non-empty the drift gate
+    /// requires them to match the elaborated SV exactly.
+    pub instances: Vec<RegInstance>,
     pub registers: Vec<RegAnnotation>,
     /// Ledgered unmapped registers: (name, reason).
     pub exclusions: Vec<(String, String)>,
@@ -815,10 +1518,96 @@ impl RegManifest {
             clock: "clk".into(),
             reset: "rst".into(),
             reset_active_low: false,
+            instances: Vec::new(),
             registers,
             exclusions: Vec::new(),
             excluded_origins: Vec::new(),
         }
+    }
+
+    /// Auto-annotate a whole emitted hierarchy design.
+    /// Origins are the instance-path leaves of
+    /// `EmittedDesign::signals`; each register expression
+    /// is qualified with the SV instance name of the
+    /// instance owning the leaf (the top core's own leaves
+    /// qualify with `core`, a nested instance with its
+    /// flattened wrapper name), and every instantiated
+    /// module is recorded for the drift gate. Refuses by
+    /// name: externalized instances (state outside the SV
+    /// text) and `expose_versions` emissions (the leaf
+    /// table then names observation ports, not registers;
+    /// re-emit without it).
+    pub fn from_emitted_design(emitted: &EmittedDesign) -> Result<RegManifest, String> {
+        let mut instances: Vec<RegInstance> = Vec::new();
+        for inst in &emitted.instances {
+            if inst.external {
+                return Err(format!(
+                    "reg manifest {}: instance `{}` ({}) is externalized (refused by name; its state is outside the SV text)",
+                    emitted.component, inst.path, inst.component
+                ));
+            }
+            // Pure-wiring instances instantiate no module:
+            // the top reports the wrapper itself, a child
+            // reports an empty module name.
+            if inst.module_name.is_empty()
+                || (inst.path.is_empty() && inst.module_name == emitted.top_module)
+            {
+                continue;
+            }
+            instances.push(RegInstance {
+                path: inst.path.clone(),
+                sv_path: inst.instance_name.clone(),
+                module: inst.module_name.clone(),
+                component: inst.component.clone(),
+            });
+        }
+        let leaves: BTreeSet<&str> = emitted.signals.iter().map(|s| s.leaf.as_str()).collect();
+        let mut registers = Vec::new();
+        for sig in &emitted.signals {
+            let Some(q) = &sig.q else { continue };
+            if q.obs.is_some() {
+                return Err(format!(
+                    "reg manifest {}: leaf `{}` names an observation port (refused by name; re-emit the design without expose_versions)",
+                    emitted.component, sig.leaf
+                ));
+            }
+            // Owning instance: longest origin path that
+            // prefixes the leaf (the top core's path is "").
+            let owner = instances
+                .iter()
+                .filter(|inst| {
+                    inst.path.is_empty()
+                        || sig
+                            .leaf
+                            .strip_prefix(&inst.path)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+                .max_by_key(|inst| inst.path.len())
+                .ok_or_else(|| {
+                    format!(
+                        "reg manifest {}: leaf `{}` has a register but no owning instance (refused by name)",
+                        emitted.component, sig.leaf
+                    )
+                })?;
+            registers.push(RegAnnotation {
+                origin: sig.leaf.clone(),
+                expr: format!("{}.{}", owner.sv_path, q.expr),
+                width: q.width,
+                cond: derive_cond(&sig.leaf, sig.class, sig.uninit, &leaves),
+                uninit: sig.uninit,
+            });
+        }
+        Ok(RegManifest {
+            design: emitted.component.clone(),
+            module: emitted.top_module.clone(),
+            clock: "clk".into(),
+            reset: "rst".into(),
+            reset_active_low: false,
+            instances,
+            registers,
+            exclusions: Vec::new(),
+            excluded_origins: Vec::new(),
+        })
     }
 
     /// The equivalence side this manifest describes.
@@ -833,13 +1622,53 @@ impl RegManifest {
     }
 
     /// Census drift gate: the manifest against the SV it
-    /// annotates. Every census register bit must be covered
-    /// by an annotation slice or a ledgered exclusion, and
-    /// every annotation must name a census register at its
-    /// declared width. Any drift refuses by name.
+    /// annotates. The whole hierarchy is elaborated from
+    /// the manifest module; every census register bit must
+    /// be covered by an annotation slice or a ledgered
+    /// exclusion, every annotation must name a census
+    /// register at its declared width, and recorded
+    /// instances must match the elaborated instances
+    /// exactly (path and module). Any drift refuses by
+    /// name.
     pub fn check_census(&self, sv: &str) -> Result<(), String> {
         let drift = |e: String| format!("reg manifest drift ({}): {e}", self.design);
-        let census = census_registers(sv, &self.module).map_err(drift)?;
+        let elab = elaborate(sv, &self.module).map_err(drift)?;
+        let census = &elab.census;
+        if !self.instances.is_empty() {
+            let mut recorded: BTreeMap<&str, &RegInstance> = BTreeMap::new();
+            for inst in &self.instances {
+                if recorded.insert(inst.sv_path.as_str(), inst).is_some() {
+                    return Err(drift(format!(
+                        "duplicate recorded instance `{}` (refused by name)",
+                        inst.sv_path
+                    )));
+                }
+            }
+            for (path, module) in &elab.instances {
+                match recorded.get(path.as_str()) {
+                    None => {
+                        return Err(drift(format!(
+                            "instance `{path}` ({module}) is not recorded in the manifest (refused by name)"
+                        )));
+                    }
+                    Some(inst) if inst.module != *module => {
+                        return Err(drift(format!(
+                            "instance `{path}` is module {module} in the SV but {} in the manifest (refused by name)",
+                            inst.module
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            for inst in &self.instances {
+                if !elab.instances.iter().any(|(p, _)| p == &inst.sv_path) {
+                    return Err(drift(format!(
+                        "recorded instance `{}` ({}) is not in the SV hierarchy (refused by name)",
+                        inst.sv_path, inst.module
+                    )));
+                }
+            }
+        }
         let mut covered: BTreeMap<String, Vec<(u32, u32, String)>> = BTreeMap::new();
         let mut origins: BTreeSet<&str> = BTreeSet::new();
         for a in &self.registers {
@@ -850,7 +1679,7 @@ impl RegManifest {
                 )));
             }
             if let Some((n, lo, hi)) =
-                parse_expr(&a.expr, a.width, &census, &self.design, &a.origin).map_err(drift)?
+                parse_expr(&a.expr, a.width, census, &self.design, &a.origin).map_err(drift)?
             {
                 covered.entry(n).or_default().push((lo, hi, a.origin.clone()));
             }
@@ -867,10 +1696,13 @@ impl RegManifest {
                 )));
             }
         }
-        check_side(&self.design, &census, &covered, &self.exclusions).map_err(drift)
+        check_side(&self.design, census, &covered, &self.exclusions).map_err(drift)
     }
 
-    /// Serialize as `ratchet.reg-manifest/1` JSON.
+    /// Serialize as manifest JSON: schema
+    /// `ratchet.reg-manifest/1` for a flat design,
+    /// `ratchet.reg-manifest/2` (with recorded instances)
+    /// for a hierarchy design.
     pub fn to_json(&self) -> String {
         fn esc(s: &str, out: &mut String) {
             out.push('"');
@@ -887,7 +1719,12 @@ impl RegManifest {
             }
             out.push('"');
         }
-        let mut o = String::from("{\n  \"schema\": \"ratchet.reg-manifest/1\"");
+        let schema = if self.instances.is_empty() {
+            "ratchet.reg-manifest/1"
+        } else {
+            "ratchet.reg-manifest/2"
+        };
+        let mut o = format!("{{\n  \"schema\": \"{schema}\"");
         for (k, v) in [
             ("design", &self.design),
             ("module", &self.module),
@@ -898,9 +1735,28 @@ impl RegManifest {
             esc(v, &mut o);
         }
         o.push_str(&format!(
-            ",\n  \"reset_active_low\": {},\n  \"registers\": [",
+            ",\n  \"reset_active_low\": {}",
             self.reset_active_low
         ));
+        if !self.instances.is_empty() {
+            o.push_str(",\n  \"instances\": [");
+            for (i, inst) in self.instances.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str("\n    {\"path\": ");
+                esc(&inst.path, &mut o);
+                o.push_str(", \"sv_path\": ");
+                esc(&inst.sv_path, &mut o);
+                o.push_str(", \"module\": ");
+                esc(&inst.module, &mut o);
+                o.push_str(", \"component\": ");
+                esc(&inst.component, &mut o);
+                o.push('}');
+            }
+            o.push_str("\n  ]");
+        }
+        o.push_str(",\n  \"registers\": [");
         for (i, a) in self.registers.iter().enumerate() {
             if i > 0 {
                 o.push(',');
@@ -942,15 +1798,16 @@ impl RegManifest {
         o
     }
 
-    /// Parse `ratchet.reg-manifest/1` JSON. Wrong schema,
-    /// malformed JSON, missing/unknown fields, and wrong
-    /// field types refuse by name.
+    /// Parse manifest JSON (`ratchet.reg-manifest/1` flat
+    /// or `ratchet.reg-manifest/2` with instances). Wrong
+    /// schema, malformed JSON, missing/unknown fields, and
+    /// wrong field types refuse by name.
     pub fn from_json(text: &str) -> Result<RegManifest, String> {
         let v = manifest_json::parse(text)?;
         let obj = manifest_json::obj(&v, "manifest")?;
-        manifest_json::fields(
-            obj,
-            &[
+        let schema = manifest_json::str_field(obj, "schema", "manifest")?;
+        let fields: &[&str] = match schema {
+            "ratchet.reg-manifest/1" => &[
                 "schema",
                 "design",
                 "module",
@@ -961,13 +1818,41 @@ impl RegManifest {
                 "exclusions",
                 "excluded_origins",
             ],
-            "manifest",
-        )?;
-        let schema = manifest_json::str_field(obj, "schema", "manifest")?;
-        if schema != "ratchet.reg-manifest/1" {
-            return Err(format!(
-                "reg manifest: schema `{schema}` is not ratchet.reg-manifest/1 (refused by name)"
-            ));
+            "ratchet.reg-manifest/2" => &[
+                "schema",
+                "design",
+                "module",
+                "clock",
+                "reset",
+                "reset_active_low",
+                "instances",
+                "registers",
+                "exclusions",
+                "excluded_origins",
+            ],
+            _ => {
+                return Err(format!(
+                    "reg manifest: schema `{schema}` is not ratchet.reg-manifest/1 or ratchet.reg-manifest/2 (refused by name)"
+                ));
+            }
+        };
+        manifest_json::fields(obj, fields, "manifest")?;
+        let mut instances = Vec::new();
+        if schema == "ratchet.reg-manifest/2" {
+            for item in manifest_json::arr_field(obj, "instances", "manifest")? {
+                let r = manifest_json::obj(item, "instances[]")?;
+                manifest_json::fields(
+                    r,
+                    &["path", "sv_path", "module", "component"],
+                    "instances[]",
+                )?;
+                instances.push(RegInstance {
+                    path: manifest_json::str_field(r, "path", "instances[]")?.into(),
+                    sv_path: manifest_json::str_field(r, "sv_path", "instances[]")?.into(),
+                    module: manifest_json::str_field(r, "module", "instances[]")?.into(),
+                    component: manifest_json::str_field(r, "component", "instances[]")?.into(),
+                });
+            }
         }
         let mut registers = Vec::new();
         for item in manifest_json::arr_field(obj, "registers", "manifest")? {
@@ -1003,6 +1888,7 @@ impl RegManifest {
             clock: manifest_json::str_field(obj, "clock", "manifest")?.into(),
             reset: manifest_json::str_field(obj, "reset", "manifest")?.into(),
             reset_active_low: manifest_json::bool_field(obj, "reset_active_low", "manifest")?,
+            instances,
             registers,
             exclusions: pairs("exclusions", "name")?,
             excluded_origins: pairs("excluded_origins", "origin")?,
@@ -1048,7 +1934,7 @@ fn translate_cond(
                                 Some((n, r)) => (n.trim(), format!("[{r}")),
                                 None => (e, String::new()),
                             };
-                            out.push_str(&format!("(obs_{side}_{name}{rest})"));
+                            out.push_str(&format!("({}{rest})", obs_wire_name(side, name)));
                         }
                         i = end;
                         replaced = true;

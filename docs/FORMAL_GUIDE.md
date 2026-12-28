@@ -1287,14 +1287,21 @@ connection expressions, output pairs, and ledgered
 exclusions for unmapped state (dead unselected bits,
 debug counters) with reasons.
 
-Both netlists are censused (statement-start nonblocking
-targets, declared widths): every register bit must be
-mapped or ledgered, or emission refuses by name --
-unmapped state is the soundness hole, never silent.
-Registers are observed through observation ports
-injected into the miter copies; the emitted miter uses
-no hierarchical references (the yosys AST frontend
-implicitly declares those as undef wires).
+Both netlists are censused over the whole hierarchy:
+elaboration from the top module follows instantiations
+of modules defined in the same SV text, and every
+register (statement-start nonblocking target, declared
+width) is keyed by its instance path
+(`u_child.u_leaf.count_q`; top-module registers are
+unqualified). Map expressions spell that path, with an
+optional bit slice. Every register bit must be mapped
+or ledgered, or emission refuses by name -- unmapped
+state is the soundness hole, never silent. Registers
+are observed through observation ports injected into
+the miter copies and threaded through every
+instantiation; the emitted miter uses no hierarchical
+references (the yosys AST frontend implicitly declares
+those as undef wires).
 
 Proof is simultaneous induction per register slice:
 assume every non-asserted pair equal at past cycles
@@ -1342,11 +1349,26 @@ drift gate: manifest against SV, every register bit
 annotated or ledgered and every annotation present at
 its declared width, so a renamed/added/removed/resized
 register or a stale manifest fails loudly instead of
-silently weakening the theorem. The gate runs over all
-57 single-component stdlib corpus designs in
-`tests/reg_manifest.rs` (the 3 hierarchy designs are
-the named boundary: manifests are per module,
-whole-design instance-path pairing is not built).
+silently weakening the theorem. The gate runs over all 60 stdlib corpus designs in
+`tests/reg_manifest.rs`.
+
+Hierarchy designs annotate whole:
+`RegManifest::from_emitted_design` keys origins by
+instance-path leaf (`pipe_valid.out.valid`; the top
+component's own leaves are unprefixed), qualifies each
+register expression with the SV instance path
+(`pipe_valid.out_payload_q`, top core `core.<reg>`),
+and records every instance, so the drift gate also
+catches renamed/removed instances and module swaps.
+The JSON schema is `ratchet.reg-manifest/2` when
+instances are recorded (`/1` stays the flat form). The
+original side carries the same origins with its own
+instance paths. Proven pair: `BufferValidReadyCL` vs a
+hand-written two-stage original hierarchy, all slices
+plus `io` z3+cvc5, mutant FAIL; a nested/repeated
+instance pair against a flat design is proven in the
+same test file. Externalized instances and
+`expose_versions` emissions refuse by name.
 
 ```rust
 let ported_manifest = RegManifest::from_emitted(&emitted);
@@ -1355,14 +1377,22 @@ let json = ported_manifest.to_json(); // ratchet.reg-manifest/1
 let original_manifest = RegManifest::from_json(&original_json)?;
 original_manifest.check_census(&original_sv)?;
 let map = map_from_manifests(&original_manifest, &ported_manifest, template)?;
+// Hierarchy form (schema /2):
+let design_manifest = RegManifest::from_emitted_design(&emitted_design)?;
+design_manifest.check_census(&emitted_design.sv)?;
+let design_json = design_manifest.to_json(); // ratchet.reg-manifest/2
 ```
 
 Boundaries: cycle-level under aligned edge reset and
 equal inputs; multi-clock, retiming phase offsets,
 encoding relations (one-hot vs binary), and memories
 are outside the spike. Census recognizes statement-start
-nonblocking targets; other state spellings refuse as
-unmapped/unknown rather than passing silently.
+nonblocking targets and instantiations of modules
+defined in the same SV text; generate-region
+instantiations, instance arrays, recursive
+instantiation, blackbox modules, bind statements, and
+non-ANSI port headers refuse by name rather than
+passing silently.
 
 ## Counterexample waveforms (FST)
 
