@@ -177,12 +177,12 @@
 //! `assert #0 (expr)` / `assert final (expr)` (boolean
 //! window-0 expression only, attempted every cycle in
 //! the declarative sva! block; temporal expressions
-//! refuse by name), action blocks (pass statement /
-//! `else` fail statement, each a single severity call
-//! `$display/$info/$warning/$error/$fatal` with an
-//! optional string message -- other statements refuse
-//! by name; cover takes a pass action only, restrict
-//! none), and `expect (@(posedge clk) prop)` (single
+//! refuse by name), action blocks (pass / `else` fail
+//! statement lists: display/severity/`$finish`/`$stop`
+//! calls with format arguments, `begin .. end`, and
+//! `if`/`case` guards; assignments, user task calls,
+//! loops, and continuous `$monitor` refuse by name;
+//! cover takes pass only, deferred a single call), and `expect (@(posedge clk) prop)` (single
 //! blocking attempt at cycle 0, pass/fail action at
 //! the deciding cycle; Verilator 5.055 rejects
 //! `expect`, checked, so the native text is for
@@ -8958,50 +8958,135 @@ impl StmtForm {
     }
 }
 
-/// Severity call in an action block. The supported
-/// action statement is a single severity/display call
-/// with an optional string message (and, for `$fatal`,
-/// an optional finish number); every other statement
-/// refuses by name at macro time.
+/// Display/severity/termination call in an action
+/// block. Multiple calls may appear in a `begin .. end`
+/// pass/fail statement list, optionally guarded by an
+/// action `if`/`case`; assignments, user task calls,
+/// loops, and continuous `$monitor` refuse by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionSeverity {
     Display,
+    DisplayB,
+    DisplayH,
+    DisplayO,
+    Write,
+    WriteB,
+    WriteH,
+    WriteO,
+    Strobe,
+    StrobeB,
+    StrobeH,
+    StrobeO,
     Info,
     Warning,
     Error,
     Fatal,
+    Finish,
+    Stop,
 }
 
 impl ActionSeverity {
     pub fn name(&self) -> &'static str {
         match self {
             ActionSeverity::Display => "$display",
+            ActionSeverity::DisplayB => "$displayb",
+            ActionSeverity::DisplayH => "$displayh",
+            ActionSeverity::DisplayO => "$displayo",
+            ActionSeverity::Write => "$write",
+            ActionSeverity::WriteB => "$writeb",
+            ActionSeverity::WriteH => "$writeh",
+            ActionSeverity::WriteO => "$writeo",
+            ActionSeverity::Strobe => "$strobe",
+            ActionSeverity::StrobeB => "$strobeb",
+            ActionSeverity::StrobeH => "$strobeh",
+            ActionSeverity::StrobeO => "$strobeo",
             ActionSeverity::Info => "$info",
             ActionSeverity::Warning => "$warning",
             ActionSeverity::Error => "$error",
             ActionSeverity::Fatal => "$fatal",
+            ActionSeverity::Finish => "$finish",
+            ActionSeverity::Stop => "$stop",
         }
     }
     pub fn from_name(name: &str) -> Option<ActionSeverity> {
         Some(match name {
             "display" => ActionSeverity::Display,
+            "displayb" => ActionSeverity::DisplayB,
+            "displayh" => ActionSeverity::DisplayH,
+            "displayo" => ActionSeverity::DisplayO,
+            "write" => ActionSeverity::Write,
+            "writeb" => ActionSeverity::WriteB,
+            "writeh" => ActionSeverity::WriteH,
+            "writeo" => ActionSeverity::WriteO,
+            "strobe" => ActionSeverity::Strobe,
+            "strobeb" => ActionSeverity::StrobeB,
+            "strobeh" => ActionSeverity::StrobeH,
+            "strobeo" => ActionSeverity::StrobeO,
             "info" => ActionSeverity::Info,
             "warning" => ActionSeverity::Warning,
             "error" => ActionSeverity::Error,
             "fatal" => ActionSeverity::Fatal,
+            "finish" => ActionSeverity::Finish,
+            "stop" => ActionSeverity::Stop,
             _ => return None,
         })
     }
+    pub fn is_termination(&self) -> bool {
+        matches!(
+            self,
+            ActionSeverity::Fatal | ActionSeverity::Finish | ActionSeverity::Stop
+        )
+    }
 }
 
-/// One action-block statement: `$error("msg")`,
-/// `$fatal(1, "msg")`, `$info`, ...
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One format argument of an action call, evaluated at
+/// the deciding cycle. `$time`/`$realtime` render the
+/// deciding cycle in the concrete evaluator (the cycle
+/// model has no finer time; native/monitor spell the
+/// real system function / cycle counter).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionArg {
+    Expr(PropExpr),
+    String(String),
+    Time,
+    Realtime,
+}
+
+impl ActionArg {
+    pub fn leaves(&self, out: &mut BTreeSet<String>) {
+        if let ActionArg::Expr(e) = self {
+            e.leaves(out);
+        }
+    }
+    fn bind_leaf_widths(&self, widths: &LeafWidths) -> ActionArg {
+        match self {
+            ActionArg::Expr(e) => ActionArg::Expr(e.bind_widths(widths)),
+            other => other.clone(),
+        }
+    }
+    fn value(&self, rows: &[BTreeMap<String, u128>], cycle: usize) -> Option<i128> {
+        match self {
+            ActionArg::Expr(e) => e.eval_hist(rows, cycle, None),
+            ActionArg::Time | ActionArg::Realtime => Some(cycle as i128),
+            ActionArg::String(_) => None,
+        }
+    }
+}
+
+/// One action-block statement: `$error("count=%0d",
+/// count)`, `$fatal(1, "msg")`, `$finish`, ... An
+/// action `if`/`case` guard is flattened onto each
+/// statement it controls (evaluated at the deciding
+/// cycle).
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActionStmt {
     pub severity: ActionSeverity,
     pub message: Option<String>,
-    /// `$fatal` finish number (0/1/2); None otherwise.
+    pub args: Vec<ActionArg>,
+    /// `$fatal`/`$finish`/`$stop` finish number
+    /// (0/1/2); None otherwise.
     pub finish: Option<u32>,
+    pub guard: Option<Prop>,
 }
 
 impl ActionStmt {
@@ -9009,31 +9094,282 @@ impl ActionStmt {
         ActionStmt {
             severity,
             message,
+            args: Vec::new(),
             finish: None,
+            guard: None,
         }
     }
-    /// SV spelling of the call, message escaped.
-    pub fn to_sv(&self) -> String {
-        let msg = self
-            .message
-            .as_ref()
-            .map(|m| format!("\"{}\"", m.replace('\\', "\\\\").replace('"', "\\\"")));
-        match (self.finish, msg) {
-            (Some(f), Some(m)) => format!("{}({f}, {m})", self.severity.name()),
-            (Some(f), None) => format!("{}({f})", self.severity.name()),
-            (None, Some(m)) => format!("{}({m})", self.severity.name()),
-            (None, None) => format!("{}()", self.severity.name()),
+    pub fn with_args(mut self, args: Vec<ActionArg>) -> ActionStmt {
+        self.args = args;
+        self
+    }
+    pub fn leaves(&self, out: &mut BTreeSet<String>) {
+        for arg in &self.args {
+            arg.leaves(out);
         }
+        if let Some(guard) = &self.guard {
+            guard.leaves(out);
+        }
+    }
+    fn bind_leaf_widths(&self, widths: &LeafWidths) -> ActionStmt {
+        ActionStmt {
+            severity: self.severity,
+            message: self.message.clone(),
+            args: self
+                .args
+                .iter()
+                .map(|a| a.bind_leaf_widths(widths))
+                .collect(),
+            finish: self.finish,
+            guard: self.guard.as_ref().map(|g| g.bind_leaf_widths(widths)),
+        }
+    }
+    /// Format specifications in the message, in order:
+    /// (width, zero-pad, conversion). `%%` consumes no
+    /// argument and is not returned.
+    fn format_specs(&self) -> Result<Vec<(usize, bool, char)>, String> {
+        let mut specs = Vec::new();
+        let Some(message) = &self.message else {
+            return Ok(specs);
+        };
+        let chars: Vec<char> = message.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '%' {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= chars.len() {
+                return Err(
+                    "action block format string ends with a bare `%` (named refusal)".into(),
+                );
+            }
+            if chars[i] == '%' {
+                i += 1;
+                continue;
+            }
+            let mut zero = false;
+            if chars[i] == '0' {
+                zero = true;
+                i += 1;
+            }
+            let mut width = 0usize;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                width = width * 10 + chars[i] as usize - '0' as usize;
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Err(
+                    "action block format specification has no conversion (named refusal)".into(),
+                );
+            }
+            let conv = chars[i];
+            i += 1;
+            if !"bBhHdDoOxXcCsStT".contains(conv) {
+                return Err(format!(
+                    "action block format conversion `%{conv}` (named refusal; supported %d %b %h %x %o %c %s %t and %%)"
+                ));
+            }
+            specs.push((width, zero, conv));
+        }
+        Ok(specs)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(f) = self.finish {
+            if f > 2 {
+                return Err(format!(
+                    "action block {} finish number {f} above 2 (named refusal; 0, 1, or 2 only)",
+                    self.severity.name()
+                ));
+            }
+            if !self.severity.is_termination() {
+                return Err(format!(
+                    "action block {} finish number (named refusal; only $fatal/$finish/$stop take one)",
+                    self.severity.name()
+                ));
+            }
+        }
+        if matches!(self.severity, ActionSeverity::Finish | ActionSeverity::Stop)
+            && (self.message.is_some() || !self.args.is_empty())
+        {
+            return Err(format!(
+                "action block {} message/format arguments (named refusal; {} takes only an optional finish number)",
+                self.severity.name(),
+                self.severity.name()
+            ));
+        }
+        let specs = self.format_specs()?;
+        if specs.len() > self.args.len() {
+            return Err(format!(
+                "action block {} format string takes {} argument(s), got {} (named refusal)",
+                self.severity.name(),
+                specs.len(),
+                self.args.len()
+            ));
+        }
+        if let Some(guard) = &self.guard {
+            if guard.window() != Some(0)
+                || guard.is_liveness()
+                || guard.contains_disable()
+                || guard.contains_abort()
+                || guard.native_only_error().is_some()
+            {
+                return Err(
+                    "action block if/case guard is not a boolean window-0 expression (named refusal)"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+    /// Render the message with format arguments at the
+    /// deciding cycle, as the concrete evaluator's
+    /// executed text. Undecided argument values render
+    /// `x` (the 2-state trace has no value there).
+    pub fn render(&self, rows: &[BTreeMap<String, u128>], cycle: usize) -> Option<String> {
+        if matches!(self.severity, ActionSeverity::Finish | ActionSeverity::Stop) {
+            return None;
+        }
+        fn pad(text: String, width: usize, zero: bool) -> String {
+            if text.len() >= width {
+                return text;
+            }
+            let fill = if zero && !text.starts_with('-') {
+                "0"
+            } else {
+                " "
+            };
+            format!("{}{text}", fill.repeat(width - text.len()))
+        }
+        fn convert(
+            arg: &ActionArg,
+            conv: char,
+            rows: &[BTreeMap<String, u128>],
+            cycle: usize,
+        ) -> String {
+            if let ActionArg::String(text) = arg {
+                return text.clone();
+            }
+            let Some(v) = arg.value(rows, cycle) else {
+                return "x".to_string();
+            };
+            match conv {
+                'b' | 'B' => {
+                    if v < 0 {
+                        format!("-{:b}", v.unsigned_abs())
+                    } else {
+                        format!("{v:b}")
+                    }
+                }
+                'h' | 'H' | 'x' | 'X' => {
+                    if v < 0 {
+                        format!("-{:x}", v.unsigned_abs())
+                    } else {
+                        format!("{v:x}")
+                    }
+                }
+                'o' | 'O' => {
+                    if v < 0 {
+                        format!("-{:o}", v.unsigned_abs())
+                    } else {
+                        format!("{v:o}")
+                    }
+                }
+                'c' | 'C' => char::from_u32(v as u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                _ => v.to_string(),
+            }
+        }
+        let default_conv = match self.severity {
+            ActionSeverity::DisplayB | ActionSeverity::WriteB | ActionSeverity::StrobeB => 'b',
+            ActionSeverity::DisplayH | ActionSeverity::WriteH | ActionSeverity::StrobeH => 'h',
+            ActionSeverity::DisplayO | ActionSeverity::WriteO | ActionSeverity::StrobeO => 'o',
+            _ => 'd',
+        };
+        let Some(message) = &self.message else {
+            if self.args.is_empty() {
+                return None;
+            }
+            return Some(
+                self.args
+                    .iter()
+                    .map(|a| convert(a, default_conv, rows, cycle))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        };
+        let specs = self.format_specs().unwrap_or_default();
+        let chars: Vec<char> = message.chars().collect();
+        let mut out = String::new();
+        let mut argi = 0usize;
+        let mut speci = 0usize;
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '%' {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i < chars.len() && chars[i] == '%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            while i < chars.len() && (chars[i].is_ascii_digit()) {
+                i += 1;
+            }
+            i += 1; // conversion
+            let (width, zero, conv) = specs[speci];
+            speci += 1;
+            out.push_str(&pad(
+                convert(&self.args[argi], conv, rows, cycle),
+                width,
+                zero,
+            ));
+            argi += 1;
+        }
+        for arg in &self.args[argi..] {
+            out.push(' ');
+            out.push_str(&convert(arg, default_conv, rows, cycle));
+        }
+        Some(out)
     }
 }
 
-/// Action block: pass statement and/or `else` fail
-/// statement. Cover takes pass only; restrict none
-/// (validated by `NamedProp::validate_form`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Action block: pass statement list and/or `else`
+/// fail statement list. Cover takes pass only;
+/// restrict none; deferred immediate takes a single
+/// unguarded call per side (validated by
+/// `NamedProp::validate_form`).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActionBlock {
-    pub pass: Option<ActionStmt>,
-    pub fail: Option<ActionStmt>,
+    pub pass: Vec<ActionStmt>,
+    pub fail: Vec<ActionStmt>,
+}
+
+impl ActionBlock {
+    pub fn leaves(&self, out: &mut BTreeSet<String>) {
+        for stmt in self.pass.iter().chain(self.fail.iter()) {
+            stmt.leaves(out);
+        }
+    }
+    pub fn bind_leaf_widths(&self, widths: &LeafWidths) -> ActionBlock {
+        ActionBlock {
+            pass: self
+                .pass
+                .iter()
+                .map(|s| s.bind_leaf_widths(widths))
+                .collect(),
+            fail: self
+                .fail
+                .iter()
+                .map(|s| s.bind_leaf_widths(widths))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9043,13 +9379,16 @@ pub enum ActionOutcome {
 }
 
 /// One executed action statement over a trace.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActionEvent {
     pub attempt: usize,
     /// Deciding cycle the action executes at.
     pub cycle: usize,
     pub outcome: ActionOutcome,
     pub stmt: ActionStmt,
+    /// Message rendered with format arguments at the
+    /// deciding cycle (`$finish`/`$stop`: None).
+    pub rendered: Option<String>,
 }
 
 /// One named property from the `sva!` surface (or built
@@ -9074,6 +9413,25 @@ impl NamedProp {
         }
     }
 
+    /// Every census leaf the statement reads, including
+    /// action format arguments and if/case guards.
+    pub fn leaves(&self, out: &mut BTreeSet<String>) {
+        self.prop.leaves(out);
+        if let Some(action) = &self.action {
+            action.leaves(out);
+        }
+    }
+
+    /// IEEE expression sizing applied to the property
+    /// and to action arguments/guards alike.
+    pub fn bind_leaf_widths(&self, widths: &LeafWidths) -> NamedProp {
+        NamedProp {
+            prop: self.prop.bind_leaf_widths(widths),
+            action: self.action.as_ref().map(|a| a.bind_leaf_widths(widths)),
+            ..self.clone()
+        }
+    }
+
     /// Validate kind/form/action combination and the
     /// form's operand fragment. Refusals name the
     /// construct; the sva! macro runs the same checks
@@ -9085,17 +9443,14 @@ impl NamedProp {
             (PropKind::Restrict, StmtForm::Property) => {
                 if self.action.is_some() {
                     return Err(
-                        "restrict property takes no action block (named refusal)"
-                            .to_string(),
+                        "restrict property takes no action block (named refusal)".to_string()
                     );
                 }
             }
             (PropKind::Expect, StmtForm::Property) => {}
             (PropKind::Cover, StmtForm::Sequence) => {}
             (PropKind::Assert | PropKind::Assume | PropKind::Cover, StmtForm::Property) => {}
-            (PropKind::Assert | PropKind::Assume | PropKind::Cover, f)
-                if f.is_immediate() =>
-            {
+            (PropKind::Assert | PropKind::Assume | PropKind::Cover, f) if f.is_immediate() => {
                 if self.prop.window() != Some(0) || self.prop.is_liveness() {
                     return Err(format!(
                         "immediate/deferred {kind} expression is temporal (named refusal; immediate assertions take a boolean window-0 expression -- use {kind} property (@(posedge clk) ...) for temporal forms)"
@@ -9158,9 +9513,7 @@ impl NamedProp {
                         | Prop::Within(a, b)
                         | Prop::SeqAnd(a, b)
                         | Prop::SeqOr(a, b)
-                        | Prop::Concat(a, _, _, b) => {
-                            has_triggered(a) || has_triggered(b)
-                        }
+                        | Prop::Concat(a, _, _, b) => has_triggered(a) || has_triggered(b),
                         Prop::If(c, p, q) => {
                             has_triggered(c)
                                 || has_triggered(p)
@@ -9168,9 +9521,7 @@ impl NamedProp {
                         }
                         Prop::Case(_, items, default) => {
                             items.iter().any(|(_, p)| has_triggered(p))
-                                || default
-                                    .as_ref()
-                                    .is_some_and(|q| has_triggered(q))
+                                || default.as_ref().is_some_and(|q| has_triggered(q))
                         }
                     }
                 }
@@ -9187,9 +9538,27 @@ impl NamedProp {
                 ));
             }
         }
+        if let Some(a) = &self.action {
+            for stmt in a.pass.iter().chain(a.fail.iter()) {
+                stmt.validate()?;
+            }
+            if matches!(self.form, StmtForm::DeferredZero | StmtForm::DeferredFinal)
+                && (a.pass.len() > 1
+                    || a.fail.len() > 1
+                    || a.pass
+                        .iter()
+                        .chain(a.fail.iter())
+                        .any(|stmt| stmt.guard.is_some()))
+            {
+                return Err(
+                    "deferred immediate action block with multiple or guarded statements (named refusal; IEEE 1800 deferred assertions take a single subroutine call per side)"
+                        .to_string(),
+                );
+            }
+        }
         if self.kind.is_cover() {
             if let Some(a) = &self.action {
-                if a.fail.is_some() {
+                if !a.fail.is_empty() {
                     return Err(
                         "cover action block takes a pass statement only, no else fail statement (named refusal)"
                             .to_string(),
@@ -9216,17 +9585,13 @@ impl NamedProp {
                     Prop::SeqStrength(false, _) => Some("weak(sequence)"),
                     Prop::RangedAlways(_, _, true, _) => Some("s_always [m:n]"),
                     Prop::RangedAlways(..) => Some("always [m:n]"),
-                    Prop::RangedEventually(_, _, true, _) => {
-                        Some("s_eventually [m:n]")
-                    }
+                    Prop::RangedEventually(_, _, true, _) => Some("s_eventually [m:n]"),
                     Prop::RangedEventually(..) => Some("eventually [m:n]"),
                     Prop::Always(_) | Prop::StrongAlways(_) => Some("always"),
                     Prop::StrongEventually(_) => Some("s_eventually"),
                     Prop::StrongUntil(..) => Some("s_until"),
                     Prop::WeakUntil(..) => Some("until"),
-                    Prop::UntilWith(..) | Prop::StrongUntilWith(..) => {
-                        Some("until_with")
-                    }
+                    Prop::UntilWith(..) | Prop::StrongUntilWith(..) => Some("until_with"),
                     Prop::NextTime(..) => Some("nexttime"),
                     Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
                     Prop::Not(q)
@@ -9247,9 +9612,7 @@ impl NamedProp {
                     | Prop::Clocked(_, q)
                     | Prop::InChecker(_, q) => property_form(q),
                     Prop::Matched(_) => None,
-                    Prop::And(v) | Prop::Or(v) => {
-                        v.iter().find_map(property_form)
-                    }
+                    Prop::And(v) | Prop::Or(v) => v.iter().find_map(property_form),
                     Prop::PastEnabled(a, _, b)
             | Prop::Until(a, b, _)
                     | Prop::Intersect(a, b)
@@ -9257,9 +9620,7 @@ impl NamedProp {
                     | Prop::Within(a, b)
                     | Prop::SeqAnd(a, b)
                     | Prop::SeqOr(a, b)
-                    | Prop::Concat(a, _, _, b) => {
-                        property_form(a).or_else(|| property_form(b))
-                    }
+                    | Prop::Concat(a, _, _, b) => property_form(a).or_else(|| property_form(b)),
                 }
             }
             if let Some(what) = property_form(&self.prop) {
@@ -9281,22 +9642,14 @@ impl NamedProp {
         }
         match &self.prop {
             Prop::Always(inner) => (**inner).clone(),
-            Prop::DisableIf(c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
-                match p.as_ref() {
-                    Prop::Always(inner) => {
-                        Prop::DisableIf(c.clone(), inner.clone())
-                    }
+            Prop::DisableIf(c, p) if matches!(p.as_ref(), Prop::Always(_)) => match p.as_ref() {
+                Prop::Always(inner) => Prop::DisableIf(c.clone(), inner.clone()),
                     _ => unreachable!(),
-                }
-            }
-            Prop::Abort(kind, c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
-                match p.as_ref() {
-                    Prop::Always(inner) => {
-                        Prop::Abort(*kind, c.clone(), inner.clone())
-                    }
+            },
+            Prop::Abort(kind, c, p) if matches!(p.as_ref(), Prop::Always(_)) => match p.as_ref() {
+                Prop::Always(inner) => Prop::Abort(*kind, c.clone(), inner.clone()),
                     _ => unreachable!(),
-                }
-            }
+            },
             p => p.clone(),
         }
     }
@@ -9306,34 +9659,29 @@ impl NamedProp {
     /// false attempt (expect: attempt 0 only);
     /// cover/restrict never violate in simulation
     /// (restrict is formal-only).
-    pub fn first_violation(
-        &self,
-        rows: &[BTreeMap<String, u128>],
-    ) -> Option<usize> {
+    pub fn first_violation(&self, rows: &[BTreeMap<String, u128>]) -> Option<usize> {
         match self.kind {
             PropKind::Cover | PropKind::Restrict => None,
             PropKind::Expect => match self.prop.eval(rows, 0) {
                 Some(false) => Some(0),
                 _ => None,
             },
-            PropKind::Assert | PropKind::Assume => {
-                self.attempt_prop().check_trace(rows)
-            }
+            PropKind::Assert | PropKind::Assume => self.attempt_prop().check_trace(rows),
         }
     }
 
     /// Concrete action-block execution over a trace, in
-    /// deciding-cycle order. Pass actions execute on
-    /// decided-true attempts (cover: on hits), fail
-    /// actions on decided-false attempts; aborted
+    /// deciding-cycle order (statement order within an
+    /// attempt). Pass actions execute on decided-true
+    /// attempts (cover: on hits), fail actions on
+    /// decided-false attempts; action if/case guards
+    /// evaluate at the deciding cycle; aborted
     /// (disable iff) and undecided attempts execute
-    /// nothing. Restrict executes nothing in
-    /// simulation. Expect is the single attempt at
-    /// cycle 0.
-    pub fn action_events(
-        &self,
-        rows: &[BTreeMap<String, u128>],
-    ) -> Vec<ActionEvent> {
+    /// nothing. `$fatal`/`$finish` end the event stream
+    /// (simulation termination). Restrict executes
+    /// nothing in simulation. Expect is the single
+    /// attempt at cycle 0.
+    pub fn action_events(&self, rows: &[BTreeMap<String, u128>]) -> Vec<ActionEvent> {
         let Some(action) = &self.action else {
             return Vec::new();
         };
@@ -9351,21 +9699,35 @@ impl NamedProp {
             let Some((cycle, verdict)) = prop.decision_cycle(rows, t) else {
                 continue;
             };
-            let (outcome, stmt) = if verdict {
+            let (outcome, stmts) = if verdict {
                 (ActionOutcome::Pass, &action.pass)
             } else {
                 (ActionOutcome::Fail, &action.fail)
             };
-            if let Some(stmt) = stmt {
+            for stmt in stmts {
+                if let Some(guard) = &stmt.guard {
+                    if guard.eval(rows, cycle) != Some(true) {
+                        continue;
+                    }
+                }
                 out.push(ActionEvent {
                     attempt: t,
                     cycle,
                     outcome,
+                    rendered: stmt.render(rows, cycle),
                     stmt: stmt.clone(),
                 });
             }
         }
         out.sort_by_key(|e| (e.cycle, e.attempt));
+        if let Some(end) = out.iter().position(|e| {
+            matches!(
+                e.stmt.severity,
+                ActionSeverity::Fatal | ActionSeverity::Finish
+            )
+        }) {
+            out.truncate(end + 1);
+        }
         out
     }
 }

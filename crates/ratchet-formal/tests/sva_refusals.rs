@@ -43,24 +43,24 @@ fn sva_missing_constructs_refuse_by_name() {
             "cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");",
             "cover action block else",
         ),
-        ("cover property (@(posedge clk) req) grant;", "action block statement"),
+        (
+            "cover property (@(posedge clk) req) grant;",
+            "action block statement",
+        ),
         (
             "cover sequence (@(posedge clk) req |-> grant);",
             "cover sequence operand is a property form",
         ),
         ("assert sequence (@(posedge clk) req);", "assert sequence"),
         (
-            "assert property (@(posedge clk) req) else $finish;",
-            "action block $finish",
+            "assert property (@(posedge clk) req) else $monitor(\"x\");",
+            "continuous $monitor",
         ),
         (
             "sequence s(input a); req; endsequence",
             "directional formal",
         ),
-        (
-            "sequence s(local int x); req; endsequence",
-            "local formal",
-        ),
+        ("sequence s(local int x); req; endsequence", "local formal"),
         (
             "sequence s(int [7:0] x); req; endsequence",
             "packed-dimension formal",
@@ -80,10 +80,7 @@ fn sva_missing_constructs_refuse_by_name() {
              assert property (@(posedge clk) s(.b(req)));",
             "has no formal",
         ),
-        (
-            "sequence s; req; endsequence : other",
-            "does not match",
-        ),
+        ("sequence s; req; endsequence : other", "does not match"),
         (
             "sequence s; local int v; (req, y = count) ##1 grant; endsequence",
             "no declared local variable",
@@ -273,7 +270,10 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         // Abort / strength / ranged landed 2026-12-27;
         // IEEE-illegal and malformed forms refuse.
-        ("assert property (@(posedge clk) s_always req);", "s_always without a bounded range"),
+        (
+            "assert property (@(posedge clk) s_always req);",
+            "s_always without a bounded range",
+        ),
         (
             "assert property (@(posedge clk) s_always [1:$] req);",
             "s_always [m:$] unbounded strong always",
@@ -432,10 +432,7 @@ fn sva_missing_constructs_refuse_by_name() {
             "function int f(input int x); return x + count; endfunction",
             "global leaf read",
         ),
-        (
-            "task t(input int x); endtask",
-            "task declaration",
-        ),
+        ("task t(input int x); endtask", "task declaration"),
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
             "assert property (@(posedge clk) count == 4'bx101);",
