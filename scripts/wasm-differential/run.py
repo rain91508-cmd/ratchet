@@ -403,10 +403,6 @@ def vec_buf(i):
 
 
 # ---------------------------------------------------------------- shims
-def payload_off(L, key):
-    return max(1, min(L[f"ty.{key}.align"], 8))
-
-
 def match_key(L, name, family, ops):
     for op in ops:
         pre, suf = f"__cl_{family}_", f"_{op}"
@@ -458,45 +454,6 @@ def gen_shims(sidecar, L, overrides):
                         f"std::ptr::copy_nonoverlapping(a{i} as usize as *const u8, "
                         f"({out_arg} as usize as *mut u8).add({off}), {fsize});")
             body = "unsafe { " + " ".join(stmts) + " }"
-        elif (m := match_key(L, name, "pending",
-                             ["set", "valid", "consume", "peek",
-                              "consumed", "try_consume"])):
-            key, op = m
-            payload = key[2:]
-            opn = ["set", "valid", "consume", "peek", "consumed",
-                   "try_consume"].index(op)
-            arg = "a1 as usize as *mut u8" if len(a) > 1 else "std::ptr::null_mut()"
-            body = (f"unsafe {{ pending_op(a0 as usize as *mut u8, {arg}, "
-                    f"{L[f'ty.{payload}.size']}, {payload_off(L, payload)}, {opn}) }}")
-        elif (m := match_key(L, name, "next", ["set", "valid", "peek", "take"])):
-            key, op = m
-            payload = key[2:]
-            opn = ["set", "valid", "peek", "take"].index(op)
-            arg = "a1 as usize as *mut u8" if len(a) > 1 else "std::ptr::null_mut()"
-            body = (f"unsafe {{ next_op(a0 as usize as *mut u8, {arg}, "
-                    f"{L[f'ty.{payload}.size']}, {payload_off(L, payload)}, {opn}) }}")
-        elif (m := match_key(L, name, "poison",
-                             ["set", "get", "is_init", "uninit"])):
-            key, op = m
-            payload = key[2:]
-            opn = ["set", "get", "is_init", "uninit"].index(op)
-            arg = "a1 as usize as *mut u8" if len(a) > 1 else "std::ptr::null_mut()"
-            body = (f"unsafe {{ poison_op(a0 as usize as *mut u8, {arg}, "
-                    f"{L[f'ty.{payload}.size']}, {payload_off(L, payload)}, "
-                    f"{L[f'ty.{key}.size']}, {opn}) }}")
-            if not returns:
-                body = body + ";"
-        elif (m := match_key(L, name, "batch",
-                             ["new", "push", "len", "entry", "clear", "drain"])):
-            key, op = m
-            opn = ["new", "push", "len", "entry", "clear", "drain"].index(op)
-            arg = "a1 as usize as *mut u8" if len(a) > 1 else "std::ptr::null_mut()"
-            call = (f"batch_op(a0 as usize as *mut u8, {arg}, "
-                    f"{L[f'ty.{key}.len']}, {L[f'ty.{key}.elem_size']}, "
-                    f"{L[f'ty.{key}.size']}, {opn})")
-            body = f"unsafe {{ {call} }}" if returns else f"unsafe {{ {call}; }}"
-            if returns == ["i32"]:
-                body = f"unsafe {{ {call} as i32 }}"
         elif (m := match_key(L, name, "caller", ["try_call", "call", "rdy"])):
             key, op = m
             opn = ["try_call", "call", "rdy"].index(op)
@@ -604,15 +561,9 @@ def run_case(c, work):
             if fname.endswith("_next") and fname[:-5] in fields:
                 base = fname[:-5]
                 ssize = fsize[base]
-                # payload offset from a matching next shim, else rule
-                po = 1 if ssize <= 1 else 8
-                for imp in sidecar["imports"]:
-                    mm = match_key(L, imp["name"], "next", ["set"])
-                    if mm and L[f"ty.{mm[0][2:]}.size"] == ssize:
-                        po = payload_off(L, mm[0][2:])
-                        break
-                copy = min(ssize, fsize[fname] - po)
-                commits.append([foff, po, copy, fields[base]])
+                # Canonical Next<T>: payload at +0, valid
+                # byte at +size(T) (batch 5a inline).
+                commits.append([foff, ssize, ssize, fields[base]])
         instances.append({
             "addr": inst_addr(i), "size": size,
             "init": [[fields[f], data.hex()] for f, data in patches],

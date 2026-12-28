@@ -779,6 +779,80 @@ every covered type (10,341 migrated, 39,564/39,631
 known values, layout differential divergence 0).
 Next scope is batch 5 (runtime family).
 
+### 5a: Pending/Next/Poison/PendingBatch inline (implemented)
+
+Slot/batch runtime shims are gone. Nova imports
+1,459 -> 771 (runtime 1,099 -> 411: caller 332, bind 57,
+sim 14, `ratchet_*` 8; construction 269, alloc 85,
+driver 6 unchanged), 0 fallbacks native + wasm, 2,477
+native objects, 2,480 wasm defined. The drop is exactly
+the measured slot/batch families (pending 294, next 25,
+batch 369; Poison had no Nova imports).
+
+1. **Slot ops inline** against canonical layout (payload
+   at 0, flag bytes at `size(T)`): Pending
+   set/valid/consume/peek/consumed/try_consume, Next
+   set/valid/peek/take, Poison set/get/is_init/uninit.
+   The valid byte keeps its three-state encoding
+   (1 valid, 0 stale-invalid with payload retained for
+   tracing, 2 no-payload-invalid); `valid()` tests
+   `== 1`, set/consume/peek/take/get fault codes are
+   unchanged (1/2/3/7/8/9/6, try_consume-twice 12), and
+   payload copies are the inline memmove lowering.
+   `peek_mut` remains unsupported in codegen (no shim
+   existed for it either; a body using it honest-falls
+   back, as before). Direct `Pending::new()` /
+   `Next::new()` in a body likewise remains a fallback
+   (construction, batch 6): compiling it exposed
+   `Vec<Pending>` collect in the stdlib arbiters, whose
+   `vec_new`/`vec_push` imports the wasm differential
+   harness has no invented shim for — that coverage gain
+   belongs with the alloc batch, not smuggled into 5a.
+2. **Batch ops inline**: entries at 0, `len`/`written`
+   u64s at `align_up(N * size(T), 8)`. push (fault 6001
+   on full, `written` high-water updated), len/is_empty/
+   is_full/capacity/clear (entries + written retained
+   stale), as_slice/index/iter/collect/for/fold read the
+   contiguous entries directly, drain copies the live
+   entries out and zeroes `len`, `new`/`default` zero
+   the value. Stub generation for
+   `__cl_pending_*`/`__cl_next_*`/`__cl_poison_*`/
+   `__cl_batch_*` deleted; cache versions bumped
+   (codegen 43, stub signature 28, split render 51).
+3. **Wasm-differential harness** invented slot/batch
+   shims deleted on both sides (generic.mjs, run.py,
+   generic_driver.rs) so a regression import fails
+   loudly; the harness commit step now uses canonical
+   Next layout (payload at +0, valid byte at +size,
+   cleared to 0 with stale payload retained) instead of
+   the invented state-byte-at-+0 representation. The
+   batch `written` word is now maintained by compiled
+   push (the invented shim did not), identically on both
+   sides.
+
+Verification: wasm differential 9/9, layout
+differential divergence 0 (39,564/39,564 canonical ==
+typed), Nova driver spot differential (exit-42,
+branch+mem with latencies 2/2 and randomized I-cache,
+100-iteration sum loop, timeout) byte-identical in
+rc/cycles/committed/pc/registers/memory vs the plain
+rustc Nova baseline; `frontend-bench.py --verify`,
+`frontend-oracle.py`, and `frontend-oracle.py --split`
+green (13 states byte-identical each).
+
+Next scope is 5b/5c (caller/bind/Sim), which are
+coupled: typed derive registration and Sim elaboration
+read `Caller` fields directly (`CallerInner` target/
+declared/contract, `BOUND_CALLERS` registry), and
+derived `rdy` is derive-generated typed code the
+frontend model does not carry (no guard/summary in
+`ActionDef`). Flipping Caller to the `{id, epoch}`
+arena handle therefore requires the frontend to own
+summary derivation + derived-rdy compilation and Sim
+elaborate/schedule/tick in the same step; a binding
+table whose entries still dispatch through typed
+closures would only rename the shims.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

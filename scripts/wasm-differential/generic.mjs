@@ -5,12 +5,11 @@
 //
 // Shim representations (invented, consistent on both sides;
 // only shim code touches these fields):
-//   Pending/Next/Poison: state byte at +0 (pending: 0 empty,
-//     1 valid, 2 consumed), payload at align_up(1, align).
-//   Option<T>: payload at +0, tag byte at size-1 when the
-//     layout has a padding byte (size > payload size);
-//     size-1 layouts (bool/unit) encode 0/1/2 in byte 0.
-//   PendingBatch: entries at +0, len u64 after entries.
+//   Pending/Next/Poison/PendingBatch: no shims (batch 5a
+//     inline against canonical layout: payload/entries at
+//     +0, flag bytes after the payload, batch len/written
+//     u64s after the entries). A regression import for
+//     these families fails loudly below.
 //   Caller: bound byte at +0; try_call/call/rdy follow a
 //     deterministic accept pattern and log into the image.
 //   Vec: ptr/cap/len u64s at +0/+8/+16 (ptr normalized out
@@ -111,93 +110,6 @@ function makeShim(name) {
       });
     };
   }
-  if ((m = matchKey(name, 'pending', ['set', 'valid', 'consume', 'peek', 'consumed', 'try_consume']))) {
-    const [key, op] = m, payload = key.slice(2), size = tySize(payload), po = payloadOff(payload);
-    return (ptr, arg) => {
-      ptr = Number(ptr); arg = Number(arg);
-      const state = mem()[ptr];
-      if (op === 'valid') return state === 1 ? 1 : 0;
-      if (op === 'consumed') return state === 2 ? 1 : 0;
-      if (op === 'set') {
-        if (state === 1) return 1;
-        if (size) mem().copyWithin(ptr + po, arg, arg + size);
-        mem()[ptr] = 1; return 0;
-      }
-      if (op === 'try_consume') {
-        if (state === 0) return 0;
-        if (state === 2) return -1;
-        if (size) mem().copyWithin(arg, ptr + po, ptr + po + size);
-        mem()[ptr] = 2; return 1;
-      }
-      if (op === 'consume') {
-        if (state === 0) return 2;
-        if (state === 2) return 3;
-        if (size) mem().copyWithin(arg, ptr + po, ptr + po + size);
-        mem()[ptr] = 2; return 0;
-      }
-      if (state !== 1) return 7; // peek
-      if (size) mem().copyWithin(arg, ptr + po, ptr + po + size);
-      return 0;
-    };
-  }
-  if ((m = matchKey(name, 'next', ['set', 'valid', 'peek', 'take']))) {
-    const [key, op] = m, payload = key.slice(2), size = tySize(payload), po = payloadOff(payload);
-    return (ptr, arg) => {
-      ptr = Number(ptr); arg = Number(arg);
-      if (op === 'valid') return mem()[ptr] ? 1 : 0;
-      if (op === 'set') {
-        if (size) mem().copyWithin(ptr + po, arg, arg + size);
-        mem()[ptr] = 1; return 0;
-      }
-      if (!mem()[ptr]) return op === 'peek' ? 8 : 9;
-      if (size) mem().copyWithin(arg, ptr + po, ptr + po + size);
-      if (op === 'take') mem()[ptr] = 0;
-      return 0;
-    };
-  }
-  if ((m = matchKey(name, 'poison', ['set', 'get', 'is_init', 'uninit']))) {
-    const [key, op] = m, payload = key.slice(2), size = tySize(payload), po = payloadOff(payload);
-    return (ptr, arg) => {
-      ptr = Number(ptr); arg = Number(arg);
-      if (op === 'is_init') return mem()[ptr] ? 1 : 0;
-      if (op === 'uninit') { mem().fill(0, ptr, ptr + tySize(key)); return; }
-      if (op === 'set') {
-        if (size) mem().copyWithin(ptr + po, arg, arg + size);
-        mem()[ptr] = 1; return 0;
-      }
-      if (!mem()[ptr]) return 6;
-      if (size) mem().copyWithin(arg, ptr + po, ptr + po + size);
-      return 0;
-    };
-  }
-  if ((m = matchKey(name, 'batch', ['new', 'push', 'len', 'entry', 'clear', 'drain']))) {
-    const [key, op] = m;
-    const cap = L[`ty.${key}.len`], esize = L[`ty.${key}.elem_size`];
-    const lenOff = Math.ceil(cap * esize / 8) * 8;
-    const len = (ptr) => Number(dv().getBigUint64(ptr + lenOff, true));
-    return (ptr, arg) => {
-      ptr = Number(ptr); arg = Number(arg);
-      switch (op) {
-        case 'new': mem().fill(0, ptr, ptr + tySize(key)); return;
-        case 'clear': dv().setBigUint64(ptr + lenOff, 0n, true); return;
-        case 'len': return BigInt(len(ptr));
-        case 'entry': return BigInt(ptr + arg * esize);
-        case 'push': {
-          const n = len(ptr);
-          if (n >= cap) return 6001;
-          mem().copyWithin(ptr + n * esize, arg, arg + esize);
-          dv().setBigUint64(ptr + lenOff, BigInt(n + 1), true);
-          return 0;
-        }
-        case 'drain': {
-          const n = len(ptr);
-          mem().copyWithin(arg, ptr, ptr + n * esize);
-          dv().setBigUint64(ptr + lenOff, 0n, true);
-          return BigInt(n);
-        }
-      }
-    };
-  }
   if ((m = matchKey(name, 'caller', ['try_call', 'call', 'rdy'])))
     return callerShim(m[0], m[1]);
   if ((m = matchKey(name, 'vec', ['len', 'data', 'clear']))) {
@@ -236,10 +148,13 @@ for (const op of spec.ops) {
   if (op.commit !== undefined) {
     const instance = spec.instances[op.commit];
     for (const [noff, po, size, soff] of instance.commits) {
-      if (mem()[instance.addr + noff]) {
-        mem().copyWithin(instance.addr + soff, instance.addr + noff + po,
-          instance.addr + noff + po + size);
-        mem()[instance.addr + noff] = 0;
+      // Canonical Next: payload at +0, valid byte at +size
+      // (po == size); commit copies the payload and clears
+      // valid to 0 (stale payload retained).
+      if (mem()[instance.addr + noff + po] === 1) {
+        mem().copyWithin(instance.addr + soff, instance.addr + noff,
+          instance.addr + noff + size);
+        mem()[instance.addr + noff + po] = 0;
       }
     }
     continue;

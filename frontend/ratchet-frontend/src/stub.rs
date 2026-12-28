@@ -2346,157 +2346,10 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, _cg: &codegen::CodegenOu
     }
     // Bits ops and i128/u128 div/rem are frontend-emitted
     // synthetic definitions (batch 2), not stub shims.
+    // Pending/Next/Poison/PendingBatch ops are inline
+    // against canonical slot/batch layout (batch 5a).
     for ty in layouts.types.values() {
         match ty {
-            Ty::Pending(elem) => {
-                let key = ty.key();
-                let t = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
-    if slot.valid() && !slot.consumed() {{
-        return 1;
-    }}
-    let v = unsafe {{ *(payload as *const {t}) }};
-    slot.set(v);
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_valid(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
-    if slot.valid() {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_consume(ptr: *mut u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
-    if !slot.valid() {{
-        return 2;
-    }}
-    if slot.consumed() {{
-        return 3;
-    }}
-    let v = slot.consume();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
-    if !slot.valid() {{
-        return 7;
-    }}
-    let v = slot.peek();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_consumed(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
-    if slot.consumed() {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_pending_{key}_try_consume(ptr: *mut u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
-    if !slot.valid() {{
-        return 0;
-    }}
-    if slot.consumed() {{
-        return -1;
-    }}
-    let v = slot.consume();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    1
-}}
-
-"#
-                ));
-            }
-            Ty::Next(elem) => {
-                let key = ty.key();
-                let t = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_next_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Next<{t}>) }};
-    let v = unsafe {{ *(payload as *const {t}) }};
-    slot.set(v);
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_next_{key}_valid(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Next<{t}>) }};
-    if slot.valid() {{ 1 }} else {{ 0 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_next_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Next<{t}>) }};
-    if !slot.valid() {{
-        return 8;
-    }}
-    let v = slot.peek();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_next_{key}_take(ptr: *mut u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Next<{t}>) }};
-    if !slot.valid() {{
-        return 9;
-    }}
-    let v = slot.take();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    0
-}}
-
-"#
-                ));
-            }
-            Ty::Poison(elem) => {
-                let key = ty.key();
-                let t = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_poison_{key}_uninit(ptr: *mut u8) {{
-    unsafe {{ *(ptr as *mut Poison<{t}>) = Poison::uninit(); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_poison_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut Poison<{t}>) }};
-    let v = unsafe {{ *(payload as *const {t}) }};
-    slot.set(v);
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_poison_{key}_get(ptr: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Poison<{t}>) }};
-    if !slot.is_init() {{
-        return 6;
-    }}
-    let v = slot.get();
-    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_poison_{key}_is_init(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Poison<{t}>) }};
-    if slot.is_init() {{ 1 }} else {{ 0 }}
-}}
-
-"#
-                ));
-            }
             Ty::LatencyCaller(arg, ret) => {
                 let key = ty.key();
                 let at = rust_type(arg, &model.structs);
@@ -2584,62 +2437,6 @@ pub extern "C" fn __cl_caller_{key}_rdy(ptr: *const u8) -> i32 {{
         return -1;
     }}
     if slot.rdy() {{ 1 }} else {{ 0 }}
-}}
-
-"#
-                ));
-            }
-            Ty::PendingBatch(elem, len) => {
-                let key = ty.key();
-                let et = rust_type(elem, &model.structs);
-                let n = match len {
-                    crate::types::ArrayLen::Const(v) => v.to_string(),
-                    crate::types::ArrayLen::Param(p) => p.clone(),
-                };
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_new(ptr: *mut u8) {{
-    unsafe {{ *(ptr as *mut PendingBatch<{et}, {n}>) = PendingBatch::new(); }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_push(ptr: *mut u8, payload: *const u8) -> i32 {{
-    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
-    if slot.len() >= {n} {{
-        return 6001;
-    }}
-    let v = unsafe {{ *(payload as *const {et}) }};
-    slot.push(v);
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_len(ptr: *const u8) -> i64 {{
-    let slot = unsafe {{ &*(ptr as *const PendingBatch<{et}, {n}>) }};
-    slot.len() as i64
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_entry(ptr: *const u8, idx: i64) -> i64 {{
-    let slot = unsafe {{ &*(ptr as *const PendingBatch<{et}, {n}>) }};
-    unsafe {{ slot.as_slice().as_ptr().add(idx as usize) as i64 }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_clear(ptr: *mut u8) {{
-    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
-    slot.clear();
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_batch_{key}_drain(ptr: *mut u8, out: *mut u8) -> i64 {{
-    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
-    let mut i = 0usize;
-    for v in slot.drain() {{
-        unsafe {{ std::ptr::write((out as *mut {et}).add(i), v); }}
-        i += 1;
-    }}
-    i as i64
 }}
 
 "#
@@ -6142,7 +5939,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 27;
+const STUB_SIGNATURE_VERSION: u64 = 28;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8272,7 +8069,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 50;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 51;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

@@ -61,101 +61,6 @@ unsafe fn caller_op(ptr: *const u8, arg: *const u8, out: *mut u8,
     result
 }
 
-// op: 0 set, 1 valid, 2 consume, 3 peek, 4 consumed, 5 try_consume
-unsafe fn pending_op(ptr: *mut u8, arg: *mut u8, size: usize, po: usize, op: u8) -> i32 {
-    let state = *ptr;
-    match op {
-        1 => if state == 1 { 1 } else { 0 },
-        4 => if state == 2 { 1 } else { 0 },
-        0 => {
-            if state == 1 { return 1; }
-            if size > 0 { std::ptr::copy_nonoverlapping(arg, ptr.add(po), size); }
-            *ptr = 1;
-            0
-        }
-        5 => {
-            if state == 0 { return 0; }
-            if state == 2 { return -1; }
-            if size > 0 { std::ptr::copy_nonoverlapping(ptr.add(po), arg, size); }
-            *ptr = 2;
-            1
-        }
-        2 => {
-            if state == 0 { return 2; }
-            if state == 2 { return 3; }
-            if size > 0 { std::ptr::copy_nonoverlapping(ptr.add(po), arg, size); }
-            *ptr = 2;
-            0
-        }
-        _ => {
-            if state != 1 { return 7; }
-            if size > 0 { std::ptr::copy_nonoverlapping(ptr.add(po), arg, size); }
-            0
-        }
-    }
-}
-
-// op: 0 set, 1 valid, 2 peek, 3 take
-unsafe fn next_op(ptr: *mut u8, arg: *mut u8, size: usize, po: usize, op: u8) -> i32 {
-    match op {
-        1 => if *ptr != 0 { 1 } else { 0 },
-        0 => {
-            if size > 0 { std::ptr::copy_nonoverlapping(arg, ptr.add(po), size); }
-            *ptr = 1;
-            0
-        }
-        _ => {
-            if *ptr == 0 { return if op == 2 { 8 } else { 9 }; }
-            if size > 0 { std::ptr::copy_nonoverlapping(ptr.add(po), arg, size); }
-            if op == 3 { *ptr = 0; }
-            0
-        }
-    }
-}
-
-// op: 0 set, 1 get, 2 is_init, 3 uninit
-unsafe fn poison_op(ptr: *mut u8, arg: *mut u8, size: usize, po: usize,
-                    total: usize, op: u8) -> i32 {
-    match op {
-        2 => if *ptr != 0 { 1 } else { 0 },
-        3 => { std::ptr::write_bytes(ptr, 0, total); 0 }
-        0 => {
-            if size > 0 { std::ptr::copy_nonoverlapping(arg, ptr.add(po), size); }
-            *ptr = 1;
-            0
-        }
-        _ => {
-            if *ptr == 0 { return 6; }
-            if size > 0 { std::ptr::copy_nonoverlapping(ptr.add(po), arg, size); }
-            0
-        }
-    }
-}
-
-// op: 0 new, 1 push, 2 len, 3 entry, 4 clear, 5 drain
-unsafe fn batch_op(ptr: *mut u8, arg: *mut u8, cap: usize, esize: usize,
-                   total: usize, op: u8) -> i64 {
-    let len_off = (cap * esize + 7) / 8 * 8;
-    let len = rd64(ptr.add(len_off)) as usize;
-    match op {
-        0 => { std::ptr::write_bytes(ptr, 0, total); 0 }
-        4 => { wr64(ptr.add(len_off), 0); 0 }
-        2 => len as i64,
-        3 => ptr.add(arg as usize * esize) as i64,
-        1 => {
-            if len >= cap { return 6001; }
-            std::ptr::copy_nonoverlapping(arg, ptr.add(len * esize), esize);
-            wr64(ptr.add(len_off), (len + 1) as u64);
-            0
-        }
-        _ => {
-            std::ptr::copy_nonoverlapping(ptr, arg, len * esize);
-            wr64(ptr.add(len_off), 0);
-            len as i64
-        }
-    }
-}
-
 unsafe fn bits_read(ptr: *const u8, w: usize) -> [u64; 8] {
     let mut v = [0u64; 8];
     for i in 0..8 { v[i] = rd64(ptr.add(i * 8)); }
@@ -282,9 +187,11 @@ fn main() {
                 let inst = &INSTANCES[*idx];
                 for (noff, po, size, soff) in inst.commits {
                     unsafe {
-                        if *at(inst.addr + noff) != 0 {
-                            std::ptr::copy(at(inst.addr + noff + po), at(inst.addr + soff), *size);
-                            *at(inst.addr + noff) = 0;
+                        // Canonical Next: payload at +0,
+                        // valid byte at +size (po == size).
+                        if *at(inst.addr + noff + po) == 1 {
+                            std::ptr::copy(at(inst.addr + noff), at(inst.addr + soff), *size);
+                            *at(inst.addr + noff + po) = 0;
                         }
                     }
                 }

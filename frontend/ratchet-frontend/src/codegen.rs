@@ -47,6 +47,7 @@ const FAULT_TRY_CONSUME_TWICE: i32 = 12;
 const FAULT_PEEK_MUT_INVALID: i32 = 13;
 const FAULT_PEEK_MUT_CONSUMED: i32 = 14;
 const FAULT_NON_EXHAUSTIVE: i32 = 99;
+const FAULT_BATCH_FULL: i32 = 6001;
 const FAULT_ADD_OVERFLOW: i32 = 3001;
 const FAULT_SUB_OVERFLOW: i32 = 3002;
 const FAULT_MUL_OVERFLOW: i32 = 3003;
@@ -2261,6 +2262,209 @@ fn opt_unwrap_or_inline(
     Ok(())
 }
 
+/// Canonical slot flag address (batch 5a): payload at 0,
+/// flag bytes at size(elem), size(elem)+1 (Pending valid/
+/// consumed, Next valid, Poison init). The valid byte is
+/// 1 = valid, 0 = invalid with stale payload retained,
+/// 2 = invalid with no payload to trace (fresh/reset).
+fn slot_flag_addr(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    elem: &Ty,
+    addr: Value,
+    idx: i64,
+) -> Result<Value, String> {
+    let size = size_of_ty(builder, shared, state, elem)?;
+    let base = builder.ins().iadd(addr, size);
+    Ok(if idx == 0 {
+        base
+    } else {
+        builder.ins().iadd_imm_s(base, idx)
+    })
+}
+
+fn load_flag_byte(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    builder.ins().load(types::I8, MemFlagsData::trusted(), addr, 0)
+}
+
+fn store_flag_byte(builder: &mut FunctionBuilder, addr: Value, v: i64) {
+    let b = builder.ins().iconst(types::I8, v);
+    builder.ins().store(MemFlagsData::trusted(), b, addr, 0);
+}
+
+/// Slot valid test: flag byte == 1 (0 stale-invalid and
+/// 2 no-payload-invalid are both invalid).
+fn slot_is_valid(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    elem: &Ty,
+    addr: Value,
+) -> Result<Value, String> {
+    let fa = slot_flag_addr(builder, shared, state, elem, addr, 0)?;
+    let b = load_flag_byte(builder, fa);
+    Ok(builder.ins().icmp_imm_s(IntCC::Equal, b, 1))
+}
+
+/// Fresh slot/batch construction inline: zero the value
+/// (payload/entry bytes are uninit in the typed value and
+/// trace as x via the flag/written state, so zeroing is
+/// unobservable), then set the valid byte to 2 for
+/// Pending/Next. Poison init and batch len/written are
+/// the zero already stored.
+fn slot_new_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    addr: Value,
+) -> Result<(), String> {
+    let size = size_of_ty(builder, shared, state, ty)?;
+    emit_zero(builder, state, addr, size)?;
+    let elem = match ty {
+        Ty::Pending(e) | Ty::Next(e) => Some((**e).clone()),
+        _ => None,
+    };
+    if let Some(elem) = elem {
+        let fa = slot_flag_addr(builder, shared, state, &elem, addr, 0)?;
+        store_flag_byte(builder, fa, 2);
+    }
+    Ok(())
+}
+
+fn batch_cap_value(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    len: &ArrayLen,
+) -> Result<Value, String> {
+    match len {
+        ArrayLen::Const(n) => Ok(builder.ins().iconst(types::I64, *n as i64)),
+        ArrayLen::Param(_) => {
+            let key = format!("ty.{}.len", ty.key());
+            load_layout(builder, shared, state, &key)
+        }
+    }
+}
+
+/// Canonical PendingBatch len offset:
+/// align_up(cap * size(elem), 8); written follows at +8,
+/// entries at 0.
+fn batch_len_addr(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    elem: &Ty,
+    len: &ArrayLen,
+    addr: Value,
+) -> Result<Value, String> {
+    let cap = batch_cap_value(builder, shared, state, ty, len)?;
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let entries = builder.ins().imul(cap, esize);
+    let seven = builder.ins().iconst(types::I64, 7);
+    let sum = builder.ins().iadd(entries, seven);
+    let neg8 = builder.ins().iconst(types::I64, -8);
+    let off = builder.ins().band(sum, neg8);
+    Ok(builder.ins().iadd(addr, off))
+}
+
+fn batch_len_value(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    elem: &Ty,
+    len: &ArrayLen,
+    addr: Value,
+) -> Result<Value, String> {
+    let la = batch_len_addr(builder, shared, state, ty, elem, len, addr)?;
+    Ok(builder.ins().load(types::I64, MemFlagsData::trusted(), la, 0))
+}
+
+fn batch_entry_addr(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    elem: &Ty,
+    addr: Value,
+    idx: Value,
+) -> Result<Value, String> {
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let off = builder.ins().imul(idx, esize);
+    Ok(builder.ins().iadd(addr, off))
+}
+
+fn batch_clear_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    elem: &Ty,
+    len: &ArrayLen,
+    addr: Value,
+) -> Result<(), String> {
+    // Entries retained stale for tracing; written unchanged.
+    let la = batch_len_addr(builder, shared, state, ty, elem, len, addr)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero, la, 0);
+    Ok(())
+}
+
+fn batch_push_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    elem: &Ty,
+    len: &ArrayLen,
+    addr: Value,
+    payload: Value,
+) -> Result<(), String> {
+    let la = batch_len_addr(builder, shared, state, ty, elem, len, addr)?;
+    let n = builder.ins().load(types::I64, MemFlagsData::trusted(), la, 0);
+    let cap = batch_cap_value(builder, shared, state, ty, len)?;
+    let full = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, cap);
+    emit_cond_fault(builder, state, full, FAULT_BATCH_FULL);
+    let dst = batch_entry_addr(builder, shared, state, elem, addr, n)?;
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    emit_copy(builder, state, dst, payload, esize)?;
+    let n1 = builder.ins().iadd_imm_s(n, 1);
+    builder.ins().store(MemFlagsData::trusted(), n1, la, 0);
+    let wa = builder.ins().iadd_imm_s(la, 8);
+    let written = builder.ins().load(types::I64, MemFlagsData::trusted(), wa, 0);
+    let gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, n1, written);
+    let new_written = builder.ins().select(gt, n1, written);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), new_written, wa, 0);
+    Ok(())
+}
+
+/// Drain inline: copy the live entries to `out`, zero len
+/// (entries/written retained stale), return the count.
+fn batch_drain_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    elem: &Ty,
+    len: &ArrayLen,
+    addr: Value,
+    out: Value,
+) -> Result<Value, String> {
+    let la = batch_len_addr(builder, shared, state, ty, elem, len, addr)?;
+    let n = builder.ins().load(types::I64, MemFlagsData::trusted(), la, 0);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let bytes = builder.ins().imul(n, esize);
+    emit_copy(builder, state, out, addr, bytes)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero, la, 0);
+    Ok(n)
+}
+
 fn load_scalar(builder: &mut FunctionBuilder, val: &Val) -> Result<Value, String> {
     match &val.kind {
         ValKind::Scalar(v) => Ok(*v),
@@ -3798,7 +4002,7 @@ fn lower_place(
                         Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
                         t => t.clone(),
                     };
-                    if let Ty::PendingBatch(elem_ty, _) = &recv_ty {
+                    if let Ty::PendingBatch(elem_ty, batch_len) = &recv_ty {
                         let recv_addr = match &recv.kind {
                             ValKind::Addr(a) => *a,
                             _ => return Err("as_slice receiver must be an address".to_string()),
@@ -3812,33 +4016,16 @@ fn lower_place(
                             Some(&Ty::Int(IntTy::usize())),
                         )?;
                         let idx = index_i64(builder, &idx_val)?;
-                        let key = recv_ty.key();
-                        let len_fname = format!("__cl_batch_{key}_len");
-                        let len_res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &len_fname,
-                            &[types::I64],
-                            &[types::I64],
-                            &[recv_addr],
+                        let len = batch_len_value(
+                            builder, shared, state, &recv_ty, elem_ty, batch_len, recv_addr,
                         )?;
-                        let len = len_res[0];
                         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
                         let oob_code = get_oob_code(shared, &recv_ty);
                         let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
                         emit_cond_fault(builder, state, not_in_bounds, oob_code);
-                        let entry_fname = format!("__cl_batch_{key}_entry");
-                        let entry_res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &entry_fname,
-                            &[types::I64, types::I64],
-                            &[types::I64],
-                            &[recv_addr, idx],
-                        )?;
-                        return Ok((entry_res[0], (**elem_ty).clone()));
+                        let entry =
+                            batch_entry_addr(builder, shared, state, elem_ty, recv_addr, idx)?;
+                        return Ok((entry, (**elem_ty).clone()));
                     }
                 }
             }
@@ -3881,35 +4068,17 @@ fn lower_place(
                 let addr = builder.ins().iadd(data_ptr, off);
                 return Ok((addr, elem_ty));
             }
-            if let Ty::PendingBatch(elem_ty, _len) = &base_ty {
+            if let Ty::PendingBatch(elem_ty, batch_len) = &base_ty {
                 let elem_ty = (**elem_ty).clone();
-                let key = base_ty.key();
-                let len_fname = format!("__cl_batch_{key}_len");
-                let len_res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &len_fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[base_addr],
+                let len = batch_len_value(
+                    builder, shared, state, &base_ty, &elem_ty, batch_len, base_addr,
                 )?;
-                let len = len_res[0];
                 let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
                 let oob_code = get_oob_code(shared, &base_ty);
                 let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
                 emit_cond_fault(builder, state, not_in_bounds, oob_code);
-                let entry_fname = format!("__cl_batch_{key}_entry");
-                let entry_res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &entry_fname,
-                    &[types::I64, types::I64],
-                    &[types::I64],
-                    &[base_addr, idx],
-                )?;
-                return Ok((entry_res[0], elem_ty));
+                let entry = batch_entry_addr(builder, shared, state, &elem_ty, base_addr, idx)?;
+                return Ok((entry, elem_ty));
             }
             if let Ty::Vec(elem_ty) = &base_ty {
                 let elem_ty = (**elem_ty).clone();
@@ -7711,32 +7880,12 @@ fn lower_call(
                 match &ty {
                     Ty::PendingBatch(_, _) if last == "new" || last == "default" => {
                         let addr = alloc_local(builder, state, &ty, shared.model)?;
-                        let key = ty.key();
-                        let fname = format!("__cl_batch_{key}_new");
-                        let _ = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64],
-                            &[],
-                            &[addr],
-                        )?;
+                        slot_new_inline(builder, shared, state, &ty, addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(addr) });
                     }
                     Ty::Poison(_) if last == "uninit" => {
                         let addr = alloc_local(builder, state, &ty, shared.model)?;
-                        let key = ty.key();
-                        let fname = format!("__cl_poison_{key}_uninit");
-                        let _ = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64],
-                            &[],
-                            &[addr],
-                        )?;
+                        slot_new_inline(builder, shared, state, &ty, addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(addr) });
                     }
                     _ => {}
@@ -8186,12 +8335,11 @@ fn lower_collect_seq(
             };
             (base_addr, len_v)
         }
-        Ty::PendingBatch(_, _) => {
-            let key = inner_ty.key();
-            let zero = builder.ins().iconst(types::I64, 0);
-            let data = call_extern(builder, module, shared, &format!("__cl_batch_{key}_entry"), &[types::I64, types::I64], &[types::I64], &[base_addr, zero])?[0];
-            let len = call_extern(builder, module, shared, &format!("__cl_batch_{key}_len"), &[types::I64], &[types::I64], &[base_addr])?[0];
-            (data, len)
+        Ty::PendingBatch(elem, batch_len) => {
+            let len = batch_len_value(
+                builder, shared, state, &inner_ty, elem, batch_len, base_addr,
+            )?;
+            (base_addr, len)
         }
         _ => unreachable!(),
     };
@@ -9067,7 +9215,10 @@ fn lower_method_call(
     }
     match &recv_ty {
         Ty::Pending(elem) => {
-            let key = recv_ty.key();
+            // Inline against canonical slot layout (batch 5a):
+            // payload at 0, valid byte at size(elem) (1 valid,
+            // 0 stale-invalid, 2 no-payload-invalid), consumed
+            // byte after it. Fault codes unchanged.
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -9075,104 +9226,72 @@ fn lower_method_call(
                     }
                     let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                     let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
-                    let fname = format!("__cl_pending_{key}_set");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, arg_ptr],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    let consumed_b = load_flag_byte(builder, ca);
+                    let not_consumed =
+                        builder.ins().icmp_imm_s(IntCC::Equal, consumed_b, 0);
+                    let bad = builder.ins().band(valid, not_consumed);
+                    emit_cond_fault(builder, state, bad, FAULT_SET_VALID);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, recv_addr, arg_ptr, size)?;
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 1);
+                    store_flag_byte(builder, ca, 0);
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 "valid" => {
-                    let fname = format!("__cl_pending_{key}_valid");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let b = slot_is_valid(builder, shared, state, elem, recv_addr)?;
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
                 "consume" => {
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
+                    let invalid = builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                    emit_cond_fault(builder, state, invalid, FAULT_CONSUME_INVALID);
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    let consumed_b = load_flag_byte(builder, ca);
+                    let consumed =
+                        builder.ins().icmp_imm_s(IntCC::NotEqual, consumed_b, 0);
+                    emit_cond_fault(builder, state, consumed, FAULT_CONSUME_TWICE);
+                    store_flag_byte(builder, ca, 1);
                     let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_pending_{key}_consume");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
                 "peek" => {
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
+                    let invalid = builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                    emit_cond_fault(builder, state, invalid, FAULT_PEEK_INVALID);
                     let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_pending_{key}_peek");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
                 "consumed" => {
-                    let fname = format!("__cl_pending_{key}_consumed");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    let consumed_b = load_flag_byte(builder, ca);
+                    let b = builder.ins().icmp_imm_s(IntCC::NotEqual, consumed_b, 0);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
                 "try_consume" => {
-                    let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_pending_{key}_try_consume");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    let is_fault = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res[0], 0);
-                    emit_cond_fault(builder, state, is_fault, FAULT_TRY_CONSUME_TWICE);
                     let opt_ty = Ty::Option(Box::new((**elem).clone()));
                     let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
-                    let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
                     let some_b = new_block(builder, state);
                     let none_b = new_block(builder, state);
                     let merge_b = new_block(builder, state);
-                    builder.ins().brif(is_some, some_b, &[], none_b, &[]);
+                    builder.ins().brif(valid, some_b, &[], none_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, some_b);
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    let consumed_b = load_flag_byte(builder, ca);
+                    let consumed =
+                        builder.ins().icmp_imm_s(IntCC::NotEqual, consumed_b, 0);
+                    emit_cond_fault(builder, state, consumed, FAULT_TRY_CONSUME_TWICE);
+                    store_flag_byte(builder, ca, 1);
                     tagged_make(
-                        builder, shared, state, &opt_ty, 1, Some((elem, tmp)), opt_addr,
+                        builder, shared, state, &opt_ty, 1, Some((elem, recv_addr)), opt_addr,
                     )?;
                     builder.ins().jump(merge_b, &[]);
                     state.terminated = true;
@@ -9187,7 +9306,6 @@ fn lower_method_call(
             }
         }
         Ty::Next(elem) => {
-            let key = recv_ty.key();
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -9195,69 +9313,40 @@ fn lower_method_call(
                     }
                     let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                     let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
-                    let fname = format!("__cl_next_{key}_set");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, arg_ptr],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, recv_addr, arg_ptr, size)?;
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 1);
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 "valid" => {
-                    let fname = format!("__cl_next_{key}_valid");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let b = slot_is_valid(builder, shared, state, elem, recv_addr)?;
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
                 "peek" => {
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
+                    let invalid = builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                    emit_cond_fault(builder, state, invalid, FAULT_NEXT_PEEK_INVALID);
                     let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_next_{key}_peek");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
                 "take" => {
+                    let valid = slot_is_valid(builder, shared, state, elem, recv_addr)?;
+                    let invalid = builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                    emit_cond_fault(builder, state, invalid, FAULT_NEXT_TAKE_INVALID);
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 0);
                     let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_next_{key}_take");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
                 _ => Err(format!("unsupported Next method `{method}`")),
             }
         }
         Ty::Poison(elem) => {
-            let key = recv_ty.key();
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -9265,47 +9354,26 @@ fn lower_method_call(
                     }
                     let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                     let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
-                    let fname = format!("__cl_poison_{key}_set");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, arg_ptr],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, recv_addr, arg_ptr, size)?;
+                    let ia = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, ia, 1);
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 "get" => {
+                    let ia = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    let init_b = load_flag_byte(builder, ia);
+                    let uninit = builder.ins().icmp_imm_s(IntCC::Equal, init_b, 0);
+                    emit_cond_fault(builder, state, uninit, FAULT_POISON_UNINIT);
                     let tmp = alloc_local(builder, state, elem, shared.model)?;
-                    let fname = format!("__cl_poison_{key}_get");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
                 "is_init" => {
-                    let fname = format!("__cl_poison_{key}_is_init");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let ia = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    let init_b = load_flag_byte(builder, ia);
+                    let b = builder.ins().icmp_imm_s(IntCC::NotEqual, init_b, 0);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
                 _ => Err(format!("unsupported Poison method `{method}`")),
@@ -9769,35 +9837,17 @@ fn lower_method_call(
             }
         }
         Ty::PendingBatch(elem, len) => match method.as_str() {
+            // Inline against canonical batch layout (batch
+            // 5a): entries at 0, len/written u64s after them.
             "as_slice" => {
-                // Real slice: fat pointer (entry data, batch len),
-                // not the full-capacity array.
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_entry");
-                let zero = builder.ins().iconst(types::I64, 0);
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64],
-                    &[types::I64],
-                    &[recv_addr, zero],
-                )?;
-                let len_fname = format!("__cl_batch_{key}_len");
-                let len_res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &len_fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
+                // Real slice: fat pointer (entry data, batch
+                // len), not the full-capacity array.
+                let len_v =
+                    batch_len_value(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
                 let slice_ty = Ty::Ref(Box::new(Ty::Slice(elem.clone())));
                 let fat = alloc_local(builder, state, &slice_ty, shared.model)?;
-                builder.ins().store(MemFlagsData::trusted(), res[0], fat, 0);
-                builder.ins().store(MemFlagsData::trusted(), len_res[0], fat, 8);
+                builder.ins().store(MemFlagsData::trusted(), recv_addr, fat, 0);
+                builder.ins().store(MemFlagsData::trusted(), len_v, fat, 8);
                 Ok(Val { ty: slice_ty, kind: ValKind::Addr(fat) })
             }
             "push" => {
@@ -9806,95 +9856,38 @@ fn lower_method_call(
                 }
                 let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                 let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_push");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64],
-                    &[types::I32],
-                    &[recv_addr, arg_ptr],
+                batch_push_inline(
+                    builder, shared, state, &recv_ty, elem, len, recv_addr, arg_ptr,
                 )?;
-                emit_dynamic_fault(builder, state, res[0]);
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             "len" => {
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_len");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
-                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+                let len_v =
+                    batch_len_value(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(len_v) })
             }
             "is_empty" => {
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_len");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
+                let len_v =
+                    batch_len_value(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
                 let zero = builder.ins().iconst(types::I64, 0);
-                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                let b = builder.ins().icmp(IntCC::Equal, len_v, zero);
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "is_full" => {
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_len");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
-                let cap = match len {
-                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
-                    ArrayLen::Param(_) => {
-                        let lk = format!("ty.{key}.len");
-                        load_layout(builder, shared, state, &lk)?
-                    }
-                };
-                let b = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, res[0], cap);
+                let len_v =
+                    batch_len_value(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
+                let cap = batch_cap_value(builder, shared, state, &recv_ty, len)?;
+                let b = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len_v, cap);
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "capacity" => {
-                let key = recv_ty.key();
-                let cap = match len {
-                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
-                    ArrayLen::Param(_) => {
-                        let lk = format!("ty.{key}.len");
-                        load_layout(builder, shared, state, &lk)?
-                    }
-                };
+                let cap = batch_cap_value(builder, shared, state, &recv_ty, len)?;
                 Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(cap) })
             }
             "clear" => {
-                let key = recv_ty.key();
-                let fname = format!("__cl_batch_{key}_clear");
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[],
-                    &[recv_addr],
-                )?;
+                batch_clear_inline(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             _ => Err(format!("unsupported PendingBatch method `{method}`")),
@@ -11583,11 +11576,10 @@ fn lower_iter_fold(
             di.arr_addr,
             di.elem_ty,
             end_v,
-            None,
             map_closure,
         );
     }
-    let (elem_ty, len_val, batch_key): (Ty, Value, Option<String>) = match &base_ty {
+    let (elem_ty, len_val): (Ty, Value) = match &base_ty {
         Ty::Array(elem, len) => {
             let n = match len {
                 ArrayLen::Const(n) => *n,
@@ -11596,32 +11588,23 @@ fn lower_iter_fold(
                     let v = load_layout(builder, shared, state, &key)?;
                     return lower_iter_fold_loop(
                         builder, module, shared, state, m, method, base_addr, (**elem).clone(),
-                        v, None, map_closure,
+                        v, map_closure,
                     );
                 }
             };
             let v = builder.ins().iconst(types::I64, n as i64);
-            ((**elem).clone(), v, None)
+            ((**elem).clone(), v)
         }
-        Ty::PendingBatch(elem, _) => {
-            let key = base_ty.key();
-            let fname = format!("__cl_batch_{key}_len");
-            let res = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64],
-                &[types::I64],
-                &[base_addr],
+        Ty::PendingBatch(elem, batch_len) => {
+            let len = batch_len_value(
+                builder, shared, state, &base_ty, elem, batch_len, base_addr,
             )?;
-            ((**elem).clone(), res[0], Some(key))
+            ((**elem).clone(), len)
         }
         _ => return Err(format!("unsupported iterator base type {}", base_ty.key())),
     };
     lower_iter_fold_loop(
-        builder, module, shared, state, m, method, base_addr, elem_ty, len_val, batch_key,
-        map_closure,
+        builder, module, shared, state, m, method, base_addr, elem_ty, len_val, map_closure,
     )
 }
 
@@ -11635,7 +11618,6 @@ fn lower_iter_fold_loop(
     base_addr: Value,
     elem_ty: Ty,
     len_val: Value,
-    batch_key: Option<String>,
     map_closure: Option<&syn::ExprClosure>,
 ) -> Result<Val, String> {
     if method == "count" {
@@ -11679,19 +11661,8 @@ fn lower_iter_fold_loop(
         break_block: exit,
         continue_block: step,
     });
-    let eaddr = if let Some(key) = &batch_key {
-        let entry_fname = format!("__cl_batch_{key}_entry");
-        let res = call_extern(
-            builder,
-            module,
-            shared,
-            &entry_fname,
-            &[types::I64, types::I64],
-            &[types::I64],
-            &[base_addr, idx_v],
-        )?;
-        res[0]
-    } else {
+    // Entries are contiguous at base_addr (array or batch).
+    let eaddr = {
         let esize = size_of_ty(builder, shared, state, &elem_ty)?;
         let off = builder.ins().imul(idx_v, esize);
         builder.ins().iadd(base_addr, off)
@@ -11828,7 +11799,7 @@ fn lower_loop(
 
 fn lower_drain_iter_from_val(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     recv: &Val,
@@ -11850,23 +11821,15 @@ fn lower_drain_iter_from_val(
         .ok_or_else(|| "PendingBatch::drain requires a concrete capacity".to_string())?;
     let arr_ty = Ty::Array(Box::new(elem.clone()), ArrayLen::Const(n));
     let arr_addr = alloc_local(builder, state, &arr_ty, shared.model)?;
-    let key = recv_ty.key();
-    let drain_fname = format!("__cl_batch_{key}_drain");
-    let drain_res = call_extern(
-        builder,
-        module,
-        shared,
-        &drain_fname,
-        &[types::I64, types::I64],
-        &[types::I64],
-        &[recv_addr, arr_addr],
+    let drain_len = batch_drain_inline(
+        builder, shared, state, &recv_ty, &elem, len, recv_addr, arr_addr,
     )?;
     let idx_ty = Ty::Int(IntTy::usize());
     let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
     let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
     let zero = builder.ins().iconst(types::I64, 0);
     builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
-    builder.ins().store(MemFlagsData::trusted(), drain_res[0], end_addr, 0);
+    builder.ins().store(MemFlagsData::trusted(), drain_len, end_addr, 0);
     Ok(DrainIter {
         arr_addr,
         idx_addr,
@@ -12025,32 +11988,16 @@ fn lower_for_seq(
             };
             (base_addr, len_v)
         }
-        Ty::PendingBatch(_, _) => {
-            // Entry storage is contiguous (as_slice), so the
-            // sequence loop can walk entry(0)..entry(len).
-            // The borrow checker guarantees the batch is not
-            // mutated while iter() is live.
-            let key = inner_ty.key();
-            let zero = builder.ins().iconst(types::I64, 0);
-            let data = call_extern(
-                builder,
-                module,
-                shared,
-                &format!("__cl_batch_{key}_entry"),
-                &[types::I64, types::I64],
-                &[types::I64],
-                &[base_addr, zero],
-            )?[0];
-            let len = call_extern(
-                builder,
-                module,
-                shared,
-                &format!("__cl_batch_{key}_len"),
-                &[types::I64],
-                &[types::I64],
-                &[base_addr],
-            )?[0];
-            (data, len)
+        Ty::PendingBatch(elem, batch_len) => {
+            // Entry storage is contiguous at base_addr
+            // (as_slice), so the sequence loop can walk
+            // entry(0)..entry(len). The borrow checker
+            // guarantees the batch is not mutated while
+            // iter() is live.
+            let len = batch_len_value(
+                builder, shared, state, &inner_ty, elem, batch_len, base_addr,
+            )?;
+            (base_addr, len)
         }
         _ => unreachable!(),
     };
@@ -14790,7 +14737,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "42";
+pub(crate) const CACHE_VERSION: &str = "43";
 
 
 
