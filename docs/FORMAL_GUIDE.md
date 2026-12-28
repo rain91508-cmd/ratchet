@@ -1317,6 +1317,30 @@ SV (accumulator split into `q`/`ext` slices, pending
 slot conditional, sticky bit ledgered), all slices
 proven z3+cvc5 in `tests/reg_equiv.rs`.
 
+Applied to the ported stdlib pairs in
+`tests/reg_equiv_stdlib.rs`: nine more pairs proven
+every slice plus `io` z3+cvc5 with a mutant-original
+FAIL control each -- DeltaCounterCL (cc_delta_counter
+form), WrapCounterCL (Chisel Counter form),
+SpillRegisterCL, StreamRegisterCL,
+FallThroughRegisterCL, PipeValidCL, PipeReadyCL,
+DelayCL (elastic original forms under the ready/valid
+interface mapping, data masked while invalid), and
+PrimLfsrCL (prim_lfsr Galois form). Originals are
+hand-authored original-form SV from the documented
+upstream semantics in the stdlib headers; upstream RTL
+is not vendored, so each theorem is ported SV ==
+original-form SV under the stated mapping, exactly as
+written. The same file censuses all 60 corpus entries
+in a ledger: 9 proven there, 2 proven earlier
+(CounterCL, BufferValidReadyCL), 49 ledgered with
+reasons (authored designs with no ported original,
+ported designs with no original-form SV authored yet,
+and the P-class arbiters, whose pending request slots
+persist ungranted and have no original register
+counterpart under free inputs). The ledger test fails
+if a corpus entry is added without a ledger row.
+
 ```rust
 let map = RegEquivMap {
     inputs: vec![("en".into(), 1), ("d".into(), 8)],
