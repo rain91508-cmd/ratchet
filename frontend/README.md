@@ -198,6 +198,27 @@ test binary.
   `clean-local-batch-poison`, `clean-constructors`, `clean-foreign-pure`)
   emit and compile.
 
+## Wasm-hosted frontend
+
+The frontend itself builds for `wasm32-wasip1` (browser/WASI
+hosts): it cross-emits x86_64 objects (ISA selected by name,
+no native detection), runs codegen serially (no threads),
+and uses a constant temp-file pid. Build size-optimized
+with the dedicated `wasm` profile (native `release` is
+unaffected):
+
+```sh
+cd frontend
+cargo build --profile wasm --target wasm32-wasip1 -p ratchet-frontend
+# target/wasm32-wasip1/wasm/ratchet-frontend.wasm
+```
+
+The generated stub's `ratchet` dependency path defaults to
+the source tree relative to the frontend manifest,
+lexically normalized so `..` does not escape a WASI
+preopen; set `RATCHET_FRONTEND_RATCHET_PATH=/path/to/crates/ratchet`
+to point it at vendored sources instead.
+
 ## Not yet implemented
 
 - Shim bodies (`O3Core::build`, `cl_new`, Sim facade, `bind`,

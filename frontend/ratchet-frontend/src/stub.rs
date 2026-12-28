@@ -12,6 +12,30 @@ use std::path::Path;
 use std::time::Instant;
 use syn::parse::Parser;
 
+/// Path of the `ratchet` crate the generated stub depends
+/// on. `RATCHET_FRONTEND_RATCHET_PATH` overrides (browser/
+/// WASI hosts, vendored sources); otherwise derived from
+/// the frontend's own manifest dir, lexically normalized
+/// so `..` components do not escape a WASI preopen, and
+/// canonicalized when the host filesystem allows it.
+fn ratchet_crate_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("RATCHET_FRONTEND_RATCHET_PATH") {
+        return std::path::PathBuf::from(p);
+    }
+    let joined = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/ratchet");
+    let mut norm = std::path::PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm.canonicalize().unwrap_or(norm)
+}
+
 fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
     match &attr.meta {
         syn::Meta::List(l) => l.tokens.clone(),
@@ -786,7 +810,7 @@ fn write_keyed_text(path: &Path, content: &str) {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(
         ".tmp{}-{}",
-        std::process::id(),
+        crate::hash::process_id(),
         TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     if std::fs::write(&tmp, content).is_ok() {
@@ -1082,7 +1106,7 @@ impl ExpandCache {
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        let tmp = dir.join(format!("expand_cache.bin.tmp{}", std::process::id()));
+        let tmp = dir.join(format!("expand_cache.bin.tmp{}", crate::hash::process_id()));
         if std::fs::write(&tmp, &buf).is_ok() {
             let _ = std::fs::rename(&tmp, dir.join("expand_cache.bin"));
         }
@@ -8557,10 +8581,7 @@ fn emit_crate_with(
             None
         };
         if let Some((crates, main_text)) = split_attempt {
-            let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crates/ratchet")
-                .canonicalize()
-                .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+            let ratchet_path = ratchet_crate_path();
             let stdlib_path = ratchet_path
                 .parent()
                 .map(|p| p.join("ratchet-stdlib"))
@@ -8697,10 +8718,7 @@ fn emit_crate_with(
         eprintln!("timing stub: {:.3}s (signature {})", t3.elapsed().as_secs_f64(), sig_hit);
     }
 
-    let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/ratchet")
-        .canonicalize()
-        .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+    let ratchet_path = ratchet_crate_path();
     let stdlib_path = ratchet_path
         .parent()
         .map(|p| p.join("ratchet-stdlib"))
