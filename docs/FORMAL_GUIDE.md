@@ -988,6 +988,51 @@ assert!(reports.iter().all(|r| r.non_vacuous()));
 let covers = vacuity_covers(&props[1]);
 ```
 
+Formal mutation score (`crate::mutation`): property
+quality measured by single-point design mutation.
+`generate_mutants` mutates the init, step, next-state,
+and output expressions of a transition system one point
+at a time -- operator replacement (`bvadd`->`bvsub`,
+`and`->`or`, comparison inversion), operand swap,
+constant perturbation, condition negation,
+negation/operand removal, variable stuck-at-zero, and
+whole-site stuck-at-zero/one -- deterministically,
+syntactically deduplicated per site, with stable ids
+`<site>:<name>:<path>:<kind>:<detail>`. Legality
+constraints, leaves, and obligations are not mutated:
+constraints are the environment, leaves are what the
+properties speak about. `check_mutation_score(ts, props,
+depth)` discharges every mutant by bounded search for an
+assertion violation, pair-required, modulo the block's
+`assume`/`restrict` statements (covers are named as
+ignored, never kill criteria; encoder obligations join
+the criteria only under `include_obligations`). SAT
+kills the mutant, with the killing assertion and attempt
+named when the witness replays concretely; UNSAT is
+survival within the bound. Survivors are classified by a
+bounded equivalence miter against the original (shared
+inputs; leaves, outputs, and state compared): no
+observable divergence within the bound is
+equivalent-within-bound and leaves the adjusted-score
+denominator `killed / (killed + survived)`, while a
+diverging survivor is observable property weakness (or
+too small a bound). `raw_score` excludes nothing. A
+baseline that already violates an assertion within the
+bound refuses by name -- kill attribution would be
+meaningless -- as do a block with no kill criterion and
+liveness or over-wide criteria. Options cap the mutant
+count (the report names the generated total and
+truncation), filter kinds/sites, and can disable survivor
+classification. Every verdict is bounded: survival and
+equivalence are within-depth statements, never unbounded
+mutation adequacy.
+
+```rust
+let report = check_mutation_score(&ts, &props, 8)?;
+assert!(report.killed() > 0);
+println!("{}", report.summary());
+```
+
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA

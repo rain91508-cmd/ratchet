@@ -108,7 +108,7 @@ fn attempt_prop(named: &NamedProp) -> Prop {
     unwrap_always(&named.prop)
 }
 
-fn unwrap_always(p: &Prop) -> Prop {
+pub(crate) fn unwrap_always(p: &Prop) -> Prop {
     match p {
         Prop::Always(inner) | Prop::StrongAlways(inner) => (**inner).clone(),
         Prop::DisableIf(c, inner) => match inner.as_ref() {
@@ -722,7 +722,7 @@ impl VacuityReport {
 /// sequence window. Attempts before this are undecided,
 /// never hits, so the search starts here instead of
 /// refusing the whole leg on a cycle-0 history error.
-fn history_need(p: &Prop) -> usize {
+pub(crate) fn history_need(p: &Prop) -> usize {
     use crate::prop::SysFn;
     match p {
         Prop::Leaf { .. } => 0,

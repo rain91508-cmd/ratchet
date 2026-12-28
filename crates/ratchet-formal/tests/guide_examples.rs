@@ -940,3 +940,55 @@ fn guide_ic3_example() {
         BTreeMap::from([("phase".into(), 0), ("count".into(), 2)]);
     assert_eq!(invariant.eval(&excluded), 0);
 }
+
+#[test]
+fn guide_mutation_example() {
+    // docs/FORMAL_GUIDE.md formal mutation score paragraph:
+    // bounded kill discharge, adjusted score summary.
+    use ratchet_formal::mutation::check_mutation_score;
+    if !solver_gate("guide_mutation_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q"), ("reset", "reset")] {
+        leaves.insert(
+            name.to_string(),
+            Expr::eq(Expr::int_var(var), Expr::int(1)),
+        );
+    }
+    let ts = TransitionSystem {
+        name: "guide-mutation".into(),
+        state: vec![Var {
+            name: "grant_q".into(),
+            sort: Sort::Int,
+        }],
+        inputs: ["req", "reset"]
+            .iter()
+            .map(|n| Var {
+                name: n.to_string(),
+                sort: Sort::Int,
+            })
+            .collect(),
+        init: vec![("grant_q".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("grant_q".into(), Expr::int_var("req"))],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let props = ratchet::sva! {
+        census(req, grant, reset);
+        no_reset: assume property (@(posedge clk) !reset);
+        resp: assert property (@(posedge clk) req |=> grant);
+    };
+    let report = check_mutation_score(&ts, &props, 8).unwrap();
+    assert!(report.killed() > 0);
+    assert!(report.summary().contains("mutation score"));
+    assert_eq!(report.assumptions, vec!["no_reset".to_string()]);
+}

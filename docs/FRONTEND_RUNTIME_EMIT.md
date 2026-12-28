@@ -670,6 +670,115 @@ copy plain-field args to their field offsets (sidecar
 struct export gained field `ty_key`; enum variant `tag`
 export is now the discriminant bits).
 
+### 4c: canonical containers + descriptor flip (implemented)
+
+No shim family removed yet; Nova imports unchanged at
+3,988, 0 fallbacks native + wasm. The descriptor flips:
+migrated types 779 -> 10,341 (every covered type),
+descriptor known values 6,449 -> 39,564 of 39,631 (the 67
+remaining fields contain the uncovered Sim/DTLBProbe
+types). Layout differential: **divergence 8,455 -> 0
+fields** — typed stub layout equals canonical layout for
+every covered type. Driver spot differential
+byte-identical.
+
+1. **Canonical type rewriting in the stub**: model
+   struct/enum/component fields, generics, trait and
+   cl_impl signatures, consts, type aliases, and pure
+   module type definitions rewrite `Option`/`Result`/
+   tuples to `ClOpt`/`ClRes`/`ClTupleN`. Derive canonical
+   mode encodes caller arg tuples as `ClTupleN`, accepts
+   canonical constructors in state defaults, and probes
+   embedded handles through `ClOpt`/`ClTupleN`.
+2. **Retained-body rewriting**: trait/plain impl bodies,
+   pure helpers, fallback actions, interface impls, and
+   driver plain fns touching model types get constructor/
+   pattern canonicalization (Some/None/Ok/Err, nested
+   tuple patterns, assert-macro tokens, `?` desugaring
+   for canonical-returning fns, `try_consume`/`try_call`/
+   `try_resp` renamed to the runtime `*_canon` ClOpt
+   variants). Std-sig boundaries (pure helpers, plain
+   methods, plaincall/helper shims, compiled pure/plain
+   wrappers) convert container args/returns with
+   `conv_expr`, including owned-Vec backing for slices of
+   canonical tuples. Heuristics are syntactic: local
+   std-typed annotations, tuple destructuring of std
+   tuples, and macro bodies other than assert-family can
+   still fail stub compilation honestly rather than
+   silently mismatch layout.
+3. **Migrated = canonical**: struct/enum/tuple/Option/
+   Result migrate when their fields do; CompHandle/
+   VecDeque/HashMap migrate at transition blob sizes.
+   Descriptor exprs stay typed `size_of!`/`offset_of!`
+   (now equal to canonical); the layout differential
+   hard-checks that equality, which caught pure-module
+   type definitions and the Option descriptor expr
+   lagging the flip.
+
+### 4d: enum + op_eq inline (implemented)
+
+Enum layout shims and equality shims are gone. Nova
+imports 3,988 -> 2,270 (layout 2,529 -> 811, the
+remaining layout imports are exactly Option/Result;
+runtime 1,099, construction 269, alloc 85, driver 6
+unchanged), 0 fallbacks native + wasm. Layout
+differential divergence stays 0; driver spot
+differential byte-identical.
+
+1. **Enum ops inline**: tag = u32 load at offset 0,
+   discriminant cast = sign-extended tag, field address
+   = scrutinee + canonical field offset (descriptor
+   align formula for uncovered enums), make/from_tag =
+   zero the value, store the descriptor tag, copy fields
+   to canonical offsets. Stub generation for
+   `__cl_enum_*_{tag,disc,from_tag,make,field}` deleted;
+   wasm-differential harness enum shim generators
+   deleted so a regression import fails loudly.
+2. **Equality inline**: struct eq is fieldwise at
+   descriptor offsets; payload-enum eq is tag equality
+   plus per-variant field equality guarded by the tag.
+   This is derived-`PartialEq` semantics — a manual
+   `PartialEq` impl would diverge (none in Nova or the
+   stdlib; named caveat). Inline expansion recurses into
+   field types at each comparison site; Nova's eq types
+   are small, but a model comparing large payload enums
+   in many places would see codegen growth (the earlier
+   4.4 s -> 48 s helper-lowering blowup was exactly
+   this expansion before the shim). No budget/shim
+   remainder is kept: `__cl_op_eq_*` generation deleted.
+
+### 4e: Option/Result inline (implemented)
+
+Option/Result layout shims are gone; **layout imports
+reach 0**. Nova imports 2,270 -> 1,459 (runtime 1,099,
+construction 269, alloc 85, driver 6), 0 fallbacks
+native + wasm. Layout differential divergence stays 0;
+driver spot differential byte-identical.
+
+1. **Tagged-union ops inline**: make = zero + tag store
+   (None/Ok = 0, Some/Err = 1) + payload copy to the
+   canonical payload offset (descriptor-align formula
+   for uncovered types); is_some/is_ok = tag compare;
+   payload extraction copies only on tag match,
+   preserving the old helper's leave-output-untouched
+   semantics; `or`/`and` are whole-value copies of the
+   selected side; `unwrap_or` selects payload or
+   default. Option equality (scalar and aggregate) is
+   tag equality plus both-Some payload equality.
+2. Stub generation for `__cl_opt_*` / `__cl_res_*`
+   deleted; wasm-differential harness Option shim
+   generators deleted (generic.mjs, run.py,
+   generic_driver.rs) so a regression import fails
+   loudly. The legacy pipeline-specific
+   harness.mjs/driver.rs still carry invented
+   enum/Option shims but are not used by run.py.
+
+Batch 4 acceptance: layout family 2,529 -> 0, total
+Nova imports 3,988 -> 1,459, descriptor canonical for
+every covered type (10,341 migrated, 39,564/39,631
+known values, layout differential divergence 0).
+Next scope is batch 5 (runtime family).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

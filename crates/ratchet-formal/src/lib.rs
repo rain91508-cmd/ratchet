@@ -17,6 +17,7 @@ pub mod lean_corpus;
 pub mod lean_scanner;
 pub mod leanspec;
 pub mod ltl;
+pub mod mutation;
 pub mod prop;
 pub mod refine;
 pub mod reg_equiv;
@@ -44,6 +45,11 @@ pub use encode::{
     RawMethodBody, RawPat, RawRename, RawStructDef, RawToken, RawType, ScanAction, ScanExprAst,
     ScanHelper, ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation, ScheduleAction,
     ScheduleDag, TyRes, ValueTyDeriv,
+};
+pub use mutation::{
+    check_mutation_score, check_mutation_score_with, generate_mutants, Mutant,
+    MutationBaseline, MutationKind, MutationLeg, MutationOptions, MutationReport,
+    MutationSiteKind, MutationStatus,
 };
 pub use prop::Prop;
 pub use schedule::{

@@ -25,6 +25,43 @@ use syn::{
     WhereClause,
 };
 
+thread_local! {
+    /// Canonical-layout mode (frontend stub emission, batch
+    /// 4c): caller argument tuples are encoded as
+    /// `::ratchet::ClTupleN` instead of std tuples, matching
+    /// the canonical typed layout of the emitted stub. Off
+    /// for ordinary rustc model compilation.
+    static CANONICAL_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enable/disable canonical-layout expansion (frontend stub
+/// emission). Process-wide per thread; the frontend sets it
+/// once before expanding a model.
+pub fn set_canonical_layout(on: bool) {
+    CANONICAL_LAYOUT.with(|c| c.set(on));
+}
+
+fn canonical_layout() -> bool {
+    CANONICAL_LAYOUT.with(|c| c.get())
+}
+
+/// Caller argument type encoding: unit / single / tuple
+/// (ClTupleN in canonical-layout mode).
+fn caller_arg_ty(tys: &[Type]) -> TokenStream2 {
+    match tys.len() {
+        0 => quote!(()),
+        1 => {
+            let t = &tys[0];
+            quote!(#t)
+        }
+        n if canonical_layout() && n <= 8 => {
+            let name = format_ident!("ClTuple{n}");
+            quote!(::ratchet::#name<#(#tys),*>)
+        }
+        _ => quote!((#(#tys),*)),
+    }
+}
+
 // ============================ shared helpers ============================
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2193,7 +2230,7 @@ fn const_accessor_copy(ty: &Type, generic_params: &[String]) -> Option<bool> {
             if name == "Bits" {
                 return Some(true);
             }
-            if name == "Option" || name == "Const" {
+            if name == "Option" || name == "Const" || name == "ClOpt" {
                 // Option<T> / Const<T> are Copy iff T is; the
                 // accessor returns Const<Option<T>> / the stored
                 // Const<T> itself (see expand_component).
@@ -2205,6 +2242,23 @@ fn const_accessor_copy(ty: &Type, generic_params: &[String]) -> Option<bool> {
                     }
                 }
                 return Some(false);
+            }
+            if name.starts_with("ClTuple")
+                && name[7..].parse::<usize>().is_ok()
+            {
+                // Canonical tuple: Copy iff every element is.
+                let mut known = true;
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for a in &args.args {
+                        if let syn::GenericArgument::Type(inner) = a {
+                            match const_accessor_copy(inner, generic_params) {
+                                Some(k) => known = known && k,
+                                None => return None,
+                            }
+                        }
+                    }
+                }
+                return Some(known);
             }
             // Named type mentioning a generic parameter: mintable
             // iff Copy, stated as a deferring method bound. A
@@ -2818,8 +2872,8 @@ fn divmod_tokens(
                 component: #component.to_string(),
                 action: #action.to_string(),
                 op: ::ratchet::DivModOp::#op,
-                operand_width: None,
-                divisor_const: Some(#dc),
+                operand_width: ::std::option::Option::None,
+                divisor_const: ::std::option::Option::Some(#dc),
                 source: #source.to_string(),
             })
         })
@@ -2883,6 +2937,28 @@ fn is_batch_type(ty: &Type) -> bool {
 /// value construction: literals, arrays/tuples/struct literals,
 /// arithmetic over those, field access on a plain root (`cfg.x`),
 /// casts, and const/enum paths. No calls, no macros, no references.
+fn is_canon_ctor(func: &Expr) -> bool {
+    let Expr::Path(p) = func else { return false };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    match segs.last().map(|s| s.as_str()) {
+        Some(last) if last.starts_with("ClTuple")
+            && last[7..].parse::<usize>().is_ok() =>
+        {
+            true
+        }
+        Some("Some") | Some("Ok") | Some("Err") => {
+            segs.len() >= 2
+                && matches!(segs[segs.len() - 2].as_str(), "ClOpt" | "ClRes")
+        }
+        _ => false,
+    }
+}
+
 fn check_default_expr(expr: &Expr) -> Option<Error> {
     let err = |msg: &str| Some(Error::new_spanned(expr, msg.to_string()));
     match expr {
@@ -2916,6 +2992,12 @@ fn check_default_expr(expr: &Expr) -> Option<Error> {
         Expr::Cast(c) => check_default_expr(&c.expr),
         Expr::Paren(p) => check_default_expr(&p.expr),
         Expr::Group(g) => check_default_expr(&g.expr),
+        // Canonical-layout mode: the frontend rewrites tuple /
+        // Some / Ok / Err defaults to ClTupleN / ClOpt::Some /
+        // ClRes constructors; those are value construction.
+        Expr::Call(c) if canonical_layout() && is_canon_ctor(&c.func) => {
+            c.args.iter().find_map(check_default_expr)
+        }
         _ => err(
             "purity (§2): state default must be value construction (literal,              array, tuple, struct literal, arithmetic); calls and macros in              defaults run unchecked in generated construct/reset code",
         ),
@@ -2965,8 +3047,43 @@ fn embedded_probe_tokens(ty: &Type, expr: TokenStream2) -> TokenStream2 {
         }
         Type::Path(p) => {
             let seg = p.path.segments.last();
+            // Canonical tuple: peel elementwise like a tuple.
+            if let Some(seg) = seg {
+                let ident = seg.ident.to_string();
+                if ident.starts_with("ClTuple")
+                    && ident[7..].parse::<usize>().is_ok()
+                {
+                    if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                        let elems: Vec<Type> = args
+                            .args
+                            .iter()
+                            .filter_map(|a| match a {
+                                syn::GenericArgument::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let parts: Vec<TokenStream2> = elems
+                            .iter()
+                            .enumerate()
+                            .map(|(i, elem)| {
+                                let idx = syn::Index::from(i);
+                                embedded_probe_tokens(elem, quote!(&(#expr).#idx))
+                            })
+                            .collect();
+                        return quote!({
+                            let mut __cl_v: ::std::vec::Vec<::ratchet::EmbeddedRef> =
+                                ::std::vec::Vec::new();
+                            #(__cl_v.extend(#parts);)*
+                            __cl_v
+                        });
+                    }
+                }
+            }
             let container = seg.and_then(|seg| {
-                if matches!(seg.ident.to_string().as_str(), "Vec" | "Option") {
+                if matches!(
+                    seg.ident.to_string().as_str(),
+                    "Vec" | "Option" | "ClOpt"
+                ) {
                     if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
                         for a in &args.args {
                             if let syn::GenericArgument::Type(t) = a {
@@ -2989,12 +3106,19 @@ fn embedded_probe_tokens(ty: &Type, expr: TokenStream2) -> TokenStream2 {
                         __cl_v
                     })
                 }
-                Some((_, elem)) => {
+                Some((kind, elem)) => {
                     let inner = embedded_probe_tokens(&elem, quote!(__cl_e));
-                    quote!(match #expr {
-                        ::std::option::Option::Some(__cl_e) => #inner,
-                        ::std::option::Option::None => ::std::vec::Vec::new(),
-                    })
+                    if kind == "ClOpt" {
+                        quote!(match #expr {
+                            ::ratchet::ClOpt::Some(__cl_e) => #inner,
+                            ::ratchet::ClOpt::None => ::std::vec::Vec::new(),
+                        })
+                    } else {
+                        quote!(match #expr {
+                            ::std::option::Option::Some(__cl_e) => #inner,
+                            ::std::option::Option::None => ::std::vec::Vec::new(),
+                        })
+                    }
                 }
                 None => quote!({
                     use ::ratchet::EmbeddedDispatch as _;
@@ -3705,9 +3829,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             let fvis = match f.field_vis {
                 Some(v) => {
                     let vt = v.tokens();
-                    quote!(Some(#vt))
+                    quote!(::std::option::Option::Some(#vt))
                 }
-                None => quote!(None),
+                None => quote!(::std::option::Option::None),
             };
             let n = &f.name;
             let shape = match shape_of(&f.ty) {
@@ -3717,26 +3841,26 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             };
             let paired = if f.class == FieldClassKind::Next {
                 match next_pair.get(&f.name.to_string()) {
-                    Some(base) => quote!(Some(#base.to_string())),
-                    None => quote!(None),
+                    Some(base) => quote!(::std::option::Option::Some(#base.to_string())),
+                    None => quote!(::std::option::Option::None),
                 }
             } else {
-                quote!(None)
+                quote!(::std::option::Option::None)
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
             let probe_layer = match &f.probe {
                 Some(pa) => {
                     let layer = &pa.layer;
-                    quote!(Some(#layer.to_string()))
+                    quote!(::std::option::Option::Some(#layer.to_string()))
                 }
-                None => quote!(None),
+                None => quote!(::std::option::Option::None),
             };
             let probe_target = match probe_targets.get(&f.name.to_string()) {
                 Some(t) => {
                     let d = &t.display;
-                    quote!(Some(#d.to_string()))
+                    quote!(::std::option::Option::Some(#d.to_string()))
                 }
-                None => quote!(None),
+                None => quote!(::std::option::Option::None),
             };
             let fty = &f.ty;
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
@@ -3779,7 +3903,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     reg.caller_field(
                         comp,
                         #fname,
-                        None,
+                        ::std::option::Option::None,
                         #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
                     );
                 ))
@@ -3795,7 +3919,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         reg.caller_field(
                             comp,
                             #fname,
-                            Some(i),
+                            ::std::option::Option::Some(i),
                             #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
                         );
                     }
@@ -3836,8 +3960,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ));
                 (
                     quote!(__cl_store(__cl_v)),
-                    quote!(None),
-                    quote!(None),
+                    quote!(::std::option::Option::None),
+                    quote!(::std::option::Option::None),
                     false,
                 )
             }
@@ -3886,8 +4010,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let display = &t.display;
                 (
                     quote!(__cl_store_opt(__cl_v)),
-                    quote!(Some(#display.to_string())),
-                    quote!(Some({
+                    quote!(::std::option::Option::Some(#display.to_string())),
+                    quote!(::std::option::Option::Some({
                         let rc_apply = rc.clone();
                         ::std::rc::Rc::new(move || {
                             let __cl_f = rc_apply.borrow().#n.forced();
@@ -4857,17 +4981,9 @@ pub fn expand_impl_with(
                 .iter()
                 .map(|(i, t)| quote!(#i: #t))
                 .collect();
-            let arg_ty_lat: TokenStream2 = match args.len() {
-                0 => quote!(()),
-                1 => {
-                    let t = &args[0].1;
-                    quote!(#t)
-                }
-                _ => {
-                    let tys: Vec<&Type> = args.iter().map(|(_, t)| t).collect();
-                    quote!((#(#tys),*))
-                }
-            };
+            let arg_ty_lat: TokenStream2 = caller_arg_ty(
+                &args.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+            );
             let call_exprs: Vec<TokenStream2> = match args.len() {
                 0 => Vec::new(),
                 1 => vec![quote!(__args)],
@@ -5027,9 +5143,9 @@ pub fn expand_impl_with(
                 let vis_tokens = match callee_args.vis {
                     Some(v) => {
                         let vt = v.tokens();
-                        quote!(Some(#vt))
+                        quote!(::std::option::Option::Some(#vt))
                     }
-                    None => quote!(None),
+                    None => quote!(::std::option::Option::None),
                 };
                 let family_bool = callee_args.family;
                 registrations.push(quote!(
@@ -5186,17 +5302,9 @@ pub fn expand_impl_with(
                 } else {
                     &args[..]
                 };
-                let arg_ty: TokenStream2 = match call_args.len() {
-                    0 => quote!(()),
-                    1 => {
-                        let t = &call_args[0].1;
-                        quote!(#t)
-                    }
-                    _ => {
-                        let tys: Vec<&Type> = call_args.iter().map(|(_, t)| t).collect();
-                        quote!((#(#tys),*))
-                    }
-                };
+                let arg_ty: TokenStream2 = caller_arg_ty(
+                    &call_args.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                );
                 let call_arg_exprs: Vec<TokenStream2> = match call_args.len() {
                     0 => Vec::new(),
                     1 => vec![quote!(__args)],
@@ -5235,7 +5343,7 @@ pub fn expand_impl_with(
                             let idx_call = #idx_ident;
                             ::ratchet::MethodRef::new(
                                 #mname_str,
-                                Some(#idx_ident),
+                                ::std::option::Option::Some(#idx_ident),
                                 summary,
                                 #vis_tokens,
                                 ::std::rc::Rc::new(move |rc| rc.borrow().#rdy_fn(idx_rdy)),
@@ -5262,7 +5370,7 @@ pub fn expand_impl_with(
                             let summary = #summary;
                             ::ratchet::MethodRef::new(
                                 #mname_str,
-                                None,
+                                ::std::option::Option::None,
                                 summary,
                                 #vis_tokens,
                                 ::std::rc::Rc::new(|rc| rc.borrow().#rdy_fn()),
@@ -5311,7 +5419,7 @@ pub fn expand_impl_with(
                         #mname_str,
                         __summary,
                         __guard,
-                        Some(::ratchet::Vis::Pipe),
+                        ::std::option::Option::Some(::ratchet::Vis::Pipe),
                         false,
                         #divmod_toks,
                         #notes_toks,
@@ -11407,9 +11515,9 @@ impl SvaParser {
             let then = self.prop()?;
             let els = if self.eat_ident("else") {
                 let q = self.prop()?;
-                quote!(Some(Box::new(#q)))
+                quote!(::std::option::Option::Some(Box::new(#q)))
             } else {
-                quote!(None)
+                quote!(::std::option::Option::None)
             };
             return Ok(quote!(::ratchet_formal::prop::Prop::If(
                 Box::new(#cond),
@@ -11528,8 +11636,8 @@ impl SvaParser {
             ));
         }
         let default = match default {
-            Some(q) => quote!(Some(Box::new(#q))),
-            None => quote!(None),
+            Some(q) => quote!(::std::option::Option::Some(Box::new(#q))),
+            None => quote!(::std::option::Option::None),
         };
         Ok(quote!(::ratchet_formal::prop::Prop::Case(
             match ::ratchet_formal::prop::parse_case_expr_str(
@@ -11650,8 +11758,8 @@ impl SvaParser {
                 };
             let rhs = self.bool_expr()?;
             let hi = match hi {
-                Some(h) => quote!(Some(#h)),
-                None => quote!(None),
+                Some(h) => quote!(::std::option::Option::Some(#h)),
+                None => quote!(::std::option::Option::None),
             };
             cur = quote!(::ratchet_formal::prop::Prop::Concat(
                 Box::new(#cur),
@@ -11831,8 +11939,8 @@ impl SvaParser {
             }
             let inner = self.seq_expr()?;
             let n_tok = match n {
-                Some(n) => quote!(Some(#n)),
-                None => quote!(None),
+                Some(n) => quote!(::std::option::Option::Some(#n)),
+                None => quote!(::std::option::Option::None),
             };
             return Ok(if always_op {
                 quote!(
@@ -17505,8 +17613,8 @@ scan(&scan_toks, census, specs, lets, params)
                 return Err(self.trailing_refusal("consecutive repetition"));
             }
             let hi = match hi {
-                Some(h) => quote!(Some(#h)),
-                None => quote!(None),
+                Some(h) => quote!(::std::option::Option::Some(#h)),
+                None => quote!(::std::option::Option::None),
             };
             return Ok(quote!(::ratchet_formal::prop::Prop::Repeat(
                 Box::new(#base),
@@ -18267,12 +18375,12 @@ impl SvaParser {
         }
         let sev = syn::Ident::new(severity, proc_macro2::Span::call_site());
         let msg_ts = match &message {
-            Some(m) => quote!(Some(#m.to_string())),
-            None => quote!(None),
+            Some(m) => quote!(::std::option::Option::Some(#m.to_string())),
+            None => quote!(::std::option::Option::None),
         };
         let fin_ts = match finish {
-            Some(f) => quote!(Some(#f)),
-            None => quote!(None),
+            Some(f) => quote!(::std::option::Option::Some(#f)),
+            None => quote!(::std::option::Option::None),
         };
         Ok(vec![quote!(::ratchet_formal::prop::ActionStmt {
             severity: ::ratchet_formal::prop::ActionSeverity::#sev,
@@ -18297,7 +18405,7 @@ impl SvaParser {
         form: &str,
     ) -> syn::Result<TokenStream2> {
         if self.eat_punct(';') {
-            return Ok(quote!(None));
+            return Ok(quote!(::std::option::Option::None));
         }
         let mut pass: Vec<TokenStream2> = Vec::new();
         let mut fail: Vec<TokenStream2> = Vec::new();
@@ -18324,9 +18432,9 @@ impl SvaParser {
             ));
         }
         if pass.is_empty() && fail.is_empty() {
-            return Ok(quote!(None));
+            return Ok(quote!(::std::option::Option::None));
         }
-        Ok(quote!(Some(::ratchet_formal::prop::ActionBlock {
+        Ok(quote!(::std::option::Option::Some(::ratchet_formal::prop::ActionBlock {
             pass: vec![#(#pass),*],
             fail: vec![#(#fail),*],
         })))
@@ -20033,7 +20141,7 @@ fn expand_sva_props_ctx(
                     p.refused("restrict property action block (restrict takes no action block)")
                 );
             }
-            quote!(None)
+            quote!(::std::option::Option::None)
         } else {
             p.action_block(kind, form)?
         };
@@ -20051,8 +20159,8 @@ fn expand_sva_props_ctx(
         let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());
         let form_ident = syn::Ident::new(form, proc_macro2::Span::call_site());
         let name_ts = match &label {
-            Some(n) => quote!(Some(#n.to_string())),
-            None => quote!(None),
+            Some(n) => quote!(::std::option::Option::Some(#n.to_string())),
+            None => quote!(::std::option::Option::None),
         };
         out.push(quote!(::ratchet_formal::prop::NamedProp {
             kind: ::ratchet_formal::prop::PropKind::#kind_ident,
@@ -20519,14 +20627,7 @@ pub fn expand_interface_item(item: TokenStream2) -> syn::Result<TokenStream2> {
                 _ => None,
             })
             .collect();
-        let arg_ty: TokenStream2 = match arg_tys.len() {
-            0 => quote!(()),
-            1 => {
-                let t = &arg_tys[0];
-                quote!(#t)
-            }
-            _ => quote!((#(#arg_tys),*)),
-        };
+        let arg_ty: TokenStream2 = caller_arg_ty(&arg_tys);
         let ret_ty: TokenStream2 = match &m.sig.output {
             syn::ReturnType::Default => quote!(()),
             syn::ReturnType::Type(_, t) => quote!(#t),
