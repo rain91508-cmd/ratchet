@@ -155,7 +155,7 @@ legal, seeded, and measured — not uniform.
 | `ignore_bins` | supported: precedence over regular bins, excluded from goal |
 | `illegal_bins` | supported: hit is a named failure, negative-controlled; illegal takes precedence over ignore (value in both is illegal, never dropped) |
 | crosses, ignore/illegal combinations | supported; totals = product − ignore − illegal |
-| coverage collection + report (bins hit/total, weighted %, per-bin/per-combination counts, JSON export `ratchet.coverage/1`, runtime on/off default on) | supported (`CoverReport`, `export_json`) |
+| coverage collection + report (bins hit/total, weighted %, per-bin/per-combination counts, JSON export `ratchet.coverage/1`, UCIS 1.0 XML interchange export (functional subset, single `cgInstance` type data), runtime on/off default on) | supported (`CoverReport`, `export_json`, `export_ucis_xml`, merge tool `--format ucis`) |
 | cover property collection (attempt true/false/undecided) | supported (`cover_prop_counts`) |
 | seed reproducibility | supported, bit-exact per engine (tested) |
 | legality self-check | supported: concrete evaluator on every sample + tick legality; planted-illegal negative control |

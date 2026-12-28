@@ -1061,8 +1061,31 @@ yields the same ids every run). `g.export_json()` /
 (id/path/name, enabled, samples, illegal_hits,
 totals/percents, per-bin and per-combination counts; bin
 lo/hi as decimal strings so u128 bounds stay exact), and
-`g.export_json_to(path)` writes it to a file. No UCIS or
-other external format is emitted.
+`g.export_json_to(path)` writes it to a file.
+
+`g.export_ucis_xml()` / `report.to_ucis_xml()` emit the
+same report as UCIS 1.0 XML interchange (Accellera Unified
+Coverage Interoperability Standard), functional-coverage
+subset: one `instanceCoverages` / `covergroupCoverage`
+with a single `cgInstance` (type data,
+`per_instance="false"` — no design hierarchy or
+per-instance covergroups), coverpoints with every bin
+(`type="bins"`/`"ignore"`/`"illegal"`, exact decimal
+`range from/to`, `contents coverageCount` incl. zeros,
+`auto_bin_max="0"` so consumers do not auto-bin; the
+sampled leaf rides the coverpoint `options comment`),
+crosses with `crossExpr` per point and one `crossBin`
+per regular combination (bin indices into each point's
+regular bins) plus ignore/illegal combinations (indices
+-1, count 0), and weights as `options weight`.
+Ratchet-only data with no UCIS home (stable hierarchical
+id, enabled, samples, illegal_hits) rides `userAttr`;
+`g.export_ucis_xml_to(path)` writes it to a file.
+Boundary: not validated against `ucis.xsd` (no schema or
+UCIS consumer on the build host); element/attribute
+shapes follow the UCIS 1.0 XML schema chapter, and no
+code-coverage (statement/branch/toggle/FSM/assertion)
+sections are emitted.
 
 Multiple runs of the same covergroup consolidate into one
 full test-run report: samples/illegal_hits and every
@@ -1072,18 +1095,23 @@ collection on. Definition mismatch (group id, leaf,
 weight, bin/combo sets or bounds), wrong schema, or
 malformed JSON refuses by name — never a partial merge.
 In-process: `merge_coverage_json(&[&run_a, &run_b])` (or
-`merge_reports` over `CoverReport`s). As a separate
-provided tool:
+`merge_reports` over `CoverReport`s;
+`merge_coverage_ucis_xml` for the consolidated UCIS
+XML). As a separate provided tool:
 
 ```sh
 ratchet-coverage-merge -o merged.json run-a.json run-b.json
 ratchet-coverage-merge run-a.json run-b.json > merged.json
 cat run-a.json | ratchet-coverage-merge - run-b.json
+ratchet-coverage-merge --format ucis -o merged.xml run-a.json run-b.json
 ```
 
 (`cargo run -p ratchet-formal --bin ratchet-coverage-merge
 -- ...` from a checkout; `-` reads stdin, no `-o` writes
-stdout, refusals exit 2 with the named reason on stderr.)
+stdout, `--format json|ucis` selects the consolidated
+output format (default JSON; inputs stay
+`ratchet.coverage/1` JSON), refusals exit 2 with the
+named reason on stderr.)
 
 ```rust
 g.set_enabled(false);          // collection off
@@ -1091,6 +1119,8 @@ g.sample(&row)?;               // no-op: nothing counted
 g.set_enabled(true);           // resume, counts preserved
 let json = g.export_json();    // ratchet.coverage/1
 g.export_json_to("coverage.json")?;
+let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
+g.export_ucis_xml_to("coverage.xml")?;
 ```
 
 ## Counterexample waveforms (FST)
