@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "13";
+const STUB_MODULE_CACHE_VERSION: &str = "14";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2856,6 +2856,16 @@ fn tokens_of(text: &str) -> Result<TokenStream, String> {
         .map_err(|e| format!("parse cached expansion: {e}"))
 }
 
+/// Canonical layout (batch 4b): model structs/enums are
+/// repr(C) in the emitted stub, so typed layout is
+/// declaration-order / tagged-union canonical layout. Any
+/// model repr (e.g. repr(u8) on a fieldless enum) is
+/// replaced; the canonical tag is the discriminant.
+fn set_repr_c(attrs: &mut Vec<syn::Attribute>) {
+    attrs.retain(|a| !a.path().is_ident("repr"));
+    attrs.push(syn::parse_quote!(#[repr(C)]));
+}
+
 fn emit_source_item(
     item: &syn::Item,
     model: &Model,
@@ -2917,6 +2927,7 @@ fn emit_source_item(
                 })
                 .map(|(_, a)| a.clone())
                 .collect();
+            set_repr_c(&mut s2.attrs);
             let item_ts = s2.to_token_stream();
             let expanded = ec.expand("component", &attr, &item_ts, || {
                 ratchet_derive::expand_component_item(attr.clone(), item_ts.clone())
@@ -2939,6 +2950,7 @@ fn emit_source_item(
         syn::Item::Struct(s) => {
             let mut s2 = s.clone();
             let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
+            set_repr_c(&mut s2.attrs);
             push_tokens(out, &s2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
@@ -2956,6 +2968,7 @@ fn emit_source_item(
         syn::Item::Enum(e) => {
             let mut e2 = e.clone();
             let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
+            set_repr_c(&mut e2.attrs);
             push_tokens(out, &e2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
@@ -5252,7 +5265,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 25;
+const STUB_SIGNATURE_VERSION: u64 = 26;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6110,7 +6123,12 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
                 "variants": ed.variants.iter().enumerate().map(|(i, v)| {
                     serde_json::json!({
                         "name": v,
-                        "tag": i,
+                        // Canonical tag = discriminant bits
+                        // (batch 4b); index when unknown.
+                        "tag": ed.discriminants.get(i)
+                            .and_then(|d| *d)
+                            .map(|d| d as i32 as u32 as u64)
+                            .unwrap_or(i as u64),
                         "named": ed.variant_named.get(v).copied().unwrap_or(false),
                         "field_names": ed.variant_field_names.get(v).cloned().unwrap_or_default(),
                         "fields": ed.variant_fields.get(v).map(|fs| {
@@ -6137,6 +6155,7 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
                         "name": f.name,
                         "class": format!("{:?}", f.class),
                         "ty": serde_json::to_value(&f.ty).unwrap_or(serde_json::Value::Null),
+                        "ty_key": f.ty.key(),
                     })
                 }).collect::<Vec<_>>(),
             })
@@ -7368,7 +7387,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 18;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 19;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

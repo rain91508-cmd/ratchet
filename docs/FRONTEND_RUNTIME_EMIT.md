@@ -201,14 +201,19 @@ definitions alone:
   order is the fix, and the descriptor records it.)
 - Array `[T; N]`: stride `size(T)`, align `align(T)`.
 - Enum / `Option<T>` / `Result<T, E>`: tagged union.
-  Tag u32 at offset 0 (variant index; Option: 0=None,
-  1=Some; Result: 0=Ok, 1=Err). Payload at
-  `align_up(4, payload_align)`; variant fields laid out as
-  a tuple in declaration order from the payload offset.
-  Size `align_up(payload_off + max_payload_size, align)`,
-  align `max(4, payload_align)`. Fieldless enum: tag only,
-  4/4; the Rust discriminant value (`as i64` casts) is a
-  separate exported table, not the tag. No niche packing:
+  Tag u32 at offset 0 holding the discriminant bits
+  (batch 4b revision: for payload enums the discriminant
+  is the variant index; fieldless enums carry their
+  explicit discriminant; Option: 0=None, 1=Some; Result:
+  0=Ok, 1=Err). An `as i64` discriminant cast is the
+  sign-extended tag. Discriminants outside i32, or not
+  evaluable by the frontend, make the enum uncovered.
+  Payload at `align_up(4, payload_align)`; variant fields
+  laid out as a tuple in declaration order from the
+  payload offset. Size
+  `align_up(payload_off + max_payload_size, align)`,
+  align `max(4, payload_align)`. Fieldless enum: tag
+  only, 4/4. No niche packing:
   `Option<u8>` is 8/4, not 1 — accepted cost, bounded and
   visible in the descriptor; revisit only with measured
   state-size evidence.
@@ -629,6 +634,41 @@ migrated/known literals match, divergence 18,748 ->
 18,338 fields (VecDeque/HashMap/CompHandle transition
 sizes now agree with typed). Driver spot differential
 byte-identical to the pre-batch baseline.
+
+### 4b: stub repr(C) + discriminant tracking (implemented)
+
+No shim family removed; Nova imports unchanged at 3,988,
+0 fallbacks native + wasm.
+
+1. **Model structs/enums are repr(C) in the emitted
+   stub** (component structs before derive expansion,
+   plain structs, enums; any model repr replaced — Nova's
+   two `repr(u8)` fieldless enums become 4/4). Typed
+   layout is declaration-order / tagged-union, matching
+   canonical wherever field types are already canonical.
+   Trace derive input stays the original item.
+2. **Discriminant tracking**: `EnumDef` records each
+   variant's discriminant (explicit evaluated, else
+   previous + 1). Canonical variant tag = discriminant
+   bits; unknown/out-of-i32 discriminant makes the enum
+   uncovered with the reason exported. Descriptor tag
+   exprs are discriminant literals (cast expr for
+   fieldless unknown). Stub cache versions bumped
+   (module 14, signature 26, split render 19).
+
+Nova layout differential: divergence 18,338 -> 8,455
+fields (remaining: Option 6,660, Struct 1,197, Enum 325,
+Tuple 91, Result 38 — the container types 4c rewrites,
+plus types containing them). Driver spot differential
+byte-identical.
+The wasm differential's invented `cl_new` shim was
+zeroing at its first argument (the first plain-field arg,
+not `out`) and never copying plain fields; repr(C) field
+offsets exposed the resulting leftover-frame bytes in
+the lfsr case. Both harness sides now zero `out` and
+copy plain-field args to their field offsets (sidecar
+struct export gained field `ty_key`; enum variant `tag`
+export is now the discriminant bits).
 
 ## Phased plan
 
