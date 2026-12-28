@@ -41,6 +41,9 @@ use std::rc::Rc;
 /// value plus the held force value (`rw` probes), shared with
 /// every [`ProbeHandle`] for this probe. Constructed by `cl_new`;
 /// never a `cl_new` parameter.
+/// Layout is the frontend canonical ABI layout: the two
+/// shared cells at offsets 0 and 8 (16 bytes total).
+#[repr(C)]
 pub struct Probe<T: Copy> {
     cell: Rc<Cell<Option<T>>>,
     forced: Rc<Cell<Option<T>>>,

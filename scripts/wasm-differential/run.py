@@ -440,9 +440,24 @@ def gen_shims(sidecar, L, overrides):
             body = ("unsafe { wr64(at(COUNTER), rd64(at(COUNTER)) + 1); } "
                     + ("0" if returns else ""))
         elif name.startswith("__cl_cl_new_"):
+            # cl_new(plain-field args..., out, desc): zero the
+            # instance, copy each plain-field arg to its field
+            # offset (mirrors generic.mjs).
             comp = name[len("__cl_cl_new_"):]
             size = L.get(f"ty.s_{comp}.size", 0)
-            body = f"unsafe {{ std::ptr::write_bytes(a0 as usize as *mut u8, 0, {size}); }}"
+            sd = next((x for x in sidecar["runtime"]["structs"]
+                       if x["name"] == comp), None)
+            plain = [f for f in sd["fields"] if f["class"] == "Plain"] if sd else []
+            out_arg = f"a{len(plain)}"
+            stmts = [f"std::ptr::write_bytes({out_arg} as usize as *mut u8, 0, {size});"]
+            for i, f in enumerate(plain):
+                off = L.get(f"ty.s_{comp}.f.{f['name']}.off")
+                fsize = L.get(f"ty.{f['ty_key']}.size", 0)
+                if off is not None and fsize:
+                    stmts.append(
+                        f"std::ptr::copy_nonoverlapping(a{i} as usize as *const u8, "
+                        f"({out_arg} as usize as *mut u8).add({off}), {fsize});")
+            body = "unsafe { " + " ".join(stmts) + " }"
         elif (m := match_key(L, name, "pending",
                              ["set", "valid", "consume", "peek",
                               "consumed", "try_consume"])):

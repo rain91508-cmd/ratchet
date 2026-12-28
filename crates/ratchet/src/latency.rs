@@ -167,36 +167,56 @@ pub fn latency_state<R: 'static>(comp_addr: usize, method: &str) -> Rc<RefCell<L
 /// Caller interface to a latency unit: `rdy`/`call`/`try_call`
 /// accept, `resp_valid`/`resp` collect. Declared as a
 /// `#[caller]` field; bound with [`bind_latency`].
+///
+/// Layout is the frontend canonical ABI layout: exactly the
+/// inner `Caller<A, ()>` (binding handle + epoch, 16 bytes).
+/// The response state and binding info live in the inner
+/// caller's `CallerInner` (type-erased there, since the inner
+/// caller does not name `R`), so clones share them exactly as
+/// they share the binding.
+#[repr(C)]
 pub struct LatencyCaller<A, R> {
     #[doc(hidden)]
     pub inner: Caller<A, ()>,
-    resp_state: Rc<RefCell<Option<Rc<RefCell<LatencyState<R>>>>>>,
-    info: Rc<RefCell<Option<LatencyInfo>>>,
+    #[doc(hidden)]
+    pub marker: std::marker::PhantomData<fn() -> R>,
 }
 
 impl<A, R> Clone for LatencyCaller<A, R> {
     fn clone(&self) -> Self {
         LatencyCaller {
             inner: self.inner.clone(),
-            resp_state: self.resp_state.clone(),
-            info: self.info.clone(),
+            marker: std::marker::PhantomData,
         }
     }
 }
 
 impl<A, R> LatencyCaller<A, R> {
-    pub fn unbound() -> Self {
+    pub fn unbound() -> Self
+    where
+        R: 'static,
+    {
+        let inner = Caller::unbound();
+        {
+            let mut ci = inner.inner.borrow_mut();
+            ci.latency_resp_state = Some(
+                Rc::new(RefCell::new(None::<Rc<RefCell<LatencyState<R>>>>))
+                    as Rc<dyn std::any::Any>,
+            );
+            ci.latency_info = Some(Rc::new(RefCell::new(None)));
+        }
         LatencyCaller {
-            inner: Caller::unbound(),
-            resp_state: Rc::new(RefCell::new(None)),
-            info: Rc::new(RefCell::new(None)),
+            inner,
+            marker: std::marker::PhantomData,
         }
     }
     pub fn is_bound(&self) -> bool {
         self.inner.is_bound()
     }
     pub fn info(&self) -> Option<LatencyInfo> {
-        *self.info.borrow()
+        let cell = self.inner.inner.borrow().latency_info.clone()?;
+        let info = *cell.borrow();
+        info
     }
     /// Accept ready: pipelined = queue not full, multicycle = idle.
     pub fn rdy(&self) -> bool {
@@ -210,11 +230,23 @@ impl<A, R> LatencyCaller<A, R> {
     pub fn try_call(&self, args: A) -> Option<()> {
         self.inner.try_call(args)
     }
+}
+
+impl<A, R: 'static> LatencyCaller<A, R> {
     fn state(&self) -> Rc<RefCell<LatencyState<R>>> {
-        self.resp_state
+        let cell = self
+            .inner
+            .inner
             .borrow()
+            .latency_resp_state
             .clone()
             .expect("CL hard error: resp on an unbound LatencyCaller interface")
+            .downcast::<RefCell<Option<Rc<RefCell<LatencyState<R>>>>>>()
+            .unwrap_or_else(|_| {
+                panic!("CL hard error: latency response state type mismatch")
+            });
+        let state = cell.borrow().clone();
+        state.expect("CL hard error: resp on an unbound LatencyCaller interface")
     }
     pub fn resp_valid(&self) -> bool {
         self.state().borrow().resp_valid()
@@ -273,8 +305,32 @@ pub fn bind_latency<T: 'static, A: 'static, R: 'static>(
     m: LatencyMethodRef<T, A, R>,
 ) {
     let state = (m.state_fn)(&comp.rc());
-    *caller.resp_state.borrow_mut() = Some(state.clone());
-    *caller.info.borrow_mut() = Some(m.info);
+    {
+        // Install through the existing cells when present so
+        // clones made before binding observe the binding, as
+        // they did when the cells were fields.
+        let mut ci = caller.inner.inner.borrow_mut();
+        match &ci.latency_resp_state {
+            Some(any) => {
+                let cell = any
+                    .clone()
+                    .downcast::<RefCell<Option<Rc<RefCell<LatencyState<R>>>>>>()
+                    .unwrap_or_else(|_| {
+                        panic!("CL hard error: latency response state type mismatch")
+                    });
+                *cell.borrow_mut() = Some(state.clone());
+            }
+            None => {
+                ci.latency_resp_state = Some(
+                    Rc::new(RefCell::new(Some(state.clone()))) as Rc<dyn std::any::Any>
+                );
+            }
+        }
+        match &ci.latency_info {
+            Some(cell) => *cell.borrow_mut() = Some(m.info),
+            None => ci.latency_info = Some(Rc::new(RefCell::new(Some(m.info)))),
+        }
+    }
 
     let resp_valid_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)> =
         Rc::new(|path, out| {

@@ -397,10 +397,33 @@ impl<'m> Canon<'m> {
         })
     }
 
+    /// `tags` are the canonical tag values (discriminants
+    /// for enums, 0/1 for Option/Result); `None` or a value
+    /// outside i32 makes the type uncovered — the canonical
+    /// tag is a u32 holding the discriminant bits.
     fn tagged(
         &mut self,
         variants: Vec<(String, Vec<Ty>)>,
+        tags: Vec<Option<i128>>,
     ) -> Result<CanonicalLayout, String> {
+        let mut tag_vals: Vec<u64> = Vec::with_capacity(tags.len());
+        for ((name, _), disc) in variants.iter().zip(tags.iter()) {
+            match disc {
+                Some(d) if *d >= i32::MIN as i128 && *d <= i32::MAX as i128 => {
+                    tag_vals.push(*d as i32 as u32 as u64);
+                }
+                Some(d) => {
+                    return Err(format!(
+                        "variant `{name}` discriminant {d} does not fit the canonical u32 tag"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "variant `{name}` discriminant does not evaluate"
+                    ));
+                }
+            }
+        }
         let mut shapes: Vec<Vec<(u64, u64)>> = Vec::with_capacity(variants.len());
         for (_, fields) in &variants {
             let mut shape = Vec::with_capacity(fields.len());
@@ -427,11 +450,11 @@ impl<'m> Canon<'m> {
             field_offsets: Vec::new(),
             variants: variants
                 .into_iter()
-                .enumerate()
+                .zip(tag_vals)
                 .zip(offsets)
-                .map(|((i, (name, _)), field_offsets)| VariantLayout {
+                .map(|(((name, _), tag), field_offsets)| VariantLayout {
                     name,
-                    tag: i as u64,
+                    tag,
                     payload_off,
                     field_offsets,
                 })
@@ -577,7 +600,7 @@ impl<'m> Canon<'m> {
                         )
                     })
                     .collect();
-                self.tagged(variants)
+                self.tagged(variants, ed.discriminants.clone())
             }
             Ty::EnumInst(name, ts) => {
                 let ed = self
@@ -610,20 +633,27 @@ impl<'m> Canon<'m> {
                         )
                     })
                     .collect();
-                self.tagged(variants)
+                self.tagged(variants, ed.discriminants.clone())
             }
-            Ty::Option(e) => self.tagged(vec![
-                ("None".to_string(), Vec::new()),
-                ("Some".to_string(), vec![(**e).clone()]),
-            ]),
-            Ty::Result(o, e) => self.tagged(vec![
-                ("Ok".to_string(), vec![(**o).clone()]),
-                ("Err".to_string(), vec![(**e).clone()]),
-            ]),
+            Ty::Option(e) => self.tagged(
+                vec![
+                    ("None".to_string(), Vec::new()),
+                    ("Some".to_string(), vec![(**e).clone()]),
+                ],
+                vec![Some(0), Some(1)],
+            ),
+            Ty::Result(o, e) => self.tagged(
+                vec![
+                    ("Ok".to_string(), vec![(**o).clone()]),
+                    ("Err".to_string(), vec![(**e).clone()]),
+                ],
+                vec![Some(0), Some(1)],
+            ),
             // Payload at 0 (always materialized), flag bytes
-            // after it. Rustc stores an Option payload, so
-            // never migrated.
-            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+            // after it. The runtime slot types are repr(C)
+            // with exactly this layout (batch 4a), so the slot
+            // migrates when its payload does.
+            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) => {
                 let flags: &[&str] = match ty {
                     Ty::Pending(_) => &["valid", "consumed"],
                     Ty::Poison(_) => &["init"],
@@ -639,11 +669,22 @@ impl<'m> Canon<'m> {
                 Ok(CanonicalLayout {
                     size,
                     align: pl.align,
-                    migrated: false,
+                    migrated: pl.migrated,
                     field_offsets,
                     variants: Vec::new(),
                 })
             }
+            // Probe storage is two shared cells (sampled +
+            // forced), repr(C) 16/8; the payload type does not
+            // appear inline. Transition blob until the probe
+            // runtime batch.
+            Ty::Probe(_) => Ok(CanonicalLayout {
+                size: 16,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![("cell".to_string(), 0), ("forced".to_string(), 8)],
+                variants: Vec::new(),
+            }),
             Ty::PendingBatch(e, n) => {
                 let n = match n {
                     ArrayLen::Const(v) => *v as u64,
@@ -653,16 +694,20 @@ impl<'m> Canon<'m> {
                 };
                 let el = self.layout(e)?;
                 let align = el.align.max(8);
-                let len_off = el
+                // repr(C) batch: len/written are u64 words
+                // after the entries, len 8-aligned.
+                let entries_end = el
                     .size
                     .checked_mul(n)
+                    .ok_or_else(|| "size overflow in PendingBatch".to_string())?;
+                let len_off = align_up_u64(entries_end, 8)
                     .ok_or_else(|| "size overflow in PendingBatch".to_string())?;
                 let size = align_up_u64(len_off + 16, align)
                     .ok_or_else(|| "size overflow in PendingBatch".to_string())?;
                 Ok(CanonicalLayout {
                     size,
                     align,
-                    migrated: false,
+                    migrated: el.migrated,
                     field_offsets: vec![
                         ("entries".to_string(), 0),
                         ("len".to_string(), len_off),
@@ -671,22 +716,40 @@ impl<'m> Canon<'m> {
                     variants: Vec::new(),
                 })
             }
-            // 16-byte runtime handle {id, epoch}; rustc
-            // Caller is an Rc, CompHandle carries one too.
-            Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
-                Ok(CanonicalLayout {
-                    size: 16,
-                    align: 8,
-                    migrated: false,
-                    field_offsets: vec![("id".to_string(), 0), ("epoch".to_string(), 8)],
-                    variants: Vec::new(),
-                })
-            }
+            // 16-byte runtime handle {id, epoch}. The typed
+            // Caller/LatencyCaller are repr(C) with exactly
+            // this layout (batch 4a: binding handle + epoch),
+            // so they migrate.
+            Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => Ok(CanonicalLayout {
+                size: 16,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![("id".to_string(), 0), ("epoch".to_string(), 8)],
+                variants: Vec::new(),
+            }),
+            // CompHandle transition blob: typed repr(C)
+            // {sim, id, rc} is 24/8 until the construction
+            // batch replaces it with the 16-byte handle. Not
+            // migrated yet: the descriptor keeps the typed
+            // expr, whose value is the transition size.
+            Ty::CompHandle(_) => Ok(CanonicalLayout {
+                size: 24,
+                align: 8,
+                migrated: false,
+                field_offsets: vec![
+                    ("sim".to_string(), 0),
+                    ("id".to_string(), 8),
+                    ("rc".to_string(), 16),
+                ],
+                variants: Vec::new(),
+            }),
             // Heap headers. Vec/String/Box canonical sizes
             // match the native std layout the stub produces
             // (verified by the layout differential), so they
-            // migrate; VecDeque/HashMap are arena ids
-            // canonically and do not.
+            // migrate; VecDeque/HashMap are transition blobs
+            // at their typed std sizes until the alloc batch
+            // replaces them with arena ids, and do not
+            // migrate yet (descriptor keeps the typed expr).
             Ty::Vec(_) | Ty::String => Ok(CanonicalLayout {
                 size: 24,
                 align: 8,
@@ -705,13 +768,8 @@ impl<'m> Canon<'m> {
                 field_offsets: vec![("ptr".to_string(), 0)],
                 variants: Vec::new(),
             }),
-            Ty::VecDeque(_) | Ty::HashMap(_, _) => Ok(CanonicalLayout {
-                size: 8,
-                align: 8,
-                migrated: false,
-                field_offsets: vec![("id".to_string(), 0)],
-                variants: Vec::new(),
-            }),
+            Ty::VecDeque(_) => Ok(CanonicalLayout::plain(32, 8, false)),
+            Ty::HashMap(_, _) => Ok(CanonicalLayout::plain(48, 8, false)),
             // Fat pair {ptr, len}; thin reference one word.
             Ty::Slice(_) | Ty::Str => Ok(CanonicalLayout {
                 size: 16,
@@ -1152,9 +1210,33 @@ impl LayoutPlan {
                     );
                     if let Some(ed) = model.enums.get(name) {
                         for (i, v) in ed.variants.iter().enumerate() {
+                            // Canonical tag = discriminant bits
+                            // (batch 4b). Known discriminant:
+                            // literal. Unknown: cast expr for
+                            // fieldless enums (canonical value
+                            // unknown, type uncovered); index
+                            // literal otherwise so the stub
+                            // still compiles.
+                            let expr = match ed.discriminants.get(i) {
+                                Some(Some(d)) => {
+                                    format!("{}usize", *d as i32 as u32 as u64)
+                                }
+                                _ if ed
+                                    .variant_fields
+                                    .get(v)
+                                    .map(|fs| fs.is_empty())
+                                    .unwrap_or(false) =>
+                                {
+                                    format!(
+                                        "({}::{v} as i64 as u32) as usize",
+                                        ed.rust_path
+                                    )
+                                }
+                                _ => format!("{i}usize"),
+                            };
                             push(
                                 format!("{prefix}.v.{v}.tag"),
-                                format!("{i}usize"),
+                                expr,
                                 &mut fields,
                                 &mut index,
                             );

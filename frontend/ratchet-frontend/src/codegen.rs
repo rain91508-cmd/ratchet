@@ -1044,6 +1044,13 @@ fn approx_memo(model: &Model, kind: u8, name: &str, compute: impl FnOnce() -> us
     v
 }
 
+/// Canonical tagged-union size (batch 4): u32 tag at 0,
+/// payload at align_up(4, payload_align).
+fn tagged_size(payload_size: usize, payload_align: usize) -> usize {
+    let align = payload_align.max(4);
+    align_up(align_up(4, payload_align) + payload_size, align)
+}
+
 fn approx_size(ty: &Ty, model: &Model) -> usize {
     match ty {
         Ty::Unit => 0,
@@ -1058,13 +1065,20 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
                     .enums
                     .get(name)
                     .map(|ed| {
-                        let payload = ed
-                            .variant_fields
-                            .values()
-                            .map(|fs| fs.iter().map(|f| approx_size(f, model)).sum::<usize>())
-                            .max()
-                            .unwrap_or(0);
-                        align_up(8 + payload, 8)
+                        // Canonical: variant payload is a
+                        // declaration-order tuple; tag u32 at 0.
+                        let mut payload_size = 0usize;
+                        let mut payload_align = 1usize;
+                        for fs in ed.variant_fields.values() {
+                            let mut off = 0usize;
+                            for f in fs {
+                                let al = approx_align(f, model);
+                                payload_align = payload_align.max(al);
+                                off = align_up(off, al) + approx_size(f, model);
+                            }
+                            payload_size = payload_size.max(off);
+                        }
+                        tagged_size(payload_size, payload_align)
                     })
                     .unwrap_or(64)
             })
@@ -1099,7 +1113,10 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Vec(_) => 24,
         Ty::PendingBatch(e, n) => {
             let n = n.const_val().unwrap_or(8);
-            approx_size(e, model) * n + 16
+            align_up(
+                align_up(approx_size(e, model) * n, 8) + 16,
+                approx_align(e, model).max(8),
+            )
         }
         Ty::Bits(_) => 64,
         Ty::Param(_) => 64,
@@ -1115,19 +1132,27 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
             }
             align_up(off, maxa)
         }
-        Ty::Option(e) => 8 + approx_size(e, model),
-        Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => 8 + approx_size(e, model),
-        // Exact sizes (copy length when no layout entry):
-        // Caller is one Rc, LatencyCaller is Caller + 2 Rc,
-        // CompHandle is sim u64 + id usize + Rc.
-        Ty::Caller(_, _) => 8,
-        Ty::LatencyCaller(_, _) => 24,
+        Ty::Option(e) => tagged_size(approx_size(e, model), approx_align(e, model)),
+        // Canonical slots: payload at 0, flag bytes after it.
+        Ty::Pending(e) => align_up(approx_size(e, model) + 2, approx_align(e, model)),
+        Ty::Next(e) | Ty::Poison(e) => {
+            align_up(approx_size(e, model) + 1, approx_align(e, model))
+        }
+        Ty::Probe(_) => 16,
+        // Exact canonical/transition sizes (copy length when
+        // no layout entry): Caller/LatencyCaller are the
+        // 16-byte handle, CompHandle the 24-byte transition
+        // blob {sim, id, rc}.
+        Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 16,
         Ty::CompHandle(_) => 24,
         Ty::String => 24,
         Ty::Box(_) => 8,
         Ty::HashMap(_, _) => 48,
         Ty::VecDeque(_) => 32,
-        Ty::Result(a, b) => align_up(8 + approx_size(a, model).max(approx_size(b, model)), 8),
+        Ty::Result(a, b) => tagged_size(
+            approx_size(a, model).max(approx_size(b, model)),
+            approx_align(a, model).max(approx_align(b, model)),
+        ),
         Ty::Opaque(n) if n == "Sim" => 920,
         Ty::Str => 16,
         Ty::Ref(inner) | Ty::RefMut(inner)
@@ -1155,24 +1180,27 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
                         .map(|f| approx_align(f, model))
                         .max()
                         .unwrap_or(1)
-                        .max(1)
+                        .max(4)
                 })
                 .unwrap_or(8)
         }),
-        Ty::StructInst(_, _, _) => 8,
-        Ty::Struct(n) => approx_memo(model, 3, n, || {
-            model
-                .structs
-                .get(n)
-                .map(|sd| {
-                    sd.fields
-                        .iter()
-                        .map(|f| approx_align(&f.ty, model))
-                        .max()
-                        .unwrap_or(1)
-                })
-                .unwrap_or(8)
-        }),
+        Ty::StructInst(_, _, _) | Ty::Struct(_) => {
+            let key = ty.key();
+            let mangled = key.strip_prefix("s_").unwrap_or(&key).to_string();
+            approx_memo(model, 3, &mangled, || {
+                model
+                    .structs
+                    .get(&mangled)
+                    .map(|sd| {
+                        sd.fields
+                            .iter()
+                            .map(|f| approx_align(&f.ty, model))
+                            .max()
+                            .unwrap_or(1)
+                    })
+                    .unwrap_or(8)
+            })
+        }
         Ty::Array(e, _) => approx_align(e, model),
         Ty::Slice(_) => 8,
         Ty::Vec(_) => 8,
@@ -1180,11 +1208,13 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Bits(_) => 8,
         Ty::Param(_) => 8,
         Ty::Tuple(es) => es.iter().map(|e| approx_align(e, model)).max().unwrap_or(1),
-        Ty::Option(e) => approx_align(e, model).max(8),
-        Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => approx_align(e, model).max(8),
+        Ty::Option(e) => approx_align(e, model).max(4),
+        Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) => approx_align(e, model),
+        Ty::Probe(_) => 8,
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 8,
         Ty::CompHandle(_) => 8,
-        Ty::String | Ty::Box(_) | Ty::HashMap(_, _) | Ty::VecDeque(_) | Ty::Result(_, _) => 8,
+        Ty::Result(a, b) => approx_align(a, model).max(approx_align(b, model)).max(4),
+        Ty::String | Ty::Box(_) | Ty::HashMap(_, _) | Ty::VecDeque(_) => 8,
         Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
@@ -14667,7 +14697,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "37";
+pub(crate) const CACHE_VERSION: &str = "38";
 
 
 

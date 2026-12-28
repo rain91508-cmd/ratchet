@@ -137,8 +137,25 @@ function makeShim(name) {
     return (...args) => { dv().setBigUint64(spec.counter, dv().getBigUint64(spec.counter, true) + 1n, true); return 0; };
   let m;
   if ((m = name.match(/^__cl_cl_new_(.+)$/))) {
-    const size = tySize(`s_${m[1]}`) || 0;
-    return (out) => mem().fill(0, Number(out), Number(out) + size);
+    // cl_new(plain-field args..., out, desc): zero the
+    // instance, then copy each plain-field arg to its field
+    // offset (field classification from the sidecar struct
+    // export). Non-plain fields take their defaults, which
+    // the invented representation models as zero.
+    const comp = m[1];
+    const size = tySize(`s_${comp}`) || 0;
+    const sd = (sidecar.runtime?.structs || []).find(x => x.name === comp);
+    const plain = sd ? sd.fields.filter(f => f.class === 'Plain') : [];
+    return (...args) => {
+      const out = Number(args[plain.length]);
+      mem().fill(0, out, out + size);
+      plain.forEach((f, i) => {
+        const off = L[`ty.s_${comp}.f.${f.name}.off`];
+        const fsize = tySize(f.ty_key) || 0;
+        if (off !== undefined && fsize)
+          mem().copyWithin(out + off, Number(args[i]), Number(args[i]) + fsize);
+      });
+    };
   }
   if ((m = matchKey(name, 'pending', ['set', 'valid', 'consume', 'peek', 'consumed', 'try_consume']))) {
     const [key, op] = m, payload = key.slice(2), size = tySize(payload), po = payloadOff(payload);

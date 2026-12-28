@@ -46,6 +46,12 @@ pub struct StructDef {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
+    /// Discriminant per variant (parallel to `variants`):
+    /// explicit value evaluated, else previous + 1. `None`
+    /// when the explicit expression does not evaluate —
+    /// canonical layout then reports the enum uncovered
+    /// (the canonical tag is the discriminant, batch 4b).
+    pub discriminants: Vec<Option<i128>>,
     pub variant_fields: BTreeMap<String, Vec<Ty>>,
     pub variant_named: BTreeMap<String, bool>,
     pub variant_field_names: BTreeMap<String, Vec<String>>,
@@ -3358,6 +3364,8 @@ fn parse_model_inner(
         let cp_set: FastSet<String> = const_params.iter().cloned().collect();
         let is_generic = !type_params.is_empty() || !const_params.is_empty();
         let mut variants = Vec::new();
+        let mut discriminants: Vec<Option<i128>> = Vec::new();
+        let mut prev_disc: Option<i128> = Some(-1);
         let mut variant_fields: BTreeMap<String, Vec<Ty>> = BTreeMap::new();
         let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
         let mut variant_field_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3396,7 +3404,13 @@ fn parse_model_inner(
             if !ok {
                 break;
             }
+            let disc = match &v.discriminant {
+                Some((_, expr)) => eval_const_int(expr, &const_vals).ok(),
+                None => prev_disc.map(|d| d + 1),
+            };
+            prev_disc = disc;
             variants.push(vname.clone());
+            discriminants.push(disc);
             variant_fields.insert(vname.clone(), fields);
             variant_field_names.insert(vname.clone(), field_names);
             variant_named.insert(vname, named);
@@ -3412,6 +3426,7 @@ fn parse_model_inner(
                 EnumDef {
                     name: key.clone(),
                     variants,
+                    discriminants,
                     variant_fields,
                     variant_named,
                     variant_field_names,
