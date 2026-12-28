@@ -673,3 +673,810 @@ pub fn emit_reg_equiv_miter(
         notes,
     })
 }
+
+// ---------------------------------------------------------------------
+// Translator auto-annotation: register manifest + census drift gate.
+//
+// The hand-written map above rots per design revision. The
+// translator (ratchet-sv SV export) already knows every
+// register it emits: `Emitted::signals` is the leaf-binding
+// table (boundary-state leaf -> schedule-versioned SV
+// signals, `q` = the register). `RegManifest::from_emitted`
+// turns that into a sidecar annotation manifest keyed by
+// origin (the leaf spelling), with the equality condition
+// derived from the leaf class (slot payload only while
+// valid, batch entry only below `len`, Poison payload only
+// while init). The original design carries a hand-authored
+// manifest with the same origins (constants where it has no
+// counterpart register); `map_from_manifests` pairs origins
+// into a `RegEquivMap`, so the map is regenerated, not
+// maintained.
+//
+// Drift gate: `RegManifest::check_census` re-censuses the
+// SV and requires every register bit annotated or ledgered
+// and every annotation present at its declared width. A
+// renamed/added/removed/resized register, or a stale
+// manifest checked against regenerated SV, refuses by name
+// -- map drift fails loudly instead of silently weakening
+// the equivalence theorem. Run per corpus design in tests
+// (`tests/reg_manifest.rs`), this is the CI census gate.
+//
+// Manifest JSON is schema `ratchet.reg-manifest/1`,
+// hand-rolled (no new dependency), deterministic field
+// order; malformed input, wrong schema, and unknown fields
+// refuse by name, never a partial manifest.
+//
+// Boundaries: single-module manifests (hierarchy designs
+// annotate per module; whole-design instance-path pairing
+// is not built). Plain uninit state (no init leaf) annotates
+// with `uninit` and no condition; pairing it refuses by
+// name, since its pre-first-write value is arbitrary.
+
+use ratchet_sv::{Emitted, LeafClass};
+use std::collections::BTreeSet;
+
+/// One annotated register slice: origin key (leaf spelling
+/// on the Ratchet side, matched origin on the original
+/// side), the SV expression in the module scope (register,
+/// bit slice, or sized constant), width, the condition
+/// under which this side's value is meaningful (spelled
+/// over origin names, e.g. `req.valid` or
+/// `(2 < push_batch.len)`; translated to observation wires
+/// at map build), and whether the register is not
+/// reset-loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegAnnotation {
+    pub origin: String,
+    pub expr: String,
+    pub width: u32,
+    pub cond: Option<String>,
+    pub uninit: bool,
+}
+
+/// Sidecar register annotation manifest for one module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegManifest {
+    pub design: String,
+    pub module: String,
+    pub clock: String,
+    pub reset: String,
+    pub reset_active_low: bool,
+    pub registers: Vec<RegAnnotation>,
+    /// Ledgered unmapped registers: (name, reason).
+    pub exclusions: Vec<(String, String)>,
+    /// Ledgered origins with no counterpart on the other
+    /// side: (origin, reason). A whole-register excluded
+    /// origin also ledgers its register in the census.
+    pub excluded_origins: Vec<(String, String)>,
+}
+
+fn derive_cond(
+    leaf: &str,
+    class: LeafClass,
+    uninit: bool,
+    leaves: &BTreeSet<&str>,
+) -> Option<String> {
+    match class {
+        LeafClass::SlotPayload => {
+            let slot = leaf.split(".payload").next()?;
+            let valid = format!("{slot}.valid");
+            leaves.contains(valid.as_str()).then_some(valid)
+        }
+        LeafClass::BatchEntry => {
+            let (batch, rest) = leaf.split_once(".entry[")?;
+            let idx: u32 = rest.split(']').next()?.parse().ok()?;
+            let len = format!("{batch}.len");
+            leaves
+                .contains(len.as_str())
+                .then(|| format!("({idx} < {len})"))
+        }
+        LeafClass::State if uninit => {
+            let plain = format!("{leaf}.init");
+            if leaves.contains(plain.as_str()) {
+                return Some(plain);
+            }
+            // Array element: data[0] -> data.init[0].
+            if let Some(open) = leaf.rfind('[') {
+                let cand = format!("{}.init{}", &leaf[..open], &leaf[open..]);
+                if leaves.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+impl RegManifest {
+    /// Auto-annotate one emitted module from the
+    /// translator's leaf-binding table. Clock/reset are the
+    /// emitter convention (`clk`, async active-high `rst`).
+    /// Leaves with no register (`#[next]`, slot consumed)
+    /// do not annotate.
+    pub fn from_emitted(emitted: &Emitted) -> RegManifest {
+        let leaves: BTreeSet<&str> = emitted.signals.iter().map(|s| s.leaf.as_str()).collect();
+        let registers = emitted
+            .signals
+            .iter()
+            .filter_map(|s| {
+                s.q.as_ref().map(|q| RegAnnotation {
+                    origin: s.leaf.clone(),
+                    expr: q.expr.clone(),
+                    width: q.width,
+                    cond: derive_cond(&s.leaf, s.class, s.uninit, &leaves),
+                    uninit: s.uninit,
+                })
+            })
+            .collect();
+        RegManifest {
+            design: emitted.component.clone(),
+            module: emitted.module_name.clone(),
+            clock: "clk".into(),
+            reset: "rst".into(),
+            reset_active_low: false,
+            registers,
+            exclusions: Vec::new(),
+            excluded_origins: Vec::new(),
+        }
+    }
+
+    /// The equivalence side this manifest describes.
+    pub fn side(&self, sv: String) -> RegEquivSide {
+        RegEquivSide {
+            module: self.module.clone(),
+            sv,
+            clock_port: self.clock.clone(),
+            reset_port: self.reset.clone(),
+            reset_active_low: self.reset_active_low,
+        }
+    }
+
+    /// Census drift gate: the manifest against the SV it
+    /// annotates. Every census register bit must be covered
+    /// by an annotation slice or a ledgered exclusion, and
+    /// every annotation must name a census register at its
+    /// declared width. Any drift refuses by name.
+    pub fn check_census(&self, sv: &str) -> Result<(), String> {
+        let drift = |e: String| format!("reg manifest drift ({}): {e}", self.design);
+        let census = census_registers(sv, &self.module).map_err(drift)?;
+        let mut covered: BTreeMap<String, Vec<(u32, u32, String)>> = BTreeMap::new();
+        let mut origins: BTreeSet<&str> = BTreeSet::new();
+        for a in &self.registers {
+            if !origins.insert(a.origin.as_str()) {
+                return Err(drift(format!(
+                    "duplicate origin `{}` (refused by name)",
+                    a.origin
+                )));
+            }
+            if let Some((n, lo, hi)) =
+                parse_expr(&a.expr, a.width, &census, &self.design, &a.origin).map_err(drift)?
+            {
+                covered.entry(n).or_default().push((lo, hi, a.origin.clone()));
+            }
+        }
+        for (origin, reason) in &self.excluded_origins {
+            if reason.trim().is_empty() {
+                return Err(drift(format!(
+                    "excluded origin `{origin}` has no reason (refused by name)"
+                )));
+            }
+            if !origins.contains(origin.as_str()) {
+                return Err(drift(format!(
+                    "excluded origin `{origin}` is not annotated (refused by name)"
+                )));
+            }
+        }
+        check_side(&self.design, &census, &covered, &self.exclusions).map_err(drift)
+    }
+
+    /// Serialize as `ratchet.reg-manifest/1` JSON.
+    pub fn to_json(&self) -> String {
+        fn esc(s: &str, out: &mut String) {
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+        let mut o = String::from("{\n  \"schema\": \"ratchet.reg-manifest/1\"");
+        for (k, v) in [
+            ("design", &self.design),
+            ("module", &self.module),
+            ("clock", &self.clock),
+            ("reset", &self.reset),
+        ] {
+            o.push_str(&format!(",\n  \"{k}\": "));
+            esc(v, &mut o);
+        }
+        o.push_str(&format!(
+            ",\n  \"reset_active_low\": {},\n  \"registers\": [",
+            self.reset_active_low
+        ));
+        for (i, a) in self.registers.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("\n    {\"origin\": ");
+            esc(&a.origin, &mut o);
+            o.push_str(", \"expr\": ");
+            esc(&a.expr, &mut o);
+            o.push_str(&format!(", \"width\": {}, \"cond\": ", a.width));
+            match &a.cond {
+                Some(c) => esc(c, &mut o),
+                None => o.push_str("null"),
+            }
+            o.push_str(&format!(", \"uninit\": {}}}", a.uninit));
+        }
+        o.push_str("\n  ],\n  \"exclusions\": [");
+        for (i, (n, r)) in self.exclusions.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("\n    {\"name\": ");
+            esc(n, &mut o);
+            o.push_str(", \"reason\": ");
+            esc(r, &mut o);
+            o.push('}');
+        }
+        o.push_str("\n  ],\n  \"excluded_origins\": [");
+        for (i, (n, r)) in self.excluded_origins.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("\n    {\"origin\": ");
+            esc(n, &mut o);
+            o.push_str(", \"reason\": ");
+            esc(r, &mut o);
+            o.push('}');
+        }
+        o.push_str("\n  ]\n}\n");
+        o
+    }
+
+    /// Parse `ratchet.reg-manifest/1` JSON. Wrong schema,
+    /// malformed JSON, missing/unknown fields, and wrong
+    /// field types refuse by name.
+    pub fn from_json(text: &str) -> Result<RegManifest, String> {
+        let v = manifest_json::parse(text)?;
+        let obj = manifest_json::obj(&v, "manifest")?;
+        manifest_json::fields(
+            obj,
+            &[
+                "schema",
+                "design",
+                "module",
+                "clock",
+                "reset",
+                "reset_active_low",
+                "registers",
+                "exclusions",
+                "excluded_origins",
+            ],
+            "manifest",
+        )?;
+        let schema = manifest_json::str_field(obj, "schema", "manifest")?;
+        if schema != "ratchet.reg-manifest/1" {
+            return Err(format!(
+                "reg manifest: schema `{schema}` is not ratchet.reg-manifest/1 (refused by name)"
+            ));
+        }
+        let mut registers = Vec::new();
+        for item in manifest_json::arr_field(obj, "registers", "manifest")? {
+            let r = manifest_json::obj(item, "registers[]")?;
+            manifest_json::fields(
+                r,
+                &["origin", "expr", "width", "cond", "uninit"],
+                "registers[]",
+            )?;
+            registers.push(RegAnnotation {
+                origin: manifest_json::str_field(r, "origin", "registers[]")?.into(),
+                expr: manifest_json::str_field(r, "expr", "registers[]")?.into(),
+                width: manifest_json::u32_field(r, "width", "registers[]")?,
+                cond: manifest_json::opt_str_field(r, "cond", "registers[]")?,
+                uninit: manifest_json::bool_field(r, "uninit", "registers[]")?,
+            });
+        }
+        let pairs = |key: &str, name_key: &str| -> Result<Vec<(String, String)>, String> {
+            let mut out = Vec::new();
+            for item in manifest_json::arr_field(obj, key, "manifest")? {
+                let r = manifest_json::obj(item, key)?;
+                manifest_json::fields(r, &[name_key, "reason"], key)?;
+                out.push((
+                    manifest_json::str_field(r, name_key, key)?.into(),
+                    manifest_json::str_field(r, "reason", key)?.into(),
+                ));
+            }
+            Ok(out)
+        };
+        Ok(RegManifest {
+            design: manifest_json::str_field(obj, "design", "manifest")?.into(),
+            module: manifest_json::str_field(obj, "module", "manifest")?.into(),
+            clock: manifest_json::str_field(obj, "clock", "manifest")?.into(),
+            reset: manifest_json::str_field(obj, "reset", "manifest")?.into(),
+            reset_active_low: manifest_json::bool_field(obj, "reset_active_low", "manifest")?,
+            registers,
+            exclusions: pairs("exclusions", "name")?,
+            excluded_origins: pairs("excluded_origins", "origin")?,
+        })
+    }
+}
+
+/// Translate a condition spelled over origin names to
+/// miter scope for one side: each origin becomes its
+/// observation expression. A dotted/indexed token that is
+/// not an annotated origin refuses by name (typo guard);
+/// plain identifiers pass through as miter wires.
+fn translate_cond(
+    cond: &str,
+    side: &str,
+    manifest: &RegManifest,
+    origin: &str,
+) -> Result<String, String> {
+    let mut anns: Vec<&RegAnnotation> = manifest.registers.iter().collect();
+    anns.sort_by_key(|a| std::cmp::Reverse(a.origin.len()));
+    let bytes = cond.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary_before = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+        let mut replaced = false;
+        if boundary_before {
+            for a in &anns {
+                if cond[i..].starts_with(&a.origin) {
+                    let end = i + a.origin.len();
+                    let boundary_after = end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'.'
+                            || bytes[end] == b'[');
+                    if boundary_after {
+                        let e = a.expr.trim();
+                        if e.contains('\'') {
+                            out.push_str(&format!("({e})"));
+                        } else {
+                            let (name, rest) = match e.split_once('[') {
+                                Some((n, r)) => (n.trim(), format!("[{r}")),
+                                None => (e, String::new()),
+                            };
+                            out.push_str(&format!("(obs_{side}_{name}{rest})"));
+                        }
+                        i = end;
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if replaced {
+            continue;
+        }
+        // Dotted/indexed token that matched no origin: typo.
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'['
+                    || bytes[i] == b']')
+            {
+                i += 1;
+            }
+            let tok = &cond[start..i];
+            if tok.contains('.') || tok.contains('[') {
+                return Err(format!(
+                    "reg manifest cond for `{origin}`: `{tok}` is not an annotated origin on side {side} (refused by name)"
+                ));
+            }
+            out.push_str(tok);
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Build the correspondence map by pairing manifest origins.
+/// `template` supplies inputs/wires/connections/outputs;
+/// register pairs and exclusions come from the manifests.
+/// Unmatched origins (not ledgered in `excluded_origins`),
+/// width mismatches, plain-uninit pairing, and unknown
+/// condition origins refuse by name.
+pub fn map_from_manifests(
+    a: &RegManifest,
+    b: &RegManifest,
+    template: RegEquivMap,
+) -> Result<RegEquivMap, String> {
+    let mut map = template;
+    fn excluded<'m>(m: &'m RegManifest) -> BTreeMap<&'m str, &'m str> {
+        m.excluded_origins
+            .iter()
+            .map(|(o, r)| (o.as_str(), r.as_str()))
+            .collect()
+    }
+    let (ex_a, ex_b) = (excluded(a), excluded(b));
+    for (m, ex) in [(a, &ex_a), (b, &ex_b)] {
+        for (origin, reason) in ex {
+            if reason.trim().is_empty() {
+                return Err(format!(
+                    "reg manifest {}: excluded origin `{origin}` has no reason (refused by name)",
+                    m.design
+                ));
+            }
+            if !m.registers.iter().any(|r| r.origin == *origin) {
+                return Err(format!(
+                    "reg manifest {}: excluded origin `{origin}` is not annotated (refused by name)",
+                    m.design
+                ));
+            }
+        }
+    }
+    let b_by_origin: BTreeMap<&str, &RegAnnotation> =
+        b.registers.iter().map(|r| (r.origin.as_str(), r)).collect();
+    let mut paired_b: BTreeSet<&str> = BTreeSet::new();
+    for ra in &a.registers {
+        if ex_a.contains_key(ra.origin.as_str()) || ex_b.contains_key(ra.origin.as_str()) {
+            continue;
+        }
+        let rb = b_by_origin.get(ra.origin.as_str()).ok_or_else(|| {
+            format!(
+                "reg manifest map: origin `{}` annotated on {} has no counterpart on {} and is not ledgered in excluded_origins (refused by name)",
+                ra.origin, a.design, b.design
+            )
+        })?;
+        paired_b.insert(rb.origin.as_str());
+        if ra.width != rb.width {
+            return Err(format!(
+                "reg manifest map: origin `{}` width {} on {} vs {} on {} (refused by name)",
+                ra.origin, ra.width, a.design, rb.width, b.design
+            ));
+        }
+        for (r, m) in [(ra, a), (rb, b)] {
+            if r.uninit && r.cond.is_none() {
+                return Err(format!(
+                    "reg manifest map: origin `{}` on {} is plain uninit state with no condition (refused by name; pre-first-write value is arbitrary)",
+                    r.origin, m.design
+                ));
+            }
+        }
+        let cond_a = ra
+            .cond
+            .as_deref()
+            .map(|c| translate_cond(c, "a", a, &ra.origin))
+            .transpose()?;
+        let cond_b = rb
+            .cond
+            .as_deref()
+            .map(|c| translate_cond(c, "b", b, &rb.origin))
+            .transpose()?;
+        let cond = match (cond_a, cond_b) {
+            (Some(x), Some(y)) => Some(format!("({x} && {y})")),
+            (x, y) => x.or(y),
+        };
+        map.registers.push(RegPair {
+            origin: ra.origin.clone(),
+            a_expr: ra.expr.clone(),
+            b_expr: rb.expr.clone(),
+            width: ra.width,
+            cond,
+        });
+    }
+    for rb in &b.registers {
+        if ex_a.contains_key(rb.origin.as_str()) || ex_b.contains_key(rb.origin.as_str()) {
+            continue;
+        }
+        if !paired_b.contains(rb.origin.as_str()) {
+            return Err(format!(
+                "reg manifest map: origin `{}` annotated on {} has no counterpart on {} and is not ledgered in excluded_origins (refused by name)",
+                rb.origin, b.design, a.design
+            ));
+        }
+    }
+    // Exclusions: manifest ledger plus whole-register
+    // excluded origins (their register bits are otherwise
+    // unmapped state).
+    for (m, ex, dst) in [
+        (a, &ex_a, &mut map.exclude_a),
+        (b, &ex_b, &mut map.exclude_b),
+    ] {
+        dst.extend(m.exclusions.iter().cloned());
+        for r in &m.registers {
+            if let Some(reason) = ex.get(r.origin.as_str()) {
+                let e = r.expr.trim();
+                if e.contains('\'') {
+                    continue;
+                }
+                if e.contains('[') {
+                    return Err(format!(
+                        "reg manifest {}: excluded origin `{}` is a slice `{e}`; ledger its register bits explicitly (refused by name)",
+                        m.design, r.origin
+                    ));
+                }
+                if !dst.iter().any(|(n, _)| n == e) {
+                    dst.push((e.to_string(), reason.to_string()));
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Minimal JSON reader for the manifest schema (hand-rolled,
+/// no new dependency). Only the shapes `to_json` emits need
+/// to round-trip; anything else is a named refusal.
+mod manifest_json {
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Json {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Json>),
+        Obj(Vec<(String, Json)>),
+    }
+
+    pub fn parse(text: &str) -> Result<Json, String> {
+        let mut p = Parser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        let v = p.value()?;
+        p.ws();
+        if p.pos != p.bytes.len() {
+            return Err("reg manifest JSON: trailing data (refused by name)".into());
+        }
+        Ok(v)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl Parser<'_> {
+        fn err(&self, what: &str) -> String {
+            format!("reg manifest JSON at byte {}: {what} (refused by name)", self.pos)
+        }
+        fn ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Result<u8, String> {
+            self.ws();
+            self.bytes
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| self.err("unexpected end"))
+        }
+        fn value(&mut self) -> Result<Json, String> {
+            match self.peek()? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut obj = Vec::new();
+                    if self.peek()? == b'}' {
+                        self.pos += 1;
+                        return Ok(Json::Obj(obj));
+                    }
+                    loop {
+                        let key = match self.value()? {
+                            Json::Str(s) => s,
+                            _ => return Err(self.err("object key is not a string")),
+                        };
+                        if self.peek()? != b':' {
+                            return Err(self.err("expected `:`"));
+                        }
+                        self.pos += 1;
+                        let val = self.value()?;
+                        obj.push((key, val));
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                return Ok(Json::Obj(obj));
+                            }
+                            _ => return Err(self.err("expected `,` or `}`")),
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    let mut arr = Vec::new();
+                    if self.peek()? == b']' {
+                        self.pos += 1;
+                        return Ok(Json::Arr(arr));
+                    }
+                    loop {
+                        arr.push(self.value()?);
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                return Ok(Json::Arr(arr));
+                            }
+                            _ => return Err(self.err("expected `,` or `]`")),
+                        }
+                    }
+                }
+                b'"' => Ok(Json::Str(self.string()?)),
+                b't' => self.literal("true", Json::Bool(true)),
+                b'f' => self.literal("false", Json::Bool(false)),
+                b'n' => self.literal("null", Json::Null),
+                _ => self.number(),
+            }
+        }
+        fn literal(&mut self, word: &str, v: Json) -> Result<Json, String> {
+            if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+                self.pos += word.len();
+                Ok(v)
+            } else {
+                Err(self.err("bad literal"))
+            }
+        }
+        fn number(&mut self) -> Result<Json, String> {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            {
+                self.pos += 1;
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| self.err("bad number"))?;
+            text.parse::<f64>()
+                .map(Json::Num)
+                .map_err(|_| self.err("bad number"))
+        }
+        fn string(&mut self) -> Result<String, String> {
+            // Caller peeked the opening quote.
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let c = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| self.err("unterminated string"))?;
+                self.pos += 1;
+                match c {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let e = *self
+                            .bytes
+                            .get(self.pos)
+                            .ok_or_else(|| self.err("unterminated escape"))?;
+                        self.pos += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'u' => {
+                                let hex = self
+                                    .bytes
+                                    .get(self.pos..self.pos + 4)
+                                    .ok_or_else(|| self.err("bad \\u escape"))?;
+                                let hex = std::str::from_utf8(hex)
+                                    .map_err(|_| self.err("bad \\u escape"))?;
+                                let n = u32::from_str_radix(hex, 16)
+                                    .map_err(|_| self.err("bad \\u escape"))?;
+                                self.pos += 4;
+                                out.push(
+                                    char::from_u32(n).ok_or_else(|| self.err("bad \\u escape"))?,
+                                );
+                            }
+                            _ => return Err(self.err("bad escape")),
+                        }
+                    }
+                    _ => {
+                        // UTF-8 continuation: copy the full char.
+                        let rest = &self.bytes[self.pos - 1..];
+                        let s = std::str::from_utf8(rest)
+                            .map_err(|_| self.err("bad UTF-8 in string"))?;
+                        let ch = s.chars().next().ok_or_else(|| self.err("bad string"))?;
+                        out.push(ch);
+                        self.pos += ch.len_utf8() - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn obj<'a>(v: &'a Json, what: &str) -> Result<&'a [(String, Json)], String> {
+        match v {
+            Json::Obj(o) => Ok(o),
+            _ => Err(format!(
+                "reg manifest: {what} is not an object (refused by name)"
+            )),
+        }
+    }
+    pub fn fields(obj: &[(String, Json)], allowed: &[&str], what: &str) -> Result<(), String> {
+        for (k, _) in obj {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!(
+                    "reg manifest: {what} field `{k}` unknown (refused by name)"
+                ));
+            }
+        }
+        for k in allowed {
+            if !obj.iter().any(|(n, _)| n == k) {
+                return Err(format!(
+                    "reg manifest: {what} field `{k}` missing (refused by name)"
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn field<'a>(obj: &'a [(String, Json)], key: &str, what: &str) -> Result<&'a Json, String> {
+        obj.iter()
+            .find(|(n, _)| n == key)
+            .map(|(_, v)| v)
+            .ok_or_else(|| format!("reg manifest: {what} field `{key}` missing (refused by name)"))
+    }
+    pub fn str_field<'a>(
+        obj: &'a [(String, Json)],
+        key: &str,
+        what: &str,
+    ) -> Result<&'a str, String> {
+        match field(obj, key, what)? {
+            Json::Str(s) => Ok(s),
+            _ => Err(format!(
+                "reg manifest: {what} field `{key}` is not a string (refused by name)"
+            )),
+        }
+    }
+    pub fn opt_str_field(
+        obj: &[(String, Json)],
+        key: &str,
+        what: &str,
+    ) -> Result<Option<String>, String> {
+        match field(obj, key, what)? {
+            Json::Null => Ok(None),
+            Json::Str(s) => Ok(Some(s.clone())),
+            _ => Err(format!(
+                "reg manifest: {what} field `{key}` is not a string or null (refused by name)"
+            )),
+        }
+    }
+    pub fn bool_field(obj: &[(String, Json)], key: &str, what: &str) -> Result<bool, String> {
+        match field(obj, key, what)? {
+            Json::Bool(b) => Ok(*b),
+            _ => Err(format!(
+                "reg manifest: {what} field `{key}` is not a bool (refused by name)"
+            )),
+        }
+    }
+    pub fn u32_field(obj: &[(String, Json)], key: &str, what: &str) -> Result<u32, String> {
+        match field(obj, key, what)? {
+            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => Ok(*n as u32),
+            _ => Err(format!(
+                "reg manifest: {what} field `{key}` is not a u32 (refused by name)"
+            )),
+        }
+    }
+    pub fn arr_field<'a>(
+        obj: &'a [(String, Json)],
+        key: &str,
+        what: &str,
+    ) -> Result<&'a [Json], String> {
+        match field(obj, key, what)? {
+            Json::Arr(a) => Ok(a),
+            _ => Err(format!(
+                "reg manifest: {what} field `{key}` is not an array (refused by name)"
+            )),
+        }
+    }
+}

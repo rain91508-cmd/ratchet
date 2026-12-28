@@ -1324,6 +1324,39 @@ let miter = emit_reg_equiv_miter(&orig, &ported, &map, Some("q"))?;
 check_slice_coverage(&map, &["q", "ext", "io"])?;
 ```
 
+The map need not be hand-maintained. The SV translator
+auto-annotates: `RegManifest::from_emitted` turns the
+emitter leaf-binding table into a sidecar manifest
+(schema `ratchet.reg-manifest/1` JSON) keyed by origin
+leaf, with the equality condition derived from the leaf
+class (slot payload only while valid, batch entry only
+below `len`, Poison payload only while init). The
+original design carries a hand-authored manifest with
+the same origins (sized constants where it has no
+counterpart register, `excluded_origins` with reasons
+where the port has dead state). `map_from_manifests`
+pairs origins into the correspondence map; unmatched
+origins, width mismatches, plain-uninit pairing, and
+condition typos refuse by name. `check_census` is the
+drift gate: manifest against SV, every register bit
+annotated or ledgered and every annotation present at
+its declared width, so a renamed/added/removed/resized
+register or a stale manifest fails loudly instead of
+silently weakening the theorem. The gate runs over all
+57 single-component stdlib corpus designs in
+`tests/reg_manifest.rs` (the 3 hierarchy designs are
+the named boundary: manifests are per module,
+whole-design instance-path pairing is not built).
+
+```rust
+let ported_manifest = RegManifest::from_emitted(&emitted);
+ported_manifest.check_census(&emitted.sv)?;
+let json = ported_manifest.to_json(); // ratchet.reg-manifest/1
+let original_manifest = RegManifest::from_json(&original_json)?;
+original_manifest.check_census(&original_sv)?;
+let map = map_from_manifests(&original_manifest, &ported_manifest, template)?;
+```
+
 Boundaries: cycle-level under aligned edge reset and
 equal inputs; multi-clock, retiming phase offsets,
 encoding relations (one-hot vs binary), and memories

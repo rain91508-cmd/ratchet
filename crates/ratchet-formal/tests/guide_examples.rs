@@ -673,3 +673,52 @@ fn guide_buchi_examples() {
         LassoVerdict::NoLassoWithinBound
     ));
 }
+
+#[test]
+fn guide_reg_manifest_example() {
+    // docs/FORMAL_GUIDE.md "Register-mapped two-design
+    // equivalence (SV<->SV)", manifest paragraph.
+    use ratchet_formal::corpus::{corpus_config, stdlib_sources, STDLIB_CORPUS};
+    use ratchet_formal::reg_equiv::{map_from_manifests, RegEquivMap, RegManifest};
+    use ratchet_formal::sv::emit_config_for;
+    use ratchet_sv::{emit, SourceFile};
+    let entry = STDLIB_CORPUS.iter().find(|e| e.name == "CounterCL").unwrap();
+    let sources: Vec<SourceFile> = stdlib_sources(entry.file)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| SourceFile::new(&format!("src{i}.rs"), t))
+        .collect();
+    let emitted = emit(&sources, &emit_config_for(&corpus_config("CounterCL"))).unwrap();
+    let mut ported_manifest = RegManifest::from_emitted(&emitted);
+    ported_manifest
+        .excluded_origins
+        .push(("sticky".into(), "dead unselected bit".into()));
+    ported_manifest.check_census(&emitted.sv).unwrap();
+    let json = ported_manifest.to_json(); // ratchet.reg-manifest/1
+    assert!(json.contains("ratchet.reg-manifest/1"));
+    let original_sv = "module orig (input logic clk_i, input logic rst_ni);\n\
+        logic [8:0] count_q;\n\
+        always_ff @(posedge clk_i or negedge rst_ni) begin\n\
+        if (!rst_ni) begin\n count_q <= 9'b0;\n end\n end\nendmodule\n";
+    let original_json = r#"{
+      "schema": "ratchet.reg-manifest/1", "design": "orig", "module": "orig",
+      "clock": "clk_i", "reset": "rst_ni", "reset_active_low": true,
+      "registers": [
+        {"origin": "q", "expr": "count_q[7:0]", "width": 8, "cond": null, "uninit": false},
+        {"origin": "ext", "expr": "count_q[8]", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.valid", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.clr", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.en", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.load", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.down", "expr": "1'b0", "width": 1, "cond": null, "uninit": false},
+        {"origin": "req.payload.d", "expr": "8'b0", "width": 8, "cond": null, "uninit": false}
+      ],
+      "exclusions": [], "excluded_origins": []
+    }"#;
+    let original_manifest = RegManifest::from_json(original_json).unwrap();
+    original_manifest.check_census(original_sv).unwrap();
+    let template = RegEquivMap::default();
+    let map = map_from_manifests(&original_manifest, &ported_manifest, template).unwrap();
+    assert_eq!(map.registers.len(), 8);
+    assert_eq!(map.exclude_b[0].0, "sticky_q");
+}
