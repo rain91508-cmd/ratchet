@@ -182,11 +182,16 @@ fn guide_ports_examples() {
             local int x;
             (req, x = data) |-> ##2 (out_data == x);
         endproperty
+        property pipe_var;
+            local int x;
+            (req, x = data) |-> ##[1:3] (out_data == x);
+        endproperty
         p1: assert property (@(posedge clk) hs(req));
         p2: assert property (@(posedge clk) pipe);
         p3: cover property (@(posedge clk) hs(req, grant).triggered);
+        p4: assert property (@(posedge clk) pipe_var);
     };
-    assert_eq!(ports.len(), 3);
+    assert_eq!(ports.len(), 4);
 }
 
 #[test]

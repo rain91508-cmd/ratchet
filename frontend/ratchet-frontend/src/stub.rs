@@ -12,6 +12,30 @@ use std::path::Path;
 use std::time::Instant;
 use syn::parse::Parser;
 
+/// Path of the `ratchet` crate the generated stub depends
+/// on. `RATCHET_FRONTEND_RATCHET_PATH` overrides (browser/
+/// WASI hosts, vendored sources); otherwise derived from
+/// the frontend's own manifest dir, lexically normalized
+/// so `..` components do not escape a WASI preopen, and
+/// canonicalized when the host filesystem allows it.
+fn ratchet_crate_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("RATCHET_FRONTEND_RATCHET_PATH") {
+        return std::path::PathBuf::from(p);
+    }
+    let joined = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/ratchet");
+    let mut norm = std::path::PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm.canonicalize().unwrap_or(norm)
+}
+
 fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
     match &attr.meta {
         syn::Meta::List(l) => l.tokens.clone(),
@@ -786,7 +810,7 @@ fn write_keyed_text(path: &Path, content: &str) {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(
         ".tmp{}-{}",
-        std::process::id(),
+        crate::hash::process_id(),
         TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     if std::fs::write(&tmp, content).is_ok() {
@@ -1082,7 +1106,7 @@ impl ExpandCache {
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        let tmp = dir.join(format!("expand_cache.bin.tmp{}", std::process::id()));
+        let tmp = dir.join(format!("expand_cache.bin.tmp{}", crate::hash::process_id()));
         if std::fs::write(&tmp, &buf).is_ok() {
             let _ = std::fs::rename(&tmp, dir.join("expand_cache.bin"));
         }
@@ -5984,6 +6008,74 @@ fn stub_signature(
     (h.finish(), prefix, files)
 }
 
+
+/// emit-wasm: capture CLIF for the model (same entry
+/// selection as emit) and translate to one wasm module
+/// plus a JSON sidecar (imports, exports, layout keys in
+/// descriptor order, faults, fallbacks). `out` is the
+/// .wasm path; sidecar is `<out>.json`.
+pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), String> {
+    let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let model = crate::model::parse_model_cached(model_paths, tree, false, &cache_dir)?;
+    let model = if model.body_lookup_failed {
+        crate::model::parse_model_full_cached(model_paths, tree, false, &cache_dir)?
+    } else {
+        model
+    };
+    let layouts = crate::layouts::build_memo(&model);
+    let (captured, cg, mut fallbacks) = codegen::capture_model(&model, &layouts)?;
+    let report = crate::wasm::translate(captured, &cg.faults)?;
+    fallbacks.extend(report.fallbacks.iter().cloned());
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(out, &report.bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
+    let mut layout_keys: Vec<String> = vec![String::new(); layouts.fields.len()];
+    for (k, i) in &layouts.index {
+        if *i < layout_keys.len() {
+            layout_keys[*i] = k.clone();
+        }
+    }
+    let sidecar = serde_json::json!({
+        "version": 1,
+        "stack_top": crate::wasm::STACK_TOP,
+        "data_base": crate::wasm::DATA_BASE,
+        "data_end": report.data_end,
+        "fault_table": report.fault_table,
+        "fault_table_len": report.fault_table_len,
+        "exports": report.exports,
+        "defined": report.defined,
+        "imports": report.imports.iter().map(|(n, p, r)| {
+            serde_json::json!({"name": n, "params": p, "returns": r})
+        }).collect::<Vec<_>>(),
+        "layouts": layout_keys,
+        "faults": cg.faults.iter().map(|(c, m)| serde_json::json!([c, m])).collect::<Vec<_>>(),
+        "fallbacks": fallbacks.iter().map(|(n, e)| serde_json::json!({"name": n, "error": e})).collect::<Vec<_>>(),
+        "op_histogram": report.op_histogram,
+    });
+    let sidecar_path = out.with_extension("wasm.json");
+    std::fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&sidecar).unwrap_or_default(),
+    )
+    .map_err(|e| format!("write {}: {e}", sidecar_path.display()))?;
+    println!(
+        "emitted {} ({} bytes, {} defined, {} imports, {} fallbacks)",
+        out.display(),
+        report.bytes.len(),
+        report.defined.len(),
+        report.imports.len(),
+        fallbacks.len()
+    );
+    for (n, e) in &fallbacks {
+        eprintln!("wasm fallback: {n}: {e}");
+    }
+    Ok(())
+}
+
 pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
     emit_crate_with(model_paths, out_dir, false, false, false)
 }
@@ -8557,10 +8649,7 @@ fn emit_crate_with(
             None
         };
         if let Some((crates, main_text)) = split_attempt {
-            let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crates/ratchet")
-                .canonicalize()
-                .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+            let ratchet_path = ratchet_crate_path();
             let stdlib_path = ratchet_path
                 .parent()
                 .map(|p| p.join("ratchet-stdlib"))
@@ -8697,10 +8786,7 @@ fn emit_crate_with(
         eprintln!("timing stub: {:.3}s (signature {})", t3.elapsed().as_secs_f64(), sig_hit);
     }
 
-    let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/ratchet")
-        .canonicalize()
-        .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+    let ratchet_path = ratchet_crate_path();
     let stdlib_path = ratchet_path
         .parent()
         .map(|p| p.join("ratchet-stdlib"))

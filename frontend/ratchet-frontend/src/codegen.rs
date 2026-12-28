@@ -607,6 +607,14 @@ struct Shared<'a> {
     plain_call_shims: BTreeMap<String, PlainCallShim>,
     closure_counter: usize,
     str_lit_counter: usize,
+    /// Wasm capture bookkeeping (also harmless natively):
+    /// extern name -> (params, returns), local FuncId ->
+    /// name, local DataId -> (name, bytes). The CLIF only
+    /// carries numeric ids; the wasm translator resolves
+    /// them through these maps.
+    extern_sigs: FastMap<String, (Vec<Type>, Vec<Type>)>,
+    local_decls: Vec<(u32, String)>,
+    data_decls: Vec<(u32, String, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -1358,6 +1366,9 @@ fn declare_extern(
         .declare_function(name, Linkage::Import, &sig)
         .map_err(|e| format!("declare {name}: {e}"))?;
     shared.externs.insert(name.to_string(), id);
+    shared
+        .extern_sigs
+        .insert(name.to_string(), (params.to_vec(), returns.to_vec()));
     Ok(id)
 }
 
@@ -2270,6 +2281,7 @@ fn register_inner_items(
         let fid = module
             .declare_function(&name, Linkage::Local, &sig)
             .map_err(|e| format!("declare {name}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), name.clone()));
         let inner = InnerFn { fid, arg_tys, ret_ty };
         state.bind_inner_fn(f.sig.ident.to_string(), inner.clone());
         declared.push((f, inner, name, pats, f.sig.output.clone()));
@@ -3575,6 +3587,11 @@ fn lower_lit(
             module
                 .define_data(data_id, &desc)
                 .map_err(|e| format!("define str literal data: {e}"))?;
+            shared.data_decls.push((
+                data_id.as_u32(),
+                name.clone(),
+                if bytes.is_empty() { vec![0] } else { bytes.to_vec() },
+            ));
             let gv = module.declare_data_in_func(data_id, builder.func);
             let data_ptr = builder.ins().symbol_value(types::I64, gv);
             let ty = Ty::Str;
@@ -10699,6 +10716,7 @@ fn compile_closure_fn_predeclared(
             let fid = module
                 .declare_function(&name, Linkage::Local, &sig)
                 .map_err(|e| format!("declare {name}: {e}"))?;
+            shared.local_decls.push((fid.as_u32(), name.clone()));
             (fid, name)
         }
     };
@@ -10781,8 +10799,10 @@ fn compile_closure_fn_predeclared(
         b.seal_block(*blk);
     }
     b.finalize(module.target_config());
-    if let Err(e) = module.define_function(fid, &mut ctx) {
-        return Err(format!("define {name}: {e:?}"));
+    if !capture_fn(&name, &ctx.func, shared) {
+        if let Err(e) = module.define_function(fid, &mut ctx) {
+            return Err(format!("define {name}: {e:?}"));
+        }
     }
     let _ = builder;
     Ok(fid)
@@ -14997,7 +15017,7 @@ impl DepCtx {
             std::sync::atomic::AtomicU64::new(0);
         let tmp = parent.join(format!(
             ".tmp{}-{}",
-            std::process::id(),
+            crate::hash::process_id(),
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         if std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, path).is_err() {
@@ -15534,6 +15554,200 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.plain_call_shims.extend(part.plain_call_shims);
 }
 
+
+/// At a define_function site: when wasm capture is active,
+/// snapshot the finalized CLIF (plus id->name maps) for the
+/// wasm translator instead of defining into the object
+/// module. Native path pays one thread-local check.
+fn capture_fn(name: &str, func: &cranelift_codegen::ir::Function, shared: &Shared) -> bool {
+    if !crate::wasm::capture_active() {
+        return false;
+    }
+    let mut id_names: Vec<(u32, String)> = shared.local_decls.clone();
+    for (n, id) in &shared.externs {
+        id_names.push((id.as_u32(), n.clone()));
+    }
+    crate::wasm::push_captured(crate::wasm::CapturedFn {
+        group: 0,
+        name: name.to_string(),
+        local_ids: shared.local_decls.iter().map(|(id, _)| *id).collect(),
+        func: func.clone(),
+        id_names,
+        extern_sigs: shared
+            .extern_sigs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        data_decls: shared.data_decls.clone(),
+    });
+    true
+}
+
+/// Serial CLIF capture for emit-wasm: same entry selection
+/// as emit_object (actions, plain methods, pure helpers,
+/// then discovered helper instances to fixpoint), no
+/// caches/objects. Per-entry lowering failures are honest
+/// fallbacks: recorded, entry omitted (its name becomes a
+/// shim import if referenced), compilation continues.
+pub fn capture_model(
+    model: &Model,
+    layouts: &LayoutPlan,
+) -> Result<(Vec<crate::wasm::CapturedFn>, CodegenOutput, Vec<(String, String)>), String> {
+    let isa = make_isa()?;
+    let mut global = CodegenOutput {
+        faults: Vec::new(),
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        compiled_helpers: BTreeMap::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+    };
+    let mut fallbacks: Vec<(String, String)> = Vec::new();
+    crate::wasm::capture_begin();
+    let run = |job: &Job, label: String, global: &mut CodegenOutput, fallbacks: &mut Vec<(String, String)>| {
+        // Drop captures from a failed attempt (closures
+        // captured before the entry failed) by truncating
+        // to the pre-job length on error; stack-retry
+        // inside run_job can also double-capture, so
+        // truncate to the last attempt's captures: run_job
+        // retries only on stack overflow, whose captures
+        // are the same names; dedupe happens in wasm.rs
+        // (last wins for locals, exports must be unique).
+        let mark = crate::wasm::capture_len();
+        crate::wasm::capture_job_begin();
+        match run_job(&isa, model, layouts, job).0 {
+            Ok((_bytes, part)) => merge_output(global, part),
+            Err(e) => {
+                crate::wasm::capture_truncate(mark);
+                fallbacks.push((label, e.lines().next().unwrap_or("").to_string()));
+            }
+        }
+    };
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            let job = Job {
+                kind: JobKind::Action { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            run(&job, format!("{}::{}", comp.name, action.name), &mut global, &mut fallbacks);
+        }
+    }
+    for ((cname, mname), pm) in &model.plain_methods {
+        if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+        }
+        let _ = pm;
+        let job = Job {
+            kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        run(&job, format!("{cname}::{mname}"), &mut global, &mut fallbacks);
+    }
+    let mut all_helpers: Vec<&HelperDef> = Vec::new();
+    for v in model.helper_overloads.values() {
+        for h in v {
+            all_helpers.push(h);
+        }
+    }
+    if all_helpers.is_empty() {
+        for h in model.helper_fns.values() {
+            all_helpers.push(h);
+        }
+    }
+    for h in all_helpers {
+        if !h.is_pure || h.is_generic || h.body.is_none() {
+            continue;
+        }
+        if h.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
+            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
+        {
+            continue;
+        }
+        let wrapper = helper_wrapper_name(h);
+        if global.compiled_helpers.contains_key(&wrapper) {
+            continue;
+        }
+        let fname = pure_fn_name(&wrapper);
+        let job = Job {
+            kind: JobKind::Helper {
+                module: h.module.clone(),
+                name: h.name.clone(),
+                line: h.line,
+                col: h.col,
+                fname: fname.clone(),
+                args: h.args.clone(),
+                ret: h.ret.clone(),
+            },
+            stack: STACK_SIZE,
+            retry_stack_max: helper_retry_stack_max(h),
+            fault_salt: 0,
+        };
+        let before = fallbacks.len();
+        run(&job, fname.clone(), &mut global, &mut fallbacks);
+        if fallbacks.len() == before {
+            global.compiled_helpers.insert(wrapper, h.args.len());
+        }
+    }
+    let mut processed = 0usize;
+    while processed < global.helper_instances.len() {
+        let snapshot: Vec<HelperInstance> = global.helper_instances[processed..].to_vec();
+        processed = global.helper_instances.len();
+        for inst in &snapshot {
+            if global.compiled_helpers.contains_key(&inst.wrapper_name) {
+                continue;
+            }
+            let Some(h) = find_helper_def(model, inst) else {
+                continue;
+            };
+            if !h.is_pure || h.body.is_none() {
+                continue;
+            }
+            if inst.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
+                || matches!(inst.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
+            {
+                continue;
+            }
+            let fname = pure_fn_name(&inst.wrapper_name);
+            let job = Job {
+                kind: JobKind::Instance { inst: inst.clone(), fname: fname.clone() },
+                stack: STACK_SIZE,
+                retry_stack_max: helper_retry_stack_max(h),
+                fault_salt: 0,
+            };
+            let before = fallbacks.len();
+            run(&job, fname.clone(), &mut global, &mut fallbacks);
+            if fallbacks.len() == before {
+                global.compiled_helpers.insert(inst.wrapper_name.clone(), inst.args.len());
+            }
+        }
+    }
+    let captured = crate::wasm::capture_end();
+    Ok((captured, global, fallbacks))
+}
+
 fn request_std_shim(shared: &mut Shared, kind: &str, ty: &Ty) {
     shared.std_shims.entry(format!("{kind}:{}", ty.key())).or_insert_with(|| ty.clone());
 }
@@ -15595,12 +15809,19 @@ fn compile_one_action(
         plain_call_shims: BTreeMap::new(),
         closure_counter: 0,
         str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
     };
     let action_owned = materialized_action(action)?;
     compile_action(&mut module, &mut shared, comp, &action_owned, fctx)
         .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp.name, action.name))?;
-    let product = module.finish();
-    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
     let out = CodegenOutput {
         faults: shared.faults,
         bits_widths: shared.bits_widths,
@@ -15758,6 +15979,7 @@ fn compile_helper_fn(
     let fid = module
         .declare_function(fname, Linkage::Export, &sig)
         .map_err(|e| format!("declare {fname}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), fname.to_string()));
     let mut ctx = module.make_context();
     ctx.func.signature = sig.clone();
     ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
@@ -15859,8 +16081,10 @@ fn compile_helper_fn(
     }
     builder.finalize(module.target_config());
     let t_define = std::time::Instant::now();
-    if let Err(e) = module.define_function(fid, &mut ctx) {
-        return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+    if !capture_fn(fname, &ctx.func, shared) {
+        if let Err(e) = module.define_function(fid, &mut ctx) {
+            return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+        }
     }
     if std::env::var_os("RATCHET_FRONTEND_JOB_TIMING").is_some()
         && t_lower.elapsed().as_secs_f64() > 0.05
@@ -15960,6 +16184,9 @@ fn compile_one_helper(
         plain_call_shims: BTreeMap::new(),
         closure_counter: 0,
         str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
     };
     compile_helper_fn(
         &mut module,
@@ -15974,8 +16201,12 @@ fn compile_one_helper(
         &mut fctx,
     )
     .map_err(|e| format!("{}:{}: helper {}: {e}", helper.line, helper.col, helper.name))?;
-    let product = module.finish();
-    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
     let out = CodegenOutput {
         faults: shared.faults,
         bits_widths: shared.bits_widths,
@@ -16108,14 +16339,21 @@ fn compile_one_plain_method(
         plain_call_shims: BTreeMap::new(),
         closure_counter: 0,
         str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
     };
     let fname = format!("__cl_method_{}_{}", pm.comp, pm.name);
     let mut local_fctx = FunctionBuilderContext::new();
     let _ = fctx;
     compile_action_named(&mut module, &mut shared, &comp, &action, &mut local_fctx, &fname, true)
         .map_err(|e| format!("{}:{}: {}::{}: {e}", pm.line, pm.col, pm.comp, pm.name))?;
-    let product = module.finish();
-    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
     let out = CodegenOutput {
         faults: shared.faults,
         bits_widths: shared.bits_widths,
@@ -16166,6 +16404,14 @@ fn make_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flag_builder
         .enable("is_pic")
         .map_err(|e| format!("cranelift is_pic: {e}"))?;
+    // On wasm the frontend itself runs in a browser/WASI
+    // host with no native ISA to detect; cross-emit x86_64
+    // objects (the object target is independent of the
+    // host running the frontend).
+    #[cfg(target_arch = "wasm32")]
+    let isa_builder = cranelift_codegen::isa::lookup_by_name("x86_64")
+        .map_err(|e| format!("x86_64 isa lookup: {e:?}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
     let isa_builder = cranelift_native::builder().map_err(|e| format!("native isa: {e}"))?;
     isa_builder
         .finish(settings::Flags::new(flag_builder))
@@ -16174,8 +16420,12 @@ fn make_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
 
 /// Parallel job count: RATCHET_FRONTEND_JOBS=N (0/1 =
 /// serial), RATCHET_FRONTEND_NO_PARALLEL=1 = serial.
-/// Default available_parallelism, capped at 8.
+/// Default available_parallelism, capped at 8. Wasm hosts
+/// have no threads to spawn, so always serial there.
 fn frontend_jobs() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
     if std::env::var_os("RATCHET_FRONTEND_NO_PARALLEL").is_some() {
         return 1;
     }
@@ -17383,6 +17633,7 @@ fn compile_action_named(
     let fid = module
         .declare_function(&fname, Linkage::Export, &sig)
         .map_err(|e| format!("declare {fname}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), fname.clone()));
 
     let mut ctx = module.make_context();
     ctx.func.signature = sig.clone();
@@ -17501,8 +17752,10 @@ fn compile_action_named(
         builder.seal_block(*b);
     }
     builder.finalize(module.target_config());
-    if let Err(e) = module.define_function(fid, &mut ctx) {
-        return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+    if !capture_fn(&fname, &ctx.func, shared) {
+        if let Err(e) = module.define_function(fid, &mut ctx) {
+            return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+        }
     }
     Ok(())
 }

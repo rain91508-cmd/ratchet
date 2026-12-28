@@ -5516,6 +5516,30 @@ fn sva_translate(
             SvaForm::Prop(format!("({})", parts.join(" and ")))
         }
         Prop::Or(v) => {
+            // Bounded property-or decides at the window
+            // as a deciding-cycle formula: native
+            // `p or q` is weak in Verilator 5.055 (an
+            // or of implications never fires its action
+            // blocks, checked 2026-12-28), so the
+            // spelling would silently not fail there.
+            // Liveness or (no window) spells natively.
+            if let Some(w) = prop.window() {
+                if w > 0 && w <= 128 {
+                    if let Ok((true_f, _false_f)) =
+                        sva_deciding_pair_formula(
+                            prop,
+                            0,
+                            w as i64,
+                            by_leaf,
+                            kind,
+                        )
+                    {
+                        return Ok(SvaForm::Prop(format!(
+                            "(##{w} {true_f})"
+                        )));
+                    }
+                }
+            }
             let mut parts = Vec::new();
             for p in v {
                 parts.push(sva_translate(p, by_leaf, kind)?.text().to_string());
@@ -6641,7 +6665,16 @@ fn emit_native_parts(
             | Prop::Clocked(_, p)
             | Prop::InChecker(_, p)
             | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
-            Prop::And(v) | Prop::Or(v) => {
+            Prop::Or(v) => {
+                // Bounded property-or spells as a
+                // deciding-cycle formula (see
+                // sva_translate), so the attempt stays
+                // pending until attempt+window.
+                prop.window().is_some_and(|w| w > 0 && w <= 128)
+                    || v.iter()
+                        .any(|p| contains_deciding_expansion(p, by_leaf))
+            }
+            Prop::And(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
             }
             Prop::PastEnabled(a, _, b)

@@ -623,18 +623,39 @@ AST is identical to the inline spelling on every route
 spell a delay bound (`##[1:bound]`). Local variables
 declare at the declaration head (`local int x;`,
 `int x = expr;`) and capture in a match item
-`(seq, x = expr)`; a use a fixed number of cycles
-later lowers to `$past(expr, delta)` arithmetic
-(monitor reads history, native spells `$past`), exact
-for fixed `##n` chains and `|->`/`|=>`. Named
-refusals: directional (`input`/`output`/`ref`) and
-`local` formals, packed/unpacked-dimension formals
-and locals, missing/extra/duplicate actuals, unknown
-named formal, recursive declarations (depth cap 16),
-capture of an undeclared local, match-item subroutine
-calls, capture at a variable-length match end, and a
-local use after a variable-length delay (no fixed
-delta). End labels (`endsequence : name`) must match.
+`(seq, x = expr)`; a use lowers to
+`$past(expr, delta)` arithmetic (monitor reads
+history, native spells `$past`). Variable-length
+capture/use is supported: a capture at a
+variable-length match end used a fixed number of
+cycles later lowers by delta cancellation
+(`(req ##[1:3] ack, x = data) ##1 out == x`, goto
+and sequence-or ends alike), and a use after a
+bounded variable delay `##[m:n]` or bounded
+repetition `[*m:n]` with a live capture expands
+into one fixed-offset alternative per length,
+combined with `or` in positive (existential)
+position and `and` in negative position
+(implication antecedent, parenthesized `not`), so
+every antecedent match still triggers its
+consequent; expansion is capped at 256
+alternatives. Named refusals: directional
+(`input`/`output`/`ref`) and `local` formals,
+packed/unpacked-dimension formals and locals,
+missing/extra/duplicate actuals, unknown named
+formal, recursive declarations (depth cap 16),
+capture of an undeclared local, match-item
+subroutine calls, a use whose delta crosses an
+unbounded or non-branchable variable construct
+(unbounded delay/repetition, goto/non-consecutive
+end, sequence and/or/intersect composite, ranged
+always/eventually), branching under
+`first_match`/`always`/`until` antecedent/`iff`/a
+repetition or goto operand/a bare `not`/`always`
+(alternative expansion is not equivalent there),
+and a capture inside a zero-admitting repetition
+(the capture may never happen). End labels
+(`endsequence : name`) must match.
 
 ```rust
 let ports = ratchet::sva! {
@@ -646,9 +667,14 @@ let ports = ratchet::sva! {
         local int x;
         (req, x = data) |-> ##2 (out_data == x);
     endproperty
+    property pipe_var;
+        local int x;
+        (req, x = data) |-> ##[1:3] (out_data == x);
+    endproperty
     p1: assert property (@(posedge clk) hs(req));
     p2: assert property (@(posedge clk) pipe);
     p3: cover property (@(posedge clk) hs(req, grant).triggered);
+    p4: assert property (@(posedge clk) pipe_var);
 };
 ```
 
@@ -818,8 +844,12 @@ let checker_inst = ratchet::sva! {
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
-match-item subroutine calls, local use after a
-variable-length delay, recursive/shadowing `let`,
+match-item subroutine calls, local use across an
+unbounded/non-branchable variable-length construct,
+variable-length branching under
+first_match/always/until/iff or a repetition/goto
+operand, capture inside a zero-admitting
+repetition, recursive/shadowing `let`,
 `.triggered` on a let, second default clocking /
 default disable, clocking block items, nested
 checker declarations, recursive/unnamed checker

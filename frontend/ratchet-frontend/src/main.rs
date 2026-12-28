@@ -6,6 +6,7 @@ mod model;
 mod parse_cache;
 mod resident;
 mod stub;
+mod wasm;
 mod types;
 
 use std::path::PathBuf;
@@ -34,6 +35,8 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend emit-tree-tb <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend run-tree-tb  <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
+    eprintln!("       ratchet-frontend emit-wasm <model.rs> <out.wasm> [extra.rs]");
+    eprintln!("       ratchet-frontend emit-tree-wasm <lib.rs> <out.wasm>");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -371,6 +374,16 @@ fn main() {
                 std::process::exit(1);
             }
             println!("emitted {}", out_dir.display());
+        }
+        "emit-wasm" | "emit-tree-wasm" => {
+            if let Err(e) = check::check_paths(&paths) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            if let Err(e) = stub::emit_wasm(&paths, &out_dir, cmd == "emit-tree-wasm") {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
         }
         "check" => {
             if let Err(e) = check::check_paths(&paths) {
