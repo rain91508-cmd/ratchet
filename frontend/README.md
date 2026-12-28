@@ -47,6 +47,11 @@ in [PERF.md](PERF.md).
   manifest source file's mtime/len changes (debounced one poll interval,
   `RATCHET_FRONTEND_WATCH_MS`, default 100), printing `ok <ms>` /
   `error <msg>` per emit, until killed.
+  Resident memos are bounded (two-generation eviction by entries and
+  approximate bytes; eviction only costs a disk re-read/recompute and
+  output stays byte-identical), shared text caches re-prune every
+  1024 writes in session, and per-key instantiation cache files prune
+  to 512 files / 64 MiB.
   Resident mode keeps source texts, parse fragments and header items,
   the expand/module/split/deps/meta caches, layouts, and dep-ctx in
   memory (keyed by the same content hashes as the disk caches; file
@@ -175,5 +180,5 @@ test binary.
 - Shim bodies (`O3Core::build`, `cl_new`, Sim facade, `bind`,
   `format!`, Result helpers) remain rustc-compiled in the stub;
   fallback count 0 does not mean rustc share 0. See the status doc
-  for caveats (big stack frames, lowercase const patterns, name-based
+  for caveats (big stack frames, name-based
   patch-cache dependencies, manual cache-version bumps).

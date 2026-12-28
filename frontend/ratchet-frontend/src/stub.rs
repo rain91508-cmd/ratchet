@@ -714,19 +714,32 @@ fn shared_text_cache_dir(cache_dir: &Path, kind: &str) -> std::path::PathBuf {
 }
 
 thread_local! {
-    /// Dirs already pruned in this process.
-    static PRUNED_DIRS: std::cell::RefCell<FastSet<std::path::PathBuf>> =
-        std::cell::RefCell::new(FastSet::default());
+    /// Writes since last prune, per shared-cache dir.
+    static PRUNE_COUNTERS: std::cell::RefCell<FastMap<std::path::PathBuf, usize>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
-/// Bound shared-cache growth: once per process per dir,
-/// delete oldest entries beyond the file/byte caps.
-/// Entries are pure cache; deletion is always safe.
+/// Bound shared-cache growth: delete oldest entries
+/// beyond the file/byte caps. Runs on first use of a dir
+/// in this process and then every 1024 writes, so a long
+/// resident session cannot grow the shared cache past the
+/// caps between process starts. Entries are pure cache;
+/// deletion is always safe.
 fn prune_text_cache(dir: &Path) {
     const MAX_FILES: usize = 8192;
     const MAX_BYTES: u64 = 512 << 20;
-    let first = PRUNED_DIRS.with(|s| s.borrow_mut().insert(dir.to_path_buf()));
-    if !first {
+    let due = PRUNE_COUNTERS.with(|s| {
+        let mut map = s.borrow_mut();
+        let n = map.entry(dir.to_path_buf()).or_insert(0);
+        *n += 1;
+        if *n == 1 || *n >= 1024 {
+            *n = 1;
+            true
+        } else {
+            false
+        }
+    });
+    if !due {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -795,8 +808,9 @@ thread_local! {
     /// Resident module-text memo, keyed by (module name +
     /// kind suffix, key) — the same identity as the disk
     /// module cache.
-    static MODULE_MEMO: std::cell::RefCell<FastMap<(String, u64), std::rc::Rc<str>>> =
-        std::cell::RefCell::new(FastMap::default());
+    static MODULE_MEMO: std::cell::RefCell<
+        crate::resident::BoundedMemo<(String, u64), std::rc::Rc<str>>,
+    > = std::cell::RefCell::new(crate::resident::BoundedMemo::new(2048, 64 << 20));
 }
 
 /// `suffix`: "" own text, ".pure" pure outer, ".pure.inner"
@@ -811,7 +825,7 @@ fn read_module_cache(
     let name = module_cache_name(path);
     let memo_key = (format!("{name}{suffix}"), key);
     if crate::resident::enabled() {
-        let hit = MODULE_MEMO.with(|m| m.borrow().get(&memo_key).map(|t| t.to_string()));
+        let hit = MODULE_MEMO.with(|m| m.borrow_mut().get(&memo_key).map(|t| t.to_string()));
         if hit.is_some() {
             return hit;
         }
@@ -841,7 +855,8 @@ fn read_module_cache(
         }
         if crate::resident::enabled() {
             MODULE_MEMO.with(|m| {
-                m.borrow_mut().insert(memo_key, std::rc::Rc::from(rest));
+                let bytes = memo_key.0.len() + rest.len() + 64;
+                m.borrow_mut().insert(memo_key, std::rc::Rc::from(rest), bytes);
             });
         }
         return Some(rest.to_string());
@@ -865,8 +880,11 @@ fn write_module_cache(
     write_keyed_text(&shared, &format!("// key {key:016x}\n{text}"));
     if crate::resident::enabled() {
         MODULE_MEMO.with(|m| {
-            m.borrow_mut()
-                .insert((format!("{name}{suffix}"), key), std::rc::Rc::from(text));
+            m.borrow_mut().insert(
+                (format!("{name}{suffix}"), key),
+                std::rc::Rc::from(text),
+                name.len() + suffix.len() + text.len() + 64,
+            );
         });
     }
     Ok(())
@@ -934,6 +952,32 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Bound the resident expand map (entries + approx
+/// bytes). Eviction is deterministic by key order and
+/// only costs a re-expansion on next use; output is
+/// byte-identical. Applied on load, on insert past the
+/// cap, and after the merge-on-save.
+fn bound_expand_map(map: &mut FastMap<u64, String>) {
+    const MAX_ENTRIES: usize = 32768;
+    const MAX_BYTES: usize = 192 << 20;
+    let mut bytes: usize = map.values().map(|v| v.len() + 32).sum();
+    if map.len() <= MAX_ENTRIES && bytes <= MAX_BYTES {
+        return;
+    }
+    let mut keys: Vec<u64> = map.keys().cloned().collect();
+    keys.sort_unstable();
+    // Evict largest keys first (deterministic; the map is
+    // a pure cache).
+    for k in keys.into_iter().rev() {
+        if map.len() <= MAX_ENTRIES && bytes <= MAX_BYTES {
+            break;
+        }
+        if let Some(v) = map.remove(&k) {
+            bytes = bytes.saturating_sub(v.len() + 32);
+        }
+    }
+}
+
 impl ExpandCache {
     fn load(cache_dir: &Path) -> Self {
         let dir = expand_cache_dir(cache_dir);
@@ -950,10 +994,11 @@ impl ExpandCache {
                 return ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 };
             }
         }
-        let map = dir
+        let mut map = dir
             .as_ref()
             .and_then(|d| Self::read_file(&d.join("expand_cache.bin")))
             .unwrap_or_default();
+        bound_expand_map(&mut map);
         ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 }
     }
 
@@ -1016,6 +1061,7 @@ impl ExpandCache {
                 self.map.entry(k).or_insert(v);
             }
         }
+        bound_expand_map(&mut self.map);
         let mut entries: Vec<(&u64, &String)> = self.map.iter().collect();
         entries.sort_by_key(|(k, _)| **k);
         let mut buf = Vec::with_capacity(1 << 20);
@@ -1069,6 +1115,9 @@ impl ExpandCache {
         self.misses += 1;
         let text = f()?.to_string();
         self.map.insert(key, text.clone());
+        if self.map.len() > 32768 + 1024 {
+            bound_expand_map(&mut self.map);
+        }
         self.dirty = true;
         Ok(text)
     }
@@ -1092,7 +1141,7 @@ struct SourceManifest {
 
 fn frontend_version() -> String {
     format!(
-        "{}:{}:{}:{}:{:016x}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{:016x}:{}:{}:{}:{}:{}",
         crate::codegen::CACHE_VERSION,
         STUB_SIGNATURE_VERSION,
         SPLIT_RENDER_CACHE_VERSION,
@@ -1106,6 +1155,7 @@ fn frontend_version() -> String {
         std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_NO_DECL_CHUNK").is_some(),
+        crate::codegen::fault_collision_test(),
     )
 }
 
@@ -7321,8 +7371,11 @@ thread_local! {
     /// Resident split-crate memo, same (name, key) identity
     /// as the disk split-crate cache.
     static SPLIT_MEMO: std::cell::RefCell<
-        FastMap<(String, u64), (std::rc::Rc<str>, std::collections::BTreeSet<String>)>,
-    > = std::cell::RefCell::new(FastMap::default());
+        crate::resident::BoundedMemo<
+            (String, u64),
+            (std::rc::Rc<str>, std::collections::BTreeSet<String>),
+        >,
+    > = std::cell::RefCell::new(crate::resident::BoundedMemo::new(2048, 64 << 20));
 }
 
 /// Split-crate texts use the same shared per-key storage
@@ -7337,7 +7390,7 @@ fn split_crate_cache_read(
 ) -> Option<(String, std::collections::BTreeSet<String>)> {
     if crate::resident::enabled() {
         let hit = SPLIT_MEMO.with(|m| {
-            m.borrow()
+            m.borrow_mut()
                 .get(&(name.to_string(), key))
                 .map(|(t, d)| (t.to_string(), d.clone()))
         });
@@ -7373,9 +7426,14 @@ fn split_crate_cache_read(
         let body = body.to_string();
         if crate::resident::enabled() {
             SPLIT_MEMO.with(|m| {
+                let bytes = name.len()
+                    + body.len()
+                    + deps.iter().map(|d| d.len() + 32).sum::<usize>()
+                    + 64;
                 m.borrow_mut().insert(
                     (name.to_string(), key),
                     (std::rc::Rc::from(body.as_str()), deps.clone()),
+                    bytes,
                 );
             });
         }
@@ -7400,9 +7458,14 @@ fn split_crate_cache_write(
     write_keyed_text(&dir.join(format!("{name}_{key:016x}.txt")), &content);
     if crate::resident::enabled() {
         SPLIT_MEMO.with(|m| {
+            let bytes = name.len()
+                + text.len()
+                + deps.iter().map(|d| d.len() + 32).sum::<usize>()
+                + 64;
             m.borrow_mut().insert(
                 (name.to_string(), key),
                 (std::rc::Rc::from(text), deps.clone()),
+                bytes,
             );
         });
     }
@@ -7654,6 +7717,16 @@ fn emit_split_crates(
         deps_cache.insert(deps_key, dep_list);
         deps_cache_dirty = true;
         deps.insert(p.clone(), d);
+    }
+    // Bound split-deps growth (resident + disk): pure
+    // cache, deterministic eviction by key order.
+    if deps_cache.len() > 8192 {
+        let mut keys: Vec<String> = deps_cache.keys().cloned().collect();
+        keys.sort();
+        for k in keys.into_iter().skip(8192) {
+            deps_cache.remove(&k);
+        }
+        deps_cache_dirty = true;
     }
     if deps_cache_dirty {
         if let Ok(json) = serde_json::to_string(&deps_cache) {
@@ -9546,6 +9619,84 @@ fn pipeline_end_to_end_exact_trace_and_cycles() {
     assert_eq!(fetch.borrow().stall_cycles, 3);
     assert_eq!(execute.borrow().regs, [0, 20, 23, 9, 3, 7, 14, 12]);
     assert_eq!(execute.borrow().dropped, 2);
+}
+"#,
+        );
+    }
+    if has("FaultCL") {
+        s.push_str(
+            r#"#[test]
+fn fault_messages_exact_alpha() {
+    let mut c = FaultCL::construct();
+    assert_eq!(c.alpha(3), 3);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.alpha(0)));
+    let e = r.unwrap_err();
+    let msg = e.downcast_ref::<String>().cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+    assert_eq!(msg.as_deref(), Some("fault alpha"));
+}
+
+#[test]
+fn fault_messages_exact_beta() {
+    let mut c = FaultCL::construct();
+    assert_eq!(c.beta(3), 3);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.beta(0)));
+    let e = r.unwrap_err();
+    let msg = e.downcast_ref::<String>().cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+    assert_eq!(msg.as_deref(), Some("fault beta"));
+}
+
+#[test]
+fn fault_messages_exact_gamma() {
+    let mut c = FaultCL::construct();
+    assert_eq!(c.gamma(3), 3);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.gamma(0)));
+    let e = r.unwrap_err();
+    let msg = e.downcast_ref::<String>().cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+    assert_eq!(msg.as_deref(), Some("fault gamma"));
+}
+"#,
+        );
+    }
+    if has("ConstPatCL") {
+        // Lowercase const patterns match the const value, not
+        // bind: a binding arm would match every scrutinee and
+        // return its arm value for all inputs below.
+        s.push_str(
+            r#"#[test]
+fn lowercase_const_patterns_match_value_not_binding() {
+    let mut c = ConstPatCL::construct();
+    // Guard + or-pattern (body sees the const, not scrutinee)
+    // + pure-submodule const.
+    assert_eq!(c.classify(7), 100);
+    assert_eq!(c.classify(9), 7);
+    assert_eq!(c.classify(1), 7);
+    assert_eq!(c.classify(11), 110);
+    assert_eq!(c.classify(0), 1);
+    assert_eq!(c.classify(3), 1);
+    // Imported, duplicate-name qualified, commit action.
+    c.recv(7); c.up(); assert_eq!(c.result, 100);
+    c.recv(9); c.up(); assert_eq!(c.result, 90);
+    c.recv(1); c.up(); assert_eq!(c.result, 10);
+    c.recv(2); c.up(); assert_eq!(c.result, 20);
+    c.recv(0); c.up(); assert_eq!(c.result, 1);
+    // Nested tuple, range bounds, block const, if-let,
+    // associated const, shadow-module binding.
+    assert_eq!(c.classify2(7), 101);
+    assert_eq!(c.classify2(20), 50);
+    assert_eq!(c.classify2(29), 50);
+    assert_eq!(c.classify2(30), 31);
+    assert_eq!(c.classify2(33), 60);
+    assert_eq!(c.classify2(44), 70);
+    assert_eq!(c.classify2(5), 6);
+    assert_eq!(c.classify2(0), 1);
+    // Bool const, negative range bound, let-else.
+    assert_eq!(c.classify3(7, true, -5), 111);
+    assert_eq!(c.classify3(0, false, 1), 0);
+    assert_eq!(c.classify3(7, false, 0), 110);
+    assert_eq!(c.classify3(3, true, -1), 11);
 }
 "#,
         );

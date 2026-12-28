@@ -109,10 +109,25 @@ pub struct FileFragment {
 // so a warm session emit skips fragment file reads and
 // header syn parses for unchanged files.
 thread_local! {
-    static FRAG_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, PathBuf, u64), Rc<FileFragment>>> =
-        std::cell::RefCell::new(crate::hash::FastMap::default());
-    static HEADER_ITEMS_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, u64), Rc<Vec<syn::Item>>>> =
-        std::cell::RefCell::new(crate::hash::FastMap::default());
+    static FRAG_MEMO: std::cell::RefCell<
+        crate::resident::BoundedMemo<(PathBuf, PathBuf, u64), Rc<FileFragment>>,
+    > = std::cell::RefCell::new(crate::resident::BoundedMemo::new(512, 64 << 20));
+    static HEADER_ITEMS_MEMO: std::cell::RefCell<
+        crate::resident::BoundedMemo<(PathBuf, u64), Rc<Vec<syn::Item>>>,
+    > = std::cell::RefCell::new(crate::resident::BoundedMemo::new(512, 64 << 20));
+}
+
+fn fragment_approx_bytes(frag: &FileFragment) -> usize {
+    frag.header_src.len()
+        + frag
+            .bodies
+            .iter()
+            .map(|(_, e)| match &e.info.source {
+                BodySource::Text(t) => t.len() + 128,
+                BodySource::Fragment { len, .. } => *len as usize + 128,
+            })
+            .sum::<usize>()
+        + 4096
 }
 
 pub fn load_fragment_memo(cache_dir: &Path, canon: &Path, file_hash: u64) -> Option<FileFragment> {
@@ -120,12 +135,13 @@ pub fn load_fragment_memo(cache_dir: &Path, canon: &Path, file_hash: u64) -> Opt
         return load_fragment(cache_dir, canon, file_hash);
     }
     let key = (cache_dir.to_path_buf(), canon.to_path_buf(), file_hash);
-    if let Some(f) = FRAG_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+    if let Some(f) = FRAG_MEMO.with(|m| m.borrow_mut().get(&key)) {
         return Some((*f).clone());
     }
     let frag = load_fragment(cache_dir, canon, file_hash)?;
     FRAG_MEMO.with(|m| {
-        m.borrow_mut().insert(key, Rc::new(frag.clone()));
+        let bytes = fragment_approx_bytes(&frag);
+        m.borrow_mut().insert(key, Rc::new(frag.clone()), bytes);
     });
     Some(frag)
 }
@@ -136,6 +152,7 @@ pub fn note_fragment(cache_dir: &Path, canon: &Path, file_hash: u64, frag: &File
             m.borrow_mut().insert(
                 (cache_dir.to_path_buf(), canon.to_path_buf(), file_hash),
                 Rc::new(frag.clone()),
+                fragment_approx_bytes(frag),
             );
         });
     }
@@ -158,12 +175,14 @@ pub fn compute_header_token_hash(items: &[syn::Item]) -> u64 {
 pub fn header_items(canon: &Path, header_src: &str) -> Option<Vec<syn::Item>> {
     if crate::resident::enabled() {
         let key = (canon.to_path_buf(), fast_hash(header_src.as_bytes()));
-        if let Some(items) = HEADER_ITEMS_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+        if let Some(items) = HEADER_ITEMS_MEMO.with(|m| m.borrow_mut().get(&key)) {
             return Some((*items).clone());
         }
         let file = syn::parse_file(header_src).ok()?;
         HEADER_ITEMS_MEMO.with(|m| {
-            m.borrow_mut().insert(key, Rc::new(file.items.clone()));
+            // syn items are several times the source size.
+            let bytes = header_src.len().saturating_mul(4) + 4096;
+            m.borrow_mut().insert(key, Rc::new(file.items.clone()), bytes);
         });
         return Some(file.items);
     }

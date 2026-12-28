@@ -130,6 +130,175 @@ def main():
                 dt, _ = run(["cargo", "test", "-q"], out, env)
                 print(f"verify {out.name}: stub definitions ok, cargo test ok ({dt:.3f}s)")
 
+            # Lowercase const-pattern fixture: patterns naming
+            # lowercase consts must match the const value, not
+            # bind. Objects must exist (compiled, not rustc
+            # fallback bodies, which would also pass the test).
+            const_pat_out = tmp / "const-pat"
+            const_pat_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/const_pat.rs"
+            )
+            run([str(binary), "check", str(const_pat_fixture)], root, env)
+            run(
+                [str(binary), "emit", str(const_pat_fixture), str(const_pat_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_ConstPatCL_up.o",
+                "model_ConstPatCL_classify.o",
+                "model_ConstPatCL_classify2.o",
+                "model_ConstPatCL_classify3.o",
+            ):
+                if not (const_pat_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: const-pat object {obj} missing "
+                        "(action fell back to rustc body)"
+                    )
+            dt, _ = run(["cargo", "test", "-q"], const_pat_out, env)
+            print(f"verify const-pat: check+objects+cargo test ok ({dt:.3f}s)")
+
+            # Fault-code collision auto-salt fixture: forced
+            # unsalted collisions must resolve by salting
+            # only the colliding entries, fault table exact,
+            # warm re-emit byte-identical, and toggling the
+            # knob off in the same out dir must revert to
+            # the normal unsalted objects.
+            fault_out = tmp / "fault-collision"
+            fault_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/fault_collision.rs"
+            )
+            fault_env = dict(env)
+            fault_env["RATCHET_FRONTEND_FAULT_COLLISION_TEST"] = "1"
+
+            def fault_snapshot(out):
+                snap = {}
+                for p in sorted(out.glob("model_*.o")):
+                    snap[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+                snap["src/lib.rs"] = hashlib.sha256(
+                    (out / "src/lib.rs").read_bytes()
+                ).hexdigest()
+                return snap
+
+            run(
+                [str(binary), "emit", str(fault_fixture), str(fault_out)],
+                root,
+                fault_env,
+            )
+            stub = (fault_out / "src/lib.rs").read_text()
+            import re as _re
+
+            arms = _re.findall(r'(\d+) => "fault (alpha|beta|gamma)"', stub)
+            if sorted(m for _, m in arms) != ["alpha", "beta", "gamma"]:
+                raise SystemExit(f"verify FAIL: fault arms {arms}")
+            if len({c for c, _ in arms}) != 3:
+                raise SystemExit(f"verify FAIL: fault codes not distinct {arms}")
+            if dict((m, c) for c, m in arms)["alpha"] != "1000000":
+                raise SystemExit(
+                    f"verify FAIL: keeper alpha renumbered {arms}"
+                )
+            snap1 = fault_snapshot(fault_out)
+            dt, _ = run(["cargo", "test", "-q"], fault_out, fault_env)
+            run(
+                [str(binary), "emit", str(fault_fixture), str(fault_out)],
+                root,
+                fault_env,
+            )
+            if fault_snapshot(fault_out) != snap1:
+                raise SystemExit("verify FAIL: salted warm re-emit not identical")
+            run(
+                [str(binary), "emit", str(fault_fixture), str(fault_out)],
+                root,
+                env,
+            )
+            dt2, _ = run(["cargo", "test", "-q"], fault_out, env)
+            print(
+                "verify fault-collision: auto-salt exact, warm identical, "
+                f"knob-off revert ok ({dt + dt2:.3f}s)"
+            )
+
+            # Resident memo eviction: serve session with
+            # memo caps forced tiny (constant eviction) must
+            # produce byte-identical output to one-shot
+            # emits across toggle edits; instantiation
+            # per-key cache files must prune to the cap.
+            evict_model = tmp / "evict-model.rs"
+            evict_src = const_pat_fixture.read_text()
+            evict_model.write_text(evict_src)
+            evict_out = tmp / "evict-serve"
+            evict_env = dict(env)
+            evict_env["RATCHET_FRONTEND_MEMO_MAX_ENTRIES"] = "2"
+            evict_env["RATCHET_FRONTEND_MEMO_MAX_BYTES"] = "1024"
+            proc = subprocess.Popen(
+                [str(binary), "serve", "emit", str(evict_model), str(evict_out)],
+                cwd=root,
+                env=evict_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = proc.stdout.readline()
+                if not ready.startswith("ready ok"):
+                    raise SystemExit(f"verify FAIL: evict serve {ready!r}")
+                snap_a = fault_snapshot(evict_out)
+                for edited in (
+                    evict_src.replace("magic_op: u32 = 7", "magic_op: u32 = 8"),
+                    evict_src,
+                ):
+                    evict_model.write_text(edited)
+                    proc.stdin.write("emit\n")
+                    proc.stdin.flush()
+                    reply = proc.stdout.readline()
+                    if not reply.startswith("ok"):
+                        raise SystemExit(f"verify FAIL: evict emit {reply!r}")
+                    ref_out = tmp / "evict-ref"
+                    shutil.rmtree(ref_out, ignore_errors=True)
+                    run(
+                        [str(binary), "emit", str(evict_model), str(ref_out)],
+                        root,
+                        env,
+                    )
+                    if fault_snapshot(evict_out) != fault_snapshot(ref_out):
+                        raise SystemExit(
+                            "verify FAIL: eviction session output differs "
+                            "from one-shot"
+                        )
+                if fault_snapshot(evict_out) != snap_a:
+                    raise SystemExit("verify FAIL: toggle-back output differs")
+            finally:
+                try:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=30)
+                except Exception:
+                    proc.kill()
+            print("verify resident-eviction: tiny-cap serve byte-identical")
+
+            inst_out = tmp / "inst-prune"
+            inst_cache = inst_out / ".ratchet-cache"
+            inst_cache.mkdir(parents=True)
+            for i in range(20):
+                fake = inst_cache / f"model_instantiations_{i:016x}.json"
+                fake.write_text("[0,[]]")
+                os.utime(fake, (1_000_000 + i, 1_000_000 + i))
+            inst_env = dict(env)
+            inst_env["RATCHET_FRONTEND_INST_CACHE_MAX_FILES"] = "4"
+            run(
+                [str(binary), "emit", str(const_pat_fixture), str(inst_out)],
+                root,
+                inst_env,
+            )
+            remaining = list(inst_cache.glob("model_instantiations_*.json"))
+            if len(remaining) > 4:
+                raise SystemExit(
+                    f"verify FAIL: instantiation cache not pruned "
+                    f"({len(remaining)} files)"
+                )
+            print(
+                f"verify instantiation-prune: {len(remaining)} files <= cap 4"
+            )
+
             # Response-file relink gate: a body-only model edit
             # must leave the stub byte-identical, change one
             # object, and relink the test binary without

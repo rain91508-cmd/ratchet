@@ -123,6 +123,404 @@ fn const_lookup_path<'a>(
     }
     const_lookup(shared, segs.last().unwrap())
 }
+
+/// Consts brought into scope by `use` items that the module
+/// name map does not already resolve (relative-path imports,
+/// globs, external imports). Pattern idents are resolved
+/// against this plus the module map and block consts: a name
+/// that denotes an in-scope const is a const pattern at any
+/// casing, and a name that might denote one we cannot
+/// resolve (external glob, unresolved import) is an honest
+/// fallback, never a guessed binding.
+#[derive(Clone, Default)]
+struct ConstScope {
+    /// Leaf name -> const value, or why it cannot be matched
+    /// against (non-scalar / unevaluated / ambiguous).
+    imports: FastMap<String, Result<i128, String>>,
+    /// Leaf names imported from somewhere we cannot resolve
+    /// to a known const/type/fn: a pattern with this name
+    /// might be an external const pattern.
+    unresolved: FastSet<String>,
+    /// Glob-import target modules (anchored paths).
+    globs: Vec<Vec<String>>,
+    /// A glob import whose target is not a known module or
+    /// type: it could bring any const name into scope.
+    external_glob: bool,
+}
+
+/// Anchor a use/pattern path at `current` module:
+/// returns (module, leaf name). Relative paths anchor at
+/// the current module (2018 uniform paths).
+fn anchor_const_path(current: &[String], segs: &[String]) -> Option<(Vec<String>, String)> {
+    if segs.is_empty() {
+        return None;
+    }
+    let (mut module, rest): (Vec<String>, &[String]) = match segs[0].as_str() {
+        "crate" => (Vec::new(), &segs[1..]),
+        "self" => (current.to_vec(), &segs[1..]),
+        "super" => {
+            let mut m = current.to_vec();
+            let mut i = 0;
+            while segs.get(i).map(|x| x.as_str()) == Some("super") {
+                m.pop();
+                i += 1;
+            }
+            (m, &segs[i..])
+        }
+        _ => (current.to_vec(), segs),
+    };
+    let (name, mid) = rest.split_last()?;
+    module.extend(mid.iter().cloned());
+    Some((module, name.clone()))
+}
+
+/// Anchor a glob prefix at `current`: the target module
+/// (or type) path.
+fn anchor_glob_path(current: &[String], segs: &[String]) -> Vec<String> {
+    match segs.first().map(|x| x.as_str()) {
+        Some("crate") => segs[1..].to_vec(),
+        Some("self") => {
+            let mut m = current.to_vec();
+            m.extend(segs[1..].iter().cloned());
+            m
+        }
+        Some("super") => {
+            let mut m = current.to_vec();
+            let mut i = 0;
+            while segs.get(i).map(|x| x.as_str()) == Some("super") {
+                m.pop();
+                i += 1;
+            }
+            m.extend(segs[i..].iter().cloned());
+            m
+        }
+        _ => {
+            let mut m = current.to_vec();
+            m.extend(segs.iter().cloned());
+            m
+        }
+    }
+}
+
+/// Const definition visible as `name` in `module`: its own
+/// definition, or a re-export recorded in the module map
+/// (pure submodules also see the parent map, matching
+/// merged_name_map).
+fn const_def_in_module(
+    shared: &Shared,
+    module: &[String],
+    name: &str,
+) -> Option<crate::model::ConstDef> {
+    if let Some(cd) = shared
+        .model
+        .consts_by_module
+        .get(&(module.to_vec(), name.to_string()))
+    {
+        return Some(cd.clone());
+    }
+    let mut maps: Vec<&FastMap<String, String>> = Vec::new();
+    if module.last().map(|x| x.as_str()) == Some("pure") && module.len() > 1 {
+        if let Some(m) = shared.model.module_maps.get(&module[..module.len() - 1]) {
+            maps.push(m);
+        }
+    }
+    if let Some(m) = shared.model.module_maps.get(module) {
+        maps.push(m);
+    }
+    // Own-module map wins over the parent map.
+    for map in maps.iter().rev() {
+        if let Some(key) = map.get(name) {
+            if let Some(cd) = shared.model.consts.get(key) {
+                return Some(cd.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Strict qualified const resolution for pattern/import
+/// paths: anchored exact module, then a unique suffix
+/// match through re-exporting modules. No bare-name
+/// fallback: that conflates same-name consts in other
+/// modules (and bindings that shadow them).
+fn const_def_for_path(
+    shared: &Shared,
+    current: &[String],
+    segs: &[String],
+) -> Option<crate::model::ConstDef> {
+    let (module, name) = anchor_const_path(current, segs)?;
+    if let Some(cd) = const_def_in_module(shared, &module, &name) {
+        return Some(cd);
+    }
+    // Unique suffix match: `lsq_v2::store_unit::X` written
+    // from a module where the anchored path does not exist
+    // but exactly one definition ends with that path.
+    let key = segs
+        .iter()
+        .skip_while(|x| matches!(x.as_str(), "crate" | "self" | "super"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("::");
+    if !key.contains("::") {
+        return None;
+    }
+    let suffix = format!("::{key}");
+    let mut found: Option<crate::model::ConstDef> = None;
+    for ((path, n), cd) in &shared.model.consts_by_module {
+        let qualified = if path.is_empty() {
+            n.clone()
+        } else {
+            format!("{}::{n}", path.join("::"))
+        };
+        if qualified.ends_with(&suffix) {
+            if let Some(prev) = &found {
+                if prev.value != cd.value || prev.ty != cd.ty {
+                    return None;
+                }
+            } else {
+                found = Some(cd.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Value of a const definition as a match pattern, or why
+/// it cannot be matched against in compiled code.
+fn const_def_pat_value(cd: &crate::model::ConstDef, name: &str) -> Result<i128, String> {
+    if !cd.ty.is_scalar() {
+        return Err(format!(
+            "const pattern `{name}` has non-scalar type {}; \
+             matching against it is not supported in compiled code",
+            cd.ty.key()
+        ));
+    }
+    if !cd.value_known {
+        return Err(format!(
+            "const pattern `{name}`: initializer does not evaluate \
+             in the frontend const evaluator"
+        ));
+    }
+    Ok(cd.value)
+}
+
+/// Associated const `Type::name` (last two segments) as a
+/// pattern value, evaluated in the current const context.
+fn assoc_const_pat_value(
+    shared: &Shared,
+    state: &State,
+    segs: &[String],
+) -> Option<Result<i128, String>> {
+    if segs.len() < 2 {
+        return None;
+    }
+    let tname = &segs[segs.len() - 2];
+    let cname = &segs[segs.len() - 1];
+    let mut keys = vec![tname.clone()];
+    if tname == "Self" {
+        if !state.comp_name.is_empty() {
+            keys.push(state.comp_name.clone());
+        }
+        if let Some(it) = &state.impl_type {
+            keys.push(it.clone());
+        }
+    }
+    let resolved = crate::types::resolve_name(tname);
+    if resolved != *tname {
+        keys.push(resolved);
+    }
+    if let Some(key) = state.name_map.get(tname.as_str()) {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    for key in keys {
+        if let Some((ty, expr)) = shared
+            .model
+            .assoc_consts
+            .get(&(key, cname.clone()))
+            .cloned()
+        {
+            if !ty.is_scalar() {
+                return Some(Err(format!(
+                    "const pattern `{tname}::{cname}` has non-scalar type {}",
+                    ty.key()
+                )));
+            }
+            let consts = state_const_vals(shared, state);
+            let mut types: FastMap<String, Ty> = FastMap::default();
+            for (n, cd) in &shared.model.consts {
+                types.insert(n.clone(), cd.ty.clone());
+            }
+            for (n, t) in &state.const_types {
+                types.insert(n.clone(), t.clone());
+            }
+            return Some(
+                eval_const_expr(&expr, &consts, &types, Some(&ty))
+                    .map(|(v, _)| v)
+                    .map_err(|e| format!("const pattern `{tname}::{cname}`: {e}")),
+            );
+        }
+    }
+    None
+}
+
+/// Record one `use` tree into a const scope. `current` is
+/// the module the use item lives in.
+fn record_use_tree(
+    shared: &Shared,
+    state: &State,
+    scope: &mut ConstScope,
+    tree: &syn::UseTree,
+    prefix: &[String],
+    current: &[String],
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            let mut next = prefix.to_vec();
+            next.push(p.ident.to_string());
+            record_use_tree(shared, state, scope, &p.tree, &next, current);
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                record_use_tree(shared, state, scope, t, prefix, current);
+            }
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.to_vec();
+            full.push(n.ident.to_string());
+            record_import(shared, state, scope, &full, &n.ident.to_string(), current);
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.to_vec();
+            full.push(r.ident.to_string());
+            record_import(shared, state, scope, &full, &r.rename.to_string(), current);
+        }
+        syn::UseTree::Glob(_) => {
+            let target = anchor_glob_path(current, prefix);
+            let known_module = shared.model.module_maps.contains_key(&target)
+                || shared
+                    .model
+                    .module_maps
+                    .keys()
+                    .any(|k| k.len() > target.len() && k[..target.len()] == target[..])
+                || shared
+                    .model
+                    .consts_by_module
+                    .keys()
+                    .any(|(path, _)| path == &target);
+            // Glob of a known type (`use Op::*`): variants
+            // are handled by the enum-variant pattern paths.
+            let known_type = target.last().map(|last| {
+                shared.model.enums.contains_key(last)
+                    || shared.model.structs.contains_key(last)
+                    || state.name_map.contains_key(last.as_str())
+            }) == Some(true);
+            if known_module || known_type {
+                if !scope.globs.contains(&target) {
+                    scope.globs.push(target);
+                }
+            } else {
+                scope.external_glob = true;
+            }
+        }
+    }
+}
+
+fn record_import(
+    shared: &Shared,
+    state: &State,
+    scope: &mut ConstScope,
+    full: &[String],
+    leaf: &str,
+    current: &[String],
+) {
+    let resolved = const_def_for_path(shared, current, full)
+        .map(|cd| const_def_pat_value(&cd, leaf))
+        .or_else(|| assoc_const_pat_value(shared, state, full));
+    match resolved {
+        Some(v) => {
+            match scope.imports.get(leaf) {
+                Some(prev) if *prev != v => {
+                    scope.imports.insert(
+                        leaf.to_string(),
+                        Err(format!("ambiguous const import `{leaf}`")),
+                    );
+                }
+                _ => {
+                    scope.imports.insert(leaf.to_string(), v);
+                }
+            }
+            scope.unresolved.remove(leaf);
+        }
+        None => {
+            // Known non-const items (types, fns) do not make
+            // a pattern ident a const pattern; anything else
+            // might be an external const.
+            let key_is_leaf = |k: &String| k == leaf || k.rsplit("::").next() == Some(leaf);
+            let known_non_const = shared.model.structs.keys().any(key_is_leaf)
+                || shared.model.enums.keys().any(key_is_leaf)
+                || shared.model.helper_fns.contains_key(leaf)
+                || shared.model.helper_overloads.contains_key(leaf)
+                || shared.model.type_aliases.keys().any(key_is_leaf)
+                || shared.model.plain_fns.iter().any(|f| f == leaf)
+                || state.name_map.contains_key(leaf);
+            if !known_non_const && !scope.imports.contains_key(leaf) {
+                scope.unresolved.insert(leaf.to_string());
+            }
+        }
+    }
+}
+
+/// Module-level const scope for the current function,
+/// memoized per model (module set is finite; a model-key
+/// change resets, like merged_name_map).
+fn module_const_scope(shared: &Shared, state: &State) -> std::rc::Rc<ConstScope> {
+    thread_local! {
+        static MEMO: std::cell::RefCell<
+            Option<((u64, u64), FastMap<Vec<String>, std::rc::Rc<ConstScope>>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    let model_key = (shared.model.header_hash, shared.model.foreign_hash);
+    let hit = MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.as_mut() {
+            Some((k, map)) if *k == model_key => map.get(&state.const_module_path).cloned(),
+            _ => {
+                *m = Some((model_key, FastMap::default()));
+                None
+            }
+        }
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let mut scope = ConstScope::default();
+    let mut paths = vec![state.const_module_path.clone()];
+    if state.const_module_path.last().map(|x| x.as_str()) == Some("pure")
+        && state.const_module_path.len() > 1
+    {
+        paths.push(state.const_module_path[..state.const_module_path.len() - 1].to_vec());
+    }
+    for (path, item) in &shared.model.module_items {
+        if !paths.contains(path) {
+            continue;
+        }
+        if let syn::Item::Use(u) = item {
+            record_use_tree(shared, state, &mut scope, &u.tree, &[], path);
+        }
+    }
+    let scope = std::rc::Rc::new(scope);
+    MEMO.with(|m| {
+        if let Some((k, map)) = m.borrow_mut().as_mut() {
+            if *k == model_key {
+                map.insert(state.const_module_path.clone(), scope.clone());
+            }
+        }
+    });
+    scope
+}
+
 const FAULT_REM_ZERO: i32 = 3006;
 const FAULT_REM_OVERFLOW: i32 = 3007;
 const FAULT_NEG_OVERFLOW: i32 = 3008;
@@ -184,6 +582,10 @@ struct Shared<'a> {
     /// ordinal within the entry, so adding/removing other
     /// entries never renumbers this entry's faults.
     fault_identity: String,
+    /// Collision salt (0 = unsalted, the historical codes).
+    /// Nonzero only when emit_object re-compiles this entry
+    /// to resolve a fault-code collision; see alloc_fault.
+    fault_salt: u32,
     assert_ordinal: u32,
     oob_codes: FastMap<usize, i32>,
     oob_ordinal: u32,
@@ -272,6 +674,20 @@ struct State {
     terminated: bool,
     const_values: FastMap<String, i128>,
     const_types: FastMap<String, Ty>,
+    /// Block-scoped `const` items currently in scope: these
+    /// (unlike const generic parameters, also in
+    /// const_values) may be used as match patterns.
+    pattern_consts: FastSet<String>,
+    /// Block-scoped `use` imports (see ConstScope).
+    const_scope: ConstScope,
+    /// Module name map for this function (definitions +
+    /// imports of its module), for const-pattern resolution.
+    name_map: std::rc::Rc<FastMap<String, String>>,
+    /// Defining module for const-pattern scope. Differs from
+    /// module_path for pure helpers, whose name resolution
+    /// falls back to the parent module but whose own consts
+    /// are defined in the `pure` submodule.
+    const_module_path: Vec<String>,
     type_subst: FastMap<String, Ty>,
     impl_type: Option<String>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
@@ -996,6 +1412,34 @@ fn emit_dynamic_fault(
     switch_block(builder, state, ok_block);
 }
 
+thread_local! {
+    /// Salt for the entry currently compiling on this
+    /// thread (set by run_job_once from Job::fault_salt).
+    static FAULT_SALT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn current_fault_salt() -> u32 {
+    FAULT_SALT.with(|c| c.get())
+}
+
+/// Test knob: force every unsalted dynamic fault code to
+/// 1_000_000 so emit_object's collision auto-salt path is
+/// exercised deterministically. Salted retries hash
+/// normally. Cache keys and the stub manifest version
+/// include this flag, so toggling it never reuses objects
+/// compiled under the other mode.
+pub(crate) fn fault_collision_test() -> bool {
+    std::env::var_os("RATCHET_FRONTEND_FAULT_COLLISION_TEST").is_some()
+}
+
+fn cache_version_tag() -> String {
+    if fault_collision_test() {
+        format!("{CACHE_VERSION}-faulttest")
+    } else {
+        CACHE_VERSION.to_string()
+    }
+}
+
 /// Allocate a dynamic fault code for `msg` in the entry
 /// being compiled. The code is a pure function of the
 /// entry identity, fault kind, and ordinal within the
@@ -1007,8 +1451,12 @@ fn emit_dynamic_fault(
 /// only on a ~31-bit hash collision; emit_object detects
 /// a same-code/different-message collision and fails
 /// loudly instead of silently mapping to the wrong
-/// message (renaming the entry or editing the site
-/// rehashes it).
+/// message. emit_object auto-resolves a collision by
+/// re-compiling only the colliding entries (all but the
+/// lexicographically first fault identity) with a
+/// deterministic nonzero salt mixed into this hash; every
+/// other entry keeps its unsalted codes, so the fault
+/// table stays exact and no other object changes.
 fn alloc_fault(shared: &mut Shared, kind: &str, msg: String) -> i32 {
     let ordinal = if kind == "oob" {
         let o = shared.oob_ordinal;
@@ -1019,11 +1467,19 @@ fn alloc_fault(shared: &mut Shared, kind: &str, msg: String) -> i32 {
         shared.assert_ordinal += 1;
         o
     };
+    if shared.fault_salt == 0 && fault_collision_test() {
+        shared.faults.push((1_000_000, msg));
+        return 1_000_000;
+    }
     let mut h = crate::hash::FastHasher::new();
     h.write_str("fault-v1");
     h.write_str(&shared.fault_identity);
     h.write_str(kind);
     h.write_u64(ordinal as u64);
+    if shared.fault_salt != 0 {
+        h.write_str("salt");
+        h.write_u64(shared.fault_salt as u64);
+    }
     let code = 1_000_000 + (h.finish() % 1_999_000_000) as i32;
     shared.faults.push((code, msg));
     code
@@ -1713,6 +2169,7 @@ fn register_item_const(
         .map_err(|e| format!("const item `{}`: {e}", c.ident))?;
     state.const_values.insert(c.ident.to_string(), value);
     state.const_types.insert(c.ident.to_string(), ty);
+    state.pattern_consts.insert(c.ident.to_string());
     Ok(())
 }
 
@@ -1736,10 +2193,11 @@ fn register_inner_items(
             syn::Item::Const(_) | syn::Item::Type(_) => {}
             syn::Item::Fn(f) => inner_fns.push(f),
             syn::Item::Use(u) => {
-                // Plain imports need no registration: model name
-                // resolution is already global by bare name.
-                // Renames would change what a name means, so
-                // they fall back honestly.
+                // Record imports for const-pattern resolution
+                // (a lowercase const imported here is a const
+                // pattern, not a binding). Renames would change
+                // what a name means for expression resolution,
+                // so they fall back honestly.
                 fn check_tree(tree: &syn::UseTree) -> Result<(), String> {
                     match tree {
                         syn::UseTree::Rename(_) => {
@@ -1755,6 +2213,12 @@ fn register_inner_items(
                     }
                 }
                 check_tree(&u.tree)?;
+                let current = state.module_path.clone();
+                // record_use_tree borrows state immutably while
+                // mutating the scope: work on a clone, then swap.
+                let mut scope = state.const_scope.clone();
+                record_use_tree(shared, state, &mut scope, &u.tree, &[], &current);
+                state.const_scope = scope;
             }
             syn::Item::Static(_) => {
                 return Err("static item in CL body".to_string());
@@ -2013,6 +2477,8 @@ fn lower_block(
     // block cannot observe them.
     let saved_const_values = state.const_values.clone();
     let saved_const_types = state.const_types.clone();
+    let saved_pattern_consts = state.pattern_consts.clone();
+    let saved_const_scope = state.const_scope.clone();
     let saved_type_subst = state.type_subst.clone();
     // Rust items are usable before their declaration point in
     // the block, so register them up front. Consts may refer
@@ -2120,6 +2586,8 @@ fn lower_block(
     }
     state.const_values = saved_const_values;
     state.const_types = saved_const_types;
+    state.pattern_consts = saved_pattern_consts;
+    state.const_scope = saved_const_scope;
     state.type_subst = saved_type_subst;
     state.pop_scope();
     Ok(tail.unwrap_or(Val {
@@ -10250,6 +10718,10 @@ fn compile_closure_fn_predeclared(
         terminated: false,
         const_values: outer.const_values.clone(),
         const_types: outer.const_types.clone(),
+        pattern_consts: outer.pattern_consts.clone(),
+        const_scope: outer.const_scope.clone(),
+        name_map: outer.name_map.clone(),
+        const_module_path: outer.const_module_path.clone(),
         type_subst: outer.type_subst.clone(),
         impl_type: outer.impl_type.clone(),
         drain_iters: vec![FastMap::default()],
@@ -11511,28 +11983,131 @@ fn lower_if(
 }
 
 
-/// Value of a scalar const used as a match pattern, if `name`
-/// resolves to one. A pattern ident naming an in-scope const is
-/// a const pattern (equality test), not a binding; treating it
-/// as a binding makes the first such arm match unconditionally
-/// (Nova `match opc { OPCLASS_INT_ALU => .., _ => Unknown }`
-/// classified op_class 0 as IntAluRr, so zero halfwords retired
-/// as NOPs instead of faulting illegal). Bindings are
-/// conventionally lowercase and consts SCREAMING_CASE; require
-/// an uppercase letter so a lowercase binding that happens to
-/// share a name with an unrelated const stays a binding.
-fn const_pat_value(shared: &Shared, state: &State, name: &str) -> Option<i128> {
-    if !name.chars().any(|c| c.is_ascii_uppercase()) {
-        return None;
+/// Resolve a pattern ident against the consts in scope:
+/// Ok(Some(v)) = const pattern matching value v (any
+/// casing: a lowercase const is still a const pattern, not
+/// a binding); Ok(None) = a binding (no in-scope const of
+/// that name; a same-name const in another module that is
+/// not imported does not count); Err = the name denotes,
+/// or might denote, a const we cannot match against
+/// exactly (non-scalar, unevaluated, ambiguous import,
+/// external glob, const generic parameter) — honest
+/// fallback instead of a guessed binding.
+///
+/// Scope, in priority order: block `const` items, explicit
+/// block/module imports and module definitions (name map),
+/// then glob imports. A binding that shadows an in-scope
+/// const is a Rust error, so no valid binding is lost.
+fn const_pat_value(shared: &Shared, state: &State, name: &str) -> Result<Option<i128>, String> {
+    if state.pattern_consts.contains(name) {
+        return Ok(state.const_values.get(name).copied());
     }
-    if let Some(v) = state.const_values.get(name) {
-        return Some(*v);
+    if state.const_values.contains_key(name) {
+        return Err(format!(
+            "const generic parameter `{name}` cannot be used as a match pattern"
+        ));
     }
-    let c = const_lookup(shared, name)?;
-    if c.ty.is_scalar() {
-        Some(c.value)
-    } else {
-        None
+    // Explicit candidates: (tier, result). Lower tier wins;
+    // conflicting results at the winning tier are ambiguous.
+    let mut candidates: Vec<(u8, Result<i128, String>)> = Vec::new();
+    if let Some(v) = state.const_scope.imports.get(name) {
+        candidates.push((0, v.clone()));
+    }
+    if let Some(key) = state.name_map.get(name) {
+        if let Some(cd) = shared.model.consts.get(key) {
+            candidates.push((1, const_def_pat_value(cd, name)));
+        }
+    }
+    // Const defined in the function's own module (covers
+    // pure-submodule consts, which the parent name map does
+    // not carry).
+    if let Some(cd) = const_def_in_module(shared, &state.const_module_path, name) {
+        candidates.push((1, const_def_pat_value(&cd, name)));
+    }
+    let module_scope = module_const_scope(shared, state);
+    if let Some(v) = module_scope.imports.get(name) {
+        candidates.push((1, v.clone()));
+    }
+    // Glob candidates.
+    let mut glob_candidates: Vec<(u8, Result<i128, String>)> = Vec::new();
+    for (tier, scope) in [(2u8, &state.const_scope), (3u8, &*module_scope)] {
+        for target in &scope.globs {
+            if let Some(cd) = const_def_in_module(shared, target, name) {
+                glob_candidates.push((tier, const_def_pat_value(&cd, name)));
+            }
+        }
+    }
+    let external_glob = state.const_scope.external_glob || module_scope.external_glob;
+    if candidates.is_empty() {
+        if state.const_scope.unresolved.contains(name)
+            || module_scope.unresolved.contains(name)
+        {
+            return Err(format!(
+                "pattern `{name}` is imported from a path the frontend \
+                 cannot resolve; it might be a const pattern"
+            ));
+        }
+        candidates = glob_candidates;
+        if candidates.is_empty() {
+            if external_glob {
+                return Err(format!(
+                    "pattern `{name}` might be a const brought in by a \
+                     glob import the frontend cannot resolve"
+                ));
+            }
+            return Ok(None);
+        }
+        if external_glob {
+            return Err(format!(
+                "pattern `{name}` might also be a const brought in by a \
+                 glob import the frontend cannot resolve"
+            ));
+        }
+    }
+    let best_tier = candidates.iter().map(|(t, _)| *t).min().unwrap();
+    let mut winner: Option<Result<i128, String>> = None;
+    for (tier, v) in candidates {
+        if tier != best_tier {
+            continue;
+        }
+        match &winner {
+            None => winner = Some(v),
+            Some(prev) if *prev != v => {
+                return Err(format!("ambiguous const pattern `{name}`"));
+            }
+            _ => {}
+        }
+    }
+    winner.unwrap().map(Some)
+}
+
+/// Value of a qualified const path used as a match pattern
+/// (`codes::other_op`, `crate::codes::other_op`,
+/// `Type::assoc_op`): a path pattern is never a binding,
+/// so failure to resolve is an honest fallback.
+fn const_pat_path_value(
+    shared: &Shared,
+    state: &State,
+    segs: &[String],
+) -> Result<i128, String> {
+    if segs.len() == 1 {
+        return const_pat_value(shared, state, &segs[0])?
+            .ok_or_else(|| format!("unsupported match pattern path `{}`", segs[0]));
+    }
+    let module_const = const_def_for_path(shared, &state.const_module_path, segs)
+        .map(|cd| const_def_pat_value(&cd, &segs.join("::")));
+    let assoc_const = assoc_const_pat_value(shared, state, segs);
+    match (module_const, assoc_const) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "ambiguous const pattern path `{}`",
+            segs.join("::")
+        )),
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => Err(format!(
+            "unsupported match pattern path `{}`",
+            segs.join("::")
+        )),
     }
 }
 
@@ -11740,6 +12315,18 @@ fn pat_cond_inner(
     match pat {
         syn::Pat::Wild(_) => Ok(None),
         syn::Pat::Ident(pi) => {
+            if pi.by_ref.is_some() || pi.mutability.is_some() || pi.subpat.is_some() {
+                // `ref x` / `mut x` / `x @ pat` bind x; a
+                // binding cannot shadow an in-scope const
+                // (Rust error), so a const here is a fallback,
+                // not a binding.
+                if const_pat_value(shared, state, &pi.ident.to_string())?.is_some() {
+                    return Err(format!(
+                        "pattern binding `{}` shadows an in-scope const",
+                        pi.ident
+                    ));
+                }
+            }
             if let Some((_, sub)) = &pi.subpat {
                 // `x @ pat`: the condition is pat's.
                 return pat_cond(builder, module, shared, state, sub, ty, addr);
@@ -11768,25 +12355,44 @@ fn pat_cond_inner(
                         )?;
                         Ok(Some(builder.ins().icmp(IntCC::Equal, actual, tag)))
                     }
-                    None => Ok(None),
-                }
-            } else if ty.is_scalar() {
-                match const_pat_value(shared, state, &pi.ident.to_string()) {
-                    Some(v) => Ok(Some(const_pat_cond(builder, ty, addr, v)?)),
-                    None => Ok(None),
+                    None => {
+                        // Not a variant: a const pattern (enum
+                        // consts are non-scalar and already Err
+                        // in resolution) or a binding.
+                        match const_pat_value(shared, state, &vname)? {
+                            Some(_) => Err(format!(
+                                "const pattern `{vname}` on enum scrutinee"
+                            )),
+                            None => Ok(None),
+                        }
+                    }
                 }
             } else {
-                Ok(None)
+                match const_pat_value(shared, state, &pi.ident.to_string())? {
+                    Some(v) if ty.is_scalar() => {
+                        Ok(Some(const_pat_cond(builder, ty, addr, v)?))
+                    }
+                    Some(_) => Err(format!(
+                        "const pattern `{}` on non-scalar scrutinee {}",
+                        pi.ident,
+                        ty.key()
+                    )),
+                    None => Ok(None),
+                }
             }
         }
         syn::Pat::Path(p) => {
-            let name = p
+            let segs: Vec<String> = p
                 .path
                 .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            if ty.is_option() && name == "None" {
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            let name = segs.last().cloned().unwrap_or_default();
+            let is_none_path = name == "None"
+                && (segs.len() == 1
+                    || segs.get(segs.len() - 2).map(|x| x.as_str()) == Some("Option"));
+            if ty.is_option() && is_none_path {
                 let fname = option_helper(shared, ty, "is_some")?;
                 let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[addr])?;
                 let zero = builder.ins().iconst(types::I32, 0);
@@ -11808,13 +12414,17 @@ fn pat_cond_inner(
                     }
                     None => Err(format!("unsupported match pattern path `{name}`")),
                 }
-            } else if ty.is_scalar() {
-                match const_pat_value(shared, state, &name) {
-                    Some(v) => Ok(Some(const_pat_cond(builder, ty, addr, v)?)),
-                    None => Err(format!("unsupported match pattern path `{name}`")),
-                }
             } else {
-                Err("unsupported match pattern path".to_string())
+                let v = const_pat_path_value(shared, state, &segs)?;
+                if ty.is_scalar() {
+                    Ok(Some(const_pat_cond(builder, ty, addr, v)?))
+                } else {
+                    Err(format!(
+                        "const pattern path `{}` on non-scalar scrutinee {}",
+                        segs.join("::"),
+                        ty.key()
+                    ))
+                }
             }
         }
         syn::Pat::TupleStruct(ts) => {
@@ -11965,21 +12575,55 @@ fn pat_cond_inner(
                         load_scalar(builder, &v)
                     }
                     syn::Expr::Path(pp) => {
-                        let name = pp
+                        let segs: Vec<String> = pp
                             .path
                             .segments
-                            .last()
-                            .map(|s| s.ident.to_string())
-                            .unwrap_or_default();
-                        let v = const_pat_value(shared, state, &name)
-                            .ok_or_else(|| format!("unsupported range pattern bound `{name}`"))?;
+                            .iter()
+                            .map(|x| x.ident.to_string())
+                            .collect();
+                        let v = const_pat_path_value(shared, state, &segs).map_err(|e| {
+                            format!("unsupported range pattern bound: {e}")
+                        })?;
                         emit_iconst(builder, ty, v)
                     }
                     syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
-                        // Negative literal bound, e.g. `-5..=5`.
+                        // Negative bound, e.g. `-5..=5`, `-lo_op..=hi_op`.
+                        if let syn::Expr::Path(pp) = &*u.expr {
+                            let segs: Vec<String> = pp
+                                .path
+                                .segments
+                                .iter()
+                                .map(|x| x.ident.to_string())
+                                .collect();
+                            let v = const_pat_path_value(shared, state, &segs)
+                                .map_err(|e| {
+                                    format!("unsupported range pattern bound: {e}")
+                                })?;
+                            return emit_iconst(builder, ty, -v);
+                        }
                         let consts = state_const_vals(shared, state);
                         let (v, _) = eval_const_expr(expr, &consts, &state.const_types, Some(ty))?;
                         emit_iconst(builder, ty, v)
+                    }
+                    syn::Expr::Paren(p) => {
+                        // Parenthesized bound: recurse via a
+                        // one-off evaluation of the inner expr.
+                        match &*p.expr {
+                            syn::Expr::Path(pp) => {
+                                let segs: Vec<String> = pp
+                                    .path
+                                    .segments
+                                    .iter()
+                                    .map(|x| x.ident.to_string())
+                                    .collect();
+                                let v = const_pat_path_value(shared, state, &segs)
+                                    .map_err(|e| {
+                                        format!("unsupported range pattern bound: {e}")
+                                    })?;
+                                emit_iconst(builder, ty, v)
+                            }
+                            _ => Err("unsupported range pattern bound".to_string()),
+                        }
                     }
                     _ => Err("unsupported range pattern bound".to_string()),
                 }
@@ -12220,28 +12864,52 @@ fn lower_match(
                             },
                         )?;
                         cond = Some(builder.ins().icmp(IntCC::Equal, actual, tag));
+                    } else if const_pat_value(shared, state, &ident)?.is_some() {
+                        return Err(format!(
+                            "const pattern `{ident}` on enum scrutinee"
+                        ));
                     } else {
                         bind_ident = Some(ident);
                     }
-                } else if scrut_ty.is_scalar()
-                    && pi.by_ref.is_none()
-                    && pi.subpat.is_none()
-                    && const_pat_value(shared, state, &ident).is_some()
-                {
-                    let v = const_pat_value(shared, state, &ident).unwrap();
-                    cond = Some(const_pat_cond(builder, &scrut_ty, scrut_addr, v)?);
-                } else {
+                } else if pi.by_ref.is_some() || pi.mutability.is_some() {
+                    if const_pat_value(shared, state, &ident)?.is_some() {
+                        return Err(format!(
+                            "pattern binding `{ident}` shadows an in-scope const"
+                        ));
+                    }
                     bind_ident = Some(ident);
+                } else {
+                    match const_pat_value(shared, state, &ident)? {
+                        Some(v) if scrut_ty.is_scalar() => {
+                            cond = Some(const_pat_cond(
+                                builder,
+                                &scrut_ty,
+                                scrut_addr,
+                                v,
+                            )?);
+                        }
+                        Some(_) => {
+                            return Err(format!(
+                                "const pattern `{ident}` on non-scalar scrutinee {}",
+                                scrut_ty.key()
+                            ));
+                        }
+                        None => bind_ident = Some(ident),
+                    }
                 }
             }
             syn::Pat::Path(p) => {
-                let vname = p
+                let segs: Vec<String> = p
                     .path
                     .segments
-                    .last()
-                    .map(|s| s.ident.to_string())
-                    .unwrap_or_default();
-                if scrut_ty.is_option() && vname == "None" {
+                    .iter()
+                    .map(|x| x.ident.to_string())
+                    .collect();
+                let vname = segs.last().cloned().unwrap_or_default();
+                let is_none_path = vname == "None"
+                    && (segs.len() == 1
+                        || segs.get(segs.len() - 2).map(|x| x.as_str()) == Some("Option"));
+                if scrut_ty.is_option() && is_none_path {
                     let fname = option_helper(shared, &scrut_ty, "is_some")?;
                     let res = call_extern(
                         builder,
@@ -12270,13 +12938,16 @@ fn lower_match(
                         },
                     )?;
                     cond = Some(builder.ins().icmp(IntCC::Equal, actual, tag));
-                } else if scrut_ty.is_scalar()
-                    && const_pat_value(shared, state, &vname).is_some()
-                {
-                    let v = const_pat_value(shared, state, &vname).unwrap();
-                    cond = Some(const_pat_cond(builder, &scrut_ty, scrut_addr, v)?);
                 } else {
-                    return Err(format!("unsupported match pattern path `{vname}`"));
+                    let v = const_pat_path_value(shared, state, &segs)?;
+                    if !scrut_ty.is_scalar() {
+                        return Err(format!(
+                            "const pattern path `{}` on non-scalar scrutinee {}",
+                            segs.join("::"),
+                            scrut_ty.key()
+                        ));
+                    }
+                    cond = Some(const_pat_cond(builder, &scrut_ty, scrut_addr, v)?);
                 }
             }
             syn::Pat::TupleStruct(_) | syn::Pat::Struct(_) | syn::Pat::Range(_) => {
@@ -12351,12 +13022,13 @@ fn lower_match(
                             builder.ins().icmp(IntCC::Equal, sv, lv)
                         }
                         syn::Pat::Path(pp) => {
-                            let vname = pp
+                            let segs: Vec<String> = pp
                                 .path
                                 .segments
-                                .last()
-                                .map(|s| s.ident.to_string())
-                                .unwrap_or_default();
+                                .iter()
+                                .map(|x| x.ident.to_string())
+                                .collect();
+                            let vname = segs.last().cloned().unwrap_or_default();
                             if scrut_ty.is_enum() {
                                 let ekey = scrut_ty.key();
                                 let key = format!("ty.{ekey}.v.{vname}.tag");
@@ -12373,10 +13045,8 @@ fn lower_match(
                                     },
                                 )?;
                                 builder.ins().icmp(IntCC::Equal, actual, tag)
-                            } else if scrut_ty.is_scalar()
-                                && const_pat_value(shared, state, &vname).is_some()
-                            {
-                                let v = const_pat_value(shared, state, &vname).unwrap();
+                            } else if scrut_ty.is_scalar() {
+                                let v = const_pat_path_value(shared, state, &segs)?;
                                 let cv = emit_iconst(builder, &scrut_ty, v)?;
                                 builder.ins().icmp(IntCC::Equal, sv, cv)
                             } else {
@@ -12387,14 +13057,43 @@ fn lower_match(
                         }
                         syn::Pat::Ident(pi) => {
                             let name = pi.ident.to_string();
-                            if scrut_ty.is_scalar()
+                            if scrut_ty.is_enum()
                                 && pi.by_ref.is_none()
                                 && pi.subpat.is_none()
-                                && const_pat_value(shared, state, &name).is_some()
+                                && enum_variant_fields(shared, &scrut_ty, &name)
+                                    .is_some()
                             {
-                                let v = const_pat_value(shared, state, &name).unwrap();
-                                let cv = emit_iconst(builder, &scrut_ty, v)?;
-                                builder.ins().icmp(IntCC::Equal, sv, cv)
+                                let ekey = scrut_ty.key();
+                                let key = format!("ty.{ekey}.v.{name}.tag");
+                                let tag = load_layout(builder, shared, state, &key)?;
+                                let actual = enum_tag_with_state(
+                                    builder,
+                                    module,
+                                    shared,
+                                    state,
+                                    &ekey,
+                                    &Val {
+                                        ty: scrut_ty.clone(),
+                                        kind: ValKind::Addr(scrut_addr),
+                                    },
+                                )?;
+                                builder.ins().icmp(IntCC::Equal, actual, tag)
+                            } else if scrut_ty.is_scalar()
+                                && pi.by_ref.is_none()
+                                && pi.mutability.is_none()
+                                && pi.subpat.is_none()
+                            {
+                                match const_pat_value(shared, state, &name)? {
+                                    Some(v) => {
+                                        let cv = emit_iconst(builder, &scrut_ty, v)?;
+                                        builder.ins().icmp(IntCC::Equal, sv, cv)
+                                    }
+                                    None => {
+                                        return Err(
+                                            "unsupported or-pattern".to_string()
+                                        );
+                                    }
+                                }
                             } else {
                                 return Err("unsupported or-pattern".to_string());
                             }
@@ -12621,13 +13320,29 @@ fn bind_pat_at(
             // `None` as a pattern is a variant, not a binding
             // (lower_match/pat_cond handle the condition). A
             // bare enum variant name is likewise a discriminant
-            // test, not a binding.
+            // test, not a binding. An in-scope const name (any
+            // casing) is a const pattern, not a binding: the
+            // guard/body reference resolves to the const.
             let is_variant = (ty.is_option() && pi.ident == "None")
                 || (ty.is_enum()
                     && pi.subpat.is_none()
                     && enum_variant_fields(shared, ty, &pi.ident.to_string()).is_some());
             if !is_variant {
-                state.bind(pi.ident.to_string(), Local { ty: ty.clone(), addr });
+                let is_const =
+                    const_pat_value(shared, state, &pi.ident.to_string())?.is_some();
+                if is_const
+                    && (pi.by_ref.is_some()
+                        || pi.mutability.is_some()
+                        || pi.subpat.is_some())
+                {
+                    return Err(format!(
+                        "pattern binding `{}` shadows an in-scope const",
+                        pi.ident
+                    ));
+                }
+                if !is_const {
+                    state.bind(pi.ident.to_string(), Local { ty: ty.clone(), addr });
+                }
             }
             if let Some((_, sub)) = &pi.subpat {
                 bind_pat_at(builder, module, shared, state, sub, ty, addr)?;
@@ -12764,16 +13479,20 @@ fn bind_pat_at(
                 collect_pat_names(case, &mut names);
             }
             // Variant/const names collected above are not
-            // bindings; only reject when a case would bind a
-            // name that is not a variant/const test. The simple
-            // check: any lowercase-starting name binds.
-            if names.iter().all(|n| {
-                n.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-            }) {
-                Ok(())
-            } else {
-                Err("unsupported or-pattern with bindings".to_string())
+            // bindings (at any casing); only reject when a
+            // case would bind a name that is not a
+            // variant/const test.
+            for n in &names {
+                let is_variant = (ty.is_option() && n == "None")
+                    || (ty.is_enum()
+                        && enum_variant_fields(shared, ty, n).is_some());
+                if !is_variant
+                    && const_pat_value(shared, state, n)?.is_none()
+                {
+                    return Err("unsupported or-pattern with bindings".to_string());
+                }
             }
+            Ok(())
         }
         _ => Err("unsupported nested pattern".to_string()),
     }
@@ -12813,17 +13532,11 @@ fn bind_match_pat(
         {
             bind_pat_at(builder, module, shared, state, &arm.pat, scrut_ty, scrut_addr)?;
         }
-        syn::Pat::Ident(pi) => {
-            state.bind(
-                pi.ident.to_string(),
-                Local {
-                    ty: scrut_ty.clone(),
-                    addr: scrut_addr,
-                },
-            );
-            if let Some((_, sub)) = &pi.subpat {
-                bind_pat_at(builder, module, shared, state, sub, scrut_ty, scrut_addr)?;
-            }
+        syn::Pat::Ident(_) => {
+            // bind_pat_at applies the variant/const-pattern
+            // rules: a const arm binds nothing, so guard/body
+            // references resolve to the const value.
+            bind_pat_at(builder, module, shared, state, &arm.pat, scrut_ty, scrut_addr)?;
         }
         syn::Pat::TupleStruct(ts) => {
             if matches!(scrut_ty, Ty::Result(_, _)) {
@@ -13020,7 +13733,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "31";
+pub(crate) const CACHE_VERSION: &str = "32";
 
 
 
@@ -13308,7 +14021,7 @@ fn plain_method_cache_key(pm: &PlainMethodDef, ctx: u64) -> String {
     // (see alloc_fault), so the key needs no counter state.
     let mut s = format!(
         "plain|{}|{}|{}|{}|{:?}|{}|",
-        CACHE_VERSION, ctx, pm.comp, pm.name, pm.self_kind,
+        cache_version_tag(), ctx, pm.comp, pm.name, pm.self_kind,
         pm.ret.key()
     );
     for (n, t) in &pm.args {
@@ -13471,7 +14184,13 @@ fn dep_ty_refs(ty: &Ty, names: &mut FastSet<String>, keys: &mut FastSet<String>)
     let mut ks = FastSet::default();
     dep_ty_refs_uncached(ty, &mut ns, &mut ks);
     MEMO.with(|m| {
-        m.borrow_mut().insert(
+        let mut memo = m.borrow_mut();
+        // Bounded: pure function of the type, clearing
+        // only costs recomputation.
+        if memo.len() >= 8192 {
+            memo.clear();
+        }
+        memo.insert(
             ty.clone(),
             (
                 ns.iter().cloned().collect(),
@@ -14526,7 +15245,7 @@ fn helper_dep_hash(
 fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
-    let _ = write!(s, "{}|{}|{}|{}|{:?}|{:?}|{}|", CACHE_VERSION, ctx, comp.name, action.name, action.kind, action.self_kind, action.ret.key());
+    let _ = write!(s, "{}|{}|{}|{}|{:?}|{:?}|{}|", cache_version_tag(), ctx, comp.name, action.name, action.kind, action.self_kind, action.ret.key());
     for (n, t) in &action.args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
@@ -14604,6 +15323,7 @@ fn compile_one_action(
         externs: FastMap::default(),
         faults: Vec::new(),
         fault_identity: format!("action:{}::{}", comp.name, action.name),
+        fault_salt: current_fault_salt(),
         assert_ordinal: 0,
         oob_codes: FastMap::default(),
         oob_ordinal: 0,
@@ -14677,7 +15397,7 @@ fn helper_cache_key(
     const_args: &[(String, Ty, i128)],
 ) -> String {
     use std::fmt::Write as _;
-    let mut s = format!("{}|{}|{}|{:?}|{}|{}|", CACHE_VERSION, ctx, h.name, h.module, h.line, h.col);
+    let mut s = format!("{}|{}|{}|{:?}|{}|{}|", cache_version_tag(), ctx, h.name, h.module, h.line, h.col);
     for (n, t) in concrete_args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
@@ -14826,6 +15546,7 @@ fn compile_helper_fn(
         .filter(|x| !x.is_empty())
         .map(|x| x.to_string())
         .collect();
+    let helper_const_module = helper_module.clone();
     // Pure helpers resolve names in their own submodule when
     // the model has a map for it (its imports can differ from
     // the parent's, e.g. duplicate consts); otherwise fall
@@ -14845,7 +15566,7 @@ fn compile_helper_fn(
         .map(|s| s.to_string());
     let mut state = State {
         comp_name: String::new(),
-        module_path: helper_module,
+        module_path: helper_module.clone(),
         action_name: helper.name.clone(),
         self_ptr: zero_self,
         out_ptr,
@@ -14858,6 +15579,10 @@ fn compile_helper_fn(
         terminated: false,
         const_values,
         const_types,
+        pattern_consts: FastSet::default(),
+        const_scope: ConstScope::default(),
+        name_map: merged_name_map(shared.model, &helper_module),
+        const_module_path: helper_const_module,
         type_subst,
         impl_type,
         drain_iters: vec![FastMap::default()],
@@ -14866,7 +15591,7 @@ fn compile_helper_fn(
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
     };
-    crate::types::set_name_map(merged_name_map(shared.model, &state.module_path));
+    crate::types::set_name_map(state.name_map.clone());
     let body = helper.body.as_ref().ok_or("helper has no body")?;
     let t_lower = std::time::Instant::now();
     bind_params_copy(&mut builder, module, shared, &mut state, &concrete_args, &arg_ptrs, body)?;
@@ -14963,6 +15688,7 @@ fn compile_one_helper(
         externs: FastMap::default(),
         faults: Vec::new(),
         fault_identity: format!("helper:{fname}"),
+        fault_salt: current_fault_salt(),
         assert_ordinal: 0,
         oob_codes: FastMap::default(),
         oob_ordinal: 0,
@@ -15110,6 +15836,7 @@ fn compile_one_plain_method(
         externs: FastMap::default(),
         faults: Vec::new(),
         fault_identity: format!("plain:{}::{}", pm.comp, pm.name),
+        fault_salt: current_fault_salt(),
         assert_ordinal: 0,
         oob_codes: FastMap::default(),
         oob_ordinal: 0,
@@ -15246,6 +15973,10 @@ enum JobKind {
 struct Job {
     kind: JobKind,
     stack: usize,
+    /// Fault-code collision salt for this compile (0 =
+    /// unsalted). Nonzero only on emit_object's
+    /// deterministic collision retry.
+    fault_salt: u32,
     /// Stack-frame retry ceiling on overflow (0 = no
     /// retry). Actions/TB retry to 1 MB. Helpers retry
     /// only when the body is small (see
@@ -15290,6 +16021,7 @@ fn run_job_once(
     layouts: &LayoutPlan,
     job: &Job,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
+    FAULT_SALT.with(|c| c.set(job.fault_salt));
     match &job.kind {
         JobKind::Action { comp, idx } => {
             let comp = model
@@ -15590,6 +16322,11 @@ impl Drop for Pool {
 struct Entry {
     fname: Option<String>,
     key: Option<String>,
+    /// Retained compile job + fault identity so a cached
+    /// entry can be re-compiled salted if its fault codes
+    /// collide (see EmitCtx::resolve_fault_collisions).
+    job: Option<Job>,
+    fault_id: String,
     /// compiled_helpers insertion on success; also the
     /// duplicate-skip identity within/across sections.
     wrapper: Option<(String, usize)>,
@@ -15615,6 +16352,20 @@ enum Final {
     Failed(String, bool),
 }
 
+/// One successfully merged entry, in merge order, for
+/// fault-collision resolution.
+struct SuccessRec {
+    fname: String,
+    key: String,
+    job: Job,
+    fault_id: String,
+    faults: Vec<(i32, String)>,
+    /// Hash of the merged part with faults cleared: a
+    /// salted recompile must reproduce it exactly.
+    part_fingerprint: u64,
+    salt: u32,
+}
+
 struct EmitCtx<'a> {
     model: &'a Model,
     layouts: &'a LayoutPlan,
@@ -15628,6 +16379,7 @@ struct EmitCtx<'a> {
     global: CodegenOutput,
     expected_objects: FastSet<String>,
     objects_changed: bool,
+    successes: Vec<SuccessRec>,
 }
 
 impl EmitCtx<'_> {
@@ -15797,6 +16549,22 @@ impl EmitCtx<'_> {
         bytes: Option<&[u8]>,
         part: CodegenOutput,
     ) -> Result<(), String> {
+        if let (Some(fname), Some(key), Some(job)) = (&entry.fname, &entry.key, &entry.job) {
+            let mut cleared = part.clone();
+            cleared.faults.clear();
+            let part_fingerprint = crate::hash::fast_hash_str(
+                &serde_json::to_string(&cleared).unwrap_or_default(),
+            );
+            self.successes.push(SuccessRec {
+                fname: fname.clone(),
+                key: key.clone(),
+                job: job.clone(),
+                fault_id: entry.fault_id.clone(),
+                faults: part.faults.clone(),
+                part_fingerprint,
+                salt: 0,
+            });
+        }
         merge_output(&mut self.global, part);
         if let Some((wrapper, argc)) = &entry.wrapper {
             self.global.compiled_helpers.insert(wrapper.clone(), *argc);
@@ -15815,6 +16583,192 @@ impl EmitCtx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Auto-resolve same-code/different-message fault
+    /// collisions (see alloc_fault): the lexicographically
+    /// first colliding fault identity keeps its codes;
+    /// each other colliding entry is re-compiled with a
+    /// deterministic salt (1, 2, ... until its codes are
+    /// internally distinct and clear of every other
+    /// entry). Non-colliding entries are never recompiled
+    /// or renumbered. Salted objects cache under
+    /// `{key}-salt{salt}`, never under the unsalted key, so
+    /// a later emit without the collision reuses the
+    /// unsalted object and clean/incremental outputs agree.
+    fn resolve_fault_collisions(&mut self) -> Result<(), String> {
+        for _round in 0..64 {
+            // Colliding codes: code -> distinct messages.
+            let mut by_code: FastMap<i32, FastSet<&str>> = FastMap::default();
+            for rec in &self.successes {
+                for (code, msg) in &rec.faults {
+                    by_code.entry(*code).or_default().insert(msg.as_str());
+                }
+            }
+            let colliding: FastSet<i32> = by_code
+                .iter()
+                .filter(|(_, msgs)| msgs.len() > 1)
+                .map(|(code, _)| *code)
+                .collect();
+            if colliding.is_empty() {
+                return Ok(());
+            }
+            // Victims: entries contributing a colliding
+            // code, except the first by fault identity for
+            // each code. A self-colliding entry (two of its
+            // own messages on one code) is its own victim.
+            let mut victim_idx: Vec<usize> = Vec::new();
+            for code in &colliding {
+                let mut contributors: Vec<usize> = self
+                    .successes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rec)| rec.faults.iter().any(|(c, _)| c == code))
+                    .map(|(i, _)| i)
+                    .collect();
+                contributors.sort_by(|&a, &b| {
+                    self.successes[a]
+                        .fault_id
+                        .cmp(&self.successes[b].fault_id)
+                });
+                let keeper = contributors[0];
+                let keeper_msgs: FastSet<&str> = self.successes[keeper]
+                    .faults
+                    .iter()
+                    .filter(|(c, _)| c == code)
+                    .map(|(_, m)| m.as_str())
+                    .collect();
+                if keeper_msgs.len() > 1 {
+                    victim_idx.push(keeper);
+                }
+                for &i in &contributors[1..] {
+                    victim_idx.push(i);
+                }
+            }
+            victim_idx.sort_by(|&a, &b| {
+                self.successes[a]
+                    .fault_id
+                    .cmp(&self.successes[b].fault_id)
+            });
+            victim_idx.dedup();
+            for idx in victim_idx {
+                self.salt_entry(idx)?;
+            }
+            // Rebuild the global fault list in merge order.
+            self.global.faults = self
+                .successes
+                .iter()
+                .flat_map(|rec| rec.faults.iter().cloned())
+                .collect();
+        }
+        Err("fault code collision: auto-salt did not converge".to_string())
+    }
+
+    /// Re-compile successes[idx] with increasing salts
+    /// until its fault codes are internally distinct and
+    /// do not collide (different message) with any other
+    /// entry's current codes.
+    fn salt_entry(&mut self, idx: usize) -> Result<(), String> {
+        let others: FastMap<i32, FastSet<String>> = {
+            let mut m: FastMap<i32, FastSet<String>> = FastMap::default();
+            for (i, rec) in self.successes.iter().enumerate() {
+                if i == idx {
+                    continue;
+                }
+                for (code, msg) in &rec.faults {
+                    m.entry(*code).or_default().insert(msg.clone());
+                }
+            }
+            m
+        };
+        let mut salt = self.successes[idx].salt;
+        loop {
+            salt += 1;
+            if salt > 1024 {
+                return Err(format!(
+                    "fault code collision: no salt resolves {}",
+                    self.successes[idx].fault_id
+                ));
+            }
+            let (fname, key, job) = {
+                let rec = &self.successes[idx];
+                (rec.fname.clone(), rec.key.clone(), rec.job.clone())
+            };
+            let salted_key = format!("{key}-salt{salt}");
+            let (bytes, part) = match cache_load(
+                &mut self.index,
+                &self.cache_dir,
+                self.out_dir,
+                &salted_key,
+                &fname,
+            )? {
+                CacheLoad::Hit(bytes, part) => (Some(bytes), part),
+                CacheLoad::InPlace(part) => (None, part),
+                CacheLoad::Failed(_) | CacheLoad::Miss => {
+                    let mut job = job;
+                    job.fault_salt = salt;
+                    let (bytes, part) = run_job(&self.isa, self.model, self.layouts, &job).0
+                        .map_err(|e| {
+                            format!(
+                                "fault auto-salt recompile of {} failed: {e}",
+                                self.successes[idx].fault_id
+                            )
+                        })?;
+                    cache_store(
+                        &mut self.index,
+                        &self.cache_dir,
+                        &salted_key,
+                        &fname,
+                        &bytes,
+                        &part,
+                    )?;
+                    (Some(bytes), part)
+                }
+            };
+            // The salted part must differ only in faults.
+            let mut cleared = part.clone();
+            cleared.faults.clear();
+            let fingerprint = crate::hash::fast_hash_str(
+                &serde_json::to_string(&cleared).unwrap_or_default(),
+            );
+            if fingerprint != self.successes[idx].part_fingerprint {
+                return Err(format!(
+                    "fault auto-salt recompile of {} changed non-fault output",
+                    self.successes[idx].fault_id
+                ));
+            }
+            // Internally distinct + clear of others?
+            let mut own: FastMap<i32, &str> = FastMap::default();
+            let mut ok = true;
+            for (code, msg) in &part.faults {
+                if let Some(prev) = own.insert(*code, msg.as_str()) {
+                    if prev != msg.as_str() {
+                        ok = false;
+                    }
+                }
+                if let Some(msgs) = others.get(code) {
+                    if msgs.iter().any(|m| m != msg) {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some(bytes) = bytes {
+                let out_path = self.out_dir.join(&fname);
+                let unchanged =
+                    std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
+                if !unchanged {
+                    self.objects_changed = true;
+                    std::fs::write(&out_path, &bytes)
+                        .map_err(|e| format!("write object: {e}"))?;
+                }
+            }
+            self.successes[idx].faults = part.faults;
+            self.successes[idx].salt = salt;
+            return Ok(());
+        }
     }
 }
 
@@ -15874,6 +16828,7 @@ pub fn emit_object(
         },
         expected_objects: FastSet::default(),
         objects_changed: false,
+        successes: Vec::new(),
     };
     let skip_component_actions = std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some();
     // Debug/bisect knob: comma-separated `Comp::name` entries
@@ -15898,6 +16853,8 @@ pub fn emit_object(
                 entries.push(Entry {
                     fname: None,
                     key: None,
+                    job: None,
+                    fault_id: String::new(),
                     wrapper: None,
                     fallback: Some((true, name)),
                     warn_label: None,
@@ -15907,19 +16864,23 @@ pub fn emit_object(
             }
             let key = action_cache_key(comp, action, action_dep_hash(&dep, comp, action));
             let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
+            let job = Job {
+                kind: JobKind::Action { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
             let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
                 CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
                 CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
                 CacheLoad::Failed(e) => EntryInit::FailedCache(e),
-                CacheLoad::Miss => EntryInit::Miss(Job {
-                    kind: JobKind::Action { comp: comp.name.clone(), idx },
-                    stack: STACK_SIZE,
-                    retry_stack_max: 1 << 20,
-                }),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
             };
             entries.push(Entry {
                 fname: Some(fname),
                 key: Some(key),
+                job: Some(job),
+                fault_id: format!("action:{}::{}", comp.name, action.name),
                 wrapper: None,
                 fallback: Some((true, name.clone())),
                 warn_label: Some(format!("action fallback: {name}")),
@@ -15943,6 +16904,8 @@ pub fn emit_object(
             entries.push(Entry {
                 fname: None,
                 key: None,
+                job: None,
+                fault_id: String::new(),
                 wrapper: None,
                 fallback: Some((false, name)),
                 warn_label: None,
@@ -15952,19 +16915,23 @@ pub fn emit_object(
         }
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
         let key = plain_method_cache_key(pm, plain_dep_hash(&dep, model, pm));
+        let job = Job {
+            kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
         let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
             CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
             CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
             CacheLoad::Failed(e) => EntryInit::FailedCache(e),
-            CacheLoad::Miss => EntryInit::Miss(Job {
-                kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
-                stack: STACK_SIZE,
-                retry_stack_max: 1 << 20,
-            }),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
         };
         entries.push(Entry {
             fname: Some(fname),
             key: Some(key),
+            job: Some(job),
+            fault_id: format!("plain:{cname}::{mname}"),
             wrapper: None,
             fallback: Some((false, name.clone())),
             warn_label: Some(format!("tb fallback: {name}")),
@@ -16015,27 +16982,31 @@ pub fn emit_object(
         let fname = pure_fn_name(&wrapper);
         let key = helper_cache_key(helper_dep_hash(&dep, h, &h.args, &h.ret, &[], &[]), h, &h.args, &h.ret, &[], &[]);
         let obj_name = format!("model_helper_{}.o", safe_name(&wrapper));
+        let job = Job {
+            kind: JobKind::Helper {
+                module: h.module.clone(),
+                name: h.name.clone(),
+                line: h.line,
+                col: h.col,
+                fname: fname.clone(),
+                args: h.args.clone(),
+                ret: h.ret.clone(),
+            },
+            stack: STACK_SIZE,
+            retry_stack_max: helper_retry_stack_max(h),
+            fault_salt: 0,
+        };
         let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
             CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
             CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
             CacheLoad::Failed(e) => EntryInit::FailedCache(e),
-            CacheLoad::Miss => EntryInit::Miss(Job {
-                kind: JobKind::Helper {
-                    module: h.module.clone(),
-                    name: h.name.clone(),
-                    line: h.line,
-                    col: h.col,
-                    fname,
-                    args: h.args.clone(),
-                    ret: h.ret.clone(),
-                },
-                stack: STACK_SIZE,
-                retry_stack_max: helper_retry_stack_max(h),
-            }),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
         };
         entries.push(Entry {
             fname: Some(obj_name),
             key: Some(key),
+            job: Some(job),
+            fault_id: format!("helper:{fname}"),
             wrapper: Some((wrapper, h.args.len())),
             fallback: None,
             warn_label: None,
@@ -16078,19 +17049,23 @@ pub fn emit_object(
             let fname = pure_fn_name(&inst.wrapper_name);
             let key = helper_cache_key(helper_dep_hash(&dep, h, &inst.args, &inst.ret, &inst.type_args, &inst.turbofish), h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
             let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
+            let job = Job {
+                kind: JobKind::Instance { inst: inst.clone(), fname: fname.clone() },
+                stack: STACK_SIZE,
+                retry_stack_max: helper_retry_stack_max(h),
+                fault_salt: 0,
+            };
             let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
                 CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
                 CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
                 CacheLoad::Failed(e) => EntryInit::FailedCache(e),
-                CacheLoad::Miss => EntryInit::Miss(Job {
-                    kind: JobKind::Instance { inst: inst.clone(), fname },
-                    stack: STACK_SIZE,
-                    retry_stack_max: helper_retry_stack_max(h),
-                }),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
             };
             entries.push(Entry {
                 fname: Some(obj_name),
                 key: Some(key),
+                job: Some(job),
+                fault_id: format!("helper:{fname}"),
                 wrapper: Some((inst.wrapper_name.clone(), inst.args.len())),
                 fallback: None,
                 warn_label: None,
@@ -16115,19 +17090,9 @@ pub fn emit_object(
         }
     }
     // Same-code/different-message faults would map to the
-    // wrong panic message; fail loudly (see alloc_fault).
-    {
-        let mut by_code: FastMap<i32, &str> = FastMap::default();
-        for (code, msg) in &ec.global.faults {
-            if let Some(prev) = by_code.insert(*code, msg.as_str()) {
-                if prev != msg.as_str() {
-                    return Err(format!(
-                        "fault code collision: code {code} maps to both {prev:?} and {msg:?}; rename one entry or edit one fault site to rehash"
-                    ));
-                }
-            }
-        }
-    }
+    // wrong panic message; auto-salt the colliding entries
+    // (see alloc_fault / resolve_fault_collisions).
+    ec.resolve_fault_collisions()?;
     ec.index.save(&cache_dir, &ec.expected_objects);
     ec.index.resident_stash(&cache_dir);
     Ok((ec.global, ec.objects_changed))
@@ -16226,6 +17191,15 @@ fn compile_action_named(
         terminated: false,
         const_values,
         const_types,
+        pattern_consts: FastSet::default(),
+        const_scope: ConstScope::default(),
+        name_map: shared
+            .model
+            .module_maps
+            .get(&comp.module_path)
+            .cloned()
+            .unwrap_or_else(|| std::rc::Rc::new(FastMap::default())),
+        const_module_path: comp.module_path.clone(),
         type_subst: comp.type_args.iter().cloned().collect(),
         impl_type: None,
         drain_iters: vec![FastMap::default()],
@@ -16234,11 +17208,7 @@ fn compile_action_named(
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
     };
-    if let Some(m) = shared.model.module_maps.get(&state.module_path) {
-        crate::types::set_name_map(m.clone());
-    } else {
-        crate::types::set_name_map(std::rc::Rc::new(FastMap::default()));
-    }
+    crate::types::set_name_map(state.name_map.clone());
     state.bind(
         "self".to_string(),
         Local {

@@ -109,8 +109,15 @@ machine; ratios transfer better than absolutes), `debug=0`,
 - Big stack frames: functions retry at 4× stack up to 1 MB;
   drivers use a 64 MB stack thread. Deep call chains on small
   test-thread stacks could still overflow.
-- Const match patterns are detected by an uppercase letter in the
-  name; a lowercase const pattern would be treated as a binding.
+- Const match patterns resolve against the consts in scope
+  (module definitions, imports, globs, qualified/associated paths)
+  at any casing; a name that might denote an unresolvable const
+  (external glob/import, non-scalar or unevaluated initializer,
+  const generic parameter) honest-falls-back instead of binding.
+- Dynamic fault-code collisions auto-salt: only the colliding
+  entries (all but the first fault identity) recompile with a
+  deterministic salt; other entries keep their codes and the fault
+  table stays exact.
 - String values move via `ptr::read` in compiled code (no drops);
   reusing a moved String would double-own — not observed in Nova,
   not guarded.

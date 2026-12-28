@@ -59,6 +59,11 @@ pub struct ConstDef {
     pub name: String,
     pub ty: Ty,
     pub value: i128,
+    /// False when the initializer did not evaluate in the
+    /// frontend's const evaluator (`value` is then a 0
+    /// placeholder): pattern matching against it must fall
+    /// back honestly instead of matching 0.
+    pub value_known: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +199,13 @@ pub struct Model {
     pub structs: BTreeMap<String, StructDef>,
     pub enums: BTreeMap<String, EnumDef>,
     pub consts: BTreeMap<String, ConstDef>,
+    /// Every const definition by exact defining module,
+    /// including identical duplicates that share the bare
+    /// `consts` key. Pattern resolution is module-scoped:
+    /// a bare name only denotes a const when the current
+    /// module defines or imports it, so resolution needs
+    /// the per-module definition, not the bare key.
+    pub consts_by_module: BTreeMap<(Vec<String>, String), ConstDef>,
     pub const_paths: BTreeMap<String, String>,
     pub components: BTreeMap<String, ComponentDef>,
     pub instantiations: Vec<Instantiation>,
@@ -1104,6 +1116,68 @@ fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation
                 &tmp,
                 cache_dir.join(format!("model_instantiations_{key:016x}.json")),
             );
+        }
+    }
+    prune_instantiations_cache(cache_dir);
+}
+
+/// Bound per-key instantiation cache files
+/// (`model_instantiations_<key>.json`): oldest beyond the
+/// file/byte caps are deleted (pure cache; a miss
+/// re-collects). Runs on the first store in a process and
+/// every 64 stores after, so long resident sessions stay
+/// bounded. The legacy single-slot file is left alone.
+/// Cap override for tests:
+/// RATCHET_FRONTEND_INST_CACHE_MAX_FILES.
+fn prune_instantiations_cache(cache_dir: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STORES: AtomicUsize = AtomicUsize::new(0);
+    let n = STORES.fetch_add(1, Ordering::Relaxed);
+    if n % 64 != 0 {
+        return;
+    }
+    let max_files = std::env::var("RATCHET_FRONTEND_INST_CACHE_MAX_FILES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512)
+        .max(1);
+    const MAX_BYTES: u64 = 64 << 20;
+    let Ok(rd) = std::fs::read_dir(cache_dir) else { return };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let per_key = name
+            .strip_prefix("model_instantiations_")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .map(|hex| hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or(false);
+        if !per_key {
+            continue;
+        }
+        if let Ok(md) = e.metadata() {
+            if md.is_file() {
+                total += md.len();
+                entries.push((
+                    md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    md.len(),
+                    e.path(),
+                ));
+            }
+        }
+    }
+    if entries.len() <= max_files && total <= MAX_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(t, _, _)| *t);
+    let mut count = entries.len();
+    for (_, len, path) in entries {
+        if count <= max_files && total <= MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count -= 1;
+            total = total.saturating_sub(len);
         }
     }
 }
@@ -3142,12 +3216,13 @@ fn parse_model_inner(
             &generic_structs,
         )
         .unwrap_or(Ty::Unknown);
+        let value_known = const_def_vals.contains_key(&(path.clone(), name.clone()));
         let value = const_def_vals
             .get(&(path.clone(), name.clone()))
             .copied()
             .unwrap_or(0);
-        const_defs.push((path.clone(), name.clone(), ConstDef { name: name.clone(), ty: ty.clone(), value }));
-        consts.insert(name.clone(), ConstDef { name, ty, value });
+        const_defs.push((path.clone(), name.clone(), ConstDef { name: name.clone(), ty: ty.clone(), value, value_known }));
+        consts.insert(name.clone(), ConstDef { name, ty, value, value_known });
     }
 
     // Qualify duplicate consts that differ (non-scalar values
@@ -3209,6 +3284,10 @@ fn parse_model_inner(
     }
     consts = new_consts;
     const_paths = new_const_paths;
+    let consts_by_module: BTreeMap<(Vec<String>, String), ConstDef> = const_defs
+        .iter()
+        .map(|(path, name, cd)| ((path.clone(), name.clone()), cd.clone()))
+        .collect();
     // Rebuild imports/maps so references to qualified consts resolve.
     module_imports.clear();
     // Fixpoint: re-exports (`use super::X`, glob of a module
@@ -4801,6 +4880,7 @@ fn parse_model_inner(
         structs,
         enums,
         consts,
+        consts_by_module,
         const_paths,
         components,
         instantiations,
