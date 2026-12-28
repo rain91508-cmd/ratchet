@@ -109,7 +109,34 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) (req ##1 grant, x = count));",
             "match item",
         ),
-        ("checker c; endchecker", "checker declaration"),
+        // Multi-clock/checker authoring landed
+        // 2026-12-27 (native-SVA only); malformed forms
+        // refuse by name, supported forms below.
+        ("checker chk; endchecker", "no statements"),
+        (
+            "checker chk; assert property (@(posedge clk) req); endchecker : other",
+            "does not match checker",
+        ),
+        (
+            "checker chk(output logic req); assert property (@(posedge clk) req); endchecker",
+            "directional checker formal",
+        ),
+        (
+            "checker chk; checker d; assert property (@(posedge clk) req); endchecker endchecker",
+            "nested checker declaration",
+        ),
+        (
+            "checker chk(unused); assert property (@(posedge clk) req); endchecker",
+            "unused checker formal",
+        ),
+        (
+            "checker chk; assert property (@(posedge clk) req); endchecker chk(req);",
+            "checker instantiation",
+        ),
+        (
+            "assert property (@(posedge clk + grant) req);",
+            "clocking event expression",
+        ),
         // Let / clocking / default clocking / default
         // disable landed 2026-12-27; remaining
         // boundaries refuse by name.
@@ -137,8 +164,8 @@ fn sva_missing_constructs_refuse_by_name() {
             "clocking block items",
         ),
         (
-            "clocking cb @(negedge clk); endclocking",
-            "clocking block event other than @(posedge clk)",
+            "clocking cb @(posedge clk + grant); endclocking",
+            "clocking event expression",
         ),
         (
             "assert property (@cb req);",
@@ -157,16 +184,8 @@ fn sva_missing_constructs_refuse_by_name() {
             "sequence as event control",
         ),
         (
-            "assert property (@(negedge clk) req);",
-            "clocking other than @(posedge clk)",
-        ),
-        (
-            "assert property (@(posedge clk) req ##1 @(posedge clk2) grant);",
-            "multi-clock",
-        ),
-        (
-            "assert property (@(posedge clk) @(posedge clk) req);",
-            "multi-clock",
+            "assert property (@(posedge clk) req @(posedge clk2) grant);",
+            "clocking event here",
         ),
         // Sequence operators. Repetition completion
         // (2026-12-27) supports [*m:n]/[*0]/[*m:$]/[*]/
@@ -208,7 +227,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         (
             "assert property (@(posedge clk) req.matched);",
-            ".matched sequence method",
+            ".matched on a bare leaf",
         ),
         (
             "assert property (@(posedge clk) req.triggered);",
@@ -630,6 +649,18 @@ fn sva_supported_near_misses_still_parse() {
         "clocking cb @(posedge clk); endclocking assert property (@(cb) req);",
         "default disable iff (reset); assert property (@(posedge clk) req |-> grant);",
         "default disable iff reset; assert property (@(posedge clk) disable iff (!reset) req);",
+        // Multi-clock/checker authoring (native-only).
+        "assert property (@(negedge clk) req);",
+        "assert property (@(posedge clk2) req |-> grant);",
+        "assert property (@(posedge clk) req |-> @(posedge clk2) grant);",
+        "assert property (@(posedge clk) req ##1 @(negedge clk2) grant);",
+        "clocking cb @(posedge clk2); endclocking assert property (@cb req |-> @(posedge clk) grant);",
+        "default clocking @(posedge clk2); endclocking assert property (req |-> grant);",
+        "sequence hs; req ##1 grant; endsequence assert property (@(posedge clk2) hs.matched |-> grant);",
+        "assert property (@(posedge clk2) (req ##1 grant).matched |-> grant);",
+        "checker chk(input logic clk2, req, grant); assert property (@(posedge clk2) req |-> grant); endchecker",
+        "checker chk; p1: assert property (@(posedge clk) req); cover property (@(posedge clk2) grant); endchecker : chk",
+        "checker: assert property (@(posedge clk) req);",
         "let: assert property (@(posedge clk) req);",
         "default: assert property (@(posedge clk) req);",
         "clocking: assert property (@(posedge clk) req);",

@@ -43,8 +43,9 @@ skip-with-lines; `RATCHET_FORMAL_REQUIRE_SOLVERS=1` (or
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
-concurrent fragment — not IEEE 1800 syntax-equivalent
-(2026-12-27 syntax audit). Leaves are census names,
+concurrent fragment, plus multi-clock/checker authoring
+that spells natively only (below) — not IEEE 1800
+syntax-equivalent (2026-12-27 syntax audit). Leaves are census names,
 validated against the encoded component; unknown or
 out-of-fragment leaves refuse by name, and every IEEE
 construct outside the fragment refuses naming the
@@ -292,7 +293,8 @@ expands `.triggered` to the boolean `$past` formula
 over match starts (`.triggered` spelling is
 Verilator-unsupported, checked), deciding at the
 attempt cycle. Liveness/unbounded `.triggered`
-operands and `.matched` refuse by name.
+operands refuse by name; `.matched` is the multi-clock
+form (authoring/native-only, below).
 
 ```rust
 let tail = ratchet::sva! {
@@ -672,13 +674,15 @@ boolean/sequence/property and arithmetic position
 (`let total = count + 1;` then `total == 3`); a let is
 an expression, so `.triggered` on a let refuses by
 name, as do recursive lets and shadowing an existing
-binding. `clocking [name] @(posedge clk); endclocking`
-and `default clocking [name] @(posedge clk);
-endclocking` declare the single tick: a named block
+binding. `clocking [name] @(posedge sig); endclocking`
+and `default clocking [name] @(posedge sig);
+endclocking` declare a clocking event (`posedge` /
+`negedge` / `edge` / bare signal): a named block
 spells `@name` / `@(name)` in the clock position, and
 after a default clocking a concurrent statement may
-omit the clock entirely (explicit `@(posedge clk)`
-stays legal). `default disable iff <expr>;` (bare or
+omit the clock entirely (explicit clock stays legal).
+A clocking event other than `@(posedge clk)` is
+multi-clock authoring (next paragraph). `default disable iff <expr>;` (bare or
 parenthesized) applies to later concurrent statements
 with no explicit `disable iff` — an explicit disable
 overrides the default, it does not merge with it
@@ -702,22 +706,73 @@ let let_clocking = ratchet::sva! {
 };
 ```
 
+Multi-clock and checker authoring (IEEE 1800
+16.12/16.13.6/17) is native-SVA only: the model has
+a single tick `@(posedge clk)`, so there is no
+multi-clock semantics to evaluate, prove, or monitor
+— evaluator (`eval_checked` / `check_trace_checked`),
+SMT compilation, and monitor RTL refuse these forms
+by name, and plain `eval` returns undecided, never a
+pass. Authoring surface: statement clocks
+`assert property (@(posedge clk2) ...)`, nested
+clocking events `req |-> @(negedge clk2) grant` /
+`req ##1 @(posedge clk2) grant`, clocking blocks and
+default clocking on other clocks, `seq.matched`, and
+checker declarations `checker name [(input formals)];
+statements endchecker [: name]` (formals are census
+ports for the body; statements flatten wrapped in
+`Prop::InChecker`). Combinators: `Prop::clocked(edge,
+signal, p)`, `Prop::matched(seq)`,
+`Prop::in_checker(name, p)`; `@(posedge clk)` spelled
+anywhere is the identity and keeps every route.
+Native emission is the only route: extra clock
+signals become input ports connected by name in
+`bind`, checker statements group into one `checker`
+declaration (`emit_native_checker`, grouped by
+`append_native_sva`), and the checker/statement-clock
+spelling is Verilator-differential. Nested clocking
+events and `.matched` are Verilator-5.055 unsupported
+(checked) — external formal-tool text. Checker
+instantiation inside sva!, nested checkers,
+output/inout/ref or packed-dimension checker
+formals, clocking-event expressions, and a `$past`
+history guard under a non-single-tick statement
+clock refuse by name.
+
+```rust
+let multiclock = ratchet::sva! {
+    census(req, grant, reset);
+    clocking cb @(posedge clk2); endclocking
+    p1: assert property (@cb req |-> @(posedge clk) grant);
+    sequence hs; req ##1 grant; endsequence
+    p2: assert property (@(posedge clk2) hs.matched |-> grant);
+    checker chk(input logic clk2, req, grant);
+        p3: assert property (@(posedge clk2) req |-> grant);
+        p4: cover property (@(posedge clk) grant);
+    endchecker : chk
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
 match-item subroutine calls, local use after a
 variable-length delay, recursive/shadowing `let`,
 `.triggered` on a let, second default clocking /
-default disable, clocking block items,
-`checker`, `bind` in the surface, `$asserton`-family control tasks,
+default disable, clocking block items, nested
+checker declarations, checker instantiation in sva!,
+directional/packed-dimension/unused checker formals,
+`bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,
 restrict action blocks, non-severity/multiple/format-arg
 action statements;
 clocking — omitted clock with no default clocking
-declared, non-`@(posedge clk)` edges, undeclared
-`@name` clocking events, nested/multi-clock events,
-sequence event control `@(seq)`; sequence operators — `[*+]` (not IEEE;
-use `[*]`/`[+]`), `.matched`/`.ended`,
+declared, undeclared `@name` clocking events,
+clocking-event expressions, sequence event control
+`@(seq)`, clocking event in infix position (spell a
+nested clock as a sequence prefix); sequence
+operators — `[*+]` (not IEEE; use `[*]`/`[+]`),
+`.ended`, `.matched`/`.triggered` on a bare leaf,
 undeclared parameter bounds (declare
 `parameter`/`localparam` in-block); property operators —
 IEEE-illegal `s_always [m:$]` /

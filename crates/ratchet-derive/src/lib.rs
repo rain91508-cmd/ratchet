@@ -10179,6 +10179,12 @@ struct SvaParser {
     /// bound refuses by name (the macro cannot see Rust
     /// const items / const generics in scope).
     params: std::collections::HashMap<String, i128>,
+    /// In-block clocking blocks (2026-12-27
+    /// multi-clock authoring): name -> (edge, signal).
+    /// `@cb` / `@(cb)` resolves to that clocking event;
+    /// a non-`@(posedge clk)` event is authoring /
+    /// native-SVA only (Prop::Clocked).
+    clockings: std::collections::HashMap<String, (String, String)>,
 }
 
 impl SvaParser {
@@ -10291,7 +10297,7 @@ impl SvaParser {
             "endfunction" => "endfunction terminator here (unmatched or missing function declaration)".to_string(),
             "return" => "return statement outside a function declaration".to_string(),
             "task" => "task declaration (pure helper functions only; tasks may consume time)".to_string(),
-            "checker" => "checker declaration".to_string(),
+            "checker" => "checker declaration here (declare checkers at sva! block level)".to_string(),
             "default" => "default clocking / default disable iff declaration here (statement level only)".to_string(),
             "bind" => "bind directive in sva! (bind is native-emission output only)".to_string(),
             "else" => "else outside a property if / action block (property if spells if (c) p else q; action else follows the statement body)".to_string(),
@@ -10330,7 +10336,7 @@ impl SvaParser {
                 "sequence match item (seq, x = expr) outside a sequence/property with a declared local variable x"
             }
             (Some('@'), _) => {
-                "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)"
+                "clocking event here (spell a nested clock as a sequence prefix @(posedge sig) seq, e.g. req ##1 @(posedge clk2) grant)"
             }
             (Some('#'), Some('-')) | (Some('#'), Some('=')) => return None,
             (Some('&'), Some('&')) | (Some('|'), Some('|')) => return None,
@@ -10448,10 +10454,78 @@ impl SvaParser {
                     lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
+                    clockings: self.clockings.clone(),
                 })
             }
             _ => unreachable!(),
         }
+    }
+    /// Clocking event group contents: `posedge sig` /
+    /// `negedge sig` / `edge sig` / bare `sig` (edge),
+    /// or a declared clocking block name. Returns
+    /// (edge, signal); anything else refuses by name
+    /// (event expressions / sequence event control are
+    /// outside the authoring fragment).
+    fn clock_event(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+    ) -> syn::Result<(String, String)> {
+        let idents: Vec<String> = toks
+            .iter()
+            .map(|t| match t {
+                proc_macro2::TokenTree::Ident(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        match idents.as_slice() {
+            [edge, sig]
+                if matches!(edge.as_str(), "posedge" | "negedge" | "edge") =>
+            {
+                Ok((edge.clone(), sig.clone()))
+            }
+            [sig] => {
+                if let Some(ev) = self.clockings.get(sig) {
+                    Ok(ev.clone())
+                } else if self.sequences.contains_key(sig) {
+                    Err(self.refused(&format!(
+                        "sequence as event control @({sig}) (event control; spell a clocking event @(posedge sig) or a declared clocking block)"
+                    )))
+                } else {
+                    // Bare signal: IEEE edge event.
+                    Ok(("edge".to_string(), sig.clone()))
+                }
+            }
+            _ => Err(self.refused(
+                "clocking event expression (spell @(posedge sig) / @(negedge sig) / @(edge sig) or a declared clocking block @cb)",
+            )),
+        }
+    }
+    /// Wrap a body in Prop::Clocked unless the event is
+    /// the single tick `@(posedge clk)` (identity).
+    fn clocked_ts(
+        event: &(String, String),
+        body: TokenStream2,
+    ) -> TokenStream2 {
+        let (edge, sig) = event;
+        if edge == "posedge" && sig == "clk" {
+            return body;
+        }
+        let edge_ident = syn::Ident::new(
+            match edge.as_str() {
+                "posedge" => "Posedge",
+                "negedge" => "Negedge",
+                _ => "Edge",
+            },
+            proc_macro2::Span::call_site(),
+        );
+        quote!(::ratchet_formal::prop::Prop::Clocked(
+            ::ratchet_formal::prop::ClockEvent::new(
+                ::ratchet_formal::prop::ClockEdge::#edge_ident,
+                #sig
+            ),
+            Box::new(#body)
+        ))
     }
     /// Constant-expression bound (2026-12-27): IEEE
     /// 1800 constant expressions in delay / repetition /
@@ -10651,6 +10725,7 @@ impl SvaParser {
                             lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
+                            clockings: self.clockings.clone(),
                         };
                         let v = sub.const_expr(true)?;
                         if sub.peek().is_some() {
@@ -11064,7 +11139,7 @@ impl SvaParser {
         let sequence = [
             "Concat", "Repeat", "SeqAnd", "SeqOr", "Delay",
             "Goto", "NonConsecutive", "Intersect", "Throughout",
-            "Within", "FirstMatch", "Triggered",
+            "Within", "FirstMatch", "Triggered", "Clocked", "Matched",
         ]
         .iter()
         .any(|k| text.contains(k));
@@ -11473,6 +11548,7 @@ impl SvaParser {
                             lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
+                            clockings: self.clockings.clone(),
                         },
                         _ => unreachable!(),
                     };
@@ -11606,6 +11682,7 @@ impl SvaParser {
                     lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
+                    clockings: self.clockings.clone(),
                 }
             }
             _ => unreachable!(),
@@ -11794,6 +11871,7 @@ impl SvaParser {
                         lets: self.lets.clone(),
                         spec_stack: self.spec_stack.clone(),
                         params: self.params.clone(),
+                        clockings: self.clockings.clone(),
                     },
                     _ => unreachable!(),
                 };
@@ -11857,6 +11935,36 @@ impl SvaParser {
             )
         {
             return self.primary();
+        }
+        // Nested clocking event (multi-clock sequence,
+        // IEEE 1800 16.12): `@(posedge clk2) seq`,
+        // `@cb seq`. A non-single-tick event wraps
+        // Prop::Clocked (authoring/native-SVA only);
+        // `@(posedge clk)` is the identity.
+        if self.peek_punct('@') {
+            self.pos += 1;
+            let event = if let Some(proc_macro2::TokenTree::Ident(id)) =
+                self.peek().cloned()
+            {
+                let cb = id.to_string();
+                match self.clockings.get(&cb) {
+                    Some(ev) => {
+                        self.pos += 1;
+                        ev.clone()
+                    }
+                    None => {
+                        return Err(self.refused(&format!(
+                            "clocking event @{cb} (no clocking block `{cb}` declared; spell @(posedge sig) or declare `clocking {cb} @(posedge sig); endclocking`)"
+                        )));
+                    }
+                }
+            } else {
+                let clock = self.group()?;
+                self.clock_event(&clock.toks.clone())?
+            };
+            let inner = self.seq_expr()?;
+            let inner = Self::clocked_ts(&event, inner);
+            return self.maybe_repetition(inner);
         }
         // Named refusals for every other IEEE prefix
         // construct: not/nexttime/eventually/abort family/
@@ -12182,6 +12290,7 @@ impl SvaParser {
                                     lets: self.lets.clone(),
                                     spec_stack: self.spec_stack.clone(),
                                     params: self.params.clone(),
+                                    clockings: self.clockings.clone(),
                                 };
                                 let en = en_sub.prop()?;
                                 if en_sub.peek().is_some() {
@@ -12604,7 +12713,7 @@ impl SvaParser {
                         }
                         "matched" => {
                             return Err(self.refused(
-                                ".matched sequence method (multi-clock; use .triggered)",
+                                ".matched on a bare leaf (use (leaf).matched or a named sequence; .matched is multi-clock authoring, native-SVA only)",
                             ))
                         }
                         "triggered" => {
@@ -12683,6 +12792,7 @@ impl SvaParser {
                         lets: self.lets.clone(),
                         spec_stack: self.spec_stack.clone(),
                         params: self.params.clone(),
+                        clockings: self.clockings.clone(),
                     },
                     _ => unreachable!(),
                 };
@@ -12978,6 +13088,7 @@ impl SvaParser {
                                 lets: self.lets.clone(),
                                 spec_stack: self.spec_stack.clone(),
                                 params: self.params.clone(),
+                                clockings: self.clockings.clone(),
                             };
                             sub.bound_expr().is_ok()
                                 && sub.peek().is_none()
@@ -13693,7 +13804,7 @@ impl SvaParser {
                         );
                     let construct = match (c, punct_at(i + 1), punct_at(i + 2)) {
                         ('@', _, _) if !clock_arg => Some(
-                            "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)",
+                            "clocking event here (spell a nested clock as a sequence prefix @(posedge sig) seq, e.g. req ##1 @(posedge clk2) grant)",
                         ),
                         ('$', _, _) if !sampled_dollar => Some(
                             "system function/task in an arithmetic predicate",
@@ -14147,6 +14258,7 @@ scan(&scan_toks, census, specs, lets, params)
                     lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
+                    clockings: self.clockings.clone(),
                 };
                 let v = sub.bound_expr()?;
                 if sub.peek().is_some() {
@@ -15922,6 +16034,7 @@ scan(&scan_toks, census, specs, lets, params)
                 st
             },
             params: self.params.clone(),
+            clockings: self.clockings.clone(),
         };
         let inner = sub.prop()?;
         if sub.peek().is_some() {
@@ -16056,6 +16169,7 @@ scan(&scan_toks, census, specs, lets, params)
                 st
             },
             params: self.params.clone(),
+            clockings: self.clockings.clone(),
         };
         let inner = sub.prop()?;
         if sub.peek().is_some() {
@@ -16130,6 +16244,7 @@ scan(&scan_toks, census, specs, lets, params)
                             lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
+                            clockings: self.clockings.clone(),
                         };
                         let v = sub.bound_expr().map_err(|e| {
                             self.err(format!(
@@ -16250,6 +16365,7 @@ scan(&scan_toks, census, specs, lets, params)
                 lets: self.lets.clone(),
                 spec_stack: self.spec_stack.clone(),
                 params: self.params.clone(),
+                clockings: self.clockings.clone(),
             };
             let inner = sub.prop()?;
             if sub.peek().is_some() {
@@ -16270,8 +16386,8 @@ scan(&scan_toks, census, specs, lets, params)
     /// boolean, true in the cycle a match ends. Applies
     /// to a named sequence reference, a parenthesized
     /// sequence, first_match(..), and a repetition
-    /// result. `.matched` is outside the fragment and
-    /// refuses by name.
+    /// result. `.matched` is the multi-clock form
+    /// (Prop::Matched, authoring/native-SVA only).
     fn maybe_triggered(
         &mut self,
         base: TokenStream2,
@@ -16289,8 +16405,10 @@ scan(&scan_toks, census, specs, lets, params)
                 _ => unreachable!(),
             };
             if method == "matched" {
-                return Err(self.refused(
-                    ".matched sequence method (multi-clock; use .triggered)",
+                // Multi-clock sequence method (IEEE 1800
+                // 16.13.6): authoring/native-SVA only.
+                return Ok(quote!(
+                    ::ratchet_formal::prop::Prop::Matched(Box::new(#base))
                 ));
             }
             if method == "ended" {
@@ -16327,6 +16445,7 @@ scan(&scan_toks, census, specs, lets, params)
                     lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
+                    clockings: self.clockings.clone(),
                 },
                 _ => unreachable!(),
             };
@@ -16769,7 +16888,12 @@ impl SvaParser {
                         }
                         if c == '.' {
                             return Err(p.refused(&format!(
-                                "sequence .triggered/method in immediate/deferred {kind} expression (boolean window-0 expression only)"
+                                "sequence .triggered/.matched/method in immediate/deferred {kind} expression (boolean window-0 expression only)"
+                            )));
+                        }
+                        if c == '@' {
+                            return Err(p.refused(&format!(
+                                "clocking event in immediate/deferred {kind} expression (boolean window-0 expression only; multi-clock forms are concurrent property authoring)"
                             )));
                         }
                         prev_punct = Some(c);
@@ -16791,6 +16915,7 @@ impl SvaParser {
                                 | "within"
                                 | "first_match"
                                 | "triggered"
+                                | "matched"
                                 | "implies"
                                 | "iff"
                                 | "disable"
@@ -16828,6 +16953,11 @@ impl SvaParser {
 
 /// Expand `sva! { ... }` to `Vec<ratchet_formal::prop::NamedProp>`.
 pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let out = expand_sva_props(input)?;
+    Ok(quote!(vec![#(#out),*]))
+}
+
+fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
     let mut p = SvaParser {
         toks: input.into_iter().collect(),
         pos: 0,
@@ -16837,6 +16967,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         lets: std::collections::HashMap::new(),
         spec_stack: Vec::new(),
         params: std::collections::HashMap::new(),
+        clockings: std::collections::HashMap::new(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
     // Default clocking / clocking blocks / default
@@ -16848,8 +16979,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
     // disable applies to later concurrent statements
     // without an explicit `disable iff` (explicit
     // overrides, IEEE 1800 16.15, Verilator-checked).
-    let mut default_clocking = false;
-    let mut clockings: std::collections::HashSet<String> =
+    let mut default_clocking: Option<(String, String)> = None;
+    let mut checkers: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut default_disable: Option<Vec<proc_macro2::TokenTree>> = None;
     while p.peek().is_some() {
@@ -16940,7 +17071,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     || p.sequences.contains_key(&name)
                     || p.specs.contains_key(&name)
                     || p.lets.contains_key(&name)
-                    || clockings.contains(&name)
+                    || p.clockings.contains_key(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` shadows an existing binding (named refusal)"
@@ -16966,6 +17097,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     lets: p.lets.clone(),
                     spec_stack: p.spec_stack.clone(),
                     params: p.params.clone(),
+                    clockings: p.clockings.clone(),
                 };
                 let v = sub.bound_expr()?;
                 if sub.peek().is_some() {
@@ -17016,7 +17148,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 || p.sequences.contains_key(&name)
                 || p.specs.contains_key(&name)
                 || p.params.contains_key(&name)
-                || clockings.contains(&name)
+                || p.clockings.contains_key(&name)
             {
                 return Err(p.err(format!(
                     "sva!: let `{name}` shadows an existing binding (named refusal)"
@@ -17084,6 +17216,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     lets: p.lets.clone(),
                     spec_stack: Vec::new(),
                     params: p.params.clone(),
+                    clockings: p.clockings.clone(),
                 };
                 let dummy: Vec<Vec<proc_macro2::TokenTree>> = decl
                     .formals
@@ -17154,6 +17287,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                         lets: p.lets.clone(),
                         spec_stack: Vec::new(),
                         params: p.params.clone(),
+                        clockings: p.clockings.clone(),
                     };
                     sub.prop()?;
                     if sub.peek().is_some() {
@@ -17169,7 +17303,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     "default declaration (expected `default clocking` or `default disable iff`)",
                 ));
             }
-            if is_default && default_clocking {
+            if is_default && default_clocking.is_some() {
                 return Err(p.refused(
                     "second default clocking block (only one per sva! block; IEEE 1800 14.12)",
                 ));
@@ -17181,7 +17315,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 p.pos += 1;
             }
             if let Some(name) = &cb_name {
-                if clockings.contains(name)
+                if p.clockings.contains_key(name)
                     || p.census.contains(name)
                     || p.sequences.contains_key(name)
                     || p.specs.contains_key(name)
@@ -17195,18 +17329,11 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             }
             if !p.eat_punct('@') {
                 return Err(p.trailing_refusal(
-                    "clocking declaration (expected `@(posedge clk)`)",
+                    "clocking declaration (expected `@(posedge sig)`)",
                 ));
             }
-            let mut clock = p.group()?;
-            if !(clock.eat_ident("posedge")
-                && clock.eat_ident("clk")
-                && clock.peek().is_none())
-            {
-                return Err(p.refused(
-                    "clocking block event other than @(posedge clk) (single-tick)",
-                ));
-            }
+            let clock = p.group()?;
+            let event = p.clock_event(&clock.toks.clone())?;
             p.expect_punct(';')?;
             // Clocking items (input/output skews, signal
             // lists) are outside the fragment: the tick
@@ -17252,10 +17379,224 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             }
             p.eat_punct(';');
             if let Some(name) = cb_name {
-                clockings.insert(name);
+                p.clockings.insert(name, event.clone());
             }
             if is_default {
-                default_clocking = true;
+                default_clocking = Some(event);
+            }
+            continue;
+        }
+        // Checker declaration (IEEE 1800 17, 2026-12-27
+        // multi-clock/checker authoring): `checker name
+        // [(formals)]; statements endchecker [: name]`.
+        // Formals are census ports for the body
+        // (`input logic clk2`, `req`, ...); body
+        // statements expand by the ordinary sva! grammar
+        // (own census/clocking/sequence scope seeded with
+        // the outer census + formals) and flatten wrapped
+        // in Prop::InChecker (native-SVA only packaging).
+        // Checker instantiation in sva! refuses by name.
+        if p.peek_ident("checker")
+            && !matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':')
+        {
+            p.pos += 1;
+            let name = match p.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => {
+                    return Err(p.err(
+                        "sva!: checker name expected in sva! DSL (named refusal)"
+                            .into(),
+                    ))
+                }
+            };
+            if checkers.contains(&name)
+                || p.census.contains(&name)
+                || p.sequences.contains_key(&name)
+                || p.specs.contains_key(&name)
+                || p.lets.contains_key(&name)
+                || p.params.contains_key(&name)
+                || p.clockings.contains_key(&name)
+            {
+                return Err(p.err(format!(
+                    "sva!: checker `{name}` shadows an existing binding (named refusal)"
+                )));
+            }
+            checkers.insert(name.clone());
+            let mut formals: Vec<String> = Vec::new();
+            if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+            {
+                let arg_toks: Vec<proc_macro2::TokenTree> = match p.next() {
+                    Some(proc_macro2::TokenTree::Group(g)) => {
+                        g.stream().into_iter().collect()
+                    }
+                    _ => unreachable!(),
+                };
+                if !arg_toks.is_empty() {
+                    for part in SvaParser::split_commas(&arg_toks) {
+                        let idents: Vec<String> = part
+                            .iter()
+                            .filter_map(|t| match t {
+                                proc_macro2::TokenTree::Ident(id) => {
+                                    Some(id.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        // [input] [type] name; output/inout/
+                        // ref and packed dimensions refuse.
+                        if part.iter().any(|t| matches!(t,
+                            proc_macro2::TokenTree::Group(g)
+                                if g.delimiter() == proc_macro2::Delimiter::Bracket))
+                        {
+                            return Err(p.refused(&format!(
+                                "packed-dimension checker formal in checker `{name}` (scalar ports only; widths come from the binding)"
+                            )));
+                        }
+                        if idents.iter().any(|i| {
+                            matches!(i.as_str(), "output" | "inout" | "ref")
+                        }) {
+                            return Err(p.refused(&format!(
+                                "directional checker formal (output/inout/ref) in checker `{name}` (input ports only)"
+                            )));
+                        }
+                        let formal = idents.last().cloned().ok_or_else(|| {
+                            p.err(format!(
+                                "sva!: checker formal name expected in checker `{name}` (named refusal)"
+                            ))
+                        })?;
+                        if idents.len() > 3
+                            || idents[..idents.len() - 1].iter().any(|i| {
+                                !matches!(
+                                    i.as_str(),
+                                    "input" | "logic" | "bit" | "reg" | "wire"
+                                        | "int" | "integer" | "time" | "var"
+                                        | "signed" | "unsigned"
+                                )
+                            })
+                        {
+                            return Err(p.refused(&format!(
+                                "checker formal form in checker `{name}` (spell [input] [logic] name)"
+                            )));
+                        }
+                        if formals.contains(&formal) {
+                            return Err(p.err(format!(
+                                "sva!: checker formal `{formal}` declared twice in checker `{name}` (named refusal)"
+                            )));
+                        }
+                        formals.push(formal);
+                    }
+                }
+            }
+            if !p.eat_punct(';') {
+                return Err(p.trailing_refusal(&format!(
+                    "checker `{name}` declaration header"
+                )));
+            }
+            // Body tokens up to endchecker; nested checker
+            // declarations refuse by name.
+            let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+            loop {
+                match p.peek().cloned() {
+                    None => {
+                        return Err(p.err(format!(
+                            "sva!: checker `{name}` declaration (expected endchecker; named refusal)"
+                        )))
+                    }
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if id.to_string() == "endchecker" =>
+                    {
+                        p.pos += 1;
+                        break;
+                    }
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if id.to_string() == "checker"
+                            && !matches!(p.toks.get(p.pos + 1),
+                                Some(proc_macro2::TokenTree::Punct(punct))
+                                    if punct.as_char() == ':') =>
+                    {
+                        return Err(p.refused(&format!(
+                            "nested checker declaration inside checker `{name}` (checker statements are top-level only)"
+                        )));
+                    }
+                    Some(t) => {
+                        body.push(t);
+                        p.pos += 1;
+                    }
+                }
+            }
+            if p.eat_punct(':') {
+                match p.next() {
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if id.to_string() == name => {}
+                    other => {
+                        return Err(p.err(format!(
+                            "sva!: endchecker label {:?} does not match checker `{name}` (named refusal)",
+                            other.map(|t| t.to_string())
+                        )))
+                    }
+                }
+            }
+            p.eat_punct(';');
+            // An unused formal would silently drop from
+            // the emitted checker ports: refuse by name.
+            fn tok_mentions(
+                toks: &[proc_macro2::TokenTree],
+                name: &str,
+            ) -> bool {
+                toks.iter().any(|t| match t {
+                    proc_macro2::TokenTree::Ident(id) => {
+                        id.to_string() == name
+                    }
+                    proc_macro2::TokenTree::Group(g) => tok_mentions(
+                        &g.stream().into_iter().collect::<Vec<_>>(),
+                        name,
+                    ),
+                    _ => false,
+                })
+            }
+            for formal in &formals {
+                if !tok_mentions(&body, formal) {
+                    return Err(p.refused(&format!(
+                        "unused checker formal `{formal}` in checker `{name}` (formals are census ports; an unused formal would drop from the emitted checker)"
+                    )));
+                }
+            }
+            // Seed body census with outer census + formals.
+            let mut seed: Vec<proc_macro2::TokenTree> = Vec::new();
+            let census_names: Vec<String> = p
+                .census
+                .iter()
+                .cloned()
+                .chain(formals.iter().cloned())
+                .collect();
+            if !census_names.is_empty() {
+                let names: Vec<TokenStream2> = census_names
+                    .iter()
+                    .map(|n| {
+                        let id = syn::Ident::new(n, proc_macro2::Span::call_site());
+                        quote!(#id)
+                    })
+                    .collect();
+                seed.extend(quote!(census(#(#names),*);).into_iter());
+            }
+            seed.extend(body);
+            let inner = expand_sva_props(seed.into_iter().collect())?;
+            if inner.is_empty() {
+                return Err(p.err(format!(
+                    "sva!: checker `{name}` body has no statements (named refusal)"
+                )));
+            }
+            for np in inner {
+                out.push(quote!(::ratchet_formal::prop::NamedProp {
+                    prop: ::ratchet_formal::prop::Prop::InChecker(
+                        #name.to_string(),
+                        Box::new((#np).prop)
+                    ),
+                    ..#np
+                }));
             }
             continue;
         }
@@ -17300,7 +17641,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             if p.lets.contains_key(&name)
                 || p.sequences.contains_key(&name)
                 || p.params.contains_key(&name)
-                || clockings.contains(&name)
+                || p.clockings.contains_key(&name)
             {
                 return Err(p.err(format!(
                     "sva!: spec `{name}` shadows an existing binding (named refusal)"
@@ -17335,7 +17676,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     || p.specs.contains_key(&name)
                     || p.lets.contains_key(&name)
                     || p.params.contains_key(&name)
-                    || clockings.contains(&name)
+                    || p.clockings.contains_key(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` defined twice (named refusal)"
@@ -17537,6 +17878,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                         lets: p.lets.clone(),
                         spec_stack: Vec::new(),
                         params: p.params.clone(),
+                        clockings: p.clockings.clone(),
                     };
                     // Dummy actuals: the default when
                     // present (a data default may spell a
@@ -17579,6 +17921,17 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             return Err(p.refused(&format!(
                 "${fname} assertion control/system task at statement level"
             )));
+        }
+        // Checker instantiation in sva! refuses by name
+        // (the declaration is native-emission packaging;
+        // instantiate the emitted checker in SV / bind).
+        if let Some(proc_macro2::TokenTree::Ident(id)) = p.peek().cloned() {
+            let nm = id.to_string();
+            if checkers.contains(&nm) {
+                return Err(p.refused(&format!(
+                    "checker instantiation `{nm}(..)` in sva! (declare the checker and instantiate the emitted native checker in SV, or append_native_sva bind)"
+                )));
+            }
         }
         // A label may spell a keyword (`weak: assert
         // property ...`); only unlabelled statement
@@ -17694,53 +18047,42 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         sub.spec_stack = p.spec_stack.clone();
         let immediate = matches!(form, "Immediate" | "DeferredZero" | "DeferredFinal");
         let mut disable: Option<TokenStream2> = None;
+        // Statement clocking event (multi-clock
+        // authoring): non-`@(posedge clk)` wraps the
+        // statement in Prop::Clocked (native-SVA only).
+        let mut stmt_event: Option<(String, String)> = None;
         if immediate {
             // Boolean window-0 expression only.
             p.check_immediate_tokens(&sub.toks.clone(), &kind_lower)?;
         } else {
-            // Clock: explicit `@(posedge clk)`, a declared
+            // Clock: explicit `@(posedge sig)` /
+            // `@(negedge sig)` / `@(edge sig)`, a declared
             // clocking block `@cb` / `@(cb)`, or omitted
-            // under a default clocking declaration.
+            // under a default clocking declaration. A
+            // non-single-tick event is multi-clock
+            // authoring (Prop::Clocked, native-SVA only).
             if sub.eat_punct('@') {
                 if let Some(proc_macro2::TokenTree::Ident(id)) =
                     sub.peek().cloned()
                 {
                     // @cb form.
                     let cb = id.to_string();
-                    if !clockings.contains(&cb) {
-                        return Err(p.refused(&format!(
-                            "clocking event @{cb} (no clocking block `{cb}` declared; single-tick @(posedge clk) only)"
-                        )));
+                    match p.clockings.get(&cb) {
+                        Some(ev) => stmt_event = Some(ev.clone()),
+                        None => {
+                            return Err(p.refused(&format!(
+                                "clocking event @{cb} (no clocking block `{cb}` declared; spell @(posedge sig) or declare `clocking {cb} @(posedge sig); endclocking`)"
+                            )));
+                        }
                     }
                     sub.pos += 1;
                 } else {
-                    let mut clock = sub.group()?;
-                    if clock.toks.len() == 1 {
-                        if let Some(proc_macro2::TokenTree::Ident(id)) =
-                            clock.peek()
-                        {
-                            let cb = id.to_string();
-                            if clockings.contains(&cb) {
-                                // @(cb): declared clocking block.
-                                clock.pos += 1;
-                            } else if p.sequences.contains_key(&cb) {
-                                return Err(p.refused(&format!(
-                                    "sequence as event control @({cb}) (multi-clock/event control; single-tick @(posedge clk) only)"
-                                )));
-                            }
-                        }
-                    }
-                    if clock.peek().is_some()
-                        && !(clock.eat_ident("posedge")
-                            && clock.eat_ident("clk")
-                            && clock.peek().is_none())
-                    {
-                        return Err(p.refused(
-                            "clocking other than @(posedge clk) (single-tick)",
-                        ));
-                    }
+                    let clock = sub.group()?;
+                    stmt_event = Some(p.clock_event(&clock.toks.clone())?);
                 }
-            } else if !default_clocking {
+            } else if let Some(ev) = &default_clocking {
+                stmt_event = Some(ev.clone());
+            } else {
                 return Err(p.refused(
                     "omitted clocking event (explicit @(posedge clk) required, or declare a default clocking block)",
                 ));
@@ -17781,6 +18123,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                         lets: sub.lets.clone(),
                         spec_stack: sub.spec_stack.clone(),
                         params: sub.params.clone(),
+                        clockings: sub.clockings.clone(),
                     };
                     let d = dsub.prop()?;
                     if dsub.peek().is_some() {
@@ -17873,6 +18216,10 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             )),
             None => body,
         };
+        let prop_ts = match &stmt_event {
+            Some(ev) => SvaParser::clocked_ts(ev, prop_ts),
+            None => prop_ts,
+        };
         let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());
         let form_ident = syn::Ident::new(form, proc_macro2::Span::call_site());
         let name_ts = match &label {
@@ -17887,7 +18234,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             action: #action_ts,
         }));
     }
-    Ok(quote!(vec![#(#out),*]))
+    Ok(out)
 }
 
 

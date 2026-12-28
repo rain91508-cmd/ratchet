@@ -87,8 +87,12 @@
 //! attempts before cycle `window(seq)` are undecided
 //! (pre-trace match starts), SMT compilation refuses
 //! them by name; liveness/unbounded operands refuse by
-//! name (no match end). `.matched` is not in the
-//! fragment and refuses by name.
+//! name (no match end). Multi-clock clocking events,
+//! `.matched`, and checker packaging are authoring /
+//! native-SVA only (2026-12-27): the model has a
+//! single tick, so evaluator/SMT/monitor refuse them
+//! by name (`Prop::native_only_error`) and native
+//! emission spells them for an external tool.
 //! Repetition completion (2026-12-27): consecutive
 //! repetition `seq[*lo:hi]` / `seq[*lo:$]` / `seq[*]` /
 //! `seq[+]` (combinators `repeat_range` /
@@ -1151,6 +1155,54 @@ impl AbortKind {
     }
 }
 
+/// Clock edge in a clocking event (IEEE 1800 16.12):
+/// `@(posedge sig)`, `@(negedge sig)`, `@(edge sig)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockEdge {
+    Posedge,
+    Negedge,
+    Edge,
+}
+
+impl ClockEdge {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ClockEdge::Posedge => "posedge",
+            ClockEdge::Negedge => "negedge",
+            ClockEdge::Edge => "edge",
+        }
+    }
+}
+
+/// One clocking event. The model has a single tick,
+/// `@(posedge clk)`; every other event is authoring /
+/// native-SVA only (evaluator/SMT/monitor refuse by
+/// name, see `Prop::native_only_error`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockEvent {
+    pub edge: ClockEdge,
+    pub signal: String,
+}
+
+impl ClockEvent {
+    pub fn new(edge: ClockEdge, signal: &str) -> ClockEvent {
+        ClockEvent {
+            edge,
+            signal: signal.to_string(),
+        }
+    }
+    /// The single model tick `@(posedge clk)`.
+    pub fn single_tick() -> ClockEvent {
+        ClockEvent::new(ClockEdge::Posedge, "clk")
+    }
+    pub fn is_single_tick(&self) -> bool {
+        self.edge == ClockEdge::Posedge && self.signal == "clk"
+    }
+    pub fn to_sv(&self) -> String {
+        format!("@({} {})", self.edge.name(), self.signal)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
     /// Leaf comparison: leaf <op> const, op in ==,!=,<,<=,>,>=;
@@ -1339,6 +1391,30 @@ pub enum Prop {
     /// cycle `window(seq)` are undecided (pre-trace match
     /// starts may end there).
     Triggered(Box<Prop>),
+    /// Clocked property/sequence (IEEE 1800 16.12
+    /// multi-clock): `@(posedge clk2) p`, nested as in
+    /// `req |-> @(posedge clk2) grant` or at statement
+    /// level. Authoring/native-SVA only unless the
+    /// event is the single tick `@(posedge clk)` (then
+    /// it is the identity): the model has no second
+    /// clock, so evaluator/SMT/monitor refuse by name
+    /// and native emission spells the event for an
+    /// external formal/simulation tool.
+    Clocked(ClockEvent, Box<Prop>),
+    /// `seq.matched` (IEEE 1800 16.13.6): multi-clock
+    /// sequence method, true in the destination-clock
+    /// cycle a match ends. Authoring/native-SVA only,
+    /// like `Clocked` (`.triggered` is the single-clock
+    /// form with full route support).
+    Matched(Box<Prop>),
+    /// Checker packaging (IEEE 1800 17): one statement
+    /// of `checker name; ... endchecker`, flattened by
+    /// the sva! surface. Authoring/native-SVA only:
+    /// native emission spells a `checker` declaration,
+    /// evaluator/SMT/monitor refuse by name (the
+    /// statements are not evaluated outside the
+    /// checker packaging on those routes).
+    InChecker(String, Box<Prop>),
 }
 
 impl Prop {
@@ -1393,6 +1469,198 @@ impl Prop {
     }
     pub fn triggered(seq: Prop) -> Prop {
         Prop::Triggered(Box::new(seq))
+    }
+    /// `@(posedge sig) p` / `@(negedge sig) p`:
+    /// multi-clock authoring (native-SVA only unless
+    /// the event is the single tick).
+    pub fn clocked(edge: ClockEdge, signal: &str, p: Prop) -> Prop {
+        Prop::Clocked(ClockEvent::new(edge, signal), Box::new(p))
+    }
+    /// `seq.matched`: multi-clock sequence method
+    /// (native-SVA only).
+    pub fn matched(seq: Prop) -> Prop {
+        Prop::Matched(Box::new(seq))
+    }
+    /// One statement of `checker name; ... endchecker`
+    /// (native-SVA only packaging).
+    pub fn in_checker(name: &str, p: Prop) -> Prop {
+        Prop::InChecker(name.to_string(), Box::new(p))
+    }
+
+    /// Named refusal for authoring/native-SVA-only
+    /// forms (multi-clock clocking events, `.matched`,
+    /// checker packaging): the model has a single tick
+    /// `@(posedge clk)` and no checker execution, so
+    /// evaluator/SMT/monitor refuse by name and native
+    /// SVA emission is the only route. None when the
+    /// property is single-clock and unpackaged.
+    pub fn native_only_error(&self) -> Option<String> {
+        match self {
+            Prop::Clocked(ev, p) => {
+                if ev.is_single_tick() {
+                    p.native_only_error()
+                } else {
+                    Some(format!(
+                        "multi-clock clocking event {} is native-SVA-only (refused by name; the model has a single tick @(posedge clk), so evaluator/SMT/monitor have no multi-clock semantics -- native SVA emission spells it for an external formal/simulation tool)",
+                        ev.to_sv()
+                    ))
+                }
+            }
+            Prop::Matched(_) => Some(
+                ".matched sequence method is native-SVA-only (refused by name; .matched is the multi-clock form and the model has a single tick @(posedge clk) -- use .triggered for single-clock routes, native SVA emission spells .matched for an external tool)"
+                    .to_string(),
+            ),
+            Prop::InChecker(name, p) => p.native_only_error().or_else(|| {
+                Some(format!(
+                    "checker `{name}` packaging is native-SVA-only (refused by name; evaluator/SMT/monitor do not execute checker declarations -- native SVA emission spells the checker for an external formal/simulation tool)"
+                ))
+            }),
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
+            | Prop::Repeat(p, ..)
+            | Prop::NonConsecutiveUnbounded(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
+            | Prop::NextTime(_, _, p) => p.native_only_error(),
+            Prop::And(v) | Prop::Or(v) => {
+                v.iter().find_map(|p| p.native_only_error())
+            }
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
+            | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b)
+            | Prop::SeqAnd(a, b)
+            | Prop::SeqOr(a, b)
+            | Prop::Concat(a, _, _, b) => {
+                a.native_only_error().or_else(|| b.native_only_error())
+            }
+            Prop::If(c, p, q) => c
+                .native_only_error()
+                .or_else(|| p.native_only_error())
+                .or_else(|| q.as_ref().and_then(|q| q.native_only_error())),
+            Prop::Case(e, items, default) => {
+                let _ = e;
+                items
+                    .iter()
+                    .find_map(|(_, p)| p.native_only_error())
+                    .or_else(|| {
+                        default.as_ref().and_then(|q| q.native_only_error())
+                    })
+            }
+        }
+    }
+
+    /// Clock signals used by clocking events in this
+    /// property (native emission ports), in first-use
+    /// order, duplicates removed. The single tick
+    /// `clk` is included when spelled.
+    pub fn clock_signals(&self) -> Vec<String> {
+        fn walk(p: &Prop, out: &mut Vec<String>) {
+            match p {
+                Prop::Clocked(ev, inner) => {
+                    if !out.contains(&ev.signal) {
+                        out.push(ev.signal.clone());
+                    }
+                    walk(inner, out);
+                }
+                Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => {}
+                Prop::Not(q)
+                | Prop::Next(q)
+                | Prop::Delay(_, q)
+                | Prop::DelayRange(_, _, q)
+                | Prop::Eventually(_, q)
+                | Prop::Always(q)
+                | Prop::StrongEventually(q)
+                | Prop::StrongAlways(q)
+                | Prop::Past(q)
+                | Prop::Goto(q, ..)
+                | Prop::GotoRange(q, ..)
+                | Prop::GotoUnbounded(q, ..)
+                | Prop::NonConsecutive(q, ..)
+                | Prop::NonConsecutiveRange(q, ..)
+                | Prop::Repeat(q, ..)
+                | Prop::NonConsecutiveUnbounded(q, ..)
+                | Prop::FirstMatch(q)
+                | Prop::Triggered(q)
+                | Prop::Matched(q)
+                | Prop::InChecker(_, q)
+                | Prop::SeqStrength(_, q)
+                | Prop::RangedAlways(_, _, _, q)
+                | Prop::RangedEventually(_, _, _, q)
+                | Prop::NextTime(_, _, q) => walk(q, out),
+                Prop::And(v) | Prop::Or(v) => {
+                    v.iter().for_each(|q| walk(q, out))
+                }
+                Prop::PastEnabled(a, _, b)
+                | Prop::Until(a, b, _)
+                | Prop::StrongUntil(a, b)
+                | Prop::WeakUntil(a, b)
+                | Prop::UntilWith(a, b)
+                | Prop::StrongUntilWith(a, b)
+                | Prop::Implies(a, b)
+                | Prop::Iff(a, b)
+                | Prop::Overlap(a, b)
+                | Prop::NonOverlap(a, b)
+                | Prop::FollowedBy(_, a, b)
+                | Prop::DisableIf(a, b)
+                | Prop::Abort(_, a, b)
+                | Prop::Intersect(a, b)
+                | Prop::Throughout(a, b)
+                | Prop::Within(a, b)
+                | Prop::SeqAnd(a, b)
+                | Prop::SeqOr(a, b)
+                | Prop::Concat(a, _, _, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                Prop::If(c, q, r) => {
+                    walk(c, out);
+                    walk(q, out);
+                    if let Some(r) = r {
+                        walk(r, out);
+                    }
+                }
+                Prop::Case(_, items, default) => {
+                    for (_, q) in items {
+                        walk(q, out);
+                    }
+                    if let Some(q) = default {
+                        walk(q, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
     }
     pub fn implies(a: Prop, b: Prop) -> Prop {
         Prop::Implies(Box::new(a), Box::new(b))
@@ -1485,6 +1753,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
@@ -1640,6 +1911,18 @@ impl Prop {
             // Boolean at the attempt cycle; the history it
             // inspects is accounted by past depth, not window.
             Prop::Triggered(_) => Some(0),
+            // Multi-clock / .matched: no window on the
+            // single tick (native-SVA only). Checker
+            // packaging delegates to the statement.
+            Prop::Clocked(ev, p) => {
+                if ev.is_single_tick() {
+                    p.window()
+                } else {
+                    None
+                }
+            }
+            Prop::Matched(_) => None,
+            Prop::InChecker(_, p) => p.window(),
         }
     }
 
@@ -2263,6 +2546,12 @@ impl Prop {
                 expr_error(lhs).or_else(|| expr_error(rhs))
             }
             Prop::Leaf { .. } | Prop::SysFn(..) => None,
+            // Authoring/native-only forms: malformed
+            // operands inside still refuse by name here;
+            // the form itself is native_only_error.
+            Prop::Clocked(_, p) | Prop::Matched(p) | Prop::InChecker(_, p) => {
+                p.breadth_error()
+            }
         }
     }
 
@@ -2287,6 +2576,13 @@ impl Prop {
             | Prop::Concat(_, _, None, _)
             | Prop::RangedAlways(_, None, ..)
             | Prop::RangedEventually(_, None, ..) => true,
+            // Multi-clock / .matched have no finite
+            // single-tick window (native-SVA only).
+            Prop::Matched(_) => true,
+            Prop::Clocked(ev, p) => {
+                !ev.is_single_tick() || p.is_liveness()
+            }
+            Prop::InChecker(_, p) => p.is_liveness(),
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
@@ -2356,6 +2652,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
@@ -2415,6 +2714,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
@@ -2473,6 +2775,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
@@ -3293,6 +3598,17 @@ impl Prop {
                     Some(false)
                 }
             }
+            // Authoring/native-only forms: undecided on
+            // the single tick, never a pass (the named
+            // refusal is native_only_error / eval_checked).
+            Prop::Clocked(ev, p) => {
+                if ev.is_single_tick() {
+                    p.eval_inner(rows, t, final_trace)
+                } else {
+                    None
+                }
+            }
+            Prop::Matched(_) | Prop::InChecker(_, _) => None,
             Prop::Always(p) => {
                 let mut undecided = false;
                 for tt in t..rows.len() {
@@ -4519,6 +4835,9 @@ impl Prop {
             Prop::And(v) => Prop::And(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
             Prop::Or(v) => Prop::Or(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
             Prop::FollowedBy(x, a, b) => Prop::FollowedBy(*x, Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
+            Prop::Clocked(ev, p) => Prop::Clocked(ev.clone(), Box::new(p.bind_leaf_widths(widths))),
+            Prop::Matched(p) => Prop::Matched(Box::new(p.bind_leaf_widths(widths))),
+            Prop::InChecker(name, p) => Prop::InChecker(name.clone(), Box::new(p.bind_leaf_widths(widths))),
         }
     }
 
@@ -4542,6 +4861,32 @@ impl Prop {
     ) -> Option<usize> {
         self.bind_leaf_widths(widths).check_trace(rows)
     }
+    /// Evaluator route with the named refusal:
+    /// multi-clock / `.matched` / checker-packaged
+    /// properties refuse by name instead of returning
+    /// undecided (`eval` alone stays three-valued).
+    pub fn eval_checked(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+    ) -> Result<Option<bool>, String> {
+        if let Some(e) = self.native_only_error() {
+            return Err(format!("evaluator: {e}"));
+        }
+        Ok(self.eval(rows, t))
+    }
+
+    /// `check_trace` with the named native-only refusal.
+    pub fn check_trace_checked(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+    ) -> Result<Option<usize>, String> {
+        if let Some(e) = self.native_only_error() {
+            return Err(format!("evaluator: {e}"));
+        }
+        Ok(self.check_trace(rows))
+    }
+
     pub fn undecided_attempts(&self, rows: &[BTreeMap<String, u128>]) -> usize {
         (0..rows.len())
             .filter(|&t| self.eval(rows, t).is_none())
@@ -4627,6 +4972,9 @@ impl Prop {
         t: usize,
         depth: usize,
     ) -> Result<Expr, String> {
+        if let Some(e) = self.native_only_error() {
+            return Err(format!("SMT compilation: {e}"));
+        }
         self.validate(ts)?;
         self.bind_leaf_widths(&Self::ts_leaf_widths(ts))
             .compile_inner(ts, t, depth)
@@ -4647,6 +4995,9 @@ impl Prop {
         t: usize,
         depth: usize,
     ) -> Result<Expr, String> {
+        if let Some(e) = self.native_only_error() {
+            return Err(format!("SMT compilation: {e}"));
+        }
         self.validate(ts)?;
         if let Some(e) = self.breadth_error() {
             return Err(e);
@@ -4713,6 +5064,15 @@ impl Prop {
             | Prop::Triggered(_) => {
                 let e = self.compile_inner(ts, t, depth)?;
                 (e.clone(), e.not())
+            }
+            Prop::Clocked(ev, p) if ev.is_single_tick() => {
+                p.compile_decided(ts, t, horizon, depth)?
+            }
+            Prop::Clocked(_, _) | Prop::Matched(_) | Prop::InChecker(_, _) => {
+                return Err(format!(
+                    "SMT compilation: {}",
+                    self.native_only_error().unwrap()
+                ));
             }
             Prop::Not(p) => {
                 let (a, b) = p.compile_decided(ts, t, horizon, depth)?;
@@ -7723,6 +8083,15 @@ impl Prop {
                         .collect::<Result<_, _>>()?,
                 )
             }
+            Prop::Clocked(ev, p) if ev.is_single_tick() => {
+                p.compile_inner(ts, t, depth)?
+            }
+            Prop::Clocked(_, _) | Prop::Matched(_) | Prop::InChecker(_, _) => {
+                return Err(format!(
+                    "SMT compilation: {}",
+                    self.native_only_error().unwrap()
+                ));
+            }
             Prop::Always(p) => {
                 let w = p.window().unwrap_or(0) as usize;
                 if depth <= w {
@@ -7788,23 +8157,21 @@ fn parse_prop_inner(
                 if id.to_string() == "triggered" || id.to_string() == "matched")
                 && matches!(&*f.base, syn::Expr::Call(_) | syn::Expr::Paren(_)) =>
         {
-            // seq-expr.triggered on the combinator
-            // surface (call/paren base; a bare
+            // seq-expr.triggered / .matched on the
+            // combinator surface (call/paren base; a bare
             // `name.triggered` stays a field leaf path,
-            // use triggered(name) there). .matched
-            // refuses by name.
+            // use triggered(name) there). .matched is
+            // multi-clock authoring (native-SVA only).
             let member = match &f.member {
                 syn::Member::Named(id) => id.to_string(),
                 _ => unreachable!(),
             };
-            if member == "matched" {
-                return Err(
-                    ".matched is outside the supported fragment (named refusal; use .triggered)"
-                        .to_string(),
-                );
-            }
             let seq = parse_prop_inner(&f.base, specs, spec_stack, guards)?;
-            let prop = Prop::Triggered(Box::new(seq));
+            let prop = if member == "matched" {
+                Prop::Matched(Box::new(seq))
+            } else {
+                Prop::Triggered(Box::new(seq))
+            };
             match prop.breadth_error() {
                 Some(e) => Err(e),
                 None => Ok(prop),
@@ -7842,22 +8209,23 @@ fn parse_prop_inner(
             Ok(Prop::leaf(&name))
         }
         syn::Expr::MethodCall(mc) => {
-            // seq.triggered (IEEE 1800 16.13.6); .matched
-            // is outside the fragment.
+            // seq.triggered / seq.matched (IEEE 1800
+            // 16.13.6); .matched is multi-clock authoring
+            // (native-SVA only).
             match mc.method.to_string().as_str() {
-                "triggered" if mc.args.is_empty() => {
+                "triggered" | "matched" if mc.args.is_empty() => {
                     let seq =
                         parse_prop_inner(&mc.receiver, specs, spec_stack, guards)?;
-                    let prop = Prop::Triggered(Box::new(seq));
+                    let prop = if mc.method.to_string() == "matched" {
+                        Prop::Matched(Box::new(seq))
+                    } else {
+                        Prop::Triggered(Box::new(seq))
+                    };
                     match prop.breadth_error() {
                         Some(e) => Err(e),
                         None => Ok(prop),
                     }
                 }
-                "matched" => Err(
-                    ".matched is outside the supported fragment (named refusal; use .triggered)"
-                        .to_string(),
-                ),
                 other => Err(format!(
                     "method `.{other}` in property outside fragment (named refusal)"
                 )),
@@ -8570,7 +8938,10 @@ impl NamedProp {
                 }
                 fn has_triggered(p: &Prop) -> bool {
                     match p {
-                        Prop::Triggered(_) => true,
+                        Prop::Triggered(_)
+                        | Prop::Matched(_)
+                        | Prop::Clocked(_, _)
+                        | Prop::InChecker(_, _) => true,
                         Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
                         Prop::Not(q)
                         | Prop::Next(q)
@@ -8697,7 +9068,10 @@ impl NamedProp {
                     | Prop::Repeat(q, ..)
                     | Prop::NonConsecutiveUnbounded(q, ..)
                     | Prop::FirstMatch(q)
-                    | Prop::Triggered(q) => property_form(q),
+                    | Prop::Triggered(q)
+                    | Prop::Clocked(_, q)
+                    | Prop::InChecker(_, q) => property_form(q),
+                    Prop::Matched(_) => None,
                     Prop::And(v) | Prop::Or(v) => {
                         v.iter().find_map(property_form)
                     }

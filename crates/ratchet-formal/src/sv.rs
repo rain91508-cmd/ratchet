@@ -1367,6 +1367,9 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Repeat(p, ..)
         | Prop::NonConsecutiveUnbounded(p, ..)
         | Prop::FirstMatch(p)
+        | Prop::Matched(p)
+        | Prop::Clocked(_, p)
+        | Prop::InChecker(_, p)
         | Prop::SeqStrength(_, p)
         | Prop::RangedAlways(_, _, _, p)
         | Prop::RangedEventually(_, _, _, p)
@@ -1485,6 +1488,9 @@ pub fn emit_monitor(
     named
         .validate_form()
         .map_err(|e| format!("monitor: {e}"))?;
+    if let Some(e) = named.prop.native_only_error() {
+        return Err(format!("monitor: {e}"));
+    }
     // IEEE expression sizing at this binding.
     let bound_prop = named.prop.bind_leaf_widths(&binding_widths(bindings));
     let prop = &bound_prop;
@@ -2446,6 +2452,15 @@ pub fn emit_monitor(
                 format!("({})", parts?.join(" || "))
             }
             Prop::Always(p) => prop_expr(p, d, by_leaf, leaf_at)?,
+            Prop::Clocked(ev, p) if ev.is_single_tick() => {
+                prop_expr(p, d, by_leaf, leaf_at)?
+            }
+            Prop::Clocked(_, _) | Prop::Matched(_) | Prop::InChecker(_, _) => {
+                return Err(format!(
+                    "monitor: {}",
+                    prop.native_only_error().unwrap()
+                ));
+            }
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
@@ -3580,6 +3595,15 @@ pub fn emit_monitor(
             },
             Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?,
+            Prop::Clocked(ev, p) if ev.is_single_tick() => {
+                prop_pair(p, d, horizon, by_leaf, leaf_at)?
+            }
+            Prop::Clocked(_, _) | Prop::Matched(_) | Prop::InChecker(_, _) => {
+                return Err(format!(
+                    "monitor: {}",
+                    prop.native_only_error().unwrap()
+                ));
+            }
             // Monitor attempt semantics: always unwraps
             // per attempt (top-level in emit_monitor,
             // nested here mirrors prop_expr).
@@ -3980,6 +4004,15 @@ pub struct NativeSva {
     pub bindings: Vec<BoundLeaf>,
     /// The translated SVA property text.
     pub property: String,
+    /// Checker declaration name when the property is
+    /// checker-packaged (`checker name; ... endchecker`
+    /// spelling instead of a module); `module` then
+    /// carries the checker name.
+    pub checker: Option<String>,
+    /// Extra clock input ports (multi-clock authoring):
+    /// clock signals other than the single tick `clk`,
+    /// connected by name in `bind`.
+    pub clocks: Vec<String>,
 }
 
 enum SvaForm {
@@ -6036,6 +6069,27 @@ fn sva_translate(
             let formula = sva_seq_end_formula(prop, 0, 0, 0, by_leaf, kind)?;
             SvaForm::Bool(formula)
         }
+        Prop::Clocked(ev, p) => {
+            // Multi-clock sequence/property: spell the
+            // clocking event natively for the external
+            // tool (authoring/native-only form).
+            let f = sva_translate(p, by_leaf, kind)?;
+            let text = format!("({} {})", ev.to_sv(), f.text());
+            if f.is_seq() {
+                SvaForm::Seq(text)
+            } else {
+                SvaForm::Prop(text)
+            }
+        }
+        Prop::Matched(seq) => {
+            let f = sva_translate(seq, by_leaf, kind)?;
+            SvaForm::Bool(format!("({}).matched", f.text()))
+        }
+        Prop::InChecker(name, _) => {
+            return Err(format!(
+                "native SVA: checker `{name}` packaging nested inside a property (named refusal; checker statements are top-level only)"
+            ));
+        }
         Prop::Always(_) => {
             return Err(
                 "native SVA: nested always refused by name (only a top-level always unwraps)"
@@ -6053,12 +6107,137 @@ fn sva_translate(
 /// the instantiating wrapper / `bind` to the bound DUT
 /// expressions, exactly as the monitor module. Report
 /// action blocks are under `RATCHET_NATIVE_SVA_REPORT`
-/// and display the deciding cycle.
+/// and display the deciding cycle. Multi-clock /
+/// `.matched` / checker-packaged properties (authoring
+/// only on every other route) spell natively here:
+/// extra clock signals become input ports, a
+/// checker-packaged statement spells a `checker`
+/// declaration (named by the checker, not `module`).
 pub fn emit_native_sva(
     module: &str,
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<NativeSva, String> {
+    let parts = emit_native_parts(module, named, bindings, &[])?;
+    let end = if parts.checker.is_some() {
+        "endchecker\n`default_nettype wire\n"
+    } else {
+        "endmodule\n`default_nettype wire\n"
+    };
+    Ok(NativeSva {
+        sv: format!("{}{}{}", parts.header, parts.stmt, end),
+        module: parts.module,
+        window: parts.window,
+        past: parts.past,
+        liveness: parts.liveness,
+        bindings: bindings.to_vec(),
+        property: parts.property,
+        checker: parts.checker,
+        clocks: parts.clocks,
+    })
+}
+
+/// Emit one native `checker` declaration grouping every
+/// statement packaged in checker `name` (IEEE 1800 17).
+/// Leaf/clock ports are the union over statements;
+/// conflicting bindings for one leaf refuse by name.
+/// A statement not packaged in `name` refuses by name.
+pub fn emit_native_checker(
+    name: &str,
+    props: &[(NamedProp, Vec<BoundLeaf>)],
+) -> Result<NativeSva, String> {
+    if props.is_empty() {
+        return Err(format!(
+            "native SVA: checker `{name}` with no statements (refused by name)"
+        ));
+    }
+    // Union bindings + clocks, first-use order.
+    let mut bindings: Vec<BoundLeaf> = Vec::new();
+    let mut clocks: Vec<String> = Vec::new();
+    for (named, bs) in props {
+        match &named.prop {
+            Prop::InChecker(n, _) if n == name => {}
+            _ => {
+                return Err(format!(
+                    "native SVA: statement {:?} is not packaged in checker `{name}` (refused by name)",
+                    named.name
+                ));
+            }
+        }
+        for b in bs {
+            match bindings.iter().find(|x| x.leaf == b.leaf) {
+                Some(prev) => {
+                    if prev.expr != b.expr
+                        || prev.width != b.width
+                        || prev.timing != b.timing
+                        || prev.init != b.init
+                    {
+                        return Err(format!(
+                            "native SVA: checker `{name}` leaf `{}` has conflicting bindings across statements (refused by name)",
+                            b.leaf
+                        ));
+                    }
+                }
+                None => bindings.push(b.clone()),
+            }
+        }
+        for c in named.prop.clock_signals() {
+            if c != "clk" && !clocks.contains(&c) {
+                clocks.push(c);
+            }
+        }
+    }
+    let mut header = String::new();
+    let mut stmt = String::new();
+    let mut window = 0u32;
+    let mut past = 0u32;
+    let mut liveness = false;
+    let mut property = String::new();
+    for (i, (named, _)) in props.iter().enumerate() {
+        let parts = emit_native_parts(name, named, &bindings, &clocks)?;
+        if i == 0 {
+            header = parts.header;
+        }
+        stmt.push_str(&parts.stmt);
+        window = window.max(parts.window);
+        past = past.max(parts.past);
+        liveness |= parts.liveness;
+        if i > 0 {
+            property.push_str("; ");
+        }
+        property.push_str(&parts.property);
+    }
+    Ok(NativeSva {
+        sv: format!("{header}{stmt}endchecker\n`default_nettype wire\n"),
+        module: name.to_string(),
+        window,
+        past,
+        liveness,
+        bindings,
+        property,
+        checker: Some(name.to_string()),
+        clocks,
+    })
+}
+
+struct NativeParts {
+    header: String,
+    stmt: String,
+    module: String,
+    window: u32,
+    past: u32,
+    liveness: bool,
+    property: String,
+    checker: Option<String>,
+    clocks: Vec<String>,
+}
+
+fn emit_native_parts(
+    module: &str,
+    named: &NamedProp,
+    bindings: &[BoundLeaf],
+    extra_clocks: &[String],
+) -> Result<NativeParts, String> {
     named
         .validate_form()
         .map_err(|e| format!("native SVA: {e}"))?;
@@ -6068,11 +6247,78 @@ pub fn emit_native_sva(
         ..named.clone()
     };
     let named = &bound_named;
+    // Checker packaging + statement clock unwrap
+    // (authoring/native-only forms): `InChecker(name,
+    // Clocked(ev, body))` spells `checker name (...);
+    // label: assert property (@ev disable iff (..)
+    // body); endchecker`. Nested checker / nested
+    // statement clock refuse by name.
+    fn valid_ident(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().next().unwrap().is_ascii_digit()
+    }
+    let mut checker: Option<String> = None;
+    let mut stmt_clock = crate::prop::ClockEvent::single_tick();
+    let mut inner: &Prop = &named.prop;
+    loop {
+        match inner {
+            Prop::InChecker(name, p) => {
+                if checker.is_some() {
+                    return Err(format!(
+                        "native SVA: nested checker `{name}` packaging (named refusal; checker statements are top-level only)"
+                    ));
+                }
+                if !valid_ident(name) {
+                    return Err(format!(
+                        "native SVA: checker name `{name}` is not an SV identifier (refused by name)"
+                    ));
+                }
+                checker = Some(name.clone());
+                inner = p;
+            }
+            Prop::Clocked(ev, p) => {
+                if !stmt_clock.is_single_tick() {
+                    return Err(format!(
+                        "native SVA: nested statement clocking event {} under {} (named refusal; one statement clock, nested clocks spell inside the property)",
+                        ev.to_sv(),
+                        stmt_clock.to_sv()
+                    ));
+                }
+                stmt_clock = ev.clone();
+                inner = p;
+            }
+            _ => break,
+        }
+    }
+    // Extra clock ports: every clock signal in the
+    // property plus group-supplied clocks, minus clk.
+    let mut clocks: Vec<String> = Vec::new();
+    for c in named
+        .prop
+        .clock_signals()
+        .into_iter()
+        .chain(extra_clocks.iter().cloned())
+    {
+        if c == "clk" {
+            continue;
+        }
+        if c == "rst" || !valid_ident(&c) {
+            return Err(format!(
+                "native SVA: clock signal `{c}` is not a usable SV clock port name (refused by name)"
+            ));
+        }
+        if !clocks.contains(&c) {
+            clocks.push(c);
+        }
+    }
     // Top-level disable extraction: `disable iff (c) p`,
     // `always disable_if(c, p)`, and
     // `disable_if(c, always p)` all unwrap to per-attempt
     // disable condition c over body p.
-    let (disable_cond, effective): (Option<&Prop>, &Prop) = match &named.prop {
+    let (disable_cond, effective): (Option<&Prop>, &Prop) = match inner {
         Prop::Always(inner) => match inner.as_ref() {
             Prop::DisableIf(c, p) => (Some(c.as_ref()), p.as_ref()),
             p => (None, p),
@@ -6110,6 +6356,9 @@ pub fn emit_native_sva(
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
@@ -6162,13 +6411,24 @@ pub fn emit_native_sva(
                 .to_string(),
         );
     }
-    let liveness = named.prop.is_liveness();
+    // Multi-clock / .matched / checker-packaged forms
+    // have no deciding cycle on the single tick:
+    // unbounded window, like liveness.
+    let liveness = inner.is_liveness()
+        || !stmt_clock.is_single_tick()
+        || named.prop.native_only_error().is_some();
     let window = if liveness {
         u32::MAX
     } else {
-        monitor_window(&named.prop)?
+        monitor_window(inner)?
     };
-    let past = past_depth(&named.prop);
+    let past = past_depth(inner);
+    if past > 0 && !stmt_clock.is_single_tick() {
+        return Err(format!(
+            "native SVA: $past history guard under statement clock {} (named refusal; the history guard counts clk cycles, not the statement clock)",
+            stmt_clock.to_sv()
+        ));
+    }
     let by_leaf: BTreeMap<&str, &BoundLeaf> =
         bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
     let mut leaves = std::collections::BTreeSet::new();
@@ -6238,6 +6498,9 @@ pub fn emit_native_sva(
             | Prop::SeqStrength(_, p)
             | Prop::RangedAlways(_, _, _, p)
             | Prop::RangedEventually(_, _, _, p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
             | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
             Prop::And(v) | Prop::Or(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
@@ -6321,25 +6584,38 @@ pub fn emit_native_sva(
         }
     };
     let mut sv = String::new();
-    sv.push_str(&format!(
-        "// ratchet-formal native SVA (C3): {kind_name} property{}. Concurrent SVA;\n\
-         // {}; report action blocks under\n\
-         // RATCHET_NATIVE_SVA_REPORT display the deciding cycle.\n",
-        if liveness {
-            "liveness property, unbounded window (no deciding cycle)".to_string()
-        } else {
-            format!("attempt t is decided at cycle t+{window}")
-        },
-        named
-            .name
-            .as_ref()
-            .map(|n| format!(" `{n}`"))
-            .unwrap_or_default()
-    ));
+    if let Some(name) = &checker {
+        sv.push_str(&format!(
+            "// ratchet-formal native SVA checker `{name}` (IEEE 1800 17):\n\
+             // checker/multi-clock authoring, external formal/simulation\n\
+             // tool text (evaluator/SMT/monitor refuse by name).\n"
+        ));
+    } else {
+        sv.push_str(&format!(
+            "// ratchet-formal native SVA (C3): {kind_name} property{}. Concurrent SVA;\n\
+             // {}; report action blocks under\n\
+             // RATCHET_NATIVE_SVA_REPORT display the deciding cycle.\n",
+            if liveness {
+                "liveness property, unbounded window (no deciding cycle)".to_string()
+            } else {
+                format!("attempt t is decided at cycle t+{window}")
+            },
+            named
+                .name
+                .as_ref()
+                .map(|n| format!(" `{n}`"))
+                .unwrap_or_default()
+        ));
+    }
     sv.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+    let decl_name = checker.as_deref().unwrap_or(module);
+    let decl_kind = if checker.is_some() { "checker" } else { "module" };
     sv.push_str(&format!(
-        "module {module} (\n    input logic clk,\n    input logic rst"
+        "{decl_kind} {decl_name} (\n    input logic clk,\n    input logic rst"
     ));
+    for c in &clocks {
+        sv.push_str(&format!(",\n    input logic {c}"));
+    }
     for leaf in &leaves {
         let b = by_leaf[leaf.as_str()];
         sv.push_str(&format!(
@@ -6387,6 +6663,9 @@ pub fn emit_native_sva(
         }
     }
     sv.push_str("        end\n    end\n");
+    let header = sv;
+    let mut sv = String::new();
+    let stmt_clock_sv = stmt_clock.to_sv();
     let base_disable = if past > 0 {
         format!("rst || (cycle_count < 32'd{past})")
     } else {
@@ -6428,12 +6707,12 @@ pub fn emit_native_sva(
         (PropKind::Restrict, _) => {
             // Formal-only directive, no action block.
             sv.push_str(&format!(
-                "    {label}: restrict property (@(posedge clk) disable iff ({disable}) {property});\n"
+                "    {label}: restrict property ({stmt_clock_sv} disable iff ({disable}) {property});\n"
             ));
         }
         (PropKind::Expect, _) => {
             sv.push_str(&format!(
-                "    initial begin\n        {label}: expect (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n    end\n"
+                "    initial begin\n        {label}: expect ({stmt_clock_sv} disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n    end\n"
             ));
         }
         (PropKind::Cover, StmtForm::Sequence) => {
@@ -6472,7 +6751,7 @@ pub fn emit_native_sva(
                 }
             };
             sv.push_str(&format!(
-                "    {label}: cover sequence (@(posedge clk) {guard} ##0 {seq_text})\n{hit_block};\n"
+                "    {label}: cover sequence ({stmt_clock_sv} {guard} ##0 {seq_text})\n{hit_block};\n"
             ));
         }
         (_, f) if f.is_immediate() => {
@@ -6520,24 +6799,25 @@ pub fn emit_native_sva(
         }
         (PropKind::Cover, _) => {
             sv.push_str(&format!(
-                "    {label}: cover property (@(posedge clk) disable iff ({disable}) {property})\n{hit_block};\n"
+                "    {label}: cover property ({stmt_clock_sv} disable iff ({disable}) {property})\n{hit_block};\n"
             ));
         }
         _ => {
             sv.push_str(&format!(
-                "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n"
+                "    {label}: {kind_name} property ({stmt_clock_sv} disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n"
             ));
         }
     }
-    sv.push_str("endmodule\n`default_nettype wire\n");
-    Ok(NativeSva {
-        sv,
-        module: module.to_string(),
+    Ok(NativeParts {
+        header,
+        stmt: sv,
+        module: checker.clone().unwrap_or_else(|| module.to_string()),
         window,
         past,
         liveness,
-        bindings: bindings.to_vec(),
         property,
+        checker,
+        clocks,
     })
 }
 
@@ -6568,7 +6848,52 @@ pub fn append_native_sva(
         out.push('\n');
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut emitted_checkers = std::collections::BTreeSet::new();
     for (named, bindings) in props {
+        // Checker-packaged statements group into one
+        // `checker` declaration + one bind, emitted at
+        // the first statement of the checker.
+        if let Prop::InChecker(name, _) = &named.prop {
+            if !emitted_checkers.insert(name.clone()) {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                return Err(format!(
+                    "native SVA: duplicate checker `{name}` (refused by name)"
+                ));
+            }
+            let group: Vec<(NamedProp, Vec<BoundLeaf>)> = props
+                .iter()
+                .filter(|(n, _)| {
+                    matches!(&n.prop, Prop::InChecker(c, _) if c == name)
+                })
+                .cloned()
+                .collect();
+            let checker = emit_native_checker(name, &group)?;
+            out.push_str(&checker.sv);
+            out.push_str(&format!(
+                "bind {dut_module} {name} u_ratchet_checker_{} (.clk(clk), .rst(rst)",
+                sanitize(name)
+            ));
+            for c in &checker.clocks {
+                out.push_str(&format!(", .{c}({c})"));
+            }
+            let mut leaves = std::collections::BTreeSet::new();
+            for (n, _) in &group {
+                n.prop.leaves(&mut leaves);
+            }
+            let by_leaf: BTreeMap<&str, &BoundLeaf> = checker
+                .bindings
+                .iter()
+                .map(|b| (b.leaf.as_str(), b))
+                .collect();
+            for leaf in &leaves {
+                let b = by_leaf[leaf.as_str()];
+                out.push_str(&format!(", .in_{}({})", sanitize(leaf), b.expr));
+            }
+            out.push_str(");\n");
+            continue;
+        }
         let label = sanitize(named.name.as_deref().unwrap_or("prop"));
         let module = format!("{}_sva_{label}", sanitize(dut_module));
         if !seen.insert(module.clone()) {
@@ -6581,6 +6906,9 @@ pub fn append_native_sva(
         out.push_str(&format!(
             "bind {dut_module} {module} u_ratchet_sva_{label} (.clk(clk), .rst(rst)"
         ));
+        for c in &checker.clocks {
+            out.push_str(&format!(", .{c}({c})"));
+        }
         let mut leaves = std::collections::BTreeSet::new();
         named.prop.leaves(&mut leaves);
         let by_leaf: BTreeMap<&str, &BoundLeaf> =
