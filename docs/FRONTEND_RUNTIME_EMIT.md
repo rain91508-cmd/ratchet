@@ -840,7 +840,27 @@ rustc Nova baseline; `frontend-bench.py --verify`,
 `frontend-oracle.py`, and `frontend-oracle.py --split`
 green (13 states byte-identical each).
 
-Next scope is 5b/5c (caller/bind/Sim), which are
+### 5b prep: CompHandle borrow/guard inline (implemented)
+
+`borrow`/`borrow_mut` on a CompHandle no longer import
+`ratchet_comp_borrow(_mut)_typed_aligned` /
+`ratchet_guard_ptr` / `ratchet_guard_free`: codegen
+computes the instance pointer inline from the transition
+24/8 handle (`rc` at +16, value at
+`align_up(16, align(T)) + max(8, align(T))` in the Rc
+allocation) — exactly the abi computation, minus the
+boxed guard (`Guard::Raw` carried no RefCell borrow
+check to preserve). Nova imports 771 -> 767 (runtime
+411 -> 407, `ratchet_*` 8 -> 4: sim_new_into,
+sim_set_sched_seed, sim_tick_reset, sim_tick_with_ctx),
+0 fallbacks native + wasm. When CompHandle flips to
+the 16-byte `{id, epoch}` arena handle this inline
+becomes an arena lookup. Driver spot differential
+byte-identical vs the rustc baseline; wasm differential
+9/9, bench `--verify`, oracle, oracle `--split`, and
+layout differential (divergence 0) green.
+
+Next scope is 5b/5c proper (caller/bind/Sim), which are
 coupled: typed derive registration and Sim elaboration
 read `Caller` fields directly (`CallerInner` target/
 declared/contract, `BOUND_CALLERS` registry), and

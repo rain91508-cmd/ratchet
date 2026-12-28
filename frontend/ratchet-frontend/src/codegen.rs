@@ -8989,34 +8989,35 @@ fn lower_method_call(
     if let Ty::CompHandle(cname) = &recv_ty {
         match method.as_str() {
             "borrow" | "borrow_mut" => {
-                let fname = if method == "borrow" {
-                    "ratchet_comp_borrow_typed_aligned"
-                } else {
-                    "ratchet_comp_borrow_mut_typed_aligned"
-                };
-                // Rc<RefCell<T>> value offset depends on T's
-                // alignment (align-16 components sit 8 bytes
-                // further in); pass the layout alignment.
+                // Inline borrow (batch 5b prep): the
+                // transition CompHandle is {sim, id, rc}
+                // (24/8), so the Rc<RefCell<T>> pointer is
+                // at +16 and the value sits at
+                // align_up(16, align(T)) + max(8, align(T))
+                // inside the Rc allocation -- exactly what
+                // ratchet_comp_borrow_typed_aligned computed,
+                // minus the boxed guard (Guard::Raw carried
+                // no RefCell borrow check to preserve).
+                // When CompHandle flips to the 16-byte
+                // {id, epoch} arena handle this becomes an
+                // arena lookup instead.
                 let align = align_of_ty(builder, shared, state, &Ty::Struct(cname.clone()))?;
-                let guard = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    fname,
-                    &[types::I64, types::I64],
-                    &[types::I64],
-                    &[recv_addr, align],
-                )?[0];
-                let data = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    "ratchet_guard_ptr",
-                    &[types::I64],
-                    &[types::I64],
-                    &[guard],
-                )?[0];
-                state.temp_guards.push(guard);
+                let rc_ptr = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), recv_addr, 16);
+                let one = builder.ins().iconst(types::I64, 1);
+                let gt1 = builder.ins().icmp(IntCC::UnsignedGreaterThan, align, one);
+                let a = builder.ins().select(gt1, align, one);
+                let a_m1 = builder.ins().isub(a, one);
+                let sixteen = builder.ins().iconst(types::I64, 16);
+                let sum = builder.ins().iadd(sixteen, a_m1);
+                let neg_a = builder.ins().ineg(a);
+                let aligned16 = builder.ins().band(sum, neg_a);
+                let eight = builder.ins().iconst(types::I64, 8);
+                let gt8 = builder.ins().icmp(IntCC::UnsignedGreaterThan, a, eight);
+                let cell = builder.ins().select(gt8, a, eight);
+                let off = builder.ins().iadd(aligned16, cell);
+                let data = builder.ins().iadd(rc_ptr, off);
                 let inner = Ty::Struct(cname.clone());
                 let ty = if method == "borrow" {
                     Ty::Ref(Box::new(inner))
@@ -14737,7 +14738,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "43";
+pub(crate) const CACHE_VERSION: &str = "44";
 
 
 
