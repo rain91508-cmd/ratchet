@@ -66,10 +66,11 @@ fn guide_sysfn_examples() {
         edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
         quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
         arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+        masked: assert property (@(posedge clk) $onehot(grant & count, @(posedge clk)));
         prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
         gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
     };
-    assert_eq!(sys.len(), 5);
+    assert_eq!(sys.len(), 6);
 }
 
 #[test]
@@ -116,18 +117,25 @@ fn guide_abort_ranged_examples() {
 #[test]
 fn guide_stmt_examples() {
     let stmt = ratchet::sva! {
-        census(req, grant, reset);
+        census(req, grant, reset, count);
         r1: restrict property (@(posedge clk) req |-> ##[1:4] grant);
         cs: cover sequence (@(posedge clk) req ##1 grant) $display("hit");
         ia: assert (req || grant) $info("ok") else $error("bad");
         d0: assert #0 (req || reset) else $warning("d0");
         ap: assert property (@(posedge clk) req |-> ##1 grant)
-            begin $info("pass"); end else begin $error("fail"); end
+            begin
+                $display("pass count=%0d", count);
+                if (count == 2) $info("two");
+                else $info("notwo");
+            end
+            else begin $error("fail count=%0d", count); $finish(1); end
         ex: expect (@(posedge clk) req ##[1:3] grant) $display("expass") else $error("exfail");
     };
     assert_eq!(stmt.len(), 6);
     assert_eq!(stmt[0].kind, ratchet_formal::prop::PropKind::Restrict);
     assert_eq!(stmt[5].kind, ratchet_formal::prop::PropKind::Expect);
+    assert_eq!(stmt[4].action.as_ref().unwrap().pass.len(), 3);
+    assert_eq!(stmt[4].action.as_ref().unwrap().fail.len(), 2);
 }
 
 #[test]
@@ -174,11 +182,16 @@ fn guide_ports_examples() {
             local int x;
             (req, x = data) |-> ##2 (out_data == x);
         endproperty
+        property pipe_var;
+            local int x;
+            (req, x = data) |-> ##[1:3] (out_data == x);
+        endproperty
         p1: assert property (@(posedge clk) hs(req));
         p2: assert property (@(posedge clk) pipe);
         p3: cover property (@(posedge clk) hs(req, grant).triggered);
+        p4: assert property (@(posedge clk) pipe_var);
     };
-    assert_eq!(ports.len(), 3);
+    assert_eq!(ports.len(), 4);
 }
 
 #[test]
@@ -213,6 +226,20 @@ fn guide_multiclock_checker_examples() {
     assert!(multiclock
         .iter()
         .all(|p| p.prop.native_only_error().is_some()));
+    let checker_inst = ratchet::sva! {
+        census(req, grant, reset, busy);
+        checker hs(input logic a, b = grant, input c);
+            p_resp: assert property (@(posedge clk) disable iff (c) a |-> ##1 b);
+        endchecker
+        hs u1 (.a(req), .c(reset));
+        hs u2 (busy, req, reset);
+    };
+    assert_eq!(checker_inst.len(), 2);
+    assert_eq!(checker_inst[0].name.as_deref(), Some("u1.p_resp"));
+    assert_eq!(checker_inst[1].name.as_deref(), Some("u2.p_resp"));
+    assert!(checker_inst
+        .iter()
+        .all(|p| p.prop.native_only_error().is_none()));
 }
 
 #[test]
@@ -260,8 +287,8 @@ fn guide_crg_and_coverage_examples() {
     assert_eq!(std::fs::read_to_string(&path).expect("read"), json);
     let _ = std::fs::remove_file(&path);
     // Consolidating the same run twice doubles counts.
-    let merged = ratchet_formal::coverage::merge_coverage_json(&[&json, &json])
-        .expect("merge runs");
+    let merged =
+        ratchet_formal::coverage::merge_coverage_json(&[&json, &json]).expect("merge runs");
     assert!(merged.contains("\"samples\":2"));
     assert!(merged.contains("\"id\":\"bypass_cg/count_cp/cnt_2\""));
 }
@@ -285,8 +312,14 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
     let count = Expr::bv_var("count", 8);
     let ts = TransitionSystem {
         name: "counter".into(),
-        state: vec![Var { name: "count".into(), sort: Sort::Bv(8) }],
-        inputs: vec![Var { name: "inc".into(), sort: Sort::Bool }],
+        state: vec![Var {
+            name: "count".into(),
+            sort: Sort::Bv(8),
+        }],
+        inputs: vec![Var {
+            name: "inc".into(),
+            sort: Sort::Bool,
+        }],
         init: vec![("count".into(), Expr::bv(0, 8))],
         next_state: vec![(
             "count".into(),
@@ -308,10 +341,7 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
     for t in 0..3 {
         model.insert(format!("inc@{t}"), 1u128);
     }
-    let dir = std::env::temp_dir().join(format!(
-        "ratchet-guide-cex-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("ratchet-guide-cex-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let (path, trace) =
         ts.write_counterexample_fst_in_dir(&dir, "counter.inc", &model, depth, Some(&bad))?;
@@ -320,10 +350,11 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
         path.file_name().unwrap().to_str().unwrap(),
         "counter_counter_inc_count_limit_cycle3.fst"
     );
-    assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
+    assert!(ts
+        .counterexample_replay_mismatches(&model, &trace)
+        .is_empty());
     Ok(())
 }
-
 
 #[test]
 fn guide_probe_layers_example() {
@@ -350,10 +381,7 @@ impl CounterCL {
     pub fn step(&mut self) { self.count_next.set(self.count + 1); }
 }
 "#;
-    let encoded = ratchet_formal::encode(
-        &[SRC],
-        &ratchet_formal::EncodeConfig::new("CounterCL"),
-    )
+    let encoded = ratchet_formal::encode(&[SRC], &ratchet_formal::EncodeConfig::new("CounterCL"))
     .expect("encode probe example");
     for p in &encoded.probe_layers {
         assert_eq!(p.field, "count_probe");

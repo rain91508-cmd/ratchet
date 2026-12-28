@@ -111,28 +111,43 @@ let cb = ratchet::sva! {
 };
 ```
 
-Sampled-value system functions over a census leaf, exact
-IEEE 1800 semantics: `$rose(x)`/`$fell(x)` test the leaf's
-least significant bit against the previous cycle,
-`$stable(x)`/`$changed(x)` the full value (so
+Sampled-value system functions over an expression, exact
+IEEE 1800 semantics: `$rose(e)`/`$fell(e)` test the
+operand's least significant bit against the previous
+cycle, `$stable(e)`/`$changed(e)` the full value (so
 `$stable(count)` fails on `2 -> 3`, where nonzero-ness is
-stable), `$onehot(x)`/`$onehot0(x)` exactly/at most one bit
-set, and `$countones(x)` as an arithmetic term in a
-comparison. History functions (`$rose`/`$fell`/`$stable`/
-`$changed`) are undecided at attempt cycle 0, like `$past`;
-bit functions decide immediately. Combinator forms
-`rose(x)`, `stable(x)`, `onehot(x)`, `countones(x) <= 1`
-lower to the identical AST. A boolean-expression argument
-to `$rose`/`$fell`/`$stable`/`$changed` keeps the boolean
-desugaring; bit functions refuse non-leaf arguments by
-name, and `$onehot`/`$countones` on an Int-sorted leaf
-refuse in SMT compilation (no width; Bool/BV leaves are
-exact in evaluator, SMT, monitor, and native SVA).
+stable), `$onehot(e)`/`$onehot0(e)` exactly/at most one
+bit set, and `$countones(e)` as an arithmetic term in a
+comparison. The operand is an arbitrary expression, not
+only a census leaf (`$onehot(grant & mask)`,
+`$stable(count + 1)`, `$countones($past(grant))`),
+evaluated self-determined at its own width: bound
+routes (SMT, monitor, native SVA, `eval_with_widths`)
+wrap it there (`$countones(count + count)` on a 4-bit
+count is 3 at count 15, not the mathematical 4); the
+unbound evaluator is exact for width-independent
+operands and undecided for width-sensitive ones, never
+a mathematical-width guess. History functions
+(`$rose`/`$fell`/`$stable`/`$changed`) are undecided at
+attempt cycle 0, like `$past`; bit functions decide
+immediately. Combinator forms `rose(x)`, `stable(x)`,
+`onehot(grant & mask)`, `countones(x) <= 1` and
+`Prop::sysfn_expr(kind, expr)` lower to the identical
+AST. A temporal-sequence operand, an unknown leaf in
+the operand, and `$onehot`/`$countones` on an
+Int-sorted operand refuse by name (no width; Bool/BV
+operands are exact in evaluator, SMT, monitor, and
+native SVA). The optional clock argument of
+`$rose`/`$fell`/`$stable`/`$changed`/`$onehot`/
+`$onehot0`/`$isunknown` must spell `@(posedge clk)`
+exactly; `$countones` takes no clock argument (IEEE).
 
 `$past(expr[, n[, enable[, @(posedge clk)]]])` and
 `$sampled(expr)` (IEEE 1800 16.9.3), in boolean and
 arithmetic position (`$past(count, 2) == 3`): depth `n`
-is a literal 0..=128 (empty = 1; `n = 0` is `$sampled`),
+is a constant expression 0..=128 (empty = 1; in-block
+parameters substitute, `$past(req, LAT)`; `n = 0` is
+`$sampled`),
 fixed history exact on every route, undecided before
 cycle `n`. `$sampled` is the identity in the cycle model
 (census leaves are sampled at the tick). The `enable`
@@ -145,10 +160,9 @@ undecided in the evaluator; native `$past` returns `x`
 there in a 4-state tool, and Verilator 5.055 rejects
 the enable argument, checked — native enable text is
 for external formal tools). The clock argument must
-spell `@(posedge clk)` exactly (also accepted on
-`$rose`/`$fell`/`$stable`/`$changed`); any other clock,
-a constant-expression depth, and extra arguments
-refuse by name. Combinators: `Prop::past_n(p, n)`,
+spell `@(posedge clk)` exactly; any other clock, a
+non-constant depth, and extra arguments refuse by
+name. Combinators: `Prop::past_n(p, n)`,
 `Prop::past_enabled(p, n, enable)`, `Prop::sampled(p)`.
 
 ```rust
@@ -157,6 +171,7 @@ let sys = ratchet::sva! {
     edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
     quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+    masked: assert property (@(posedge clk) $onehot(grant & count, @(posedge clk)));
     prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
     gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
 };
@@ -286,8 +301,8 @@ are constant-false and `!$isunknown(x)` is vacuous on
 those routes; monitor RTL and native SVA spell
 `$isunknown(x)` natively, live only in a 4-state tool
 (Verilator folds X/Z to 2-state, checked, so it cannot
-witness X). Combinator `isunknown(x)`; non-leaf
-arguments refuse by name. `.triggered` spellings:
+witness X). Combinator `isunknown(x)`; expression
+arguments are exact like the other bit functions. `.triggered` spellings:
 `handshake.triggered` (named sequence), `(a ##1
 b).triggered`, `a[->2 within 4].triggered`,
 `first_match(seq).triggered`, combinator
@@ -452,18 +467,29 @@ and deferred `assert #0 (expr)` / `assert final (expr)`
 (boolean window-0 expression only, attempted every
 cycle in the declarative block; temporal expressions,
 sequence references, and `.triggered` refuse by name),
-action blocks (pass statement and/or `else` fail
-statement, each a single severity call
-`$display/$info/$warning/$error/$fatal` with an
-optional string message and `$fatal` finish number,
-optionally `begin .. end`-wrapped; other statements,
-multiple statements, and message format arguments
-refuse by name; cover takes a pass action only), and
+action blocks (pass and/or `else` fail statement
+lists: display tasks `$display/$write/$strobe` and
+radix variants, severity calls
+`$info/$warning/$error/$fatal`, and `$finish/$stop`,
+with format-string arguments evaluated at the
+deciding cycle — `%d %b %h %x %o %c %s %t`, `%%`,
+string and `$time/$realtime` arguments — multiple
+statements under `begin .. end` (optional label),
+and `if`/`case` guards flattened onto the statements
+they control, first-match for overlapping case
+items; assignments, user task calls, loops,
+fork/join, and continuous `$monitor` refuse by name;
+cover takes a pass action only, deferred immediate a
+single unguarded call per side), and
 `expect (@(posedge clk) prop)` (single blocking
 attempt at cycle 0, pass/fail action at the deciding
 cycle). `NamedProp::action_events` executes action
 blocks concretely over a trace at exact deciding
-cycles (disable-aborted attempts execute nothing);
+cycles, rendering format arguments there
+(`ActionEvent::rendered`; `$time` renders the
+deciding cycle, `$fatal`/`$finish` end the event
+stream; disable-aborted attempts execute nothing);
+`bind_named_prop` binds action-argument leaves too;
 `NamedProp::first_violation` is kind-aware
 (cover/restrict never violate in simulation). Monitor
 action execution is opt-in under
@@ -597,18 +623,39 @@ AST is identical to the inline spelling on every route
 spell a delay bound (`##[1:bound]`). Local variables
 declare at the declaration head (`local int x;`,
 `int x = expr;`) and capture in a match item
-`(seq, x = expr)`; a use a fixed number of cycles
-later lowers to `$past(expr, delta)` arithmetic
-(monitor reads history, native spells `$past`), exact
-for fixed `##n` chains and `|->`/`|=>`. Named
-refusals: directional (`input`/`output`/`ref`) and
-`local` formals, packed/unpacked-dimension formals
-and locals, missing/extra/duplicate actuals, unknown
-named formal, recursive declarations (depth cap 16),
-capture of an undeclared local, match-item subroutine
-calls, capture at a variable-length match end, and a
-local use after a variable-length delay (no fixed
-delta). End labels (`endsequence : name`) must match.
+`(seq, x = expr)`; a use lowers to
+`$past(expr, delta)` arithmetic (monitor reads
+history, native spells `$past`). Variable-length
+capture/use is supported: a capture at a
+variable-length match end used a fixed number of
+cycles later lowers by delta cancellation
+(`(req ##[1:3] ack, x = data) ##1 out == x`, goto
+and sequence-or ends alike), and a use after a
+bounded variable delay `##[m:n]` or bounded
+repetition `[*m:n]` with a live capture expands
+into one fixed-offset alternative per length,
+combined with `or` in positive (existential)
+position and `and` in negative position
+(implication antecedent, parenthesized `not`), so
+every antecedent match still triggers its
+consequent; expansion is capped at 256
+alternatives. Named refusals: directional
+(`input`/`output`/`ref`) and `local` formals,
+packed/unpacked-dimension formals and locals,
+missing/extra/duplicate actuals, unknown named
+formal, recursive declarations (depth cap 16),
+capture of an undeclared local, match-item
+subroutine calls, a use whose delta crosses an
+unbounded or non-branchable variable construct
+(unbounded delay/repetition, goto/non-consecutive
+end, sequence and/or/intersect composite, ranged
+always/eventually), branching under
+`first_match`/`always`/`until` antecedent/`iff`/a
+repetition or goto operand/a bare `not`/`always`
+(alternative expansion is not equivalent there),
+and a capture inside a zero-admitting repetition
+(the capture may never happen). End labels
+(`endsequence : name`) must match.
 
 ```rust
 let ports = ratchet::sva! {
@@ -620,9 +667,14 @@ let ports = ratchet::sva! {
         local int x;
         (req, x = data) |-> ##2 (out_data == x);
     endproperty
+    property pipe_var;
+        local int x;
+        (req, x = data) |-> ##[1:3] (out_data == x);
+    endproperty
     p1: assert property (@(posedge clk) hs(req));
     p2: assert property (@(posedge clk) pipe);
     p3: cover property (@(posedge clk) hs(req, grant).triggered);
+    p4: assert property (@(posedge clk) pipe_var);
 };
 ```
 
@@ -727,8 +779,27 @@ clocking events `req |-> @(negedge clk2) grant` /
 default clocking on other clocks, `seq.matched`, and
 checker declarations `checker name [(input formals)];
 statements endchecker [: name]` (formals are census
-ports for the body; statements flatten wrapped in
-`Prop::InChecker`). Combinators: `Prop::clocked(edge,
+ports for the body, with optional default actuals
+`b = grant`), and checker instantiation
+`chk u1 (.a(req), .b(grant)), u2 (reset, req);`
+(positional / named / empty = default actuals;
+port connections may be omitted when every formal
+has a default). Instantiation expands the body by
+formal substitution in the declaration scope,
+identical to the inline spelling on every route —
+a single-clock instance evaluates, proves, and
+monitors like the inline statements, statement
+names prefixed `instance.` (nested instantiation,
+a checker instantiating an earlier checker,
+expands the same way, prefix per level; a clock
+formal actual substitutes the clock signal, so a
+multi-clock instance stays native-only). A checker
+never instantiated in the block keeps the
+declaration packaging (statements flatten wrapped
+in `Prop::InChecker`); an instantiated checker's
+packaging is suppressed, since the instance is
+what executes and emitting both would double every
+statement natively. Combinators: `Prop::clocked(edge,
 signal, p)`, `Prop::matched(seq)`,
 `Prop::in_checker(name, p)`; `@(posedge clk)` spelled
 anywhere is the identity and keeps every route.
@@ -739,12 +810,14 @@ declaration (`emit_native_checker`, grouped by
 `append_native_sva`), and the checker/statement-clock
 spelling is Verilator-differential. Nested clocking
 events and `.matched` are Verilator-5.055 unsupported
-(checked) — external formal-tool text. Checker
-instantiation inside sva!, nested checkers,
-output/inout/ref or packed-dimension checker
-formals, clocking-event expressions, and a `$past`
-history guard under a non-single-tick statement
-clock refuse by name.
+(checked) — external formal-tool text. Nested
+checker declarations, recursive checker
+instantiation, unnamed checker instantiation,
+checker parameter overrides and array instance
+ranges, output/inout/ref or packed-dimension
+checker formals, clocking-event expressions, and a
+`$past` history guard under a non-single-tick
+statement clock refuse by name.
 
 ```rust
 let multiclock = ratchet::sva! {
@@ -758,21 +831,37 @@ let multiclock = ratchet::sva! {
         p4: cover property (@(posedge clk) grant);
     endchecker : chk
 };
+let checker_inst = ratchet::sva! {
+    census(req, grant, reset, busy);
+    checker hs(input logic a, b = grant, input c);
+        p_resp: assert property (@(posedge clk) disable iff (c) a |-> ##1 b);
+    endchecker
+    hs u1 (.a(req), .c(reset));
+    hs u2 (busy, req, reset);
+};
 ```
 
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
-match-item subroutine calls, local use after a
-variable-length delay, recursive/shadowing `let`,
+match-item subroutine calls, local use across an
+unbounded/non-branchable variable-length construct,
+variable-length branching under
+first_match/always/until/iff or a repetition/goto
+operand, capture inside a zero-admitting
+repetition, recursive/shadowing `let`,
 `.triggered` on a let, second default clocking /
 default disable, clocking block items, nested
-checker declarations, checker instantiation in sva!,
+checker declarations, recursive/unnamed checker
+instantiation, checker parameter overrides and
+array instance ranges,
 directional/packed-dimension/unused checker formals,
 `bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,
-restrict action blocks, non-severity/multiple/format-arg
-action statements;
+restrict action blocks, action assignments/user task
+calls/loops/fork-join/continuous `$monitor`, deferred
+multiple/guarded action statements, unsupported
+action format conversions;
 clocking — omitted clock with no default clocking
 declared, undeclared `@name` clocking events,
 clocking-event expressions, sequence event control
@@ -786,7 +875,9 @@ IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
 system functions — non-`@(posedge clk)` sampled-value
-clock arguments, constant-expression `$past` depth,
+clock arguments, `$countones` clock/extra arguments,
+temporal-sequence sampled-value operands,
+non-constant `$past` depth,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
 streaming `with [..]` array-range clause and

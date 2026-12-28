@@ -500,7 +500,7 @@ fn native_sva_monitor_differential() {
             named: named(
                 PropKind::Assert,
                 "stable_count",
-                Prop::SysFn(SysFn::Stable, "count".into()),
+                Prop::SysFn(SysFn::Stable, Box::new(PropExpr::Leaf("count".into()))),
             ),
             rows: vec![
                 [0, 0, 0, 2],
@@ -518,7 +518,7 @@ fn native_sva_monitor_differential() {
                 "rose_gated",
                 Prop::Overlap(
                     Box::new(leaf("b")),
-                    Box::new(Prop::SysFn(SysFn::Rose, "a".into())),
+                    Box::new(Prop::SysFn(SysFn::Rose, Box::new(PropExpr::Leaf("a".into())))),
                 ),
             ),
             rows: vec![
@@ -538,9 +538,9 @@ fn native_sva_monitor_differential() {
                 PropKind::Assert,
                 "onehot_count",
                 Prop::And(vec![
-                    Prop::SysFn(SysFn::OneHot, "count".into()),
+                    Prop::SysFn(SysFn::OneHot, Box::new(PropExpr::Leaf("count".into()))),
                     Prop::ArithCmp {
-                        lhs: PropExpr::CountOnes("count".into()),
+                        lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("count".into()))),
                         op: "<=",
                         rhs: PropExpr::Const(1),
                     },
@@ -560,7 +560,7 @@ fn native_sva_monitor_differential() {
             named: named(
                 PropKind::Cover,
                 "changed_count",
-                Prop::SysFn(SysFn::Changed, "count".into()),
+                Prop::SysFn(SysFn::Changed, Box::new(PropExpr::Leaf("count".into()))),
             ),
             rows: vec![
                 [0, 0, 0, 1],

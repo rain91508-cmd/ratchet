@@ -10140,16 +10140,67 @@ struct SvaFormal {
 /// A named sequence/property declaration with ports and
 /// local variables. Locals are `(name, init)`; a match
 /// item `(seq, x = expr)` captures at the match end
-/// and a use a fixed number of cycles later lowers to
-/// `__ratchet_past(expr, delta)` (PropExpr::Past).
-/// A use after a variable-length delay has no fixed
-/// delta and refuses by name.
+/// and a use lowers to `__ratchet_past(expr, delta)`
+/// (PropExpr::Past) by symbolic-offset delta
+/// cancellation or bounded variable-length alternative
+/// expansion (see transform_locals).
 #[derive(Clone)]
 struct SvaDecl {
     property: bool,
     formals: Vec<SvaFormal>,
     locals: Vec<(String, Option<Vec<proc_macro2::TokenTree>>)>,
     body: Vec<proc_macro2::TokenTree>,
+}
+
+/// A checker declaration template (IEEE 1800 17):
+/// formals + body tokens + the declaration-time scope
+/// (census / sequences / specs / lets / parameters /
+/// clocking blocks / earlier checkers). A declaration
+/// that is never instantiated in the block emits its
+/// statements wrapped in `Prop::InChecker` (native
+/// checker packaging, the pre-instantiation surface);
+/// an instantiation expands the body by formal
+/// substitution in the declaration scope (actuals
+/// resolve in the instance scope), identical to the
+/// inline spelling, and the declaration packaging is
+/// suppressed -- declaration alone is inert in IEEE,
+/// the instance is what executes, so emitting both
+/// would double every statement natively.
+#[derive(Clone)]
+struct SvaChecker {
+    formals: Vec<SvaFormal>,
+    body: Vec<proc_macro2::TokenTree>,
+    census: Vec<String>,
+    sequences: std::collections::HashMap<String, SvaDecl>,
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    lets: std::collections::HashMap<String, SvaDecl>,
+    params: std::collections::HashMap<String, i128>,
+    clockings: std::collections::HashMap<String, (String, String)>,
+    checkers: std::collections::HashMap<String, SvaChecker>,
+}
+
+/// Scope threaded into a nested sva! expansion
+/// (checker body / checker instance body).
+#[derive(Clone, Default)]
+struct SvaContext {
+    census: Vec<String>,
+    sequences: std::collections::HashMap<String, SvaDecl>,
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    lets: std::collections::HashMap<String, SvaDecl>,
+    params: std::collections::HashMap<String, i128>,
+    clockings: std::collections::HashMap<String, (String, String)>,
+    checkers: std::collections::HashMap<String, SvaChecker>,
+    checker_stack: Vec<String>,
+    default_clocking: Option<(String, String)>,
+    default_disable: Option<Vec<proc_macro2::TokenTree>>,
+}
+
+struct SvaExpandOut {
+    props: Vec<TokenStream2>,
+    /// Checkers instantiated anywhere in this expansion
+    /// (declaration packaging for these is suppressed
+    /// by the scope that declared them).
+    instantiated: std::collections::HashSet<String>,
 }
 
 struct SvaParser {
@@ -12075,7 +12126,9 @@ impl SvaParser {
             && matches!(
                 self.toks.get(self.pos + 1),
                 Some(proc_macro2::TokenTree::Ident(id))
-                    if matches!(id.to_string().as_str(), "past" | "sampled")
+                    if matches!(id.to_string().as_str(), "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown")
             )
             && matches!(
                 self.toks.get(self.pos + 2),
@@ -12155,12 +12208,14 @@ impl SvaParser {
             }
         }
         // Sampled-value system functions:
-        // $past(p), $rose/$fell/$stable/$changed(leaf),
-        // $onehot/$onehot0(leaf), $countones(leaf) cmp rhs.
-        // A leaf argument lowers to the exact SysFn node
-        // (full-value $stable, LSB $rose/$fell); a boolean
-        // -expression argument to $rose/$fell/$stable/
-        // $changed keeps the historical boolean desugaring.
+        // $past(p), $rose/$fell/$stable/$changed(expr),
+        // $onehot/$onehot0/$isunknown(expr),
+        // $countones(expr) cmp rhs. A leaf argument
+        // lowers to the exact SysFn node (full-value
+        // $stable, LSB $rose/$fell); a non-leaf expression
+        // argument routes through the arithmetic-predicate
+        // parser, which builds the same SysFn node over a
+        // PropExpr operand (2026-12-27 sysfn args).
         if self.eat_punct('$') {
             let fname = match self.next() {
                 Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -12196,6 +12251,7 @@ impl SvaParser {
                 return Err(self.refused(&construct));
             }
             let mut sub = self.group()?;
+            let group_toks = sub.toks.clone();
             // $past(expr[, n[, enable[, @(posedge clk)]]]),
             // $sampled(expr), and the sampled-value clock
             // argument of $rose/$fell/$stable/$changed.
@@ -12240,37 +12296,29 @@ impl SvaParser {
                         }
                         if let Some(depth_toks) = args.get(1) {
                             if !depth_toks.is_empty() {
-                                let neg = matches!(
-                                    depth_toks.first(),
-                                    Some(proc_macro2::TokenTree::Punct(punct))
-                                        if punct.as_char() == '-'
-                                );
-                                let lit = match depth_toks.as_slice() {
-                                    [proc_macro2::TokenTree::Literal(l)] => {
-                                        Some(l.to_string())
-                                    }
-                                    [
-                                        proc_macro2::TokenTree::Punct(_),
-                                        proc_macro2::TokenTree::Literal(l),
-                                    ] if neg => Some(l.to_string()),
-                                    _ => None,
+                                // Constant-expression depth
+                                // (in-block parameters visible).
+                                let mut depth_sub = SvaParser {
+                                    toks: depth_toks.clone(),
+                                    pos: 0,
+                                    census: self.census.clone(),
+                                    sequences: self.sequences.clone(),
+                                    specs: self.specs.clone(),
+                                    lets: self.lets.clone(),
+                                    spec_stack: self.spec_stack.clone(),
+                                    params: self.params.clone(),
+                                    clockings: self.clockings.clone(),
                                 };
-                                let Some(lit) = lit else {
+                                let v = depth_sub.bound_expr().map_err(|_| {
+                                    self.refused(
+                                        "$past depth is not a constant expression (declare an in-block parameter/localparam or spell a literal)",
+                                    )
+                                })?;
+                                if depth_sub.peek().is_some() {
                                     return Err(self.refused(
-                                        "$past depth is not an integer literal (constant-expression depth)",
+                                        "$past depth is not a constant expression (declare an in-block parameter/localparam or spell a literal)",
                                     ));
-                                };
-                                let v: i128 =
-                                    lit.trim_end_matches(|c: char| {
-                                        c.is_ascii_alphabetic() || c == '_'
-                                    })
-                                    .parse()
-                                    .map_err(|_| {
-                                        self.refused(
-                                            "$past depth is not an integer literal (constant-expression depth)",
-                                        )
-                                    })?;
-                                let v = if neg { -v } else { v };
+                                }
                                 if !(0..=128).contains(&v) {
                                     return Err(self.refused(&format!(
                                         "$past(expr, {v}) depth outside 0..=128"
@@ -12316,7 +12364,8 @@ impl SvaParser {
                             "$sampled(expr, ..) extra argument (IEEE $sampled takes one argument, no clock argument)",
                         ));
                     }
-                    "rose" | "fell" | "stable" | "changed" => {
+                    "rose" | "fell" | "stable" | "changed" | "onehot"
+                    | "onehot0" | "isunknown" => {
                         if args.len() != 2 || !clock_ok(&args[1]) {
                             return Err(self.refused(&format!(
                                 "${fname}(expr, clock) clock argument is not @(posedge clk) (single-tick clock only)"
@@ -12326,7 +12375,7 @@ impl SvaParser {
                     }
                     _ => {
                         return Err(self.refused(&format!(
-                            "${fname}(expr, ..) extra argument (no clock argument in IEEE for ${fname})"
+                            "${fname}(expr, ..) extra argument (IEEE ${fname} takes one argument, no clock argument)"
                         )));
                     }
                 }
@@ -12407,7 +12456,14 @@ impl SvaParser {
                     }
                     if let Some(kind) = sysfn_kind {
                         let base = quote!(
-                            ::ratchet_formal::prop::Prop::SysFn(#kind, #leaf.to_string())
+                            ::ratchet_formal::prop::Prop::SysFn(
+                                #kind,
+                                Box::new(
+                                    ::ratchet_formal::prop::PropExpr::Leaf(
+                                        #leaf.to_string(),
+                                    ),
+                                ),
+                            )
                         );
                         return self.maybe_repetition(base);
                     }
@@ -12494,7 +12550,11 @@ impl SvaParser {
                     let base = quote!(
                         ::ratchet_formal::prop::Prop::ArithCmp {
                             lhs: ::ratchet_formal::prop::PropExpr::CountOnes(
-                                #leaf.to_string()
+                                Box::new(
+                                    ::ratchet_formal::prop::PropExpr::Leaf(
+                                        #leaf.to_string(),
+                                    ),
+                                ),
                             ),
                             op: #op,
                             rhs: #rhs,
@@ -12502,17 +12562,104 @@ impl SvaParser {
                     );
                     return self.maybe_repetition(base);
                 }
-                if fname == "onehot"
-                    || fname == "onehot0"
-                    || fname == "countones"
-                    || fname == "isunknown"
-                {
+                // Temporal operand refuses at macro time
+                // (the runtime parser would only panic).
+                fn temporal_toks(
+                    toks: &[proc_macro2::TokenTree],
+                ) -> bool {
+                    toks.iter().enumerate().any(|(i, t)| match t {
+                        proc_macro2::TokenTree::Punct(punct) => {
+                            matches!(punct.as_char(), '#' | '@')
+                                || (punct.as_char() == '|'
+                                    && matches!(
+                                        toks.get(i + 1),
+                                        Some(
+                                            proc_macro2::TokenTree::Punct(
+                                                q,
+                                            ),
+                                        ) if matches!(
+                                            q.as_char(),
+                                            '-' | '=' | '#'
+                                        )
+                                    ))
+                        }
+                        proc_macro2::TokenTree::Ident(id) => {
+                            matches!(
+                                id.to_string().as_str(),
+                                "intersect"
+                                    | "throughout"
+                                    | "within"
+                                    | "until"
+                                    | "s_until"
+                                    | "until_with"
+                                    | "s_until_with"
+                                    | "s_eventually"
+                                    | "always"
+                                    | "s_always"
+                                    | "eventually"
+                                    | "first_match"
+                                    | "triggered"
+                                    | "matched"
+                                    | "disable"
+                                    | "accept_on"
+                                    | "reject_on"
+                                    | "sync_accept_on"
+                                    | "sync_reject_on"
+                            )
+                        }
+                        proc_macro2::TokenTree::Group(g) => {
+                            temporal_toks(
+                                &g.stream().into_iter().collect::<Vec<_>>(),
+                            )
+                        }
+                        _ => false,
+                    })
+                }
+                if temporal_toks(&sub.toks) {
                     return Err(self.refused(&format!(
-                        "${fname} of a non-leaf expression (sampled-value bit functions take a census leaf)"
+                        "${fname} of a temporal sequence (sampled-value functions take an expression operand, not a sequence/property)"
                     )));
                 }
-                // $rose/$fell/$stable/$changed of a boolean
-                // expression: historical desugaring below.
+                // Non-leaf expression operand: rebuild
+                // `$fname(<group>)` and route through the
+                // arithmetic-predicate parser (census scan,
+                // spec/let/parameter expansion, runtime
+                // SysFn/CountOnes construction). $countones
+                // here is boolean position (no comparison
+                // followed; that routes earlier), so the
+                // runtime predicate is `!= 0` via into_prop.
+                let mut arith_parser = SvaParser {
+                    toks: vec![
+                        proc_macro2::TokenTree::Punct(
+                            proc_macro2::Punct::new(
+                                '$',
+                                proc_macro2::Spacing::Alone,
+                            ),
+                        ),
+                        proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(
+                                &fname,
+                                proc_macro2::Span::call_site(),
+                            ),
+                        ),
+                        proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                proc_macro2::Delimiter::Parenthesis,
+                                group_toks.into_iter().collect(),
+                            ),
+                        ),
+                    ],
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    lets: self.lets.clone(),
+                    spec_stack: self.spec_stack.clone(),
+                    params: self.params.clone(),
+                    clockings: self.clockings.clone(),
+                };
+                let base = arith_parser.arith_primary(3)?;
+                return self.maybe_repetition(base);
             }
             let inner = sub.prop()?;
             if sub.peek().is_some() {
@@ -13549,7 +13696,9 @@ impl SvaParser {
                     let sampled_fn = prev_dollar
                         && matches!(
                             name.as_str(),
-                            "past" | "sampled" | "countones"
+                            "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                         );
                     prev_dollar = false;
                     // Based-literal specifier (b1010, hff,
@@ -13780,7 +13929,9 @@ impl SvaParser {
                             Some(proc_macro2::TokenTree::Ident(id))
                                 if matches!(
                                     id.to_string().as_str(),
-                                    "past" | "sampled" | "countones"
+                                    "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                                 )
                         );
                     let clock_arg = c == '@'
@@ -13872,7 +14023,9 @@ impl SvaParser {
                             let sampled_fn = prev_dollar
                                 && matches!(
                                     name.as_str(),
-                                    "past" | "sampled" | "countones"
+                                    "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                                 );
                             prev_dollar = false;
                             if !prev_dot
@@ -15265,122 +15418,32 @@ scan(&scan_toks, census, specs, lets, params)
         Ok(formals)
     }
 
-    /// Fixed match length (end offset - start offset) of
-    /// a token sequence, when every delay/repetition in
-    /// it is fixed. None = variable-length.
-    fn fixed_len(toks: &[proc_macro2::TokenTree]) -> Option<i64> {
-        let mut total: i64 = 0;
-        let mut i = 0usize;
-        while i < toks.len() {
-            match &toks[i] {
-                proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '#' => {
-                    // ##n | ##[m:n]
-                    if !matches!(toks.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '#')
-                    {
-                        return None;
-                    }
-                    match toks.get(i + 2) {
-                        Some(proc_macro2::TokenTree::Literal(l)) => {
-                            total += l.to_string().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<i64>().ok()?;
-                            i += 3;
-                        }
-                        Some(proc_macro2::TokenTree::Group(g))
-                            if g.delimiter() == proc_macro2::Delimiter::Bracket =>
-                        {
-                            let inner: Vec<_> =
-                                g.stream().into_iter().collect();
-                            let nums: Vec<i64> = inner
-                                .iter()
-                                .filter_map(|t| match t {
-                                    proc_macro2::TokenTree::Literal(l) => l
-                                        .to_string()
-                                        .trim_end_matches(|c: char| {
-                                            c.is_ascii_alphabetic()
-                                        })
-                                        .parse::<i64>()
-                                        .ok(),
-                                    _ => None,
-                                })
-                                .collect();
-                            if nums.len() == 2 && nums[0] == nums[1] {
-                                total += nums[0];
-                            } else if nums.len() == 1 {
-                                total += nums[0];
-                            } else {
-                                return None;
-                            }
-                            i += 3;
-                        }
-                        _ => return None,
-                    }
-                }
-                proc_macro2::TokenTree::Group(g) => {
-                    if g.delimiter() == proc_macro2::Delimiter::Bracket {
-                        let inner: Vec<_> = g.stream().into_iter().collect();
-                        // [*n] repetition: end offset n-1.
-                        let is_star = matches!(inner.first(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '*');
-                        if is_star {
-                            match inner.get(1) {
-                                Some(proc_macro2::TokenTree::Literal(l))
-                                    if inner.len() == 2 =>
-                                {
-                                    let n: i64 = l
-                                        .to_string()
-                                        .trim_end_matches(|c: char| {
-                                            c.is_ascii_alphabetic()
-                                        })
-                                        .parse()
-                                        .ok()?;
-                                    total += n - 1;
-                                }
-                                _ => return None,
-                            }
-                        } else if matches!(inner.first(), Some(proc_macro2::TokenTree::Punct(p)) if matches!(p.as_char(), '-' | '=' | '+'))
-                        {
-                            return None;
-                        }
-                        // else family index: no length.
-                    } else if g.delimiter() == proc_macro2::Delimiter::Parenthesis {
-                        let inner: Vec<_> = g.stream().into_iter().collect();
-                        // Match item group: length of the
-                        // sequence part before the comma.
-                        let parts = Self::split_commas(&inner);
-                        total += Self::fixed_len(&parts[0])?;
-                    } else {
-                        return None;
-                    }
-                    i += 1;
-                }
-                proc_macro2::TokenTree::Ident(id) => {
-                    if matches!(
-                        id.to_string().as_str(),
-                        "intersect" | "throughout" | "within" | "first_match"
-                            | "until" | "s_until" | "until_with"
-                            | "s_until_with" | "and" | "or" | "implies"
-                            | "iff" | "eventually" | "s_eventually" | "always"
-                    ) {
-                        return None;
-                    }
-                    i += 1;
-                }
-                proc_macro2::TokenTree::Punct(punct)
-                    if matches!(punct.as_char(), '|' | '&') =>
-                {
-                    // |-> |=> || && : length not fixed here
-                    // (the caller tracks implication).
-                    return None;
-                }
-                _ => i += 1,
-            }
-        }
-        Some(total)
-    }
-
     /// Lower local-variable captures/uses in a decl body
     /// to `__ratchet_past(expr, delta)` arithmetic.
-    /// Offset tracking is over fixed `##n` chains and
-    /// `|->`/`|=>`; anything variable-length makes the
-    /// offset unknown and a later use refuses by name.
+    /// Variable-length capture/use (2026-12-28): offsets
+    /// are symbolic (`var + const`, one var per
+    /// variable-length construct), so a capture at a
+    /// variable-length match end used a fixed number of
+    /// cycles later lowers by delta cancellation
+    /// (`(req ##[1:3] ack, x = data) ##1 out == x`,
+    /// goto/seq-or ends alike). A use after a bounded
+    /// variable delay `##[m:n]` or bounded repetition
+    /// `[*m:n]` with a live capture branches the body
+    /// into one fixed-offset alternative per length;
+    /// alternatives combine with `or` in positive
+    /// (existential) position and `and` in negative
+    /// position (implication/`implies` antecedent,
+    /// parenthesized `not`), grouped by the negative
+    /// choices when both occur. Branching under
+    /// `first_match`, `always`, `until` antecedent,
+    /// `iff`, a repetition/goto operand, or a bare
+    /// `not`/`always` refuses by name (alternative
+    /// expansion is not equivalent there), as does a
+    /// use whose delta crosses an unbounded or
+    /// non-branchable variable construct (goto/
+    /// non-consecutive end, sequence and/or/intersect
+    /// composite, ranged always/eventually). Expansion
+    /// is capped at 256 alternatives.
     fn transform_locals(
         &self,
         decl_name: &str,
@@ -15393,6 +15456,31 @@ scan(&scan_toks, census, specs, lets, params)
             return Ok(toks.to_vec());
         }
         type Toks = Vec<proc_macro2::TokenTree>;
+        // Symbolic offset: (variable id, const); the
+        // variable is the unknown length of one
+        // variable-length construct. None = fixed.
+        type Offset = (Option<u32>, i64);
+        #[derive(Clone, Copy, PartialEq)]
+        enum Ctx {
+            Pos,
+            Neg,
+            Refuse,
+        }
+        #[derive(Clone)]
+        struct State {
+            out: Toks,
+            offset: Offset,
+            captures: std::collections::HashMap<String, (Offset, Toks)>,
+            init_captures: std::collections::HashMap<String, (Offset, Toks)>,
+            and_key: Vec<(Vec<usize>, i64)>,
+            branches: usize,
+            operand_captures: Vec<String>,
+            operand_branched: bool,
+            operand_start: Offset,
+            operand_len: Option<i64>,
+            next_var: u32,
+            saved_offsets: Vec<Offset>,
+        }
         fn past_call(expr: &[proc_macro2::TokenTree], delta: i64) -> Toks {
             let mut inner: Toks = expr.to_vec();
             inner.push(proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
@@ -15413,24 +15501,33 @@ scan(&scan_toks, census, specs, lets, params)
                 )),
             ]
         }
-        // Captures: name -> (offset, expr tokens with
-        // earlier locals already lowered).
-        let mut captures: std::collections::HashMap<String, (i64, Toks)> =
-            std::collections::HashMap::new();
-        for (name, init) in &decl.locals {
-            if let Some(expr) = init {
-                captures.insert(name.clone(), (0, expr.clone()));
+        fn delta(
+            parser: &SvaParser,
+            decl_name: &str,
+            name: &str,
+            cur: Offset,
+            cap: Offset,
+        ) -> syn::Result<i64> {
+            if cur.0 != cap.0 {
+                return Err(parser.refused(&format!(
+                    "local variable `{name}` used after a variable-length delay in `{decl_name}` (capture/use delta crosses an unbounded or non-branchable variable-length construct; bounded ##[m:n] / [*m:n] branch, a fixed delta from the capture cycle lowers)"
+                )));
             }
+            let d = cur.1 - cap.1;
+            if d < 0 {
+                return Err(parser.refused(&format!(
+                    "local variable `{name}` used before its capture cycle in `{decl_name}`"
+                )));
+            }
+            Ok(d)
         }
-        let local_names: Vec<String> =
-            decl.locals.iter().map(|(n, _)| n.clone()).collect();
         fn lower_expr(
             parser: &SvaParser,
             decl_name: &str,
             local_names: &[String],
-            captures: &std::collections::HashMap<String, (i64, Toks)>,
+            captures: &std::collections::HashMap<String, (Offset, Toks)>,
             expr: &[proc_macro2::TokenTree],
-            at: i64,
+            at: Offset,
         ) -> syn::Result<Toks> {
             let mut out: Toks = Vec::new();
             let mut prev_dot = false;
@@ -15441,7 +15538,10 @@ scan(&scan_toks, census, specs, lets, params)
                         if local_names.contains(&name) {
                             match captures.get(&name) {
                                 Some((off, e)) => {
-                                    out.extend(past_call(e, at - off));
+                                    let d = delta(
+                                        parser, decl_name, &name, at, *off,
+                                    )?;
+                                    out.extend(past_call(e, d));
                                 }
                                 None => {
                                     return Err(parser.err(format!(
@@ -15457,7 +15557,12 @@ scan(&scan_toks, census, specs, lets, params)
                     proc_macro2::TokenTree::Group(g) => {
                         let inner: Toks = g.stream().into_iter().collect();
                         let lowered = lower_expr(
-                            parser, decl_name, local_names, captures, &inner, at,
+                            parser,
+                            decl_name,
+                            local_names,
+                            captures,
+                            &inner,
+                            at,
                         )?;
                         out.push(proc_macro2::TokenTree::Group(
                             proc_macro2::Group::new(
@@ -15479,312 +15584,1203 @@ scan(&scan_toks, census, specs, lets, params)
             }
             Ok(out)
         }
+        fn const_eval(
+            parser: &SvaParser,
+            toks: &[proc_macro2::TokenTree],
+        ) -> Option<i64> {
+            if toks.is_empty() {
+                return None;
+            }
+            let mut sub = SvaParser {
+                toks: toks.to_vec(),
+                pos: 0,
+                census: parser.census.clone(),
+                sequences: parser.sequences.clone(),
+                specs: parser.specs.clone(),
+                lets: parser.lets.clone(),
+                spec_stack: parser.spec_stack.clone(),
+                params: parser.params.clone(),
+                clockings: parser.clockings.clone(),
+            };
+            let v = sub.bound_expr().ok()?;
+            if sub.pos != toks.len() {
+                return None;
+            }
+            i64::try_from(v).ok()
+        }
+        // Split a bound bracket at its top-level colon:
+        // (lo toks, hi toks); hi None = no colon, hi
+        // Some(empty/$) = unbounded.
+        fn split_bound(
+            inner: &[proc_macro2::TokenTree],
+        ) -> (Toks, Option<Toks>) {
+            for (i, t) in inner.iter().enumerate() {
+                if matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ':')
+                {
+                    return (
+                        inner[..i].to_vec(),
+                        Some(inner[i + 1..].to_vec()),
+                    );
+                }
+            }
+            (inner.to_vec(), None)
+        }
+        fn is_dollar(toks: &[proc_macro2::TokenTree]) -> bool {
+            matches!(toks, [proc_macro2::TokenTree::Punct(p)] if p.as_char() == '$')
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn branch(
+            parser: &SvaParser,
+            decl_name: &str,
+            states: Vec<State>,
+            choices: &[i64],
+            ctx: Ctx,
+            path: &[usize],
+            what: &str,
+            mut apply: impl FnMut(&mut State, i64),
+        ) -> syn::Result<Vec<State>> {
+            if ctx == Ctx::Refuse {
+                return Err(parser.refused(&format!(
+                    "local variable capture/use across a bounded variable-length {what} in `{decl_name}` under first_match/always/until/iff or a bare not/always (alternative expansion is not equivalent there; parenthesize a not operand or use a fixed offset)"
+                )));
+            }
+            if states.len() * choices.len() > 256 {
+                return Err(parser.refused(&format!(
+                    "local variable capture/use variable-length expansion in `{decl_name}` exceeds 256 alternatives"
+                )));
+            }
+            let mut out = Vec::new();
+            for st in &states {
+                for &choice in choices {
+                    let mut next = st.clone();
+                    next.branches += 1;
+                    if ctx == Ctx::Neg {
+                        next.and_key.push((path.to_vec(), choice));
+                    }
+                    apply(&mut next, choice);
+                    out.push(next);
+                }
+            }
+            Ok(out)
+        }
+        fn var_offset(st: &mut State) {
+            st.next_var += 1;
+            st.offset = (Some(st.next_var), 0);
+        }
+        // End offset of `operand[*k]`: each repetition
+        // starts the cycle after the previous match
+        // ends, so a length-l operand ends at
+        // start + k*(l+1) - 1 (k=0: the empty match,
+        // start - 1). None length = variable operand:
+        // the caller assigns a fresh variable offset.
+        fn composite_end(st: &State, k: i64) -> Option<Offset> {
+            st.operand_len.map(|l| {
+                (
+                    st.operand_start.0,
+                    st.operand_start
+                        .1
+                        .saturating_add(k.saturating_mul(l.saturating_add(1)))
+                        .saturating_sub(1),
+                )
+            })
+        }
+        // A capture inside a repeated/goto operand is
+        // re-taken every iteration/occurrence; the
+        // surviving value is from the last one, at its
+        // offset relative to the operand match end.
+        fn update_operand_captures(st: &mut State, end: Offset) {
+            let operand_end = st.offset;
+            for name in st.operand_captures.clone() {
+                if let Some(cap) = st.captures.get_mut(&name) {
+                    if cap.0 .0 == operand_end.0 {
+                        cap.0 = (
+                            end.0,
+                            end.1
+                                .saturating_add(cap.0 .1)
+                                .saturating_sub(operand_end.1),
+                        );
+                    }
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
         fn walk(
             parser: &SvaParser,
             decl_name: &str,
             local_names: &[String],
-            captures: &mut std::collections::HashMap<String, (i64, Toks)>,
+            mut states: Vec<State>,
             toks: &[proc_macro2::TokenTree],
-            offset: &mut Option<i64>,
-        ) -> syn::Result<Toks> {
-            let mut out: Toks = Vec::new();
-            let mut i = 0usize;
-            let punct_at = |toks: &[proc_macro2::TokenTree], i: usize| match toks.get(i) {
-                Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
-                _ => None,
+            ctx_in: Ctx,
+            path: &[usize],
+            arith_ctx: bool,
+        ) -> syn::Result<Vec<State>> {
+            let punct_at =
+                |toks: &[proc_macro2::TokenTree], i: usize| match toks.get(i) {
+                    Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
+                    _ => None,
+                };
+            let ident_at =
+                |toks: &[proc_macro2::TokenTree], i: usize| match toks.get(i) {
+                    Some(proc_macro2::TokenTree::Ident(id)) => {
+                        Some(id.to_string())
+                    }
+                    _ => None,
+                };
+            // Top-level operators of this slice decide the
+            // polarity of a branch in each segment:
+            // implication/implies antecedent flips,
+            // until antecedent and iff refuse.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Op {
+                Impl,
+                Until,
+                Iff,
+            }
+            let mut ops: Vec<(usize, Op)> = Vec::new();
+            let mut j = 0usize;
+            while j < toks.len() {
+                if punct_at(toks, j) == Some('|')
+                    && matches!(punct_at(toks, j + 1), Some('-' | '='))
+                    && punct_at(toks, j + 2) == Some('>')
+                {
+                    ops.push((j, Op::Impl));
+                    j += 3;
+                    continue;
+                }
+                if let Some(name) = ident_at(toks, j) {
+                    if !local_names.contains(&name) {
+                        match name.as_str() {
+                            "implies" => ops.push((j, Op::Impl)),
+                            "until" | "s_until" | "until_with"
+                            | "s_until_with" => ops.push((j, Op::Until)),
+                            // `disable iff` is not property iff.
+                            "iff"
+                                if ident_at(toks, j.wrapping_sub(1))
+                                    .as_deref()
+                                    != Some("disable") =>
+                            {
+                                ops.push((j, Op::Iff))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                j += 1;
+            }
+            let flip = |ctx: Ctx| match ctx {
+                Ctx::Pos => Ctx::Neg,
+                Ctx::Neg => Ctx::Pos,
+                Ctx::Refuse => Ctx::Refuse,
             };
+            let mut bare_refuse_from: Option<usize> = None;
+            let ctx_at = |i: usize, bare: Option<usize>| -> Ctx {
+                if bare.is_some_and(|b| i >= b) {
+                    return Ctx::Refuse;
+                }
+                if ops.iter().any(|(_, op)| *op == Op::Iff) {
+                    return Ctx::Refuse;
+                }
+                match ops.iter().find(|(pos, _)| *pos > i) {
+                    Some((_, Op::Impl)) => flip(ctx_in),
+                    Some((_, Op::Until)) => Ctx::Refuse,
+                    _ => ctx_in,
+                }
+            };
+            let mut i = 0usize;
             while i < toks.len() {
-                // ##n / ##[m:n] delay.
+                // ## delay.
                 if punct_at(toks, i) == Some('#')
                     && punct_at(toks, i + 1) == Some('#')
                 {
-                    out.push(toks[i].clone());
-                    out.push(toks[i + 1].clone());
+                    let mut branch_path = path.to_vec();
+                    branch_path.push(i);
                     match toks.get(i + 2) {
-                        Some(proc_macro2::TokenTree::Literal(l)) => {
-                            let n: i64 = l
-                                .to_string()
-                                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-                                .parse()
-                                .unwrap_or(0);
-                            if let Some(o) = offset {
-                                *o += n;
-                            }
-                            out.push(toks[i + 2].clone());
-                            i += 3;
-                        }
                         Some(proc_macro2::TokenTree::Group(g))
-                            if g.delimiter() == proc_macro2::Delimiter::Bracket =>
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Bracket =>
                         {
-                            let inner: Toks =
-                                g.stream().into_iter().collect();
-                            let nums: Vec<i64> = inner
-                                .iter()
-                                .filter_map(|t| match t {
-                                    proc_macro2::TokenTree::Literal(l) => l
-                                        .to_string()
-                                        .trim_end_matches(|c: char| {
-                                            c.is_ascii_alphabetic()
-                                        })
-                                        .parse::<i64>()
-                                        .ok(),
-                                    _ => None,
-                                })
-                                .collect();
-                            if nums.len() == 2 && nums[0] == nums[1] {
-                                if let Some(o) = offset {
-                                    *o += nums[0];
+                            let inner: Toks = g.stream().into_iter().collect();
+                            let (lo_toks, hi_toks) = split_bound(&inner);
+                            let lo = const_eval(parser, &lo_toks);
+                            let hi = match &hi_toks {
+                                None => lo,
+                                Some(h) if is_dollar(h) => None,
+                                Some(h) => const_eval(parser, h),
+                            };
+                            let unbounded = matches!(
+                                inner.first(),
+                                Some(proc_macro2::TokenTree::Punct(p))
+                                    if matches!(p.as_char(), '*' | '+')
+                            ) || hi_toks
+                                .as_ref()
+                                .is_some_and(|h| is_dollar(h));
+                            if let (Some(lo), Some(hi)) = (lo, hi) {
+                                if lo < hi
+                                    && states
+                                        .iter()
+                                        .any(|st| !st.captures.is_empty())
+                                {
+                                    if hi.saturating_sub(lo) >= 256 {
+                                        return Err(parser.refused(&format!(
+                                            "local variable capture/use variable-length expansion in `{decl_name}` exceeds 256 alternatives"
+                                        )));
+                                    }
+                                    let choices: Vec<i64> = (lo..=hi).collect();
+                                    states = branch(
+                                        parser,
+                                        decl_name,
+                                        states,
+                                        &choices,
+                                        ctx_at(i, bare_refuse_from),
+                                        &branch_path,
+                                        "delay ##[m:n]",
+                                        |st, d| {
+                                            st.out.push(toks[i].clone());
+                                            st.out.push(toks[i + 1].clone());
+                                            st.out.push(
+                                                proc_macro2::TokenTree::Literal(
+                                                    proc_macro2::Literal::i64_unsuffixed(d),
+                                                ),
+                                            );
+                                            st.offset.1 =
+                                                st.offset.1.saturating_add(d);
+                                            st.operand_captures.clear();
+                                            st.operand_branched = false;
+                                        },
+                                    )?;
+                                } else {
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        st.out.push(toks[i + 1].clone());
+                                        st.out.push(toks[i + 2].clone());
+                                        if lo == hi {
+                                            st.offset.1 =
+                                                st.offset.1.saturating_add(lo);
+                                        } else {
+                                            var_offset(st);
+                                        }
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
                                 }
                             } else {
-                                *offset = None;
+                                let _ = unbounded;
+                                for st in &mut states {
+                                    st.out.push(toks[i].clone());
+                                    st.out.push(toks[i + 1].clone());
+                                    st.out.push(toks[i + 2].clone());
+                                    var_offset(st);
+                                    st.operand_captures.clear();
+                                    st.operand_branched = false;
+                                }
                             }
-                            out.push(toks[i + 2].clone());
                             i += 3;
                         }
-                        _ => {
-                            *offset = None;
+                        Some(t) => {
+                            // ##n / ##param / ##(const-expr).
+                            let fixed = match t {
+                                proc_macro2::TokenTree::Group(g)
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Parenthesis =>
+                                {
+                                    let inner: Toks =
+                                        g.stream().into_iter().collect();
+                                    const_eval(parser, &inner)
+                                }
+                                _ => const_eval(
+                                    parser,
+                                    std::slice::from_ref(t),
+                                ),
+                            };
+                            for st in &mut states {
+                                st.out.push(toks[i].clone());
+                                st.out.push(toks[i + 1].clone());
+                                st.out.push(t.clone());
+                                match fixed {
+                                    Some(n) => st.offset.1 += n,
+                                    None => var_offset(st),
+                                }
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
+                            }
+                            i += 3;
+                        }
+                        None => {
+                            for st in &mut states {
+                                st.out.push(toks[i].clone());
+                                st.out.push(toks[i + 1].clone());
+                                var_offset(st);
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
+                            }
                             i += 2;
                         }
                     }
                     continue;
                 }
-                // |-> (same cycle) / |=> (next cycle).
-                if punct_at(toks, i) == Some('|')
+                // |-> / |=> implication; #-# / #=# followed-by.
+                if (punct_at(toks, i) == Some('|')
                     && matches!(punct_at(toks, i + 1), Some('-' | '='))
-                    && punct_at(toks, i + 2) == Some('>')
+                    && punct_at(toks, i + 2) == Some('>'))
+                    || (punct_at(toks, i) == Some('#')
+                        && matches!(punct_at(toks, i + 1), Some('-' | '='))
+                        && punct_at(toks, i + 2) == Some('#'))
                 {
-                    if punct_at(toks, i + 1) == Some('=') {
-                        if let Some(o) = offset {
-                            *o += 1;
-                        }
+                    let advance = if punct_at(toks, i + 1) == Some('=') {
+                        1
+                    } else {
+                        0
+                    };
+                    for st in &mut states {
+                        st.out.extend(toks[i..i + 3].iter().cloned());
+                        st.offset.1 = st.offset.1.saturating_add(advance);
+                        st.operand_captures.clear();
+                        st.operand_branched = false;
                     }
-                    out.extend(toks[i..i + 3].iter().cloned());
                     i += 3;
                     continue;
                 }
                 match &toks[i] {
                     proc_macro2::TokenTree::Group(g)
-                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+                        if g.delimiter()
+                            == proc_macro2::Delimiter::Parenthesis =>
                     {
                         let inner: Toks = g.stream().into_iter().collect();
                         let parts = SvaParser::split_commas(&inner);
                         let is_match_item = parts.len() > 1
                             && parts[1..].iter().any(|part| {
-                                matches!(part.first(), Some(proc_macro2::TokenTree::Ident(_)))
+                                matches!(
+                                    part.first(),
+                                    Some(proc_macro2::TokenTree::Ident(_))
+                                )
                             });
-                        if is_match_item {
-                            // (seq, x = expr [, y = expr])
-                            let seq_len = SvaParser::fixed_len(&parts[0]);
-                            let cap_off = match (*offset, seq_len) {
-                                (Some(o), Some(l)) => Some(o + l),
-                                _ => None,
-                            };
-                            let seq_out = walk(
-                                parser, decl_name, local_names, captures,
-                                &parts[0], offset,
-                            )?;
-                            for part in &parts[1..] {
-                                let name = match part.first() {
-                                    Some(proc_macro2::TokenTree::Ident(id)) => {
-                                        id.to_string()
-                                    }
-                                    _ => {
-                                        return Err(parser.refused(
-                                            "sequence match item form (expected (seq, x = expr))",
-                                        ))
-                                    }
-                                };
-                                if matches!(part.get(1), Some(proc_macro2::TokenTree::Group(g))
-                                    if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
-                                {
-                                    return Err(parser.refused(&format!(
-                                        "sequence match-item subroutine call `{name}(..)` (only x = expr captures)"
-                                    )));
-                                }
-                                if !local_names.contains(&name) {
-                                    return Err(parser.refused(&format!(
-                                        "sequence match item capture `{name}` with no declared local variable `{name}` in `{decl_name}`"
-                                    )));
-                                }
-                                if !(matches!(part.get(1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=')
-                                    && !matches!(part.get(2), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='))
-                                {
-                                    return Err(parser.refused(&format!(
-                                        "sequence match-item subroutine call `{name}(..)` (only x = expr captures)"
-                                    )));
-                                }
-                                let cap = match cap_off {
-                                    Some(c) => c,
-                                    None => {
-                                        return Err(parser.refused(&format!(
-                                            "local variable capture `{name}` at a variable-length match end in `{decl_name}` (fixed ##n chain only)"
-                                        )))
-                                    }
-                                };
-                                let expr = lower_expr(
-                                    parser, decl_name, local_names, captures,
-                                    &part[2..], cap,
-                                )?;
-                                captures.insert(name, (cap, expr));
+                        let prev_ident =
+                            if i > 0 { ident_at(toks, i - 1) } else { None };
+                        let group_ctx = match prev_ident.as_deref() {
+                            // Parenthesized not operand: the
+                            // bare-not refusal applies to an
+                            // unparenthesized operand only.
+                            Some("not") => flip(ctx_at(
+                                i,
+                                if bare_refuse_from == Some(i - 1) {
+                                    None
+                                } else {
+                                    bare_refuse_from
+                                },
+                            )),
+                            Some("first_match" | "always" | "s_always") => {
+                                Ctx::Refuse
                             }
-                            out.push(proc_macro2::TokenTree::Group(
-                                proc_macro2::Group::new(
-                                    proc_macro2::Delimiter::Parenthesis,
-                                    seq_out.into_iter().collect(),
-                                ),
-                            ));
-                            i += 1;
-                            continue;
+                            _ => ctx_at(i, bare_refuse_from),
+                        };
+                        let mut next_states = Vec::new();
+                        for st in states {
+                            let before_captures = st.captures.clone();
+                            let before_branches = st.branches;
+                            let before_offset = st.offset;
+                            let prefix_len = st.out.len();
+                            let mut sub_path = path.to_vec();
+                            sub_path.push(i);
+                            if is_match_item {
+                                let seq_states = walk(
+                                    parser,
+                                    decl_name,
+                                    local_names,
+                                    vec![st],
+                                    &parts[0],
+                                    group_ctx,
+                                    &sub_path,
+                                    false,
+                                )?;
+                                for mut st in seq_states {
+                                    let cap_off = st.offset;
+                                    let mut made: Vec<String> = Vec::new();
+                                    for part in &parts[1..] {
+                                        let name = match part.first() {
+                                            Some(proc_macro2::TokenTree::Ident(id)) => {
+                                                id.to_string()
+                                            }
+                                            _ => {
+                                                return Err(parser.refused(
+                                                    "sequence match item form (expected (seq, x = expr))",
+                                                ))
+                                            }
+                                        };
+                                        if matches!(part.get(1), Some(proc_macro2::TokenTree::Group(g))
+                                            if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                                        {
+                                            return Err(parser.refused(&format!(
+                                                "sequence match-item subroutine call `{name}(..)` (only x = expr captures)"
+                                            )));
+                                        }
+                                        if !local_names.contains(&name) {
+                                            return Err(parser.refused(&format!(
+                                                "sequence match item capture `{name}` with no declared local variable `{name}` in `{decl_name}`"
+                                            )));
+                                        }
+                                        if !(matches!(part.get(1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=')
+                                            && !matches!(part.get(2), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='))
+                                        {
+                                            return Err(parser.refused(&format!(
+                                                "sequence match-item subroutine call `{name}(..)` (only x = expr captures)"
+                                            )));
+                                        }
+                                        let expr = lower_expr(
+                                            parser,
+                                            decl_name,
+                                            local_names,
+                                            &st.captures,
+                                            &part[2..],
+                                            cap_off,
+                                        )?;
+                                        st.captures.insert(
+                                            name.clone(),
+                                            (cap_off, expr),
+                                        );
+                                        made.push(name);
+                                    }
+                                    let seq_out: Toks =
+                                        st.out.split_off(prefix_len);
+                                    st.operand_branched =
+                                        st.branches > before_branches;
+                                    st.operand_start = before_offset;
+                                    st.operand_len =
+                                        if st.offset.0 == before_offset.0 {
+                                            Some(st.offset.1.saturating_sub(
+                                                before_offset.1,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                    st.operand_captures = st
+                                        .captures
+                                        .iter()
+                                        .filter(|(name, (off, _))| {
+                                            made.contains(name)
+                                                || before_captures
+                                                    .get(*name)
+                                                    .is_none_or(|(boff, _)| {
+                                                        boff != off
+                                                    })
+                                        })
+                                        .map(|(name, _)| name.clone())
+                                        .collect();
+                                    st.out.push(proc_macro2::TokenTree::Group(
+                                        proc_macro2::Group::new(
+                                            proc_macro2::Delimiter::Parenthesis,
+                                            seq_out.into_iter().collect(),
+                                        ),
+                                    ));
+                                    next_states.push(st);
+                                }
+                            } else {
+                                let sub_states = walk(
+                                    parser,
+                                    decl_name,
+                                    local_names,
+                                    vec![st],
+                                    &inner,
+                                    group_ctx,
+                                    &sub_path,
+                                    arith_ctx,
+                                )?;
+                                for mut st in sub_states {
+                                    let inner_out: Toks =
+                                        st.out.split_off(prefix_len);
+                                    st.operand_branched =
+                                        st.branches > before_branches;
+                                    st.operand_start = before_offset;
+                                    st.operand_len =
+                                        if st.offset.0 == before_offset.0 {
+                                            Some(st.offset.1.saturating_sub(
+                                                before_offset.1,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                    st.operand_captures = st
+                                        .captures
+                                        .iter()
+                                        .filter(|(name, (off, _))| {
+                                            before_captures
+                                                .get(*name)
+                                                .is_none_or(|(boff, _)| {
+                                                    boff != off
+                                                })
+                                        })
+                                        .map(|(name, _)| name.clone())
+                                        .collect();
+                                    st.out.push(proc_macro2::TokenTree::Group(
+                                        proc_macro2::Group::new(
+                                            proc_macro2::Delimiter::Parenthesis,
+                                            inner_out.into_iter().collect(),
+                                        ),
+                                    ));
+                                    next_states.push(st);
+                                }
+                            }
                         }
-                        let before = *offset;
-                        let inner_out = walk(
-                            parser, decl_name, local_names, captures, &inner,
-                            offset,
-                        )?;
-                        // (a ##1 b) or (c): end varies.
-                        let has_infix = inner.iter().any(|t| {
-                            matches!(t, proc_macro2::TokenTree::Ident(id)
-                                if matches!(id.to_string().as_str(),
-                                    "or" | "and" | "intersect" | "throughout"
-                                    | "within" | "until" | "s_until"))
-                        });
-                        if has_infix && *offset != before {
-                            *offset = None;
+                        if next_states.len() > 256 {
+                            return Err(parser.refused(&format!(
+                                "local variable capture/use variable-length expansion in `{decl_name}` exceeds 256 alternatives"
+                            )));
                         }
-                        out.push(proc_macro2::TokenTree::Group(
-                            proc_macro2::Group::new(
-                                proc_macro2::Delimiter::Parenthesis,
-                                inner_out.into_iter().collect(),
-                            ),
-                        ));
+                        states = next_states;
                         i += 1;
                     }
                     proc_macro2::TokenTree::Group(g)
                         if g.delimiter() == proc_macro2::Delimiter::Bracket =>
                     {
                         let inner: Toks = g.stream().into_iter().collect();
-                        let is_star = matches!(inner.first(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '*');
-                        if is_star && inner.len() == 2 {
-                            if let Some(proc_macro2::TokenTree::Literal(l)) =
-                                inner.get(1)
-                            {
-                                let n: i64 = l
-                                    .to_string()
-                                    .trim_end_matches(|c: char| {
-                                        c.is_ascii_alphabetic()
-                                    })
-                                    .parse()
-                                    .unwrap_or(1);
-                                if let Some(o) = offset {
-                                    *o += n - 1;
-                                }
-                            } else {
-                                *offset = None;
+                        let prev_ident =
+                            if i > 0 { ident_at(toks, i - 1) } else { None };
+                        let first_punct = match inner.first() {
+                            Some(proc_macro2::TokenTree::Punct(p)) => {
+                                Some(p.as_char())
                             }
-                        } else if matches!(inner.first(), Some(proc_macro2::TokenTree::Punct(p)) if matches!(p.as_char(), '-' | '=' | '+' | '*'))
-                        {
-                            *offset = None;
+                            _ => None,
+                        };
+                        if matches!(
+                            prev_ident.as_deref(),
+                            Some(
+                                "always"
+                                    | "s_always"
+                                    | "eventually"
+                                    | "s_eventually"
+                                    | "nexttime"
+                                    | "s_nexttime"
+                            )
+                        ) {
+                            // Ranged always/eventually or
+                            // nexttime [n] bracket.
+                            let single = const_eval(parser, &inner);
+                            for st in &mut states {
+                                st.out.push(toks[i].clone());
+                                if matches!(
+                                    prev_ident.as_deref(),
+                                    Some("nexttime" | "s_nexttime")
+                                ) {
+                                    match single {
+                                        Some(n) => st.offset.1 += n,
+                                        None => var_offset(st),
+                                    }
+                                } else {
+                                    var_offset(st);
+                                }
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
+                            }
+                            i += 1;
+                            continue;
                         }
-                        out.push(toks[i].clone());
+                        if matches!(first_punct, Some('*' | '-' | '=' | '+')) {
+                            // Repetition / goto / non-consecutive
+                            // postfix on the preceding operand.
+                            let is_goto = first_punct == Some('-');
+                            let is_noncons = first_punct == Some('=');
+                            let mut branch_path = path.to_vec();
+                            branch_path.push(i);
+                            if is_goto || is_noncons {
+                                for st in &mut states {
+                                    if st.operand_branched {
+                                        return Err(parser.refused(&format!(
+                                            "local variable capture/use across a variable-length sequence inside a goto/non-consecutive repetition operand in `{decl_name}` (alternative expansion would mix occurrences)"
+                                        )));
+                                    }
+                                    st.out.push(toks[i].clone());
+                                    var_offset(st);
+                                    if is_goto {
+                                        // Surviving capture is
+                                        // from the count-th
+                                        // occurrence, at its
+                                        // offset relative to
+                                        // the operand match end.
+                                        let end = st.offset;
+                                        update_operand_captures(st, end);
+                                    }
+                                    st.operand_len = None;
+                                    st.operand_captures.clear();
+                                    st.operand_branched = false;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            // [*..] / [+]: consecutive repetition.
+                            let (lo, hi): (Option<i64>, Option<i64>) =
+                                if first_punct == Some('+') && inner.len() == 1
+                                {
+                                    (Some(1), None)
+                                } else if inner.len() == 1 {
+                                    (Some(0), None)
+                                } else {
+                                    let (lo_toks, hi_toks) =
+                                        split_bound(&inner[1..]);
+                                    let lo = const_eval(parser, &lo_toks);
+                                    let hi = match &hi_toks {
+                                        None => lo,
+                                        Some(h) if is_dollar(h) => None,
+                                        Some(h) => const_eval(parser, h),
+                                    };
+                                    (lo, hi)
+                                };
+                            if states.iter().any(|st| st.operand_branched) {
+                                return Err(parser.refused(&format!(
+                                    "local variable capture/use across a variable-length sequence inside a repetition operand in `{decl_name}` (alternative expansion would mix iterations)"
+                                )));
+                            }
+                            match (lo, hi) {
+                                (Some(lo), Some(hi)) if lo < hi => {
+                                    if states
+                                        .iter()
+                                        .any(|st| !st.captures.is_empty())
+                                    {
+                                        if lo == 0
+                                            && states.iter().any(|st| {
+                                                !st.operand_captures.is_empty()
+                                            })
+                                        {
+                                            return Err(parser.refused(&format!(
+                                                "local variable capture inside a zero-admitting repetition [*0:{hi}] in `{decl_name}` (the capture may never happen)"
+                                            )));
+                                        }
+                                        if hi.saturating_sub(lo) >= 256 {
+                                            return Err(parser.refused(&format!(
+                                                "local variable capture/use variable-length expansion in `{decl_name}` exceeds 256 alternatives"
+                                            )));
+                                        }
+                                        let choices: Vec<i64> =
+                                            (lo..=hi).collect();
+                                        states = branch(
+                                            parser,
+                                            decl_name,
+                                            states,
+                                            &choices,
+                                            ctx_at(i, bare_refuse_from),
+                                            &branch_path,
+                                            "repetition [*m:n]",
+                                            |st, k| {
+                                                if k == 0 {
+                                                    restore_zero_rep(st);
+                                                }
+                                                let end = composite_end(st, k);
+                                                if k >= 1 {
+                                                    if let Some(end) = end {
+                                                        update_operand_captures(
+                                                            st, end,
+                                                        );
+                                                    }
+                                                }
+                                                st.operand_len =
+                                                    st.operand_len.map(|l| {
+                                                        k.saturating_mul(
+                                                            l.saturating_add(1),
+                                                        )
+                                                        .saturating_sub(1)
+                                                    });
+                                                st.out.push(
+                                                    proc_macro2::TokenTree::Group(
+                                                        proc_macro2::Group::new(
+                                                            proc_macro2::Delimiter::Bracket,
+                                                            [
+                                                                proc_macro2::TokenTree::Punct(proc_macro2::Punct::new('*', proc_macro2::Spacing::Alone)),
+                                                                proc_macro2::TokenTree::Literal(proc_macro2::Literal::i64_unsuffixed(k)),
+                                                            ]
+                                                            .into_iter()
+                                                            .collect(),
+                                                        ),
+                                                    ),
+                                                );
+                                                match end {
+                                                    Some(end) => {
+                                                        st.offset = end
+                                                    }
+                                                    None => var_offset(st),
+                                                }
+                                                st.operand_captures.clear();
+                                                st.operand_branched = false;
+                                            },
+                                        )?;
+                                    } else {
+                                        for st in &mut states {
+                                            st.out.push(toks[i].clone());
+                                            var_offset(st);
+                                            st.operand_captures.clear();
+                                            st.operand_branched = false;
+                                        }
+                                    }
+                                }
+                                (Some(n), Some(m)) if n == m => {
+                                    for st in &mut states {
+                                        if n == 0 {
+                                            restore_zero_rep(st);
+                                        }
+                                        let end = composite_end(st, n);
+                                        if n >= 1 {
+                                            if let Some(end) = end {
+                                                update_operand_captures(
+                                                    st, end,
+                                                );
+                                            }
+                                        }
+                                        st.operand_len =
+                                            st.operand_len.map(|l| {
+                                                n.saturating_mul(
+                                                    l.saturating_add(1),
+                                                )
+                                                .saturating_sub(1)
+                                            });
+                                        st.out.push(toks[i].clone());
+                                        match end {
+                                            Some(end) => st.offset = end,
+                                            None => var_offset(st),
+                                        }
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                }
+                                (Some(lo), None) => {
+                                    // Unbounded repetition.
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        var_offset(st);
+                                        if lo >= 1 {
+                                            let end = st.offset;
+                                            update_operand_captures(st, end);
+                                        } else {
+                                            restore_zero_rep(st);
+                                        }
+                                        st.operand_len = None;
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                }
+                                _ => {
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        var_offset(st);
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        // Select / index / range bracket:
+                        // lower local uses inside at the
+                        // current offset, offset unchanged.
+                        let mut next_states = Vec::new();
+                        for st in states {
+                            let prefix_len = st.out.len();
+                            let saved_offset = st.offset;
+                            let mut sub_path = path.to_vec();
+                            sub_path.push(i);
+                            let sub_states = walk(
+                                parser,
+                                decl_name,
+                                local_names,
+                                vec![st],
+                                &inner,
+                                Ctx::Refuse,
+                                &sub_path,
+                                true,
+                            )?;
+                            for mut st in sub_states {
+                                let inner_out: Toks =
+                                    st.out.split_off(prefix_len);
+                                st.offset = saved_offset;
+                                st.out.push(proc_macro2::TokenTree::Group(
+                                    proc_macro2::Group::new(
+                                        proc_macro2::Delimiter::Bracket,
+                                        inner_out.into_iter().collect(),
+                                    ),
+                                ));
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
+                                st.operand_start = saved_offset;
+                                st.operand_len = Some(0);
+                                next_states.push(st);
+                            }
+                        }
+                        states = next_states;
+                        i += 1;
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        // Brace group: concat / inside set /
+                        // streaming. Local uses inside are
+                        // arithmetic at the current offset.
+                        let inner: Toks = g.stream().into_iter().collect();
+                        let mut next_states = Vec::new();
+                        for st in states {
+                            let prefix_len = st.out.len();
+                            let saved_offset = st.offset;
+                            let mut sub_path = path.to_vec();
+                            sub_path.push(i);
+                            let sub_states = walk(
+                                parser,
+                                decl_name,
+                                local_names,
+                                vec![st],
+                                &inner,
+                                Ctx::Refuse,
+                                &sub_path,
+                                true,
+                            )?;
+                            for mut st in sub_states {
+                                let inner_out: Toks =
+                                    st.out.split_off(prefix_len);
+                                st.offset = saved_offset;
+                                st.out.push(proc_macro2::TokenTree::Group(
+                                    proc_macro2::Group::new(
+                                        g.delimiter(),
+                                        inner_out.into_iter().collect(),
+                                    ),
+                                ));
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
+                                st.operand_start = saved_offset;
+                                st.operand_len = Some(0);
+                                next_states.push(st);
+                            }
+                        }
+                        states = next_states;
                         i += 1;
                     }
                     proc_macro2::TokenTree::Ident(id) => {
                         let name = id.to_string();
-                        if matches!(
-                            name.as_str(),
-                            "intersect" | "throughout" | "within"
+                        if !local_names.contains(&name) {
+                            match name.as_str() {
+                                "not" | "always" | "s_always" => {
+                                    if bare_refuse_from.is_none() {
+                                        bare_refuse_from = Some(i);
+                                    }
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        if name != "not" {
+                                            var_offset(st);
+                                        }
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                "intersect" | "throughout" | "within"
                                 | "first_match" | "until" | "s_until"
                                 | "until_with" | "s_until_with" | "and"
-                                | "or" | "implies" | "iff"
-                        ) && !local_names.contains(&name)
-                        {
-                            *offset = None;
-                            out.push(toks[i].clone());
-                            i += 1;
-                            continue;
+                                | "or" | "implies" | "iff" | "eventually"
+                                | "s_eventually" => {
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        var_offset(st);
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                "if" | "case" => {
+                                    for st in &mut states {
+                                        st.saved_offsets.push(st.offset);
+                                        st.out.push(toks[i].clone());
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                "else" => {
+                                    for st in &mut states {
+                                        if let Some(off) =
+                                            st.saved_offsets.last()
+                                        {
+                                            st.offset = *off;
+                                        }
+                                        st.out.push(toks[i].clone());
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                "nexttime" | "s_nexttime" => {
+                                    let has_bracket = matches!(
+                                        toks.get(i + 1),
+                                        Some(proc_macro2::TokenTree::Group(g))
+                                            if g.delimiter()
+                                                == proc_macro2::Delimiter::Bracket
+                                    );
+                                    for st in &mut states {
+                                        st.out.push(toks[i].clone());
+                                        if !has_bracket {
+                                            st.offset.1 =
+                                                st.offset.1.saturating_add(1);
+                                        }
+                                        st.operand_captures.clear();
+                                        st.operand_branched = false;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                _ => {}
+                            }
                         }
                         if local_names.contains(&name)
-                            && punct_at(toks, i.wrapping_sub(1)) != Some('.')
-                            || (local_names.contains(&name) && i == 0)
+                            && (i == 0 || punct_at(toks, i - 1) != Some('.'))
                         {
-                            let (cap_off, expr) = match captures.get(&name) {
-                                Some(v) => v.clone(),
-                                None => {
-                                    return Err(parser.err(format!(
-                                        "sva!: local variable `{name}` used before capture in `{decl_name}` (named refusal)"
-                                    )))
-                                }
-                            };
-                            let cur = match offset {
-                                Some(o) => *o,
-                                None => {
-                                    return Err(parser.refused(&format!(
-                                        "local variable `{name}` used after a variable-length delay in `{decl_name}` (capture lowering needs a fixed ##n offset)"
-                                    )))
-                                }
-                            };
-                            let call = past_call(&expr, cur - cap_off);
-                            // Arithmetic context? Neighbour
-                            // comparison/arithmetic punct.
                             let next_c = punct_at(toks, i + 1);
-                            let prev_c = if out.is_empty() {
-                                None
-                            } else {
-                                match out.last() {
+                            for st in &mut states {
+                                let (cap_off, expr) =
+                                    match st.captures.get(&name) {
+                                        Some(v) => v.clone(),
+                                        None => {
+                                            return Err(parser.err(format!(
+                                                "sva!: local variable `{name}` used before capture in `{decl_name}` (named refusal)"
+                                            )))
+                                        }
+                                    };
+                                let d = delta(
+                                    parser, decl_name, &name, st.offset,
+                                    cap_off,
+                                )?;
+                                let call = past_call(&expr, d);
+                                let prev_c = match st.out.last() {
                                     Some(proc_macro2::TokenTree::Punct(p)) => {
                                         Some(p.as_char())
                                     }
                                     _ => None,
-                                }
-                            };
-                            let arith = matches!(
-                                next_c,
-                                Some('=' | '!' | '<' | '>' | '+' | '-' | '*'
-                                    | '/' | '%')
-                            ) || matches!(
-                                prev_c,
-                                Some('=' | '<' | '>' | '+' | '-' | '*' | '/'
-                                    | '%')
-                            );
-                            if arith {
-                                out.extend(call);
-                            } else {
-                                // Bare boolean use: x != 0.
-                                let mut grp: Toks = call;
-                                for c in ['!', '='] {
-                                    grp.push(proc_macro2::TokenTree::Punct(
-                                        proc_macro2::Punct::new(
-                                            c,
-                                            proc_macro2::Spacing::Alone,
+                                };
+                                let arith = arith_ctx
+                                    || matches!(
+                                        next_c,
+                                        Some(
+                                            '=' | '!'
+                                                | '<'
+                                                | '>'
+                                                | '+'
+                                                | '-'
+                                                | '*'
+                                                | '/'
+                                                | '%'
+                                                | '&'
+                                                | '|'
+                                                | '^'
+                                                | '?'
+                                        )
+                                    )
+                                    || matches!(
+                                        prev_c,
+                                        Some(
+                                            '=' | '<'
+                                                | '>'
+                                                | '+'
+                                                | '-'
+                                                | '*'
+                                                | '/'
+                                                | '%'
+                                                | '&'
+                                                | '|'
+                                                | '^'
+                                                | '('
+                                                | ','
+                                        )
+                                    );
+                                if arith {
+                                    st.out.extend(call);
+                                } else {
+                                    let mut grp: Toks = call;
+                                    for c in ['!', '='] {
+                                        grp.push(
+                                            proc_macro2::TokenTree::Punct(
+                                                proc_macro2::Punct::new(
+                                                    c,
+                                                    proc_macro2::Spacing::Alone,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    grp.push(proc_macro2::TokenTree::Literal(
+                                        proc_macro2::Literal::i64_unsuffixed(0),
+                                    ));
+                                    st.out.push(proc_macro2::TokenTree::Group(
+                                        proc_macro2::Group::new(
+                                            proc_macro2::Delimiter::Parenthesis,
+                                            grp.into_iter().collect(),
                                         ),
                                     ));
                                 }
-                                grp.push(proc_macro2::TokenTree::Literal(
-                                    proc_macro2::Literal::i64_unsuffixed(0),
-                                ));
-                                out.push(proc_macro2::TokenTree::Group(
-                                    proc_macro2::Group::new(
-                                        proc_macro2::Delimiter::Parenthesis,
-                                        grp.into_iter().collect(),
-                                    ),
-                                ));
+                                st.operand_captures.clear();
+                                st.operand_branched = false;
                             }
                             i += 1;
                             continue;
                         }
-                        out.push(toks[i].clone());
+                        for st in &mut states {
+                            st.out.push(toks[i].clone());
+                            st.operand_captures.clear();
+                            st.operand_branched = false;
+                            st.operand_start = st.offset;
+                            st.operand_len = Some(0);
+                        }
                         i += 1;
                     }
                     other => {
-                        out.push(other.clone());
+                        for st in &mut states {
+                            st.out.push(other.clone());
+                        }
                         i += 1;
                     }
                 }
             }
-            Ok(out)
+            Ok(states)
         }
-        let mut offset: Option<i64> = Some(0);
-        walk(self, decl_name, &local_names, &mut captures, toks, &mut offset)
+        fn restore_zero_rep(st: &mut State) {
+            for name in st.operand_captures.clone() {
+                match st.init_captures.get(&name) {
+                    Some(init) => {
+                        st.captures.insert(name, init.clone());
+                    }
+                    None => {
+                        st.captures.remove(&name);
+                    }
+                }
+            }
+        }
+        let mut captures: std::collections::HashMap<String, (Offset, Toks)> =
+            std::collections::HashMap::new();
+        let local_names: Vec<String> =
+            decl.locals.iter().map(|(n, _)| n.clone()).collect();
+        for (name, init) in &decl.locals {
+            if let Some(expr) = init {
+                let lowered = lower_expr(
+                    self,
+                    decl_name,
+                    &local_names,
+                    &captures,
+                    expr,
+                    (None, 0),
+                )?;
+                captures.insert(name.clone(), ((None, 0), lowered));
+            }
+        }
+        let init_state = State {
+            out: Vec::new(),
+            offset: (None, 0),
+            init_captures: captures.clone(),
+            captures,
+            and_key: Vec::new(),
+            branches: 0,
+            operand_captures: Vec::new(),
+            operand_branched: false,
+            operand_start: (None, 0),
+            operand_len: None,
+            next_var: 0,
+            saved_offsets: Vec::new(),
+        };
+        // A leading disable/abort prefix factors out of
+        // the alternatives: `(disable iff (c) p1) or
+        // (disable iff (c) p2)` would spell a nested
+        // disable in each alternative, while
+        // `disable iff (c) (p1 or p2)` is the same
+        // attempt (abort through the combined decision
+        // cycle; likewise accept/reject_on).
+        let ident_is = |i: usize, name: &str| matches!(toks.get(i), Some(proc_macro2::TokenTree::Ident(id)) if id.to_string() == name);
+        let is_group = |i: usize| matches!(toks.get(i), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+        let prefix_len =
+            if ident_is(0, "disable") && ident_is(1, "iff") && is_group(2) {
+                3
+            } else if (ident_is(0, "accept_on")
+                || ident_is(0, "reject_on")
+                || ident_is(0, "sync_accept_on")
+                || ident_is(0, "sync_reject_on"))
+                && is_group(1)
+            {
+                2
+            } else {
+                0
+            };
+        let states = walk(
+            self,
+            decl_name,
+            &local_names,
+            vec![init_state],
+            &toks[prefix_len..],
+            Ctx::Pos,
+            &[],
+            false,
+        )?;
+        if states.len() == 1 {
+            let mut out = toks[..prefix_len].to_vec();
+            out.extend(states.into_iter().next().unwrap().out);
+            return Ok(out);
+        }
+        // Group alternatives by negative choices: or
+        // within a group, and across groups.
+        let mut groups: Vec<(Vec<(Vec<usize>, i64)>, Vec<Toks>)> = Vec::new();
+        for st in states {
+            match groups.iter_mut().find(|(key, _)| *key == st.and_key) {
+                Some((_, alts)) => alts.push(st.out),
+                None => groups.push((st.and_key, vec![st.out])),
+            }
+        }
+        fn paren(toks: Toks) -> proc_macro2::TokenTree {
+            proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                proc_macro2::Delimiter::Parenthesis,
+                toks.into_iter().collect(),
+            ))
+        }
+        fn join(alts: Vec<Toks>, op: &str) -> Toks {
+            let mut out: Toks = Vec::new();
+            for (k, alt) in alts.into_iter().enumerate() {
+                if k > 0 {
+                    if op == "&&" {
+                        // Property and: `and` would parse
+                        // as sequence-and when the
+                        // alternatives are sequence-form
+                        // (e.g. not (seq) alternatives).
+                        for _ in 0..2 {
+                            out.push(proc_macro2::TokenTree::Punct(
+                                proc_macro2::Punct::new(
+                                    '&',
+                                    proc_macro2::Spacing::Alone,
+                                ),
+                            ));
+                        }
+                    } else {
+                        out.push(proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(
+                                op,
+                                proc_macro2::Span::call_site(),
+                            ),
+                        ));
+                    }
+                }
+                out.push(paren(alt));
+            }
+            out
+        }
+        let group_toks: Vec<Toks> = groups
+            .into_iter()
+            .map(|(_, alts)| {
+                if alts.len() == 1 {
+                    alts.into_iter().next().unwrap()
+                } else {
+                    join(alts, "or")
+                }
+            })
+            .collect();
+        let combined = if group_toks.len() == 1 {
+            group_toks.into_iter().next().unwrap()
+        } else {
+            join(group_toks, "&&")
+        };
+        let mut out = toks[..prefix_len].to_vec();
+        if prefix_len > 0 {
+            out.push(paren(combined));
+        } else {
+            out.extend(combined);
+        }
+        Ok(out)
     }
 
     /// Expand a sequence/property instance (or bare
@@ -16663,39 +17659,398 @@ scan(&scan_toks, census, specs, lets, params)
 
 
 impl SvaParser {
-    /// One action-block statement: a single severity
-    /// call `$display/$info/$warning/$error/$fatal`
-    /// with optional string message (and `$fatal`
-    /// finish number), optionally wrapped in
-    /// `begin .. end`, or an empty statement. Every
-    /// other statement refuses by name. Returns the
-    /// ActionStmt token expression, or None for empty.
-    /// `in_begin` statements end with `;`.
-    fn action_stmt(&mut self) -> syn::Result<Option<TokenStream2>> {
+    fn clone_with(
+        &self,
+        toks: Vec<proc_macro2::TokenTree>,
+    ) -> SvaParser {
+        SvaParser {
+            toks,
+            pos: 0,
+            census: self.census.clone(),
+            sequences: self.sequences.clone(),
+            specs: self.specs.clone(),
+            lets: self.lets.clone(),
+            spec_stack: self.spec_stack.clone(),
+            params: self.params.clone(),
+            clockings: self.clockings.clone(),
+        }
+    }
+
+    /// Arithmetic expression in action format-argument /
+    /// case position, as a PropExpr token expression.
+    /// Reuses the arithmetic-predicate path (census,
+    /// spec/let expansion, division guards) by parsing
+    /// `expr + 0 == 0` and taking the left operand
+    /// (`+ 0` keeps constants and bare leaves in
+    /// arithmetic position).
+    fn action_expr_ts(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+    ) -> syn::Result<TokenStream2> {
+        if toks.is_empty() {
+            return Err(self.refused(
+                "action block empty format argument",
+            ));
+        }
+        // Boolean-valued argument (`count == 2`,
+        // `req && grant`, `!req`): wrap as a ternary so
+        // the value is 0/1, not the left operand.
+        let punct = |i: usize| match toks.get(i) {
+            Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
+            _ => None,
+        };
+        let boolean_valued = (0..toks.len()).any(|i| {
+            matches!(
+                (punct(i), punct(i + 1)),
+                (Some('='), Some('='))
+                    | (Some('!'), Some('='))
+                    | (Some('<'), Some('='))
+                    | (Some('>'), Some('='))
+                    | (Some('&'), Some('&'))
+                    | (Some('|'), Some('|'))
+            ) || (matches!(punct(i), Some('<') | Some('>'))
+                && punct(i + 1) != punct(i))
+        }) || punct(0) == Some('!');
+        let toks_owned;
+        let toks = if boolean_valued {
+            let mut wrapped = vec![proc_macro2::TokenTree::Group(
+                proc_macro2::Group::new(
+                    proc_macro2::Delimiter::Parenthesis,
+                    toks.iter().cloned().collect(),
+                ),
+            )];
+            wrapped.push(proc_macro2::TokenTree::Punct(
+                proc_macro2::Punct::new('?', proc_macro2::Spacing::Alone),
+            ));
+            wrapped.push(proc_macro2::TokenTree::Literal(
+                proc_macro2::Literal::i32_unsuffixed(1),
+            ));
+            wrapped.push(proc_macro2::TokenTree::Punct(
+                proc_macro2::Punct::new(':', proc_macro2::Spacing::Alone),
+            ));
+            wrapped.push(proc_macro2::TokenTree::Literal(
+                proc_macro2::Literal::i32_unsuffixed(0),
+            ));
+            // `+ 0` forces arithmetic position for the
+            // ternary (bare ternary parses as a property).
+            let mut arith = vec![proc_macro2::TokenTree::Group(
+                proc_macro2::Group::new(
+                    proc_macro2::Delimiter::Parenthesis,
+                    wrapped.into_iter().collect(),
+                ),
+            )];
+            arith.push(proc_macro2::TokenTree::Punct(
+                proc_macro2::Punct::new('+', proc_macro2::Spacing::Alone),
+            ));
+            arith.push(proc_macro2::TokenTree::Literal(
+                proc_macro2::Literal::i32_unsuffixed(0),
+            ));
+            toks_owned = arith;
+            &toks_owned
+        } else {
+            toks
+        };
+        let mut full = toks.to_vec();
+        full.push(proc_macro2::TokenTree::Punct(
+            proc_macro2::Punct::new('+', proc_macro2::Spacing::Alone),
+        ));
+        full.push(proc_macro2::TokenTree::Literal(
+            proc_macro2::Literal::i32_unsuffixed(0),
+        ));
+        full.push(proc_macro2::TokenTree::Punct(
+            proc_macro2::Punct::new('=', proc_macro2::Spacing::Joint),
+        ));
+        full.push(proc_macro2::TokenTree::Punct(
+            proc_macro2::Punct::new('=', proc_macro2::Spacing::Alone),
+        ));
+        full.push(proc_macro2::TokenTree::Literal(
+            proc_macro2::Literal::i32_unsuffixed(0),
+        ));
+        let mut sub = self.clone_with(full);
+        let prop_ts = sub.arith_primary(sub.toks.len())?;
+        Ok(quote!({
+            match #prop_ts {
+                ::ratchet_formal::prop::Prop::ArithCmp {
+                    lhs:
+                        ::ratchet_formal::prop::PropExpr::Bin(
+                            "+",
+                            inner,
+                            zero,
+                        ),
+                    ..
+                } if matches!(
+                    *zero,
+                    ::ratchet_formal::prop::PropExpr::Const(0)
+                ) =>
+                {
+                    *inner
+                }
+                ::ratchet_formal::prop::Prop::ArithCmp { lhs, .. } => lhs,
+                // Bare leaf: `count == 0` parses as a leaf
+                // comparison, the argument is the leaf.
+                ::ratchet_formal::prop::Prop::Leaf { name, .. } => {
+                    ::ratchet_formal::prop::PropExpr::Leaf(name)
+                }
+                // Constant argument: `1 == 0` folds to
+                // false, `0 == 0` to true.
+                ::ratchet_formal::prop::Prop::And(v) if v.is_empty() => {
+                    ::ratchet_formal::prop::PropExpr::Const(1)
+                }
+                ::ratchet_formal::prop::Prop::Or(v) if v.is_empty() => {
+                    ::ratchet_formal::prop::PropExpr::Const(0)
+                }
+                other => panic!(
+                    "sva! action format argument refused: not an arithmetic expression: {other:?}"
+                ),
+            }
+        }))
+    }
+
+    fn action_guard_ts(
+        &self,
+        toks: Vec<proc_macro2::TokenTree>,
+    ) -> syn::Result<TokenStream2> {
+        let mut sub = self.clone_with(toks);
+        let guard = sub.bool_expr()?;
+        if sub.peek().is_some() {
+            return Err(sub.trailing_refusal("action block if guard"));
+        }
+        Ok(guard)
+    }
+
+    fn apply_action_guard(
+        stmts: Vec<TokenStream2>,
+        guard: &TokenStream2,
+    ) -> Vec<TokenStream2> {
+        stmts
+            .into_iter()
+            .map(|stmt| {
+                quote!({
+                    let mut stmt = #stmt;
+                    stmt.guard = Some(match stmt.guard {
+                        Some(inner) => {
+                            ::ratchet_formal::prop::Prop::And(vec![
+                                #guard,
+                                inner,
+                            ])
+                        }
+                        None => #guard,
+                    });
+                    stmt
+                })
+            })
+            .collect()
+    }
+
+    /// One action statement (statement_or_null): a
+    /// display/severity/termination call with format
+    /// arguments, a `begin .. end` statement list, or
+    /// an `if`/`case` guarded statement list (guards
+    /// flattened onto the statements). Assignments,
+    /// user task calls, loops, fork/join, and
+    /// continuous `$monitor` refuse by name. The
+    /// terminating `;` is the caller's.
+    fn action_stmt(&mut self) -> syn::Result<Vec<TokenStream2>> {
         if self.eat_punct(';') {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if self.eat_ident("begin") {
-            if self.eat_ident("end") {
-                return Ok(None);
+            let mut label = None;
+            if self.eat_punct(':') {
+                match self.next() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => {
+                        label = Some(id.to_string())
+                    }
+                    _ => {
+                        return Err(self.refused(
+                            "action block begin label",
+                        ))
+                    }
+                }
             }
-            let stmt = self.action_stmt()?;
+            let mut stmts = Vec::new();
+            loop {
+                if self.eat_ident("end") {
+                    break;
+                }
+                if self.peek().is_none() {
+                    return Err(self.refused(
+                        "action block begin without end",
+                    ));
+                }
+                stmts.extend(self.action_stmt()?);
+                self.eat_punct(';');
+            }
+            if self.eat_punct(':') {
+                match self.next() {
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if label.as_deref()
+                            == Some(id.to_string().as_str()) => {}
+                    _ => {
+                        return Err(self.refused(
+                            "action block end label does not match begin label",
+                        ))
+                    }
+                }
+            }
+            return Ok(stmts);
+        }
+        if self.eat_ident("if") {
+            let cond = self.group()?;
+            let guard = self.action_guard_ts(cond.toks)?;
+            let then_stmts = self.action_stmt()?;
             self.eat_punct(';');
-            if !self.eat_ident("end") {
-                return Err(self.refused(
-                    "action block with multiple statements (single severity call only)",
+            let mut out = Self::apply_action_guard(then_stmts, &guard);
+            if self.eat_ident("else") {
+                let else_guard = quote!(
+                    ::ratchet_formal::prop::Prop::Not(Box::new(#guard))
+                );
+                let else_stmts = self.action_stmt()?;
+                out.extend(Self::apply_action_guard(
+                    else_stmts,
+                    &else_guard,
                 ));
             }
-            return Ok(stmt);
+            return Ok(out);
+        }
+        // unique/priority case: same first-match
+        // execution here (overlap is the user's
+        // unique guarantee).
+        let case_prefix = self.peek_ident("unique")
+            || self.peek_ident("unique0")
+            || self.peek_ident("priority");
+        if case_prefix {
+            self.next();
+        }
+        if self.eat_ident("case") || self.eat_ident("casez")
+            || self.eat_ident("casex")
+        {
+            let scrut = self.group()?;
+            let scrut_ts = self.action_expr_ts(&scrut.toks)?;
+            let mut out = Vec::new();
+            let mut prior: Vec<TokenStream2> = Vec::new();
+            loop {
+                if self.eat_ident("endcase") {
+                    break;
+                }
+                if self.peek().is_none() {
+                    return Err(self.refused(
+                        "action block case without endcase",
+                    ));
+                }
+                // Item values up to `:` (or `default`).
+                let is_default = self.eat_ident("default");
+                let mut values: Vec<Vec<proc_macro2::TokenTree>> =
+                    Vec::new();
+                if !is_default {
+                    let mut cur = Vec::new();
+                    loop {
+                        match self.next() {
+                            Some(proc_macro2::TokenTree::Punct(p))
+                                if p.as_char() == ':' =>
+                            {
+                                values.push(cur);
+                                break;
+                            }
+                            Some(proc_macro2::TokenTree::Punct(p))
+                                if p.as_char() == ',' =>
+                            {
+                                values.push(cur);
+                                cur = Vec::new();
+                            }
+                            Some(t) => cur.push(t),
+                            None => {
+                                return Err(self.refused(
+                                    "action block case item without `:`",
+                                ))
+                            }
+                        }
+                    }
+                } else {
+                    self.eat_punct(':');
+                }
+                let item_stmts = self.action_stmt()?;
+                self.eat_punct(';');
+                let guard = if is_default {
+                    if prior.is_empty() {
+                        quote!(::ratchet_formal::prop::Prop::And(
+                            Vec::new()
+                        ))
+                    } else {
+                        let prior_or = quote!(
+                            ::ratchet_formal::prop::Prop::Or(vec![
+                                #(#prior),*
+                            ])
+                        );
+                        quote!(::ratchet_formal::prop::Prop::Not(
+                            Box::new(#prior_or)
+                        ))
+                    }
+                } else {
+                    let mut matches = Vec::new();
+                    for value in &values {
+                        let value_ts = self.action_expr_ts(value)?;
+                        matches.push(quote!(
+                            ::ratchet_formal::prop::Prop::ArithCmp {
+                                lhs: #scrut_ts,
+                                op: "==",
+                                rhs: #value_ts,
+                            }
+                        ));
+                    }
+                    let matched = quote!(
+                        ::ratchet_formal::prop::Prop::Or(vec![
+                            #(#matches),*
+                        ])
+                    );
+                    let guard = if prior.is_empty() {
+                        matched.clone()
+                    } else {
+                        let prior_or = quote!(
+                            ::ratchet_formal::prop::Prop::Or(vec![
+                                #(#prior),*
+                            ])
+                        );
+                        quote!(::ratchet_formal::prop::Prop::And(
+                            vec![
+                                #matched,
+                                ::ratchet_formal::prop::Prop::Not(
+                                    Box::new(#prior_or)
+                                ),
+                            ]
+                        ))
+                    };
+                    prior.push(matched);
+                    guard
+                };
+                out.extend(Self::apply_action_guard(item_stmts, &guard));
+            }
+            return Ok(out);
+        }
+        if case_prefix {
+            return Err(self.refused(
+                "action block unique/priority without case",
+            ));
         }
         if !self.eat_punct('$') {
             let what = self
                 .peek()
                 .map(|t| t.to_string())
                 .unwrap_or_default();
-            return Err(self.refused(&format!(
-                "action block statement `{what}` (single $display/$info/$warning/$error/$fatal severity call only)"
-            )));
+            let construct = match what.as_str() {
+                "while" | "for" | "foreach" | "repeat" | "forever"
+                | "do" => format!(
+                    "action block {what} loop (loops may consume time; action statements are display/severity calls, begin/end, if/case)"
+                ),
+                "fork" => "action block fork/join (concurrent action statements are outside)".to_string(),
+                "return" | "break" | "continue" => format!(
+                    "action block {what} statement (no enclosing procedural block)"
+                ),
+                _ => format!(
+                    "action block statement `{what}` (assignments and user task calls are outside; action statements are display/severity/$finish/$stop calls, begin/end, if/case)"
+                ),
+            };
+            return Err(self.refused(&construct));
         }
         let fname = match self.next() {
             Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -16703,62 +18058,212 @@ impl SvaParser {
         };
         let severity = match fname.as_str() {
             "display" => "Display",
+            "displayb" => "DisplayB",
+            "displayh" => "DisplayH",
+            "displayo" => "DisplayO",
+            "write" => "Write",
+            "writeb" => "WriteB",
+            "writeh" => "WriteH",
+            "writeo" => "WriteO",
+            "strobe" => "Strobe",
+            "strobeb" => "StrobeB",
+            "strobeh" => "StrobeH",
+            "strobeo" => "StrobeO",
             "info" => "Info",
             "warning" => "Warning",
             "error" => "Error",
             "fatal" => "Fatal",
+            "finish" => "Finish",
+            "stop" => "Stop",
+            "monitor" | "monitoron" | "monitoroff" => {
+                return Err(self.refused(&format!(
+                    "action block ${fname} call (continuous $monitor is outside; use $display/$strobe in the action block)"
+                )))
+            }
+            "asserton" | "assertoff" | "assertkill"
+            | "assertpasson" | "assertpassoff"
+            | "assertfailon" | "assertfailoff"
+            | "assertnonvacuouson" | "assertvacuousoff" => {
+                return Err(self.refused(&format!(
+                    "action block ${fname} assertion control task"
+                )))
+            }
             _ => {
                 return Err(self.refused(&format!(
-                    "action block ${fname} call (single $display/$info/$warning/$error/$fatal severity call only)"
+                    "action block ${fname} call (display/severity/$finish/$stop calls only)"
                 )))
             }
         };
-        let mut message: Option<String> = None;
-        let mut finish: Option<u32> = None;
+        // Argument list, split at top-level commas.
+        let mut arg_toks: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
             if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
         {
-            let mut sub = self.group()?;
-            // Optional $fatal finish number.
-            if fname == "fatal" {
-                if let Some(proc_macro2::TokenTree::Literal(l)) = sub.peek().cloned() {
-                    if let Ok(v) = l.to_string().parse::<u32>() {
-                        if v > 2 {
-                            return Err(self.refused(
-                                "$fatal finish number above 2 (0, 1, or 2 only)",
-                            ));
+            let sub = self.group()?;
+            if !sub.toks.is_empty() {
+                let mut cur = Vec::new();
+                for t in sub.toks {
+                    if matches!(&t, proc_macro2::TokenTree::Punct(p)
+                        if p.as_char() == ',')
+                    {
+                        arg_toks.push(cur);
+                        cur = Vec::new();
+                    } else {
+                        cur.push(t);
+                    }
+                }
+                arg_toks.push(cur);
+            }
+        }
+        let mut message: Option<String> = None;
+        let mut finish: Option<u32> = None;
+        let mut rest = arg_toks.as_slice();
+        // Optional finish number ($fatal/$finish/$stop).
+        if matches!(fname.as_str(), "fatal" | "finish" | "stop") {
+            if let Some(first) = rest.first() {
+                if first.len() == 1 {
+                    if let proc_macro2::TokenTree::Literal(l) = &first[0]
+                    {
+                        if let Ok(v) = l.to_string().parse::<u32>() {
+                            if v > 2 {
+                                return Err(self.refused(
+                                    &format!(
+                                        "${fname} finish number above 2 (0, 1, or 2 only)"
+                                    ),
+                                ));
+                            }
+                            finish = Some(v);
+                            rest = &rest[1..];
                         }
-                        finish = Some(v);
-                        sub.next();
-                        sub.eat_punct(',');
                     }
                 }
             }
-            if let Some(t) = sub.next() {
-                match &t {
-                    proc_macro2::TokenTree::Literal(l) => {
-                        let text = l.to_string();
-                        match syn::parse_str::<syn::LitStr>(&text) {
-                            Ok(lit) => message = Some(lit.value()),
-                            Err(_) => {
-                                return Err(self.refused(
-                                    "action block message is not a string literal",
-                                ))
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(self.refused(
-                            "action block message is not a string literal (format arguments are outside)",
-                        ))
+        }
+        if matches!(fname.as_str(), "finish" | "stop")
+            && !rest.is_empty()
+        {
+            return Err(self.refused(&format!(
+                "action block ${fname} message/format arguments (${fname} takes only an optional finish number)"
+            )));
+        }
+        // Optional format string.
+        if let Some(first) = rest.first() {
+            if first.len() == 1 {
+                if let proc_macro2::TokenTree::Literal(l) = &first[0] {
+                    if let Ok(lit) =
+                        syn::parse_str::<syn::LitStr>(&l.to_string())
+                    {
+                        message = Some(lit.value());
+                        rest = &rest[1..];
                     }
                 }
-                if sub.peek().is_some() {
+            }
+        }
+        // Format specifications validate at macro time.
+        if let Some(msg) = &message {
+            let chars: Vec<char> = msg.chars().collect();
+            let mut specs = 0usize;
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] != '%' {
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                if i >= chars.len() {
                     return Err(self.refused(
-                        "action block message format arguments (string message only)",
+                        "action block format string ends with a bare `%`",
                     ));
                 }
+                if chars[i] == '%' {
+                    i += 1;
+                    continue;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(self.refused(
+                        "action block format specification has no conversion",
+                    ));
+                }
+                let conv = chars[i];
+                i += 1;
+                if !"bBhHdDoOxXcCsStT".contains(conv) {
+                    return Err(self.refused(&format!(
+                        "action block format conversion `%{conv}` (supported %d %b %h %x %o %c %s %t and %%)"
+                    )));
+                }
+                specs += 1;
             }
+            if specs > rest.len() {
+                return Err(self.refused(&format!(
+                    "action block ${fname} format string takes {specs} argument(s), got {}",
+                    rest.len()
+                )));
+            }
+        }
+        let mut args_ts = Vec::new();
+        for arg in rest {
+            // String argument (%s), $time / $realtime.
+            if arg.len() == 1 {
+                if let proc_macro2::TokenTree::Literal(l) = &arg[0] {
+                    if let Ok(lit) =
+                        syn::parse_str::<syn::LitStr>(&l.to_string())
+                    {
+                        let text = lit.value();
+                        args_ts.push(quote!(
+                            ::ratchet_formal::prop::ActionArg::String(
+                                #text.to_string()
+                            )
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let time_name = match arg.as_slice() {
+                [proc_macro2::TokenTree::Punct(p),
+                 proc_macro2::TokenTree::Ident(id)]
+                    if p.as_char() == '$' =>
+                {
+                    Some(id.to_string())
+                }
+                [proc_macro2::TokenTree::Punct(p),
+                 proc_macro2::TokenTree::Ident(id),
+                 proc_macro2::TokenTree::Group(g)]
+                    if p.as_char() == '$'
+                        && g.delimiter()
+                            == proc_macro2::Delimiter::Parenthesis
+                        && g.stream().is_empty() =>
+                {
+                    Some(id.to_string())
+                }
+                _ => None,
+            };
+            match time_name.as_deref() {
+                Some("time") => {
+                    args_ts.push(quote!(
+                        ::ratchet_formal::prop::ActionArg::Time
+                    ));
+                    continue;
+                }
+                Some("realtime") => {
+                    args_ts.push(quote!(
+                        ::ratchet_formal::prop::ActionArg::Realtime
+                    ));
+                    continue;
+                }
+                Some(other) => {
+                    return Err(self.refused(&format!(
+                        "action block format argument ${other} (only $time/$realtime system functions)"
+                    )))
+                }
+                None => {}
+            }
+            let expr_ts = self.action_expr_ts(arg)?;
+            args_ts.push(quote!(
+                ::ratchet_formal::prop::ActionArg::Expr(#expr_ts)
+            ));
         }
         let sev = syn::Ident::new(severity, proc_macro2::Span::call_site());
         let msg_ts = match &message {
@@ -16769,11 +18274,13 @@ impl SvaParser {
             Some(f) => quote!(Some(#f)),
             None => quote!(None),
         };
-        Ok(Some(quote!(::ratchet_formal::prop::ActionStmt {
+        Ok(vec![quote!(::ratchet_formal::prop::ActionStmt {
             severity: ::ratchet_formal::prop::ActionSeverity::#sev,
             message: #msg_ts,
+            args: vec![#(#args_ts),*],
             finish: #fin_ts,
-        })))
+            guard: None,
+        })])
     }
 
     /// Action block after a statement body:
@@ -16781,13 +18288,19 @@ impl SvaParser {
     /// `pass_stmt else fail_stmt;`, begin/end forms.
     /// Cover takes pass only; restrict none (caller
     /// checks restrict before calling with action
-    /// present). Returns ActionBlock token expression.
-    fn action_block(&mut self, kind: &str) -> syn::Result<TokenStream2> {
+    /// present); deferred immediate takes a single
+    /// unguarded call per side. Returns ActionBlock
+    /// token expression.
+    fn action_block(
+        &mut self,
+        kind: &str,
+        form: &str,
+    ) -> syn::Result<TokenStream2> {
         if self.eat_punct(';') {
             return Ok(quote!(None));
         }
-        let mut pass: Option<TokenStream2> = None;
-        let mut fail: Option<TokenStream2> = None;
+        let mut pass: Vec<TokenStream2> = Vec::new();
+        let mut fail: Vec<TokenStream2> = Vec::new();
         if self.eat_ident("else") {
             fail = self.action_stmt()?;
             self.eat_punct(';');
@@ -16798,25 +18311,24 @@ impl SvaParser {
             }
             self.eat_punct(';');
         }
-        if kind == "Cover" && fail.is_some() {
+        if kind == "Cover" && !fail.is_empty() {
             return Err(self.refused(
                 "cover action block else fail statement (cover takes a pass statement only)",
             ));
         }
-        if pass.is_none() && fail.is_none() {
+        if matches!(form, "DeferredZero" | "DeferredFinal")
+            && (pass.len() > 1 || fail.len() > 1)
+        {
+            return Err(self.refused(
+                "deferred immediate action block with multiple statements (IEEE 1800 deferred assertions take a single subroutine call per side)",
+            ));
+        }
+        if pass.is_empty() && fail.is_empty() {
             return Ok(quote!(None));
         }
-        let pass_ts = match pass {
-            Some(t) => quote!(Some(#t)),
-            None => quote!(None),
-        };
-        let fail_ts = match fail {
-            Some(t) => quote!(Some(#t)),
-            None => quote!(None),
-        };
         Ok(quote!(Some(::ratchet_formal::prop::ActionBlock {
-            pass: #pass_ts,
-            fail: #fail_ts,
+            pass: vec![#(#pass),*],
+            fail: vec![#(#fail),*],
         })))
     }
 
@@ -16841,20 +18353,15 @@ impl SvaParser {
                         // Repetition brackets are a Group:
                         // [*n] / [->n] / [=n] temporal.
                         if g.delimiter() == proc_macro2::Delimiter::Bracket {
-                            let inner: Vec<_> =
-                                g.stream().into_iter().collect();
+                            let inner: Vec<_> = g.stream().into_iter().collect();
                             let first = match inner.first() {
-                                Some(proc_macro2::TokenTree::Punct(punct)) => {
-                                    Some(punct.as_char())
-                                }
+                                Some(proc_macro2::TokenTree::Punct(punct)) => Some(punct.as_char()),
                                 _ => None,
                             };
                             let what = match first {
                                 Some('*') => Some("[*n] repetition"),
                                 Some('-') => Some("[->n] goto repetition"),
-                                Some('=') => {
-                                    Some("[=n] non-consecutive repetition")
-                                }
+                                Some('=') => Some("[=n] non-consecutive repetition"),
                                 _ => None,
                             };
                             if let Some(what) = what {
@@ -16958,16 +18465,23 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
 }
 
 fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
+    Ok(expand_sva_props_ctx(input, SvaContext::default())?.props)
+}
+
+fn expand_sva_props_ctx(
+    input: TokenStream2,
+    ctx: SvaContext,
+) -> syn::Result<SvaExpandOut> {
     let mut p = SvaParser {
         toks: input.into_iter().collect(),
         pos: 0,
-        census: Vec::new(),
-        sequences: std::collections::HashMap::new(),
-        specs: std::collections::HashMap::new(),
-        lets: std::collections::HashMap::new(),
+        census: ctx.census.clone(),
+        sequences: ctx.sequences.clone(),
+        specs: ctx.specs.clone(),
+        lets: ctx.lets.clone(),
         spec_stack: Vec::new(),
-        params: std::collections::HashMap::new(),
-        clockings: std::collections::HashMap::new(),
+        params: ctx.params.clone(),
+        clockings: ctx.clockings.clone(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
     // Default clocking / clocking blocks / default
@@ -16979,10 +18493,21 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
     // disable applies to later concurrent statements
     // without an explicit `disable iff` (explicit
     // overrides, IEEE 1800 16.15, Verilator-checked).
-    let mut default_clocking: Option<(String, String)> = None;
-    let mut checkers: std::collections::HashSet<String> =
+    let mut default_clocking: Option<(String, String)> =
+        ctx.default_clocking.clone();
+    let mut checkers: std::collections::HashMap<String, SvaChecker> =
+        ctx.checkers.clone();
+    let checker_stack: Vec<String> = ctx.checker_stack.clone();
+    let mut default_disable: Option<Vec<proc_macro2::TokenTree>> =
+        ctx.default_disable.clone();
+    let mut instantiated: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    let mut default_disable: Option<Vec<proc_macro2::TokenTree>> = None;
+    // (checker name, out range) of declaration
+    // packaging emitted in this scope; suppressed at
+    // the end for checkers instantiated in this block.
+    let mut decl_ranges: Vec<(String, usize, usize)> = Vec::new();
+    let mut instance_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     while p.peek().is_some() {
         if p.eat_punct(';') {
             continue;
@@ -16992,7 +18517,15 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             while sub.peek().is_some() {
                 match sub.next() {
                     Some(proc_macro2::TokenTree::Ident(id)) => {
-                        p.census.push(id.to_string())
+                        let nm = id.to_string();
+                        if checkers.contains_key(&nm)
+                            || instance_names.contains(&nm)
+                        {
+                            return Err(p.err(format!(
+                                "sva!: census leaf `{nm}` shadows a checker/instance binding (named refusal)"
+                            )));
+                        }
+                        p.census.push(nm)
                     }
                     Some(proc_macro2::TokenTree::Punct(punct))
                         if punct.as_char() == ',' => {}
@@ -17072,6 +18605,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.specs.contains_key(&name)
                     || p.lets.contains_key(&name)
                     || p.clockings.contains_key(&name)
+                    || checkers.contains_key(&name)
+                    || instance_names.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` shadows an existing binding (named refusal)"
@@ -17149,6 +18684,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 || p.specs.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || checkers.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: let `{name}` shadows an existing binding (named refusal)"
@@ -17321,6 +18858,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.specs.contains_key(name)
                     || p.lets.contains_key(name)
                     || p.params.contains_key(name)
+                    || checkers.contains_key(name)
+                    || instance_names.contains(name)
                 {
                     return Err(p.err(format!(
                         "sva!: clocking `{name}` shadows an existing binding (named refusal)"
@@ -17387,15 +18926,19 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             continue;
         }
         // Checker declaration (IEEE 1800 17, 2026-12-27
-        // multi-clock/checker authoring): `checker name
-        // [(formals)]; statements endchecker [: name]`.
-        // Formals are census ports for the body
-        // (`input logic clk2`, `req`, ...); body
+        // multi-clock/checker authoring; instantiation
+        // same day): `checker name [(formals)];
+        // statements endchecker [: name]`. Formals are
+        // census ports for the body (`input logic clk2`,
+        // `req`, `b = grant` default actual); body
         // statements expand by the ordinary sva! grammar
-        // (own census/clocking/sequence scope seeded with
-        // the outer census + formals) and flatten wrapped
-        // in Prop::InChecker (native-SVA only packaging).
-        // Checker instantiation in sva! refuses by name.
+        // in the declaration scope + formals. The
+        // declaration is stored as a template for
+        // instantiation (below); if never instantiated
+        // in this block its statements flatten wrapped
+        // in Prop::InChecker (native-SVA only packaging),
+        // if instantiated the packaging is suppressed
+        // and each instance expands inline.
         if p.peek_ident("checker")
             && !matches!(p.toks.get(p.pos + 1),
                 Some(proc_macro2::TokenTree::Punct(punct))
@@ -17411,20 +18954,20 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     ))
                 }
             };
-            if checkers.contains(&name)
+            if checkers.contains_key(&name)
                 || p.census.contains(&name)
                 || p.sequences.contains_key(&name)
                 || p.specs.contains_key(&name)
                 || p.lets.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: checker `{name}` shadows an existing binding (named refusal)"
                 )));
             }
-            checkers.insert(name.clone());
-            let mut formals: Vec<String> = Vec::new();
+            let mut formals: Vec<SvaFormal> = Vec::new();
             if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
                 if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
             {
@@ -17436,7 +18979,43 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 };
                 if !arg_toks.is_empty() {
                     for part in SvaParser::split_commas(&arg_toks) {
-                        let idents: Vec<String> = part
+                        if part.is_empty() {
+                            return Err(p.err(format!(
+                                "sva!: empty formal in checker `{name}` port list (named refusal)"
+                            )));
+                        }
+                        // [input] [type] name [= default];
+                        // output/inout/ref and packed
+                        // dimensions refuse by name.
+                        let eq = part.iter().position(|t| {
+                            matches!(t, proc_macro2::TokenTree::Punct(punct)
+                                if punct.as_char() == '=')
+                        });
+                        let (head, default) = match eq {
+                            Some(k)
+                                if !matches!(part.get(k + 1),
+                                    Some(proc_macro2::TokenTree::Punct(punct))
+                                        if punct.as_char() == '=') =>
+                            {
+                                let d = part[k + 1..].to_vec();
+                                if d.is_empty() {
+                                    return Err(p.err(format!(
+                                        "sva!: checker formal default actual missing in checker `{name}` (named refusal)"
+                                    )));
+                                }
+                                (&part[..k], Some(d))
+                            }
+                            _ => (&part[..], None),
+                        };
+                        if head.iter().any(|t| matches!(t,
+                            proc_macro2::TokenTree::Group(g)
+                                if g.delimiter() == proc_macro2::Delimiter::Bracket))
+                        {
+                            return Err(p.refused(&format!(
+                                "packed-dimension checker formal in checker `{name}` (scalar ports only; widths come from the binding)"
+                            )));
+                        }
+                        let idents: Vec<String> = head
                             .iter()
                             .filter_map(|t| match t {
                                 proc_macro2::TokenTree::Ident(id) => {
@@ -17445,16 +19024,6 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                 _ => None,
                             })
                             .collect();
-                        // [input] [type] name; output/inout/
-                        // ref and packed dimensions refuse.
-                        if part.iter().any(|t| matches!(t,
-                            proc_macro2::TokenTree::Group(g)
-                                if g.delimiter() == proc_macro2::Delimiter::Bracket))
-                        {
-                            return Err(p.refused(&format!(
-                                "packed-dimension checker formal in checker `{name}` (scalar ports only; widths come from the binding)"
-                            )));
-                        }
                         if idents.iter().any(|i| {
                             matches!(i.as_str(), "output" | "inout" | "ref")
                         }) {
@@ -17462,11 +19031,12 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                 "directional checker formal (output/inout/ref) in checker `{name}` (input ports only)"
                             )));
                         }
-                        let formal = idents.last().cloned().ok_or_else(|| {
-                            p.err(format!(
-                                "sva!: checker formal name expected in checker `{name}` (named refusal)"
-                            ))
-                        })?;
+                        if head.len() != idents.len() || idents.is_empty() {
+                            return Err(p.refused(&format!(
+                                "checker formal form in checker `{name}` (spell [input] [logic] name [= default])"
+                            )));
+                        }
+                        let formal = idents.last().cloned().unwrap();
                         if idents.len() > 3
                             || idents[..idents.len() - 1].iter().any(|i| {
                                 !matches!(
@@ -17478,15 +19048,19 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                             })
                         {
                             return Err(p.refused(&format!(
-                                "checker formal form in checker `{name}` (spell [input] [logic] name)"
+                                "checker formal form in checker `{name}` (spell [input] [logic] name [= default])"
                             )));
                         }
-                        if formals.contains(&formal) {
+                        if formals.iter().any(|f| f.name == formal) {
                             return Err(p.err(format!(
                                 "sva!: checker formal `{formal}` declared twice in checker `{name}` (named refusal)"
                             )));
                         }
-                        formals.push(formal);
+                        formals.push(SvaFormal {
+                            name: formal,
+                            kind: "data",
+                            default,
+                        });
                     }
                 }
             }
@@ -17496,7 +19070,9 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 )));
             }
             // Body tokens up to endchecker; nested checker
-            // declarations refuse by name.
+            // declarations refuse by name (instantiating
+            // an earlier checker in the body is supported
+            // and expands inline).
             let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
             loop {
                 match p.peek().cloned() {
@@ -17518,7 +19094,7 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                                     if punct.as_char() == ':') =>
                     {
                         return Err(p.refused(&format!(
-                            "nested checker declaration inside checker `{name}` (checker statements are top-level only)"
+                            "nested checker declaration inside checker `{name}` (declare checkers at block level; instantiating an earlier checker in the body is supported)"
                         )));
                     }
                     Some(t) => {
@@ -17541,7 +19117,9 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             }
             p.eat_punct(';');
             // An unused formal would silently drop from
-            // the emitted checker ports: refuse by name.
+            // the emitted checker ports / instance
+            // actuals: refuse by name. Use in another
+            // formal's default counts.
             fn tok_mentions(
                 toks: &[proc_macro2::TokenTree],
                 name: &str,
@@ -17558,38 +19136,76 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 })
             }
             for formal in &formals {
-                if !tok_mentions(&body, formal) {
+                let used = tok_mentions(&body, &formal.name)
+                    || formals.iter().any(|f| {
+                        f.default
+                            .as_ref()
+                            .is_some_and(|d| tok_mentions(d, &formal.name))
+                    });
+                if !used {
                     return Err(p.refused(&format!(
-                        "unused checker formal `{formal}` in checker `{name}` (formals are census ports; an unused formal would drop from the emitted checker)"
+                        "unused checker formal `{}` in checker `{name}` (formals are census ports; an unused formal would drop from the emitted checker)",
+                        formal.name
                     )));
                 }
             }
-            // Seed body census with outer census + formals.
-            let mut seed: Vec<proc_macro2::TokenTree> = Vec::new();
-            let census_names: Vec<String> = p
-                .census
-                .iter()
-                .cloned()
-                .chain(formals.iter().cloned())
-                .collect();
-            if !census_names.is_empty() {
-                let names: Vec<TokenStream2> = census_names
-                    .iter()
-                    .map(|n| {
-                        let id = syn::Ident::new(n, proc_macro2::Span::call_site());
-                        quote!(#id)
-                    })
-                    .collect();
-                seed.extend(quote!(census(#(#names),*);).into_iter());
+            // Store the template (declaration scope; the
+            // checker sees itself so recursive
+            // instantiation refuses by name, and earlier
+            // checkers so nested instantiation expands).
+            let mut template = SvaChecker {
+                formals,
+                body: body.clone(),
+                census: p.census.clone(),
+                sequences: p.sequences.clone(),
+                specs: p.specs.clone(),
+                lets: p.lets.clone(),
+                params: p.params.clone(),
+                clockings: p.clockings.clone(),
+                checkers: checkers.clone(),
+            };
+            template
+                .checkers
+                .insert(name.clone(), template.clone());
+            checkers.insert(name.clone(), template.clone());
+            // Expand the body in the declaration scope +
+            // formals for the declaration packaging
+            // (suppressed later if instantiated). The
+            // outer default clocking/disable do not leak
+            // into the checker scope.
+            let mut census = template.census.clone();
+            for f in &template.formals {
+                if !census.contains(&f.name) {
+                    census.push(f.name.clone());
+                }
             }
-            seed.extend(body);
-            let inner = expand_sva_props(seed.into_iter().collect())?;
-            if inner.is_empty() {
+            let inner = expand_sva_props_ctx(
+                body.into_iter().collect(),
+                SvaContext {
+                    census,
+                    sequences: template.sequences.clone(),
+                    specs: template.specs.clone(),
+                    lets: template.lets.clone(),
+                    params: template.params.clone(),
+                    clockings: template.clockings.clone(),
+                    checkers: template.checkers.clone(),
+                    checker_stack: {
+                        let mut st = checker_stack.clone();
+                        st.push(name.clone());
+                        st
+                    },
+                    default_clocking: None,
+                    default_disable: None,
+                },
+            )?;
+            if inner.props.is_empty() {
                 return Err(p.err(format!(
                     "sva!: checker `{name}` body has no statements (named refusal)"
                 )));
             }
-            for np in inner {
+            instantiated.extend(inner.instantiated);
+            let start = out.len();
+            for np in inner.props {
                 out.push(quote!(::ratchet_formal::prop::NamedProp {
                     prop: ::ratchet_formal::prop::Prop::InChecker(
                         #name.to_string(),
@@ -17598,6 +19214,7 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     ..#np
                 }));
             }
+            decl_ranges.push((name.clone(), start, out.len()));
             continue;
         }
         if p.eat_ident("spec") {
@@ -17642,6 +19259,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 || p.sequences.contains_key(&name)
                 || p.params.contains_key(&name)
                 || p.clockings.contains_key(&name)
+                || checkers.contains_key(&name)
+                || instance_names.contains(&name)
             {
                 return Err(p.err(format!(
                     "sva!: spec `{name}` shadows an existing binding (named refusal)"
@@ -17677,6 +19296,8 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                     || p.lets.contains_key(&name)
                     || p.params.contains_key(&name)
                     || p.clockings.contains_key(&name)
+                    || checkers.contains_key(&name)
+                    || instance_names.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` defined twice (named refusal)"
@@ -17922,14 +19543,221 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
                 "${fname} assertion control/system task at statement level"
             )));
         }
-        // Checker instantiation in sva! refuses by name
-        // (the declaration is native-emission packaging;
-        // instantiate the emitted checker in SV / bind).
+        // Checker instantiation (IEEE 1800 17):
+        // `chk u1 (.a(req), .b(grant)), u2 (reset, req);`
+        // Positional / named `.formal(expr)` / empty =
+        // default actuals, formal defaults; the body
+        // expands by formal substitution in the
+        // declaration scope (actuals resolve against the
+        // instance scope census), identical to the
+        // inline spelling on every route, statement
+        // names prefixed `instance.`. A label spelled
+        // with the checker name (`chk: assert ...`)
+        // stays a label. Parameter overrides and array
+        // instance ranges refuse by name.
         if let Some(proc_macro2::TokenTree::Ident(id)) = p.peek().cloned() {
             let nm = id.to_string();
-            if checkers.contains(&nm) {
+            let label_form = matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':');
+            if checkers.contains_key(&nm) && !label_form {
+                if checker_stack.iter().any(|n| n == &nm) {
+                    return Err(p.err(format!(
+                        "sva!: recursive checker instantiation `{nm}` (expansion cycle {} -> {nm}; named refusal)",
+                        checker_stack.join(" -> ")
+                    )));
+                }
+                if checker_stack.len() >= 16 {
+                    return Err(p.err(format!(
+                        "sva!: checker instantiation depth cap 16 exceeded at `{nm}` (named refusal)"
+                    )));
+                }
+                let template = checkers.get(&nm).cloned().unwrap();
+                p.pos += 1;
+                if p.peek_punct('#') {
+                    return Err(p.refused(&format!(
+                        "checker parameter override `#{nm}(..)` / `{nm} #(..)` (checker parameters are in-block parameter declarations; no override surface)"
+                    )));
+                }
+                loop {
+                    let inst = match p.next() {
+                        Some(proc_macro2::TokenTree::Ident(id)) => {
+                            id.to_string()
+                        }
+                        Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Parenthesis =>
+                        {
+                            return Err(p.refused(&format!(
+                                "unnamed checker instantiation `{nm}(..)` (spell `{nm} instance_name (..)`)"
+                            )));
+                        }
+                        other => {
+                            return Err(p.err(format!(
+                                "sva!: checker instance name expected after `{nm}`, got {:?} (named refusal)",
+                                other.map(|t| t.to_string())
+                            )));
+                        }
+                    };
+                    if instance_names.contains(&inst)
+                        || checkers.contains_key(&inst)
+                        || p.census.contains(&inst)
+                        || p.sequences.contains_key(&inst)
+                        || p.specs.contains_key(&inst)
+                        || p.lets.contains_key(&inst)
+                        || p.params.contains_key(&inst)
+                        || p.clockings.contains_key(&inst)
+                    {
+                        return Err(p.err(format!(
+                            "sva!: checker instance `{inst}` shadows an existing binding or duplicates an instance name (named refusal)"
+                        )));
+                    }
+                    instance_names.insert(inst.clone());
+                    if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Bracket)
+                    {
+                        return Err(p.refused(&format!(
+                            "checker array instance range `{nm} {inst} [..]` (instantiate each element by name)"
+                        )));
+                    }
+                    // Port connections optional when every
+                    // formal has a default (or none).
+                    let actuals: Vec<Vec<proc_macro2::TokenTree>> =
+                        if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Parenthesis)
+                        {
+                            let arg_toks: Vec<proc_macro2::TokenTree> =
+                                match p.next() {
+                                    Some(proc_macro2::TokenTree::Group(g)) => {
+                                        g.stream().into_iter().collect()
+                                    }
+                                    _ => unreachable!(),
+                                };
+                            if arg_toks.is_empty() {
+                                Vec::new()
+                            } else {
+                                SvaParser::split_commas(&arg_toks)
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    let decl = SvaDecl {
+                        property: false,
+                        formals: template.formals.clone(),
+                        locals: Vec::new(),
+                        body: template.body.clone(),
+                    };
+                    let args =
+                        p.resolve_actuals(&nm, &decl, Some(actuals))?;
+                    let mut expanded = Vec::new();
+                    p.substitute_formals(
+                        &nm,
+                        &template.body,
+                        &template.formals,
+                        &args,
+                        &mut expanded,
+                    )?;
+                    // Declaration scope for the body,
+                    // instance scope for the actuals:
+                    // census union; sequences/specs/lets/
+                    // params/clockings merge with the
+                    // declaration scope winning conflicts.
+                    let mut census = template.census.clone();
+                    for c in &p.census {
+                        if !census.contains(c) {
+                            census.push(c.clone());
+                        }
+                    }
+                    let mut sequences = p.sequences.clone();
+                    sequences.extend(template.sequences.clone());
+                    let mut specs = p.specs.clone();
+                    specs.extend(template.specs.clone());
+                    let mut lets = p.lets.clone();
+                    lets.extend(template.lets.clone());
+                    let mut params = p.params.clone();
+                    params.extend(template.params.clone());
+                    let mut clockings = p.clockings.clone();
+                    clockings.extend(template.clockings.clone());
+                    let inner = expand_sva_props_ctx(
+                        expanded.into_iter().collect(),
+                        SvaContext {
+                            census,
+                            sequences,
+                            specs,
+                            lets,
+                            params,
+                            clockings,
+                            checkers: template.checkers.clone(),
+                            checker_stack: {
+                                let mut st = checker_stack.clone();
+                                st.push(nm.clone());
+                                st
+                            },
+                            default_clocking: None,
+                            default_disable: None,
+                        },
+                    )?;
+                    instantiated.insert(nm.clone());
+                    instantiated.extend(inner.instantiated);
+                    let total = inner.props.len();
+                    for (i, np) in inner.props.into_iter().enumerate() {
+                        out.push(quote!({
+                            let __ratchet_np = #np;
+                            ::ratchet_formal::prop::NamedProp {
+                                name: Some(match __ratchet_np.name {
+                                    Some(__n) => format!("{}.{}", #inst, __n),
+                                    None if #total > 1 => {
+                                        format!("{}.{}", #inst, #i)
+                                    }
+                                    None => #inst.to_string(),
+                                }),
+                                ..__ratchet_np
+                            }
+                        }));
+                    }
+                    if p.eat_punct(',') {
+                        continue;
+                    }
+                    p.expect_punct(';')?;
+                    break;
+                }
+                continue;
+            }
+            // Instantiation-shaped statement naming no
+            // declared checker: refuse by name rather
+            // than a generic expected-assert error.
+            let inst_shaped = !label_form
+                && p.keyword_refusal(&nm).is_none()
+                && !matches!(
+                    nm.as_str(),
+                    "assert" | "assume" | "cover" | "restrict"
+                        | "expect" | "sequence" | "property"
+                        | "checker" | "let" | "spec" | "census"
+                        | "clocking" | "default" | "parameter"
+                        | "localparam" | "function" | "bind"
+                        | "module" | "interface" | "program"
+                        | "package" | "class" | "typedef"
+                        | "enum" | "struct" | "union" | "generate"
+                        | "initial" | "always" | "always_ff"
+                        | "always_comb" | "always_latch" | "assign"
+                        | "task" | "import" | "export" | "extends"
+                        | "implements" | "virtual" | "static"
+                        | "const" | "var" | "genvar" | "wire"
+                        | "logic" | "bit" | "reg" | "int"
+                        | "integer" | "time" | "event" | "input"
+                        | "output" | "inout" | "ref" | "local"
+                        | "untyped" | "signed" | "unsigned"
+                )
+                && matches!(p.toks.get(p.pos + 1),
+                    Some(proc_macro2::TokenTree::Ident(_)))
+                && matches!(p.toks.get(p.pos + 2),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter()
+                            == proc_macro2::Delimiter::Parenthesis);
+            if inst_shaped {
                 return Err(p.refused(&format!(
-                    "checker instantiation `{nm}(..)` in sva! (declare the checker and instantiate the emitted native checker in SV, or append_native_sva bind)"
+                    "checker instantiation `{nm} ..` with no checker `{nm}` declared earlier in this sva! block (declare the checker before instantiating it)"
                 )));
             }
         }
@@ -18201,13 +20029,13 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
         // takes no action block.
         let action_ts = if kind == "Restrict" {
             if !p.eat_punct(';') {
-                return Err(p.refused(
-                    "restrict property action block (restrict takes no action block)",
-                ));
+                return Err(
+                    p.refused("restrict property action block (restrict takes no action block)")
+                );
             }
             quote!(None)
         } else {
-            p.action_block(kind)?
+            p.action_block(kind, form)?
         };
         let prop_ts = match disable {
             Some(d) => quote!(::ratchet_formal::prop::Prop::DisableIf(
@@ -18234,9 +20062,26 @@ fn expand_sva_props(input: TokenStream2) -> syn::Result<Vec<TokenStream2>> {
             action: #action_ts,
         }));
     }
-    Ok(out)
+    // Suppress declaration packaging for checkers
+    // instantiated in this block (the instance
+    // expansion is what executes; emitting both would
+    // double every statement natively).
+    let suppressed: std::collections::HashSet<usize> = decl_ranges
+        .iter()
+        .filter(|(name, _, _)| instantiated.contains(name))
+        .flat_map(|(_, lo, hi)| *lo..*hi)
+        .collect();
+    let props = out
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !suppressed.contains(i))
+        .map(|(_, np)| np)
+        .collect();
+    Ok(SvaExpandOut {
+        props,
+        instantiated,
+    })
 }
-
 
 // ============================ contract attributes ============================
 // `#[requires(pred)]` / `#[ensures(pred)]` on #[callee] methods

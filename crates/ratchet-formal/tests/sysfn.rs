@@ -73,13 +73,13 @@ fn sysfn_evaluator_exact_semantics() {
         vec![Some(true), Some(true), Some(false), Some(true), Some(true), Some(false)]
     );
     let countones_le1 = Prop::ArithCmp {
-        lhs: PropExpr::CountOnes("grant".into()),
+        lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
         op: "<=",
         rhs: PropExpr::Const(1),
     };
     assert_eq!(at(&countones_le1), at(&Prop::onehot0("grant")));
     let countones_eq2 = Prop::ArithCmp {
-        lhs: PropExpr::CountOnes("grant".into()),
+        lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
         op: "==",
         rhs: PropExpr::Const(2),
     };
@@ -120,7 +120,7 @@ fn sysfn_surfaces_parse_and_refuse() {
         let leaf = text.split('(').nth(1).unwrap().trim_end_matches(')');
         assert_eq!(
             parse_prop(&e).unwrap(),
-            Prop::SysFn(kind, leaf.to_string()),
+            Prop::SysFn(kind, Box::new(PropExpr::Leaf(leaf.to_string()))),
             "{text}"
         );
     }
@@ -128,21 +128,22 @@ fn sysfn_surfaces_parse_and_refuse() {
     assert_eq!(
         parse_prop(&e).unwrap(),
         Prop::ArithCmp {
-            lhs: PropExpr::CountOnes("grant".into()),
+            lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
             op: "<=",
             rhs: PropExpr::Const(1),
         }
     );
-    // Non-leaf argument refuses by name.
+    // Non-leaf expression argument (2026-12-27 sysfn
+    // args); boolean-operator combinator form refuses
+    // by name (arithmetic operand only there).
     let e: syn::Expr = syn::parse_str("rose(req && grant)").unwrap();
     let err = parse_prop(&e).unwrap_err();
-    assert!(err.contains("census leaf path"), "{err}");
+    assert!(err.contains("not an expression operand"), "{err}");
     let e: syn::Expr = syn::parse_str("countones(grant + 1) == 1").unwrap();
-    assert!(parse_prop(&e).is_err());
+    assert!(parse_prop(&e).is_ok());
 
     // sva! surface: leaf forms lower to SysFn nodes,
-    // $countones comparison to ArithCmp, boolean-form
-    // $rose keeps the historical desugaring.
+    // $countones comparison to ArithCmp.
     let props = ratchet::sva! {
         census(req, grant, count, busy);
         edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
@@ -165,7 +166,7 @@ fn sysfn_surfaces_parse_and_refuse() {
         Prop::And(vec![
             Prop::onehot0("grant"),
             Prop::ArithCmp {
-                lhs: PropExpr::CountOnes("grant".into()),
+                lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
                 op: "<=",
                 rhs: PropExpr::Const(1),
             },
@@ -173,7 +174,8 @@ fn sysfn_surfaces_parse_and_refuse() {
     );
     assert_eq!(props[3].prop, Prop::changed("count"));
 
-    // Unknown leaf / non-leaf bit function refuse by name.
+    // Unknown leaf refuses by name; non-leaf bit
+    // function over an expression parses (sysfn args).
     let err = ratchet_derive::expand_sva(
         "census(req); assert property (@(posedge clk) $rose(nope));"
             .parse()
@@ -181,13 +183,12 @@ fn sysfn_surfaces_parse_and_refuse() {
     )
     .expect_err("unknown leaf must refuse");
     assert!(err.to_string().contains("unknown leaf"), "{err}");
-    let err = ratchet_derive::expand_sva(
+    assert!(ratchet_derive::expand_sva(
         "census(req, grant); assert property (@(posedge clk) $onehot(req && grant));"
             .parse()
             .unwrap(),
     )
-    .expect_err("non-leaf $onehot must refuse");
-    assert!(err.to_string().contains("$onehot"), "{err}");
+    .is_ok());
     println!("sysfn surfaces parse; refusals named");
 }
 
@@ -259,7 +260,7 @@ fn sysfn_smt_differential_and_refusals() {
         ),
         (
             Prop::ArithCmp {
-                lhs: PropExpr::CountOnes("grant".into()),
+                lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
                 op: "==",
                 rhs: PropExpr::Const(2),
             },
@@ -316,7 +317,7 @@ fn sysfn_smt_differential_and_refusals() {
     let e = Prop::onehot("occ").compile_at(&ts, 1, 2).unwrap_err();
     assert!(e.contains("Int-sorted"), "{e}");
     let e = Prop::ArithCmp {
-        lhs: PropExpr::CountOnes("occ".into()),
+        lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("occ".into()))),
         op: "<=",
         rhs: PropExpr::Const(1),
     }
@@ -359,7 +360,7 @@ fn sysfn_monitor_and_native_text() {
                 Prop::stable("count"),
                 Prop::onehot0("grant"),
                 Prop::ArithCmp {
-                    lhs: PropExpr::CountOnes("grant".into()),
+                    lhs: PropExpr::CountOnes(Box::new(PropExpr::Leaf("grant".into()))),
                     op: "<=",
                     rhs: PropExpr::Const(1),
                 },

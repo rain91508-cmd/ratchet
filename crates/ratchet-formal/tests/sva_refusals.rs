@@ -43,24 +43,24 @@ fn sva_missing_constructs_refuse_by_name() {
             "cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");",
             "cover action block else",
         ),
-        ("cover property (@(posedge clk) req) grant;", "action block statement"),
+        (
+            "cover property (@(posedge clk) req) grant;",
+            "action block statement",
+        ),
         (
             "cover sequence (@(posedge clk) req |-> grant);",
             "cover sequence operand is a property form",
         ),
         ("assert sequence (@(posedge clk) req);", "assert sequence"),
         (
-            "assert property (@(posedge clk) req) else $finish;",
-            "action block $finish",
+            "assert property (@(posedge clk) req) else $monitor(\"x\");",
+            "continuous $monitor",
         ),
         (
             "sequence s(input a); req; endsequence",
             "directional formal",
         ),
-        (
-            "sequence s(local int x); req; endsequence",
-            "local formal",
-        ),
+        ("sequence s(local int x); req; endsequence", "local formal"),
         (
             "sequence s(int [7:0] x); req; endsequence",
             "packed-dimension formal",
@@ -80,17 +80,26 @@ fn sva_missing_constructs_refuse_by_name() {
              assert property (@(posedge clk) s(.b(req)));",
             "has no formal",
         ),
-        (
-            "sequence s; req; endsequence : other",
-            "does not match",
-        ),
+        ("sequence s; req; endsequence : other", "does not match"),
         (
             "sequence s; local int v; (req, y = count) ##1 grant; endsequence",
             "no declared local variable",
         ),
         (
-            "sequence s; local int v; (req, v = count) ##[1:3] (count == v); endsequence",
+            "sequence s; local int v; (req, v = count) ##[1:$] (count == v); endsequence",
             "variable-length delay",
+        ),
+        (
+            "sequence s; local int v; first_match((req, v = count) ##[1:3] grant) ##1 (count == v); endsequence",
+            "first_match/always/until/iff",
+        ),
+        (
+            "sequence s; local int v; (req, v = count)[*0:2] ##1 grant; endsequence",
+            "zero-admitting repetition",
+        ),
+        (
+            "sequence s; local int v; ((req, v = count) ##[1:2] grant)[->2] ##1 (count == v); endsequence",
+            "goto/non-consecutive repetition operand",
         ),
         (
             "sequence s; local int v; (req, foo(count)) ##1 grant; endsequence",
@@ -129,9 +138,52 @@ fn sva_missing_constructs_refuse_by_name() {
             "checker chk(unused); assert property (@(posedge clk) req); endchecker",
             "unused checker formal",
         ),
+        // Checker instantiation landed 2026-12-27
+        // (expansion identical to inline; supported
+        // forms below); malformed instances refuse.
         (
             "checker chk; assert property (@(posedge clk) req); endchecker chk(req);",
-            "checker instantiation",
+            "unnamed checker instantiation",
+        ),
+        (
+            "chk u1 (req);",
+            "no checker `chk` declared",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (req, grant);",
+            "too many actuals",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (.b(req));",
+            "has no formal",
+        ),
+        (
+            "checker chk(a, b); assert property (@(posedge clk) a |-> b); endchecker chk u1 (req);",
+            "has no actual and no default",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 (req), u1 (grant);",
+            "duplicates an instance name",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk req (grant);",
+            "shadows an existing binding",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk #(1) u1 (req);",
+            "checker parameter override",
+        ),
+        (
+            "checker chk(a); assert property (@(posedge clk) a); endchecker chk u1 [2] (req);",
+            "checker array instance range",
+        ),
+        (
+            "checker chk(a); chk u_in (a); endchecker",
+            "recursive checker instantiation",
+        ),
+        (
+            "checker chk(a = ); assert property (@(posedge clk) a); endchecker",
+            "default actual missing",
         ),
         (
             "assert property (@(posedge clk + grant) req);",
@@ -273,7 +325,10 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         // Abort / strength / ranged landed 2026-12-27;
         // IEEE-illegal and malformed forms refuse.
-        ("assert property (@(posedge clk) s_always req);", "s_always without a bounded range"),
+        (
+            "assert property (@(posedge clk) s_always req);",
+            "s_always without a bounded range",
+        ),
         (
             "assert property (@(posedge clk) s_always [1:$] req);",
             "s_always [m:$] unbounded strong always",
@@ -367,7 +422,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         (
             "assert property (@(posedge clk) $onehot(count, clk));",
-            "extra argument",
+            "clock argument is not @(posedge clk)",
         ),
         (
             "assert property (@(posedge clk) $sampled(req, @(posedge clk)));",
@@ -432,10 +487,7 @@ fn sva_missing_constructs_refuse_by_name() {
             "function int f(input int x); return x + count; endfunction",
             "global leaf read",
         ),
-        (
-            "task t(input int x); endtask",
-            "task declaration",
-        ),
+        ("task t(input int x); endtask", "task declaration"),
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
             "assert property (@(posedge clk) count == 4'bx101);",
@@ -534,6 +586,9 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) $stable(count));",
         "assert property (@(posedge clk) $onehot(count));",
         "assert property (@(posedge clk) $countones(count) <= 1);",
+        "assert property (@(posedge clk) $onehot(count & grant, @(posedge clk)));",
+        "assert property (@(posedge clk) $countones(count + count) == 3);",
+        "assert property (@(posedge clk) $past(req, 1 + 1));",
         "assert property (@(posedge clk) count[3] == 1);",
         "assert property (@(posedge clk) count == 4);",
         "assert property (@(posedge clk) count + 1 == 2);",
@@ -660,10 +715,22 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk2) (req ##1 grant).matched |-> grant);",
         "checker chk(input logic clk2, req, grant); assert property (@(posedge clk2) req |-> grant); endchecker",
         "checker chk; p1: assert property (@(posedge clk) req); cover property (@(posedge clk2) grant); endchecker : chk",
+        "checker chk(a, b = grant); assert property (@(posedge clk) a |-> b); endchecker chk u1 (req);",
+        "checker chk(a, b); assert property (@(posedge clk) a |-> b); endchecker chk u1 (.b(grant), .a(req)), u2 (busy, done);",
+        "checker chk(a = req, b = grant); assert property (@(posedge clk) a |-> b); endchecker chk u1;",
+        "checker inner(a, b); assert property (@(posedge clk) a |-> b); endchecker checker outer(x, y); inner u_in (x, y); endchecker outer u_out (req, grant);",
+        "checker chk(fclk, a); assert property (@(posedge fclk) a); endchecker chk u1 (clk2, req);",
+        "checker chk(a); assert property (@(posedge clk) a); endchecker chk: assert property (@(posedge clk) req);",
         "checker: assert property (@(posedge clk) req);",
         "let: assert property (@(posedge clk) req);",
         "default: assert property (@(posedge clk) req);",
         "clocking: assert property (@(posedge clk) req);",
+        // Variable-length local capture/use landed
+        // 2026-12-28.
+        "sequence s; local int v; (req, v = count) ##[1:3] (count == v); endsequence assert property (@(posedge clk) s);",
+        "property p; local int v; ((req, v = count) ##[1:3] grant) |-> (count == v); endproperty assert property (@(posedge clk) p);",
+        "sequence s; local int v; (req ##[1:3] grant, v = count) ##1 (count == v); endsequence assert property (@(posedge clk) s);",
+        "sequence s; local int v; (grant[->2], v = count) ##1 (count == v); endsequence assert property (@(posedge clk) s);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))

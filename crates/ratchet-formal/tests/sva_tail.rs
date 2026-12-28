@@ -178,7 +178,7 @@ fn tail_surfaces_and_refusals() {
     let e: syn::Expr = syn::parse_str("isunknown(count)").unwrap();
     assert_eq!(
         parse_prop(&e).unwrap(),
-        Prop::SysFn(SysFn::IsUnknown, "count".to_string())
+        Prop::isunknown("count")
     );
     let e: syn::Expr = syn::parse_str("triggered(goto(a, 2, 4))").unwrap();
     assert_eq!(
@@ -199,10 +199,11 @@ fn tail_surfaces_and_refusals() {
         Prop::matched(Prop::Goto(Box::new(leaf("a")), 2, 4))
     );
     assert!(matched.native_only_error().unwrap().contains(".matched"));
-    // Refusals by name: non-leaf $isunknown, liveness
+    // Refusals by name: boolean-operator combinator
+    // $isunknown, liveness
     // .triggered operand.
     for (text, needle) in [
-        ("isunknown(a && b)", "census leaf path"),
+        ("isunknown(a && b)", "not an expression operand"),
         ("triggered(s_eventually(a))", ".triggered operand"),
         ("triggered(always(a))", ".triggered operand"),
     ] {
@@ -266,7 +267,7 @@ fn tail_surfaces_and_refusals() {
     // sva! refusals by name.
     for (text, needle) in [
         (
-            "census(a, b); assert property (@(posedge clk) $isunknown(a && b));",
+            "census(a, b); assert property (@(posedge clk) $isunknown(a ##1 b));",
             "$isunknown",
         ),
         (
