@@ -751,6 +751,11 @@ attempt is aborted — evaluator undecided (never a pass,
 never a cover hit), SMT/monitor neither bad nor hit,
 native SVA spells the actual `disable iff`. A disable
 after `p` has decided does not retroactively abort it.
+An implication body decides as soon as every antecedent
+match-end offset is resolved (no match, or the consequent
+already true there) — a goto antecedent whose count can
+no longer be reached within its bound decides vacuous
+before the bound expires, on every route.
 The condition must be a boolean (window-0) expression; a
 temporal/liveness/nested-disable condition refuses by
 name. SMT `compile_at` is the not-false form (aborted
