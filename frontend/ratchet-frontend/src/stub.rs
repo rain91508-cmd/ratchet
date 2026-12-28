@@ -6013,13 +6013,15 @@ fn stub_signature(
 /// selection as emit) and translate to one wasm module
 /// plus a JSON sidecar (imports, exports, layout keys in
 /// descriptor order, faults, fallbacks). `out` is the
-/// .wasm path; sidecar is `<out>.json`.
-pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), String> {
+/// .wasm path; sidecar is `<out>.json`. With `tb`, plain
+/// (non-CL) methods are compiled too, mirroring
+/// emit-tree-tb's M3 testbench tier.
+pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Result<(), String> {
     let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let model = crate::model::parse_model_cached(model_paths, tree, false, &cache_dir)?;
+    let model = crate::model::parse_model_cached(model_paths, tree, tb, &cache_dir)?;
     let model = if model.body_lookup_failed {
-        crate::model::parse_model_full_cached(model_paths, tree, false, &cache_dir)?
+        crate::model::parse_model_full_cached(model_paths, tree, tb, &cache_dir)?
     } else {
         model
     };
@@ -6041,6 +6043,8 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool) -> Result<(), St
     }
     let sidecar = serde_json::json!({
         "version": 1,
+        "tree": tree,
+        "tb": tb,
         "stack_top": crate::wasm::STACK_TOP,
         "data_base": crate::wasm::DATA_BASE,
         "data_end": report.data_end,

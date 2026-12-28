@@ -926,6 +926,9 @@ struct Emitter<'a> {
     cur_block: usize,
     used: BTreeSet<Value>,
     nest: usize,
+    /// Call sites whose CLIF arg/result count differed
+    /// from the callee slot signature (adjusted below).
+    call_adjusts: usize,
 }
 
 impl Emitter<'_> {
@@ -995,6 +998,55 @@ impl Emitter<'_> {
     fn ty_of(&self, v: Value) -> Type {
         self.f.func.dfg.value_type(v)
     }
+    fn push_zero(&mut self, wt: WT) {
+        match wt {
+            WT::I32 => self.const_i32(0),
+            WT::I64 => self.const_i64(0),
+            WT::F32 => {
+                self.op(0x43);
+                self.code.extend_from_slice(&0f32.to_le_bytes());
+            }
+            WT::F64 => {
+                self.op(0x44);
+                self.code.extend_from_slice(&0f64.to_le_bytes());
+            }
+        }
+    }
+    /// Reconcile the stack after a call: the callee slot
+    /// pushed `pushed` components, the CLIF call site
+    /// keeps `results`. Native SysV tolerates a call site
+    /// discarding a return (e.g. an action's i32 fault
+    /// code called void) or declaring fewer returns than
+    /// the symbol's first declaration; wasm does not, so
+    /// drop trailing extras and zero-fill trailing
+    /// missing results (native would read a garbage
+    /// register; a correct program cannot depend on it).
+    /// A non-trailing type mismatch is an honest error.
+    fn adjust_call_results(
+        &mut self,
+        pushed: &[WT],
+        results: &[Value],
+    ) -> Result<(), String> {
+        let mut want: Vec<WT> = Vec::new();
+        for v in results {
+            want.extend(internal_tys(self.ty_of(*v))?);
+        }
+        if pushed.iter().zip(&want).any(|(a, b)| a != b) {
+            return Err(format!(
+                "call result type mismatch: callee {pushed:?} vs site {want:?}"
+            ));
+        }
+        if pushed.len() != want.len() {
+            self.call_adjusts += 1;
+        }
+        for _ in want.len()..pushed.len() {
+            self.op(0x1a); // drop
+        }
+        for wt in &want[pushed.len().min(want.len())..] {
+            self.push_zero(*wt);
+        }
+        self.set_results(results)
+    }
     fn mask_w(&mut self, w: u32) {
         if w < 64 {
             self.const_i64(mask(w));
@@ -1062,6 +1114,13 @@ impl Emitter<'_> {
         Ok(())
     }
     fn do_return(&mut self, args: &[Value]) -> Result<(), String> {
+        let n: usize = args.iter().map(|a| self.locals[a].len()).sum();
+        if n != self.ret_locals.len() {
+            return Err(format!(
+                "return arg components {n} != signature {}",
+                self.ret_locals.len()
+            ));
+        }
         for (i, a) in args.iter().enumerate() {
             let ls = self.locals[a].clone();
             for (j, l) in ls.iter().enumerate() {
@@ -1255,6 +1314,7 @@ fn translate_fn(
         cur_block: 0,
         used: used_values,
         nest: 0,
+        call_adjusts: 0,
     };
     // Prologue: allocate frame.
     if frame_size > 0 {
@@ -1315,6 +1375,9 @@ fn translate_fn(
             e.inst(*inst, last)?;
         }
         let _ = i;
+    }
+    if e.call_adjusts > 0 {
+        *histogram.entry("CallSigAdjust".to_string()).or_insert(0) += e.call_adjusts;
     }
     e.op(0x0b); // end loop
     e.op(0x00); // unreachable (loop only exits via $exit)
@@ -1469,26 +1532,47 @@ impl Emitter<'_> {
                     let s = &self.ctx.slots[slot as usize];
                     (s.params.clone(), s.returns.clone())
                 };
+                // A name may be declared at several call
+                // sites with different signatures (native
+                // declare_extern caches by name; SysV
+                // tolerates extra/discarded regs). The slot
+                // keeps one signature: drop trailing extra
+                // args, zero-fill trailing missing ones.
                 if params.len() != args.len() {
-                    return Err(format!(
-                        "call arg count {} != sig {} for slot {slot}",
-                        args.len(),
-                        params.len()
-                    ));
+                    self.call_adjusts += 1;
                 }
                 for (a, t) in args.iter().zip(&params) {
+                    if internal_tys(self.ty_of(*a))? != internal_tys(*t)? {
+                        return Err(format!(
+                            "call arg type mismatch for slot {slot}"
+                        ));
+                    }
                     self.get(*a)?;
                     if is_import && matches!(*t, types::I8 | types::I16 | types::I32) {
                         self.op(0xa7); // wrap narrow
                     }
                 }
+                for t in &params[args.len().min(params.len())..] {
+                    let tys = if is_import {
+                        import_tys(*t)?
+                    } else {
+                        internal_tys(*t)?
+                    };
+                    for wt in tys {
+                        self.push_zero(wt);
+                    }
+                }
                 self.op(0x10);
                 uleb(&mut self.code, slot as u64);
+                // Components now on the stack, in internal
+                // types (narrow import returns converted
+                // when kept; a discarded narrow return is
+                // dropped as i32 by adjust_call_results
+                // only if reported as such, so convert
+                // first unless it is the sole return and
+                // the site keeps nothing).
+                let mut pushed: Vec<WT> = Vec::new();
                 if is_import {
-                    // Convert narrow i32 returns (on stack,
-                    // in order) — only sound for a single
-                    // return or trailing narrow returns;
-                    // shim returns are single in practice.
                     let narrow: Vec<bool> = returns
                         .iter()
                         .map(|t| matches!(*t, types::I8 | types::I16 | types::I32))
@@ -1497,13 +1581,20 @@ impl Emitter<'_> {
                         return Err("multi-return shim with narrow returns".into());
                     }
                     for (t, n) in returns.iter().zip(&narrow) {
-                        if *n {
+                        if *n && !results.is_empty() {
                             self.op(0xad); // i64.extend_i32_u
                             self.mask_w(t.bits());
+                            pushed.push(WT::I64);
+                        } else {
+                            pushed.extend(import_tys(*t)?);
                         }
                     }
+                } else {
+                    for t in &returns {
+                        pushed.extend(internal_tys(*t)?);
+                    }
                 }
-                self.set_results(&results)
+                self.adjust_call_results(&pushed, &results)
             }
             Opcode::CallIndirect => {
                 let InstructionData::CallIndirect { sig_ref, .. } = data else {
@@ -1529,7 +1620,12 @@ impl Emitter<'_> {
                 self.op(0x11);
                 uleb(&mut self.code, type_idx as u64);
                 uleb(&mut self.code, 0); // table 0
-                self.set_results(&results)
+                let pushed: Vec<WT> = sig
+                    .returns
+                    .iter()
+                    .flat_map(|p| internal_tys(p.value_type).unwrap_or_default())
+                    .collect();
+                self.adjust_call_results(&pushed, &results)
             }
             Opcode::FuncAddr => {
                 let InstructionData::FuncAddr { func_ref, .. } = data else {
@@ -1936,6 +2032,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::Umulhi | Opcode::Smulhi => {
+                if rt == types::I128 {
+                    return Err("umulhi/smulhi i128 unsupported".into());
+                }
                 if w != 64 {
                     // Narrow: full product in i64, shift.
                     let signed = opcode == Opcode::Smulhi;
@@ -2004,13 +2103,13 @@ impl Emitter<'_> {
                         IntCC::Equal => 0x51,
                         IntCC::NotEqual => 0x52,
                         IntCC::SignedLessThan => 0x53,
-                        IntCC::SignedGreaterThanOrEqual => 0x5a,
+                        IntCC::SignedGreaterThanOrEqual => 0x59,
                         IntCC::SignedGreaterThan => 0x55,
-                        IntCC::SignedLessThanOrEqual => 0x58,
+                        IntCC::SignedLessThanOrEqual => 0x57,
                         IntCC::UnsignedLessThan => 0x54,
-                        IntCC::UnsignedGreaterThanOrEqual => 0x59,
+                        IntCC::UnsignedGreaterThanOrEqual => 0x5a,
                         IntCC::UnsignedGreaterThan => 0x56,
-                        IntCC::UnsignedLessThanOrEqual => 0x57,
+                        IntCC::UnsignedLessThanOrEqual => 0x58,
                     });
                     self.op(0xad);
                 }
@@ -2067,6 +2166,9 @@ impl Emitter<'_> {
                         }
                         _ => return Err("cls i128 unsupported".into()),
                     }
+                    // Result type is i128 (pair); the count
+                    // fits in lo, hi is zero.
+                    self.const_i64(0);
                 } else {
                     let aw = at.bits();
                     match opcode {
@@ -2477,9 +2579,9 @@ impl Emitter<'_> {
                         (if signed { 0x55 } else { 0x56 }, 0x56)
                     }
                     IntCC::SignedLessThanOrEqual | IntCC::UnsignedLessThanOrEqual => {
-                        (if signed { 0x53 } else { 0x54 }, 0x57)
+                        (if signed { 0x53 } else { 0x54 }, 0x58)
                     }
-                    _ => (if signed { 0x55 } else { 0x56 }, 0x59),
+                    _ => (if signed { 0x55 } else { 0x56 }, 0x5a),
                 };
                 // hi_cmp || (hi_eq && lo_cmp)
                 self.get_comp(args[0], 1)?;
@@ -2877,6 +2979,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::FcvtToSint | Opcode::FcvtToUint => {
+                if rt == types::I128 {
+                    return Err("fcvt to i128 unsupported".into());
+                }
                 let at = self.ty_of(args[0]);
                 self.get_comp(args[0], 0)?;
                 self.op(match (at, opcode) {
@@ -2889,6 +2994,9 @@ impl Emitter<'_> {
                 self.set_results(results)
             }
             Opcode::FcvtToSintSat | Opcode::FcvtToUintSat => {
+                if rt == types::I128 {
+                    return Err("fcvt_sat to i128 unsupported".into());
+                }
                 let at = self.ty_of(args[0]);
                 self.get_comp(args[0], 0)?;
                 self.op(0xfc);
@@ -2903,6 +3011,9 @@ impl Emitter<'_> {
             }
             Opcode::FcvtFromSint | Opcode::FcvtFromUint => {
                 let at = self.ty_of(args[0]);
+                if at == types::I128 {
+                    return Err("fcvt from i128 unsupported".into());
+                }
                 self.get_comp(args[0], 0)?;
                 if opcode == Opcode::FcvtFromSint {
                     self.sext_w(at.bits());

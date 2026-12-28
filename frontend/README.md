@@ -61,7 +61,20 @@ in [PERF.md](PERF.md).
   `emit-tree-wasm <lib.rs> <out.wasm>` translate the captured CLIF to one
   WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports
   with internal signatures, layout keys in descriptor order, faults,
-  fallbacks, op histogram).
+  fallbacks, op histogram). `emit-tb-wasm` / `emit-tree-tb-wasm` are the
+  same with the M3 testbench tier (plain methods compiled too, driver
+  checks skipped, mirroring `emit-tree-tb`). Nova `2a6896b`
+  `O3CoreBareMetalTb` via `emit-tree-tb-wasm`: 7,790,154-byte module
+  (2,988,970 gzip -9), 2,461 defined (2,458 exported, matching the
+  native object count, plus 3 closures), 5,028 imports, 2 fallbacks
+  (the same `encdec` helpers as native), `WebAssembly.validate` ok,
+  ~10 s emit. The CL-only `emit-tree-wasm` module is 7,530,153 bytes,
+  2,361 defined, 4,804 imports, 7 fallbacks, also valid. Imports are
+  the native shim surface (helper wrappers, enum/opt/res accessors,
+  pending/next/batch/caller, consts, `cl_new`/`bind`/`Sim`, heap
+  types); executing the full TB needs those semantics in the host or
+  a stub built for the wasm memory/layout ABI, which does not exist
+  yet.
   Dispatch-loop control flow (`br_table` on a pc local), i64-internal
   values with i32 wrap at load/store boundaries, i128 as i64 pairs,
   native floats, explicit stack frames in linear memory under the
