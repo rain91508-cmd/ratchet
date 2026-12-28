@@ -13,7 +13,14 @@
 //!     `$rose`/`$fell`), `stable(x)` / `changed(x)`
 //!     (full value vs previous cycle, `$stable`/`$changed`),
 //!     `onehot(x)` / `onehot0(x)` (exactly / at most one
-//!     bit set), and `countones(x)` as an arithmetic term
+//!     bit set), and `countones(x)` as an arithmetic term.
+//!     Arguments are arbitrary expressions, not only
+//!     leaves (`$onehot(grant & mask)`,
+//!     `$countones(count + 1)`), evaluated self-determined
+//!     at the operand width (2026-12-27 sysfn args); the
+//!     optional clock argument of
+//!     `$rose/$fell/$stable/$changed/$onehot/$onehot0/
+//!     $isunknown` must spell `@(posedge clk)`.
 //!     (`$countones(x) <= 1`). History functions are
 //!     undecided at attempt cycle 0, like `$past`.
 //!   implication: `overlap(a, b)` (|->), `nonoverlap(a, b)` (|=>)
@@ -72,8 +79,8 @@
  //! (`intersect`/`throughout`/`within`/`first_match`/
  //! `.triggered`) refuse an unbounded-goto operand by
  //! name.
-//! SVA tail (2026-12-26): `$isunknown(leaf)` (combinator
-//! `isunknown(leaf)`) and sequence `.triggered`
+//! SVA tail (2026-12-26): `$isunknown(expr)` (combinator
+//! `isunknown(x)`) and sequence `.triggered`
 //! (combinator `triggered(seq)`, IEEE 1800 16.13.6: true
 //! in the cycle a match of the bounded sequence ends,
 //! matches attempted every cycle). The prop model is
@@ -281,11 +288,13 @@ pub enum PropExpr {
     Bin(&'static str, Box<PropExpr>, Box<PropExpr>),
     /// Signedness/width context: (signed, width).
     Typed(Box<PropExpr>, bool, u32),
-    /// `$countones(leaf)`: population count of the leaf's
-    /// bits (SVA returns a 32-bit integer; a typed context
-    /// resizes). Bool leaf counts 0/1; Int-sorted leaves
-    /// refuse by name in SMT compilation (no width).
-    CountOnes(String),
+    /// `$countones(expr)`: population count of the
+    /// operand's bits at its self-determined width (SVA
+    /// returns a 32-bit integer; a typed context
+    /// resizes). Bool leaf counts 0/1; an Int-sorted
+    /// operand refuses by name in SMT compilation (no
+    /// width).
+    CountOnes(Box<PropExpr>),
     /// Sized/unsized based literal `4'b1010` / `'b1010`:
     /// (sign-interpreted value, width, signed). The value
     /// is truncated to the width at parse (IEEE), then
@@ -351,9 +360,7 @@ impl PropExpr {
                 base.leaves(out);
                 lo.leaves(out);
             }
-            PropExpr::CountOnes(name) => {
-                out.insert(name.clone());
-            }
+            PropExpr::CountOnes(e) => e.leaves(out),
             PropExpr::Past(e, _) => e.leaves(out),
             PropExpr::PastEnabled(e, _, en) => {
                 e.leaves(out);
@@ -385,6 +392,59 @@ impl PropExpr {
                 }
             }
         }
+    }
+    /// Concrete value of a sampled-value / bit-function
+    /// operand (`$onehot(expr)`, `$countones(expr)`,
+    /// `$stable(expr)`): the operand is self-determined,
+    /// so a static/bound width masks it exactly; a
+    /// width-sensitive form (`count + count`, `~count`)
+    /// with no static width is undecided unbound, never
+    /// a mathematical-width guess. Width-independent
+    /// forms (leaf, select, `&`/`|`/`^` of exact
+    /// operands) are exact unbound.
+    pub fn sysfn_operand_value(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+    ) -> Option<u128> {
+        fn width_sensitive(e: &PropExpr) -> bool {
+            match e {
+                PropExpr::Neg(_) | PropExpr::BitNot(_) => true,
+                PropExpr::Bin(op, a, b) => {
+                    !matches!(*op, "&" | "|" | "^")
+                        || width_sensitive(a)
+                        || width_sensitive(b)
+                }
+                PropExpr::Ternary(_, a, b) => {
+                    width_sensitive(a) || width_sensitive(b)
+                }
+                PropExpr::Past(e, _) | PropExpr::PastEnabled(e, ..) => {
+                    width_sensitive(e)
+                }
+                PropExpr::Typed(..) => false,
+                _ => false,
+            }
+        }
+        if let Some(w) = self.static_width() {
+            if w == 0 || w > 128 {
+                return None;
+            }
+            let v = self.eval_hist(rows, t, Some((false, w)))? as u128;
+            let mask = if w >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << w) - 1
+            };
+            return Some(v & mask);
+        }
+        if width_sensitive(self) {
+            return None;
+        }
+        let v = self.eval_hist(rows, t, None)?;
+        if v < 0 {
+            return None;
+        }
+        Some(v as u128)
     }
     /// Width known without a census binding (sized
     /// literal, select, cast, nested concat, and the
@@ -450,8 +510,8 @@ impl PropExpr {
             }
             PropExpr::SizedConst(_, w, signed) => Some((*signed, *w)),
             PropExpr::Typed(_, signed, w) => Some((*signed, *w)),
-            PropExpr::CountOnes(name) => {
-                widths.get(name).map(|_| (true, 32))
+            PropExpr::CountOnes(e) => {
+                e.sv_size(widths).map(|_| (true, 32))
             }
             PropExpr::Reduce(_, e) => e.sv_size(widths).map(|_| (false, 1)),
             PropExpr::Select(base, lo, w) => {
@@ -533,6 +593,9 @@ impl PropExpr {
                 Box::new(typed(lo.bind_widths(widths), lo.sv_size(widths))),
                 *w,
             ),
+            PropExpr::CountOnes(e) => PropExpr::CountOnes(Box::new(
+                typed(e.bind_widths(widths), e.sv_size(widths)),
+            )),
             PropExpr::Past(e, n) => {
                 PropExpr::Past(Box::new(e.bind_widths(widths)), *n)
             }
@@ -624,8 +687,9 @@ impl PropExpr {
             PropExpr::Const(v) => Some(Self::wrap(*v, ctx)),
             PropExpr::Neg(e) => Some(Self::wrap(-e.eval(row, ctx)?, ctx)),
             PropExpr::Typed(e, signed, w) => e.eval(row, Some((*signed, *w))),
-            PropExpr::CountOnes(name) => {
-                let v = *row.get(name)?;
+            PropExpr::CountOnes(e) => {
+                let rows = [row.clone()];
+                let v = e.sysfn_operand_value(&rows, 0)?;
                 Some(Self::wrap(v.count_ones() as i128, ctx))
             }
             PropExpr::SizedConst(v, w, signed) => {
@@ -782,6 +846,8 @@ impl PropExpr {
                     "+" => x.wrapping_add(y),
                     "-" => x.wrapping_sub(y),
                     "*" => x.wrapping_mul(y),
+                "/" if y != 0 => x.wrapping_div(y),
+                "%" if y != 0 => x.wrapping_rem(y),
                     "/" => {
                         if y == 0 {
                             return None;
@@ -1051,6 +1117,10 @@ impl PropExpr {
                 };
                 Some(Self::wrap(acc as i128, ctx))
             }
+            PropExpr::CountOnes(e) => {
+                let v = e.sysfn_operand_value(rows, t)?;
+                Some(Self::wrap(v.count_ones() as i128, ctx))
+            }
             _ => self.eval(rows.get(t)?, ctx),
         }
     }
@@ -1064,7 +1134,8 @@ impl PropExpr {
             PropExpr::Neg(e)
             | PropExpr::Typed(e, ..)
             | PropExpr::BitNot(e)
-            | PropExpr::Reduce(_, e) => e.past_depth(),
+            | PropExpr::Reduce(_, e)
+            | PropExpr::CountOnes(e) => e.past_depth(),
             PropExpr::Bin(_, a, b) => a.past_depth().max(b.past_depth()),
             PropExpr::Ternary(_, a, b) => {
                 a.past_depth().max(b.past_depth())
@@ -1080,11 +1151,13 @@ impl PropExpr {
     }
 }
 
-/// Sampled-value system function over one census leaf
+/// Sampled-value system function over an expression
 /// (IEEE 1800 sampled value functions): `$rose`/`$fell`
-/// test the leaf's least significant bit against the
+/// test the operand's least significant bit against the
 /// previous cycle, `$stable`/`$changed` the full value,
-/// `$onehot`/`$onehot0` the current bit population.
+/// `$onehot`/`$onehot0` the current bit population. The
+/// operand is self-determined (bound at its own width);
+/// a leaf operand is the common case.
 /// `$countones` is the arithmetic form
 /// (`PropExpr::CountOnes`). `$isunknown` is true iff any
 /// bit is X/Z (IEEE 1800); the 2-state prop model has
@@ -1315,9 +1388,10 @@ pub enum Prop {
     /// Unbounded history search: evaluator/native
     /// exact, SMT/monitor refuse by name.
     PastEnabled(Box<Prop>, u32, Box<Prop>),
-    /// Sampled-value system function over a census leaf:
-    /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`.
-    SysFn(SysFn, String),
+    /// Sampled-value system function over an expression:
+    /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`,
+    /// `$onehot(grant & mask)`.
+    SysFn(SysFn, Box<PropExpr>),
     /// Cycle-bounded goto repetition
     /// `p[->count within bound]` (Ratchet spelling, NOT
     /// IEEE `[->count:bound]`): match ends at the
@@ -1426,25 +1500,31 @@ impl Prop {
         }
     }
     pub fn rose(name: &str) -> Prop {
-        Prop::SysFn(SysFn::Rose, name.into())
+        Prop::SysFn(SysFn::Rose, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn fell(name: &str) -> Prop {
-        Prop::SysFn(SysFn::Fell, name.into())
+        Prop::SysFn(SysFn::Fell, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn stable(name: &str) -> Prop {
-        Prop::SysFn(SysFn::Stable, name.into())
+        Prop::SysFn(SysFn::Stable, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn changed(name: &str) -> Prop {
-        Prop::SysFn(SysFn::Changed, name.into())
+        Prop::SysFn(SysFn::Changed, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn onehot(name: &str) -> Prop {
-        Prop::SysFn(SysFn::OneHot, name.into())
+        Prop::SysFn(SysFn::OneHot, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn onehot0(name: &str) -> Prop {
-        Prop::SysFn(SysFn::OneHot0, name.into())
+        Prop::SysFn(SysFn::OneHot0, Box::new(PropExpr::Leaf(name.into())))
     }
     pub fn isunknown(name: &str) -> Prop {
-        Prop::SysFn(SysFn::IsUnknown, name.into())
+        Prop::SysFn(SysFn::IsUnknown, Box::new(PropExpr::Leaf(name.into())))
+    }
+    /// Sampled-value system function over an arbitrary
+    /// expression: `$onehot(grant & mask)`,
+    /// `$stable(count + 1)`.
+    pub fn sysfn_expr(kind: SysFn, expr: PropExpr) -> Prop {
+        Prop::SysFn(kind, Box::new(expr))
     }
     /// `$past(p, n)`: fixed depth; n=0 is `$sampled(p)`.
     pub fn past_n(p: Prop, n: u32) -> Prop {
@@ -1732,9 +1812,7 @@ impl Prop {
                 lhs.leaves(out);
                 rhs.leaves(out);
             }
-            Prop::SysFn(_, name) => {
-                out.insert(name.clone());
-            }
+            Prop::SysFn(_, e) => e.leaves(out),
             Prop::Not(p)
             | Prop::Next(p)
             | Prop::Delay(_, p)
@@ -2539,13 +2617,34 @@ impl Prop {
                         PropExpr::Neg(x)
                         | PropExpr::Typed(x, ..)
                         | PropExpr::BitNot(x)
-                        | PropExpr::Reduce(_, x) => expr_error(x),
+                        | PropExpr::Reduce(_, x)
+                        | PropExpr::CountOnes(x)
+                        | PropExpr::Past(x, _) => expr_error(x),
+                        PropExpr::PastEnabled(x, n, en) => {
+                            if *n == 0 || *n > 128 {
+                                return Some(format!(
+                                    "$past(expr, {n}, enable) depth outside 1..=128 (named refusal)"
+                                ));
+                            }
+                            en.breadth_error().or_else(|| expr_error(x))
+                        }
                         _ => None,
                     }
                 }
                 expr_error(lhs).or_else(|| expr_error(rhs))
             }
-            Prop::Leaf { .. } | Prop::SysFn(..) => None,
+            Prop::SysFn(kind, e) => {
+                // Reuse the arithmetic-operand checks by
+                // viewing the operand as a comparison side.
+                let probe = Prop::ArithCmp {
+                    lhs: (**e).clone(),
+                    op: "!=",
+                    rhs: PropExpr::Const(0),
+                };
+                let _ = kind;
+                probe.breadth_error()
+            }
+            Prop::Leaf { .. } => None,
             // Authoring/native-only forms: malformed
             // operands inside still refuse by name here;
             // the form itself is native_only_error.
@@ -3335,20 +3434,28 @@ impl Prop {
                 }
                 None
             }
-            Prop::SysFn(kind, name) => {
-                let cur = *rows.get(t)?.get(name)?;
+            Prop::SysFn(kind, e) => {
+                // $isunknown decides without inspecting the
+                // operand value (2-state constant-false),
+                // but a missing leaf still leaves the
+                // attempt undecided, as before.
+                let cur = e.sysfn_operand_value(rows, t);
                 Some(match kind {
                     // 2-state model: no X/Z bits (named
                     // boundary; monitor/native spell
                     // $isunknown for 4-state tools).
-                    SysFn::IsUnknown => false,
-                    SysFn::OneHot => cur.count_ones() == 1,
-                    SysFn::OneHot0 => cur.count_ones() <= 1,
+                    SysFn::IsUnknown => {
+                        cur?;
+                        false
+                    }
+                    SysFn::OneHot => cur?.count_ones() == 1,
+                    SysFn::OneHot0 => cur?.count_ones() <= 1,
                     SysFn::Rose | SysFn::Fell | SysFn::Stable | SysFn::Changed => {
                         if t == 0 {
                             return None;
                         }
-                        let prev = *rows.get(t - 1)?.get(name)?;
+                        let cur = cur?;
+                        let prev = e.sysfn_operand_value(rows, t - 1)?;
                         match kind {
                             SysFn::Rose => cur & 1 == 1 && prev & 1 == 0,
                             SysFn::Fell => cur & 1 == 0 && prev & 1 == 1,
@@ -4824,7 +4931,18 @@ impl Prop {
             Prop::If(c, p, q) => Prop::If(Box::new(c.bind_leaf_widths(widths)), Box::new(p.bind_leaf_widths(widths)), q.as_ref().map(|q| Box::new(q.bind_leaf_widths(widths)))),
             Prop::NextTime(n, x, p) => Prop::NextTime(*n, *x, Box::new(p.bind_leaf_widths(widths))),
             Prop::PastEnabled(p, n, en) => Prop::PastEnabled(Box::new(p.bind_leaf_widths(widths)), *n, Box::new(en.bind_leaf_widths(widths))),
-            Prop::SysFn(..) => self.clone(),
+            Prop::SysFn(kind, e) => {
+                let bound = e.bind_widths(widths);
+                let bound = match e.sv_size(widths) {
+                    Some((signed, w))
+                        if !matches!(&bound, PropExpr::Typed(_, s, x) if *s == signed && *x == w) =>
+                    {
+                        PropExpr::Typed(Box::new(bound), signed, w)
+                    }
+                    _ => bound,
+                };
+                Prop::SysFn(*kind, Box::new(bound))
+            }
             Prop::Goto(p, a, b) => Prop::Goto(Box::new(p.bind_leaf_widths(widths)), *a, *b),
             Prop::GotoRange(p, a, b) => Prop::GotoRange(Box::new(p.bind_leaf_widths(widths)), *a, *b),
             Prop::NonConsecutive(p, a, b) => Prop::NonConsecutive(Box::new(p.bind_leaf_widths(widths)), *a, *b),
@@ -7099,14 +7217,12 @@ impl Prop {
                     };
                     Ok((expr, Some((*signed, *w))))
                 }
-                PropExpr::CountOnes(name) => {
-                    let expr = ts
-                        .leaves
-                        .get(name)
-                        .map(|leaf| ts.at_cycle(leaf, t))
-                        .ok_or_else(|| {
-                            format!("property leaf `{name}` is not in the census")
-                        })?;
+                PropExpr::CountOnes(inner) => {
+                    // Self-determined operand: no context
+                    // width leaks in (the bound form wraps
+                    // it in its Typed width).
+                    let (expr, _) =
+                        compile_arith(inner, ts, t, None, depth)?;
                     // SVA $countones returns a 32-bit integer;
                     // a typed context resizes (truncating sum,
                     // matching the evaluator's wrap).
@@ -7135,9 +7251,10 @@ impl Prop {
                             acc
                         }
                         Sort::Int => {
-                            return Err(format!(
-                                "$countones on Int-sorted leaf `{name}` has no width (named refusal; bit functions need a Bool/BV leaf)"
-                            ))
+                            return Err(
+                                "$countones on an Int-sorted operand has no width (named refusal; bit functions need a Bool/BV operand)"
+                                    .to_string(),
+                            )
                         }
                     };
                     Ok((sum, ctx.or(Some((false, rw)))))
@@ -7560,6 +7677,35 @@ impl Prop {
                             "bool leaf in property arithmetic (named refusal)".to_string()
                         );
                     }
+                    // Mixed Int/BV: a constant side folds
+                    // to Int (occ + 1); a BV leaf mixed
+                    // with an Int leaf refuses by name
+                    // instead of a sort-mismatch panic.
+                    let (x, y) = match (x.sort(), y.sort()) {
+                        (Sort::Int, Sort::Bv(_)) => {
+                            match sv_const_fold(b) {
+                                Some(v) => (x, Expr::int(v)),
+                                None => {
+                                    return Err(
+                                        "mixed Int-sorted and BV operands in property arithmetic (named refusal; Int leaves keep mathematical arithmetic)"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                        }
+                        (Sort::Bv(_), Sort::Int) => {
+                            match sv_const_fold(a) {
+                                Some(v) => (Expr::int(v), y),
+                                None => {
+                                    return Err(
+                                        "mixed BV and Int-sorted operands in property arithmetic (named refusal; Int leaves keep mathematical arithmetic)"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                        }
+                        _ => (x, y),
+                    };
                     // Widen both operands to the context
                     // width: at a binding the comparison
                     // context is the IEEE sizing width
@@ -7926,8 +8072,24 @@ impl Prop {
                 }
                 p.compile_inner(ts, t - 1, depth)?
             }
-            Prop::SysFn(kind, name) => {
-                let cur = ts.at_cycle(&ts.leaves[name], t);
+            Prop::SysFn(kind, e) => {
+                if *kind == SysFn::IsUnknown {
+                    // Constant-false (below) without
+                    // compiling the operand, so an
+                    // Int-sorted operand stays exact; an
+                    // unknown leaf still refuses by name.
+                    let mut leaves = BTreeSet::new();
+                    e.leaves(&mut leaves);
+                    for name in &leaves {
+                        if !ts.leaves.contains_key(name) {
+                            return Err(format!(
+                                "property leaf `{name}` is not in the census"
+                            ));
+                        }
+                    }
+                    return Ok(Expr::Bool(false));
+                }
+                let (cur, _) = compile_arith(e, ts, t, None, depth)?;
                 let lsb = |e: &Expr| -> Expr {
                     match e.sort() {
                         crate::smt::Sort::Bool => e.clone(),
@@ -7973,7 +8135,7 @@ impl Prop {
                         }
                         crate::smt::Sort::Int => {
                             return Err(format!(
-                                "{} on Int-sorted leaf `{name}` has no width (named refusal; bit functions need a Bool/BV leaf)",
+                                "{} on an Int-sorted operand has no width (named refusal; bit functions need a Bool/BV operand)",
                                 kind.name()
                             ))
                         }
@@ -7985,7 +8147,7 @@ impl Prop {
                                 kind.name()
                             ));
                         }
-                        let prev = ts.at_cycle(&ts.leaves[name], t - 1);
+                        let (prev, _) = compile_arith(e, ts, t - 1, None, depth)?;
                         match kind {
                             SysFn::Rose => {
                                 Expr::and(vec![lsb(&cur), lsb(&prev).not()])
@@ -8459,15 +8621,28 @@ fn parse_prop_inner(
                 | "isunknown" => {
                     if args.len() != 1 {
                         return Err(format!(
-                            "{fname}(leaf) takes 1 argument, got {} (named refusal)",
+                            "{fname}(expr) takes 1 argument, got {} (named refusal)",
                             args.len()
                         ));
                     }
-                    let leaf = prop_leaf_path(args[0]).ok_or_else(|| {
-                        format!(
-                            "{fname} argument must be a census leaf path (named refusal; sampled-value functions take a leaf, not a temporal property)"
+                    // Leaf or arbitrary expression operand
+                    // (self-determined width); temporal /
+                    // boolean-operator forms refuse by name
+                    // in the arithmetic parser.
+                    let expr = match prop_leaf_path(args[0]) {
+                        Some(leaf) => PropExpr::Leaf(leaf),
+                        None => parse_prop_expr(
+                            args[0],
+                            specs,
+                            spec_stack,
+                            guards,
                         )
-                    })?;
+                        .map_err(|e| {
+                            format!(
+                                "{fname} argument is not an expression operand (named refusal; sampled-value functions take an expression, not a temporal property): {e}"
+                            )
+                        })?,
+                    };
                     let kind = match fname.as_str() {
                         "rose" => SysFn::Rose,
                         "fell" => SysFn::Fell,
@@ -8477,7 +8652,7 @@ fn parse_prop_inner(
                         "onehot0" => SysFn::OneHot0,
                         _ => SysFn::IsUnknown,
                     };
-                    Ok(Prop::SysFn(kind, leaf))
+                    Ok(Prop::SysFn(kind, Box::new(expr)))
                 }
                 "goto_range" | "nonconsecutive_range" => {
                     let p = prop_arg(0)?;
@@ -10276,6 +10451,17 @@ fn subst_prop_expr(
                 v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
             )
         }
+        PropExpr::CountOnes(x) => {
+            PropExpr::CountOnes(Box::new(subst_prop_expr(x, subst)))
+        }
+        PropExpr::Past(x, n) => {
+            PropExpr::Past(Box::new(subst_prop_expr(x, subst)), *n)
+        }
+        PropExpr::PastEnabled(x, n, en) => PropExpr::PastEnabled(
+            Box::new(subst_prop_expr(x, subst)),
+            *n,
+            Box::new(subst_prop(en, subst)),
+        ),
         _ => e.clone(),
     }
 }
@@ -10315,6 +10501,9 @@ fn subst_prop(p: &Prop, subst: &BTreeMap<String, PropExpr>) -> Prop {
             Box::new(subst_prop(a, subst)),
             b.as_ref().map(|b| Box::new(subst_prop(b, subst))),
         ),
+        Prop::SysFn(kind, e) => {
+            Prop::SysFn(*kind, Box::new(subst_prop_expr(e, subst)))
+        }
         _ => p.clone(),
     }
 }
@@ -10459,7 +10648,13 @@ impl SvExprParser<'_> {
                             PropExpr::Neg(x)
                             | PropExpr::Typed(x, ..)
                             | PropExpr::BitNot(x)
-                            | PropExpr::Reduce(_, x) => conds(x, out),
+                            | PropExpr::Reduce(_, x)
+                            | PropExpr::CountOnes(x)
+                            | PropExpr::Past(x, _) => conds(x, out),
+                            PropExpr::PastEnabled(x, _, en) => {
+                                collect(en, out);
+                                conds(x, out);
+                            }
                             PropExpr::Select(base, lo, _) => {
                                 conds(base, out);
                                 conds(lo, out);
@@ -10475,6 +10670,43 @@ impl SvExprParser<'_> {
                     }
                     conds(lhs, out);
                     conds(rhs, out);
+                }
+                Prop::SysFn(_, e) => {
+                    fn conds(e: &PropExpr, out: &mut Vec<PropExpr>) {
+                        match e {
+                            PropExpr::Ternary(c, a, b) => {
+                                collect(c, out);
+                                conds(a, out);
+                                conds(b, out);
+                            }
+                            PropExpr::Bin(_, a, b) => {
+                                conds(a, out);
+                                conds(b, out);
+                            }
+                            PropExpr::Neg(x)
+                            | PropExpr::Typed(x, ..)
+                            | PropExpr::BitNot(x)
+                            | PropExpr::Reduce(_, x)
+                            | PropExpr::CountOnes(x)
+                            | PropExpr::Past(x, _) => conds(x, out),
+                            PropExpr::PastEnabled(x, _, en) => {
+                                collect(en, out);
+                                conds(x, out);
+                            }
+                            PropExpr::Select(base, lo, _) => {
+                                conds(base, out);
+                                conds(lo, out);
+                            }
+                            PropExpr::Concat(v)
+                            | PropExpr::StreamConcat(_, _, v) => {
+                                for operand in v {
+                                    conds(operand, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    conds(e, out);
                 }
                 _ => {}
             }
@@ -11032,7 +11264,8 @@ impl SvExprParser<'_> {
 
     /// `$past(expr[, n[, enable[, @(posedge clk)]]])`
     /// and `$sampled(expr)` in arithmetic position.
-    /// Depth is a literal 0..=128 (empty = 1); enable
+    /// Depth is a constant expression 0..=128 (empty =
+    /// 1); enable
     /// is a boolean expression; the clock argument
     /// must spell the single tick exactly.
     fn parse_sampled_fn(
@@ -11057,18 +11290,12 @@ impl SvExprParser<'_> {
         let mut enable: Option<Prop> = None;
         if self.eat_punct(",") {
             if !self.peek_punct(",") && !self.peek_punct(")") {
-                let neg = self.eat_punct("-");
-                match self.peek().cloned() {
-                    Some(SvTok::Int(v)) => {
-                        self.pos += 1;
-                        depth = if neg { -v } else { v };
-                    }
-                    _ => {
-                        return Err(
-                            "$past depth is not an integer literal (constant-expression depth; named refusal)".into(),
-                        )
-                    }
-                }
+                // Constant-expression depth (parameters
+                // substitute before this parser runs).
+                let e = self.parse_ternary()?.into_expr();
+                depth = sv_const_fold(&e).ok_or_else(|| {
+                    "$past depth is not a constant expression (named refusal; declare an in-block parameter/localparam or spell a literal)".to_string()
+                })?;
             }
             if self.eat_punct(",") {
                 if !self.peek_punct(",") && !self.peek_punct(")") {
@@ -11159,10 +11386,76 @@ impl SvExprParser<'_> {
                     return self.parse_sampled_fn(&name);
                 }
                 if name == "countones" || name == "$countones" {
-                    self.expect_punct("(", "$countones(leaf)")?;
-                    let leaf = self.parse_leaf_path()?;
-                    self.expect_punct(")", "$countones(leaf)")?;
-                    return Ok(SvVal::Expr(PropExpr::CountOnes(leaf)));
+                    self.expect_punct("(", "$countones(expr)")?;
+                    if self.peek_punct(")") {
+                        return Err(
+                            "$countones with no argument (named refusal)"
+                                .into(),
+                        );
+                    }
+                    let inner = self.parse_implies()?.into_expr();
+                    if self.peek_punct(",") {
+                        return Err(
+                            "$countones(expr, ..) extra argument (IEEE $countones takes one argument, no clock argument; named refusal)"
+                                .into(),
+                        );
+                    }
+                    self.expect_punct(")", "$countones(expr)")?;
+                    return Ok(SvVal::Expr(PropExpr::CountOnes(
+                        Box::new(inner),
+                    )));
+                }
+                // Sampled-value / bit system functions over
+                // an expression operand, optional exact
+                // clock argument @(posedge clk).
+                if let Some(kind) = match name.as_str() {
+                    "$rose" => Some(SysFn::Rose),
+                    "$fell" => Some(SysFn::Fell),
+                    "$stable" => Some(SysFn::Stable),
+                    "$changed" => Some(SysFn::Changed),
+                    "$onehot" => Some(SysFn::OneHot),
+                    "$onehot0" => Some(SysFn::OneHot0),
+                    "$isunknown" => Some(SysFn::IsUnknown),
+                    _ => None,
+                } {
+                    self.expect_punct("(", kind.name())?;
+                    if self.peek_punct(")") {
+                        return Err(format!(
+                            "{} with no argument (named refusal)",
+                            kind.name()
+                        ));
+                    }
+                    let inner = self.parse_implies()?.into_expr();
+                    if self.eat_punct(",") {
+                        let ok = self.eat_punct("@")
+                            && self.eat_punct("(")
+                            && self.peek_ident() == Some("posedge")
+                            && {
+                                self.pos += 1;
+                                self.peek_ident() == Some("clk")
+                            }
+                            && {
+                                self.pos += 1;
+                                self.eat_punct(")")
+                            };
+                        if !ok {
+                            return Err(format!(
+                                "{}(expr, clock) clock argument is not @(posedge clk) (single-tick clock only; named refusal)",
+                                kind.name()
+                            ));
+                        }
+                    }
+                    if self.peek_punct(",") {
+                        return Err(format!(
+                            "{}(expr, clock, ..) too many arguments (named refusal)",
+                            kind.name()
+                        ));
+                    }
+                    self.expect_punct(")", kind.name())?;
+                    return Ok(SvVal::Prop(Prop::SysFn(
+                        kind,
+                        Box::new(inner),
+                    )));
                 }
                 if name.starts_with('$') {
                     return Err(format!(
@@ -11394,44 +11687,6 @@ impl SvExprParser<'_> {
         Ok(operands)
     }
 
-    fn parse_leaf_path(&mut self) -> Result<String, String> {
-        let name = match self.peek().cloned() {
-            Some(SvTok::Ident(id)) => {
-                self.pos += 1;
-                id
-            }
-            _ => {
-                return Err(
-                    "$countones argument must be a census leaf path (named refusal)"
-                        .into(),
-                )
-            }
-        };
-        let mut leaf = name;
-        loop {
-            if self.peek_punct(".") {
-                match self.toks.get(self.pos + 1) {
-                    Some(SvTok::Ident(id)) => {
-                        leaf = format!("{leaf}.{id}");
-                        self.pos += 2;
-                    }
-                    _ => break,
-                }
-            } else if self.bracket_is_family(self.pos) {
-                if let Some(SvTok::Int(k)) = self.toks.get(self.pos + 1) {
-                    leaf = format!("{leaf}[{k}]");
-                    self.pos += 3;
-                }
-            } else {
-                break;
-            }
-        }
-        Ok(leaf
-            .strip_prefix("self.")
-            .unwrap_or(&leaf)
-            .to_string())
-    }
-
     fn parse_spec_call(&mut self, name: &str) -> Result<SvVal, String> {
         let def = self.specs.get(name).expect("checked by caller").clone();
         if self.spec_stack.iter().any(|n| n == name) {
@@ -11497,6 +11752,13 @@ impl SvExprParser<'_> {
 fn sv_expr_marker(text: &str) -> bool {
     if text.contains("$past")
         || text.contains("$sampled")
+        || text.contains("$rose")
+        || text.contains("$fell")
+        || text.contains("$stable")
+        || text.contains("$changed")
+        || text.contains("$onehot")
+        || text.contains("$countones")
+        || text.contains("$isunknown")
         || text.contains("===")
         || text.contains("!==")
         || text.contains("==?")
@@ -11922,15 +12184,25 @@ fn parse_prop_expr(
             if fname == "countones" {
                 if c.args.len() != 1 {
                     return Err(format!(
-                        "countones(leaf) takes 1 argument, got {} (named refusal)",
+                        "countones(expr) takes 1 argument, got {} (named refusal)",
                         c.args.len()
                     ));
                 }
-                let leaf = prop_leaf_path(&c.args[0]).ok_or_else(|| {
-                    "countones argument must be a census leaf path (named refusal)"
-                        .to_string()
-                })?;
-                return Ok(PropExpr::CountOnes(leaf));
+                let expr = match prop_leaf_path(&c.args[0]) {
+                    Some(leaf) => PropExpr::Leaf(leaf),
+                    None => parse_prop_expr(
+                        &c.args[0],
+                        specs,
+                        spec_stack,
+                        guards,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "countones argument is not an expression operand (named refusal): {e}"
+                        )
+                    })?,
+                };
+                return Ok(PropExpr::CountOnes(Box::new(expr)));
             }
             let Some(def) = specs.get(&fname) else {
                 return Err(format!(

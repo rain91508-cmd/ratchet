@@ -66,10 +66,11 @@ fn guide_sysfn_examples() {
         edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
         quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
         arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+        masked: assert property (@(posedge clk) $onehot(grant & count, @(posedge clk)));
         prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
         gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
     };
-    assert_eq!(sys.len(), 5);
+    assert_eq!(sys.len(), 6);
 }
 
 #[test]

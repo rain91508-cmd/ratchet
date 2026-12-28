@@ -410,7 +410,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         (
             "assert property (@(posedge clk) $onehot(count, clk));",
-            "extra argument",
+            "clock argument is not @(posedge clk)",
         ),
         (
             "assert property (@(posedge clk) $sampled(req, @(posedge clk)));",
@@ -574,6 +574,9 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) $stable(count));",
         "assert property (@(posedge clk) $onehot(count));",
         "assert property (@(posedge clk) $countones(count) <= 1);",
+        "assert property (@(posedge clk) $onehot(count & grant, @(posedge clk)));",
+        "assert property (@(posedge clk) $countones(count + count) == 3);",
+        "assert property (@(posedge clk) $past(req, 1 + 1));",
         "assert property (@(posedge clk) count[3] == 1);",
         "assert property (@(posedge clk) count == 4);",
         "assert property (@(posedge clk) count + 1 == 2);",
