@@ -72,6 +72,46 @@ fn emit_resident(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Pat
     }
 }
 
+/// Initial resident emit plus warm-up: when the first
+/// emit is a manifest hit (output already current, memos
+/// cold), run one forced render so the first edit does
+/// not pay collect/model/layouts/module-cache fill. The
+/// warm render is byte-identical and writes nothing
+/// unchanged; its cost lands in `ready`, not the first
+/// edit. Disable with RATCHET_FRONTEND_NO_WARM=1.
+fn initial_emit(
+    cmd: &str,
+    paths: &[&std::path::Path],
+    out_dir: &std::path::Path,
+) -> Result<u128, String> {
+    let t = Instant::now();
+    let r = emit_resident(cmd, paths, out_dir);
+    if r.is_ok()
+        && resident::take_manifest_hit()
+        && std::env::var_os("RATCHET_FRONTEND_NO_WARM").is_none()
+    {
+        let (tree, tb) = match cmd {
+            "emit" => (false, false),
+            "emit-tree" => (true, false),
+            "emit-tb" => (false, true),
+            "emit-tree-tb" => (true, true),
+            _ => (false, false),
+        };
+        let warm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stub::warm_crate(paths, out_dir, tree, tb)
+        }));
+        if let Ok(Err(e)) = warm {
+            eprintln!("warm-up emit failed (continuing): {e}");
+        }
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+            eprintln!("timing warm: {:.3}s", t.elapsed().as_secs_f64());
+        }
+        return Ok(t.elapsed().as_millis());
+    }
+    resident::take_manifest_hit();
+    r
+}
+
 /// Resident session: emit once, print `ready ok <ms>` (or
 /// `ready error <msg>`), then serve line commands on
 /// stdin, one reply line each on stdout:
@@ -85,7 +125,7 @@ fn serve(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! 
     resident::set_enabled(true);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    match emit_resident(cmd, paths, out_dir) {
+    match initial_emit(cmd, paths, out_dir) {
         Ok(ms) => {
             let _ = writeln!(out, "ready ok {ms}");
         }
@@ -167,7 +207,10 @@ fn watch(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! 
         }
         snap
     };
-    match emit_resident(cmd, paths, out_dir) {
+    // Snapshot before the initial emit/warm so an edit
+    // landing during warm-up is seen by the first poll.
+    let pre_snap = snapshot(out_dir);
+    match initial_emit(cmd, paths, out_dir) {
         Ok(ms) => {
             let _ = writeln!(out, "ready ok {ms}");
         }
@@ -176,7 +219,11 @@ fn watch(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! 
         }
     }
     let _ = out.flush();
-    let mut snap = snapshot(out_dir);
+    let mut snap = if pre_snap.is_empty() {
+        snapshot(out_dir)
+    } else {
+        pre_snap
+    };
     loop {
         std::thread::sleep(std::time::Duration::from_millis(poll_ms));
         let now = snapshot(out_dir);

@@ -669,60 +669,204 @@ fn module_cache_key(
     h.finish()
 }
 
-fn module_cache_path(cache_dir: &Path, path: &[String]) -> std::path::PathBuf {
-    let name = if path.is_empty() {
-        "root".to_string()
-    } else {
-        path.join("__")
-    };
-    cache_dir
-        .join("stub_modules")
-        .join(format!("v{STUB_MODULE_CACHE_VERSION}_{name}.txt"))
+/// Shared persistent text caches (module texts and split
+/// crate texts).
+///
+/// Previously each module/crate had a single-slot file in
+/// the output dir: a toggle edit (A->B->A) or a fresh
+/// output dir evicted every entry, so the first
+/// signature-miss render after a session restart or in a
+/// fresh out dir re-patched all ~108 Nova modules (expand
+/// cache hits, ~1s of split texts; ~20s one-shot fresh
+/// with a cold expand cache). Entries are now per-key
+/// files in a shared cache dir (like the expand cache),
+/// so any previously rendered state hits in any output
+/// dir. Keys are unchanged: dep hash (expander hash, env
+/// flags, per-name model/codegen deps) + module source
+/// hash + path + cache version, so sharing carries the
+/// same trust as the per-output cache did. Legacy
+/// single-slot files in the output dir are still read
+/// (and migrated into the shared cache on hit).
+/// Override dir with RATCHET_FRONTEND_MODULE_CACHE_DIR,
+/// disable sharing with RATCHET_FRONTEND_NO_MODULE_CACHE=1
+/// (per-output per-key files only).
+fn shared_text_cache_dir(cache_dir: &Path, kind: &str) -> std::path::PathBuf {
+    if std::env::var_os("RATCHET_FRONTEND_NO_MODULE_CACHE").is_none() {
+        if let Some(d) = std::env::var_os("RATCHET_FRONTEND_MODULE_CACHE_DIR") {
+            return std::path::PathBuf::from(d).join(kind);
+        }
+        if let Some(x) = std::env::var_os("XDG_CACHE_HOME") {
+            if !x.is_empty() {
+                return std::path::PathBuf::from(x)
+                    .join("ratchet-frontend")
+                    .join(kind);
+            }
+        }
+        if let Some(h) = std::env::var_os("HOME") {
+            if !h.is_empty() {
+                return std::path::PathBuf::from(h)
+                    .join(".cache/ratchet-frontend")
+                    .join(kind);
+            }
+        }
+    }
+    cache_dir.join(kind)
 }
 
 thread_local! {
-    /// Resident module-text memo, same (path, key) identity
-    /// as the disk module cache.
-    static MODULE_MEMO: std::cell::RefCell<FastMap<(std::path::PathBuf, u64), std::rc::Rc<str>>> =
+    /// Dirs already pruned in this process.
+    static PRUNED_DIRS: std::cell::RefCell<FastSet<std::path::PathBuf>> =
+        std::cell::RefCell::new(FastSet::default());
+}
+
+/// Bound shared-cache growth: once per process per dir,
+/// delete oldest entries beyond the file/byte caps.
+/// Entries are pure cache; deletion is always safe.
+fn prune_text_cache(dir: &Path) {
+    const MAX_FILES: usize = 8192;
+    const MAX_BYTES: u64 = 512 << 20;
+    let first = PRUNED_DIRS.with(|s| s.borrow_mut().insert(dir.to_path_buf()));
+    if !first {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in rd.flatten() {
+        if let Ok(md) = e.metadata() {
+            if md.is_file() {
+                total += md.len();
+                entries.push((
+                    md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    md.len(),
+                    e.path(),
+                ));
+            }
+        }
+    }
+    if entries.len() <= MAX_FILES && total <= MAX_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(t, _, _)| *t);
+    let mut count = entries.len();
+    for (_, len, path) in entries {
+        if count <= MAX_FILES && total <= MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count -= 1;
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// Atomic per-key cache write (temp + rename); existing
+/// entry for the key is left alone.
+fn write_keyed_text(path: &Path, content: &str) {
+    if path.exists() {
+        return;
+    }
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = parent.join(format!(
+        ".tmp{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::write(&tmp, content).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn module_cache_name(path: &[String]) -> String {
+    if path.is_empty() {
+        "root".to_string()
+    } else {
+        path.join("__")
+    }
+}
+
+thread_local! {
+    /// Resident module-text memo, keyed by (module name +
+    /// kind suffix, key) — the same identity as the disk
+    /// module cache.
+    static MODULE_MEMO: std::cell::RefCell<FastMap<(String, u64), std::rc::Rc<str>>> =
         std::cell::RefCell::new(FastMap::default());
 }
 
-fn read_module_cache(path: &Path, key: u64) -> Option<String> {
+/// `suffix`: "" own text, ".pure" pure outer, ".pure.inner"
+/// pure inner. Legacy single-slot name had no suffix
+/// (".inner" for inner).
+fn read_module_cache(
+    cache_dir: &Path,
+    path: &[String],
+    suffix: &str,
+    key: u64,
+) -> Option<String> {
+    let name = module_cache_name(path);
+    let memo_key = (format!("{name}{suffix}"), key);
     if crate::resident::enabled() {
-        let hit = MODULE_MEMO.with(|m| {
-            m.borrow()
-                .get(&(path.to_path_buf(), key))
-                .map(|t| t.to_string())
-        });
+        let hit = MODULE_MEMO.with(|m| m.borrow().get(&memo_key).map(|t| t.to_string()));
         if hit.is_some() {
             return hit;
         }
     }
-    let text = std::fs::read_to_string(&path).ok()?;
-    let (first, rest) = text.split_once('\n')?;
-    if first == format!("// key {key:016x}") {
+    let dir = shared_text_cache_dir(cache_dir, "stub_modules");
+    let shared = dir.join(format!(
+        "v{STUB_MODULE_CACHE_VERSION}_{name}{suffix}_{key:016x}.txt"
+    ));
+    let legacy_suffix = if suffix == ".pure.inner" { ".inner" } else { "" };
+    let legacy = cache_dir
+        .join("stub_modules")
+        .join(format!("v{STUB_MODULE_CACHE_VERSION}_{name}{legacy_suffix}.txt"));
+    for (candidate, is_legacy) in [(&shared, false), (&legacy, true)] {
+        let Ok(text) = std::fs::read_to_string(candidate) else {
+            continue;
+        };
+        let Some((first, rest)) = text.split_once('\n') else {
+            continue;
+        };
+        if first != format!("// key {key:016x}") {
+            continue;
+        }
+        if is_legacy && shared != legacy {
+            // Migrate into the shared per-key cache.
+            prune_text_cache(&dir);
+            write_keyed_text(&shared, &text);
+        }
         if crate::resident::enabled() {
             MODULE_MEMO.with(|m| {
-                m.borrow_mut()
-                    .insert((path.to_path_buf(), key), std::rc::Rc::from(rest));
+                m.borrow_mut().insert(memo_key, std::rc::Rc::from(rest));
             });
         }
-        Some(rest.to_string())
-    } else {
-        None
+        return Some(rest.to_string());
     }
+    None
 }
 
-fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let content = format!("// key {key:016x}\n{text}");
-    write_if_changed(path, &content)?;
+fn write_module_cache(
+    cache_dir: &Path,
+    path: &[String],
+    suffix: &str,
+    key: u64,
+    text: &str,
+) -> Result<(), String> {
+    let name = module_cache_name(path);
+    let dir = shared_text_cache_dir(cache_dir, "stub_modules");
+    prune_text_cache(&dir);
+    let shared = dir.join(format!(
+        "v{STUB_MODULE_CACHE_VERSION}_{name}{suffix}_{key:016x}.txt"
+    ));
+    write_keyed_text(&shared, &format!("// key {key:016x}\n{text}"));
     if crate::resident::enabled() {
         MODULE_MEMO.with(|m| {
             m.borrow_mut()
-                .insert((path.to_path_buf(), key), std::rc::Rc::from(text));
+                .insert((format!("{name}{suffix}"), key), std::rc::Rc::from(text));
         });
     }
     Ok(())
@@ -2640,6 +2784,38 @@ pub extern "C" fn __cl_enum_{key}_tag(ptr: *const u8) -> usize {{
 
 "#
                 ));
+                // Discriminant shim for enum -> int casts. Only
+                // fieldless enums can be cast in Rust, and only
+                // they get a disc shim (`variant as i64`).
+                let fieldless = ed
+                    .map(|ed| {
+                        !ed.variants.is_empty()
+                            && ed
+                                .variants
+                                .iter()
+                                .all(|v| ed.variant_fields.get(v).map(|f| f.is_empty()).unwrap_or(true))
+                    })
+                    .unwrap_or(false);
+                if fieldless {
+                    let mut disc_arms = String::new();
+                    if let Some(ed) = ed {
+                        for v in &ed.variants {
+                            disc_arms.push_str(&format!(
+                                "        {eexpr}::{v} => {eexpr}::{v} as i64,\n"
+                            ));
+                        }
+                    }
+                    s.push_str(&format!(
+                        r#"#[no_mangle]
+pub extern "C" fn __cl_enum_{key}_disc(ptr: *const u8) -> i64 {{
+    let v = unsafe {{ &*(ptr as *const {rty}) }};
+    match v {{
+{disc_arms}    }}
+}}
+
+"#
+                    ));
+                }
             }
             _ => {}
         }
@@ -3758,8 +3934,7 @@ fn module_own_text(
     ec: &mut ExpandCache,
 ) -> Result<String, String> {
     let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, false), false);
-    let cache_path = module_cache_path(cache_dir, path);
-    if let Some(cached) = read_module_cache(&cache_path, key) {
+    if let Some(cached) = read_module_cache(cache_dir, path, "", key) {
         return Ok(cached);
     }
     let mut own = String::new();
@@ -3817,7 +3992,7 @@ fn module_own_text(
         .unwrap_or(&[]);
     own.push_str(&dispatch_traits_source(model, comps)?);
     own.push_str(&dispatch_blanket_impls_source(model, comps, cg)?);
-    write_module_cache(&cache_path, key, &own)?;
+    write_module_cache(cache_dir, path, "", key, &own)?;
     Ok(own)
 }
 
@@ -3836,11 +4011,8 @@ fn pure_module_text(
 ) -> Result<String, String> {
     let c = path.last().cloned().unwrap_or_default();
     let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, true), true);
-    let mut cache_path = module_cache_path(cache_dir, path);
-    if inner {
-        cache_path.set_extension("inner.txt");
-    }
-    if let Some(cached) = read_module_cache(&cache_path, key) {
+    let suffix = if inner { ".pure.inner" } else { ".pure" };
+    if let Some(cached) = read_module_cache(cache_dir, path, suffix, key) {
         return Ok(cached);
     }
     let m = build_module_item(path, model, index)?;
@@ -3867,7 +4039,7 @@ fn pure_module_text(
         t
     };
     text.push('\n');
-    write_module_cache(&cache_path, key, &text)?;
+    write_module_cache(cache_dir, path, suffix, key, &text)?;
     Ok(text)
 }
 
@@ -5240,7 +5412,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 20;
+const STUB_SIGNATURE_VERSION: u64 = 21;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -5759,19 +5931,19 @@ fn stub_signature(
 }
 
 pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, false, false)
+    emit_crate_with(model_paths, out_dir, false, false, false)
 }
 
 pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, true, false)
+    emit_crate_with(model_paths, out_dir, true, false, false)
 }
 
 pub fn emit_crate_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, false, true)
+    emit_crate_with(model_paths, out_dir, false, true, false)
 }
 
 pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, true, true)
+    emit_crate_with(model_paths, out_dir, true, true, false)
 }
 
 // ---- Split stub crates -------------------------------------------
@@ -6858,7 +7030,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 14;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 15;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -7146,51 +7318,70 @@ fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>
 // layout/wrap chunks referencing it; every other crate
 // text is read back instead of re-scanned/rewritten.
 thread_local! {
-    /// Resident split-crate memo, same (path, key) identity
+    /// Resident split-crate memo, same (name, key) identity
     /// as the disk split-crate cache.
     static SPLIT_MEMO: std::cell::RefCell<
-        FastMap<(std::path::PathBuf, u64), (std::rc::Rc<str>, std::collections::BTreeSet<String>)>,
+        FastMap<(String, u64), (std::rc::Rc<str>, std::collections::BTreeSet<String>)>,
     > = std::cell::RefCell::new(FastMap::default());
 }
 
+/// Split-crate texts use the same shared per-key storage
+/// as module texts (see shared_text_cache_dir): toggle
+/// edits and fresh output dirs hit instead of re-rendering
+/// every chunk. Legacy single-slot files are read and
+/// migrated on hit.
 fn split_crate_cache_read(
     cache_dir: &Path,
     name: &str,
     key: u64,
 ) -> Option<(String, std::collections::BTreeSet<String>)> {
-    let path = cache_dir.join("split_crates").join(format!("{name}.txt"));
     if crate::resident::enabled() {
         let hit = SPLIT_MEMO.with(|m| {
             m.borrow()
-                .get(&(path.clone(), key))
+                .get(&(name.to_string(), key))
                 .map(|(t, d)| (t.to_string(), d.clone()))
         });
         if hit.is_some() {
             return hit;
         }
     }
-    let text = std::fs::read_to_string(&path).ok()?;
-    let mut lines = text.splitn(3, '\n');
-    if lines.next()? != format!("// key {key:016x}") {
-        return None;
+    let dir = shared_text_cache_dir(cache_dir, "split_crates");
+    let shared = dir.join(format!("{name}_{key:016x}.txt"));
+    let legacy = cache_dir.join("split_crates").join(format!("{name}.txt"));
+    for (candidate, is_legacy) in [(&shared, false), (&legacy, true)] {
+        let Ok(text) = std::fs::read_to_string(candidate) else {
+            continue;
+        };
+        let mut lines = text.splitn(3, '\n');
+        if lines.next() != Some(format!("// key {key:016x}").as_str()) {
+            continue;
+        }
+        let Some(deps_line) = lines.next() else { continue };
+        let Some(deps_str) = deps_line.strip_prefix("// deps ") else {
+            continue;
+        };
+        let deps: std::collections::BTreeSet<String> = deps_str
+            .split(',')
+            .filter(|d| !d.is_empty())
+            .map(|d| d.to_string())
+            .collect();
+        let Some(body) = lines.next() else { continue };
+        if is_legacy && shared != legacy {
+            prune_text_cache(&dir);
+            write_keyed_text(&shared, &text);
+        }
+        let body = body.to_string();
+        if crate::resident::enabled() {
+            SPLIT_MEMO.with(|m| {
+                m.borrow_mut().insert(
+                    (name.to_string(), key),
+                    (std::rc::Rc::from(body.as_str()), deps.clone()),
+                );
+            });
+        }
+        return Some((body, deps));
     }
-    let deps_line = lines.next()?;
-    let deps: std::collections::BTreeSet<String> = deps_line
-        .strip_prefix("// deps ")?
-        .split(',')
-        .filter(|d| !d.is_empty())
-        .map(|d| d.to_string())
-        .collect();
-    let text = lines.next()?.to_string();
-    if crate::resident::enabled() {
-        SPLIT_MEMO.with(|m| {
-            m.borrow_mut().insert(
-                (path, key),
-                (std::rc::Rc::from(text.as_str()), deps.clone()),
-            );
-        });
-    }
-    Some((text, deps))
+    None
 }
 
 fn split_crate_cache_write(
@@ -7200,18 +7391,17 @@ fn split_crate_cache_write(
     text: &str,
     deps: &std::collections::BTreeSet<String>,
 ) {
-    let dir = cache_dir.join("split_crates");
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let content = format!(
-            "// key {key:016x}\n// deps {}\n{text}",
-            deps.iter().cloned().collect::<Vec<_>>().join(",")
-        );
-        let _ = write_if_changed(&dir.join(format!("{name}.txt")), &content);
-    }
+    let dir = shared_text_cache_dir(cache_dir, "split_crates");
+    prune_text_cache(&dir);
+    let content = format!(
+        "// key {key:016x}\n// deps {}\n{text}",
+        deps.iter().cloned().collect::<Vec<_>>().join(",")
+    );
+    write_keyed_text(&dir.join(format!("{name}_{key:016x}.txt")), &content);
     if crate::resident::enabled() {
         SPLIT_MEMO.with(|m| {
             m.borrow_mut().insert(
-                (dir.join(format!("{name}.txt")), key),
+                (name.to_string(), key),
                 (std::rc::Rc::from(text), deps.clone()),
             );
         });
@@ -8146,16 +8336,34 @@ fn emit_split_crates(
     Ok((crates, main))
 }
 
-fn emit_crate_with(
+/// Resident warm-up emit: bypass the manifest fast path
+/// and the stub signature skip so parse fragments, header
+/// items, the model, layouts, dep-ctx, and the
+/// module/split/expand memos are filled before the first
+/// edit. Output is byte-identical (write_if_changed keeps
+/// unchanged files and mtimes); only latency moves from
+/// the first edit to session start.
+pub fn warm_crate(
     model_paths: &[&Path],
     out_dir: &Path,
     tree: bool,
     tb_mode: bool,
 ) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, tree, tb_mode, true)
+}
+
+fn emit_crate_with(
+    model_paths: &[&Path],
+    out_dir: &Path,
+    tree: bool,
+    tb_mode: bool,
+    force_render: bool,
+) -> Result<(), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
-    if manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+    if !force_render && manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+        crate::resident::note_manifest_hit();
         if timing {
             eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
         }
@@ -8213,7 +8421,7 @@ fn emit_crate_with(
         stub_signature(&model, &layouts, &cg, &cg_json, record.as_ref());
     let lib_rs = out_dir.join("src/lib.rs");
     let want_split = tree && std::env::var_os("RATCHET_FRONTEND_NO_SPLIT").is_none();
-    let sig_hit = record.as_ref().map(|r| {
+    let sig_hit = !force_render && record.as_ref().map(|r| {
         r.sig == sig
             && std::fs::metadata(&lib_rs)
                 .map(|md| md.len() == r.stub_len)
@@ -8612,6 +8820,9 @@ ratchet = {{ path = "{}" }}
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("serialize source manifest: {e}"))?;
     write_if_changed(&cache_dir.join("source_manifest.json"), &manifest_json)?;
+    // Resident session: keep the model for body-only-edit
+    // reuse on the next emit (exactness checked there).
+    crate::model::stash_resident_model(model);
     Ok(())
 }
 

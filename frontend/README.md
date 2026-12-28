@@ -51,9 +51,15 @@ in [PERF.md](PERF.md).
   the expand/module/split/deps/meta caches, layouts, and dep-ctx in
   memory (keyed by the same content hashes as the disk caches; file
   hashing is stat-validated like cargo's fingerprint, so a file restored
-  with a preserved mtime needs `emit force`). On Nova TB a warm
-  body-edit emit drops from ~1.2s one-shot to ~0.6s in session, and a
-  no-op emit from ~0.28s to ~0.01s.
+  with a preserved mtime needs `emit force`). The built model itself is
+  also reused across body-only edits (identical header hash, foreign
+  helpers, body identities, and turbofish exprs; anything else rebuilds).
+  If the initial emit is a manifest hit, serve/watch first run a
+  byte-identical warm render to fill those memos, so the first edit does
+  not pay the fill cost (`RATCHET_FRONTEND_NO_WARM=1` disables this and
+  makes `ready` faster instead). On Nova TB a warm body-edit emit drops
+  from ~1.2s one-shot to ~0.51s in session, and a no-op emit from ~0.28s
+  to ~0.01s.
 - `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
   subcommand wrapper around the same CLI (`test` aliases `run`, `build`
   aliases `emit`).
@@ -115,11 +121,18 @@ test binary.
 - Incremental caches (exact-keyed; corrupt/stale = miss; each disableable
   via `RATCHET_FRONTEND_NO_*_CACHE=1`): per-function codegen cache under
   `<out_dir>/.ratchet-cache` including negative caching of lowering
-  failures and plain methods; header/body split parse cache (warm emit
-  syn-parses headers only, bodies materialize on codegen cache miss);
+  failures and plain methods; header/body split parse cache shared
+  under `~/.cache/ratchet-frontend/parse` (warm and fresh-dir emits
+  syn-parse headers only, bodies materialize on codegen cache miss;
+  `RATCHET_FRONTEND_NO_SHARED_PARSE_CACHE=1` keeps it per-output);
   derive-expansion cache shared under `~/.cache/ratchet-frontend/expand`,
   keyed by item text plus expander source hash; per-module patch cache
-  with name-based dependency hashes; instantiation-collection cache;
+  with name-based dependency hashes, shared per-key under
+  `~/.cache/ratchet-frontend/stub_modules` (split-crate texts likewise
+  under `split_crates`), so toggle edits and fresh output dirs hit
+  instead of re-patching every module; dep-ctx closure cache under
+  `.ratchet-cache/dep_ctx`, keyed by header/instantiation/foreign-helper
+  hashes plus the layout fingerprint; instantiation-collection cache;
   stub signature skip (body-only edits skip the stub render entirely).
   A source manifest records per-file source hashes, generated-file
   hashes, and object sizes; an unchanged re-emit returns without

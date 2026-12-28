@@ -142,6 +142,9 @@ def main():
         env_inc.pop("RATCHET_FRONTEND_NO_PATCH_CACHE", None)
         env_inc.pop("RATCHET_FRONTEND_NO_LAZY_RENDER", None)
         env_inc.pop("RATCHET_FRONTEND_NO_CTX_NARROW", None)
+        env_inc.pop("RATCHET_FRONTEND_NO_MODULE_CACHE", None)
+        env_inc.pop("RATCHET_FRONTEND_NO_DEP_CTX_CACHE", None)
+        env_inc.pop("RATCHET_FRONTEND_NO_MODEL_REUSE", None)
         env_clean = dict(os.environ)
         env_clean["RATCHET_FRONTEND_NO_PARSE_CACHE"] = "1"
         env_clean["RATCHET_FRONTEND_NO_EXPAND_CACHE"] = "1"
@@ -149,6 +152,9 @@ def main():
         env_clean["RATCHET_FRONTEND_NO_PATCH_CACHE"] = "1"
         env_clean["RATCHET_FRONTEND_NO_LAZY_RENDER"] = "1"
         env_clean["RATCHET_FRONTEND_NO_CTX_NARROW"] = "1"
+        env_clean["RATCHET_FRONTEND_NO_MODULE_CACHE"] = "1"
+        env_clean["RATCHET_FRONTEND_NO_DEP_CTX_CACHE"] = "1"
+        env_clean["RATCHET_FRONTEND_NO_MODEL_REUSE"] = "1"
 
         for step in range(args.steps + 1):
             if step > 0:
