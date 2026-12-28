@@ -1045,6 +1045,53 @@ let proof = prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks)?;
 let lasso = find_lasso_counterexample(&ts, &prop, &fairness, 8)?;
 ```
 
+## Safety by IC3/PDR (`crate::ic3`)
+
+One-step induction needs an invariant that is already
+inductive. When the safety statement is true but not
+inductive -- an arbitrary state satisfying it can step
+to a bad state, no reachable state can -- IC3/PDR
+discovers the strengthening. `prove_safety_ic3(ts,
+&bad)` takes a Bool `bad` over boundary state only and
+maintains frames `F0 = init`, `F1, F2, ...`
+over-approximating states reachable in at most `i`
+ticks. A bad state in the frontier frame is blocked by
+learning a clause (negation of a cube of state-equality
+and predicate literals), generalized by MIC: literals
+drop while the cube stays init-disjoint and inductive
+relative to the previous frame. Clauses
+propagate forward; two adjacent equal frames give a
+candidate invariant, verified independently (init /
+safety / step, pair-required) before `Proven` is
+reported -- the search is never its own proof. A
+counterexample trace is concretely replayed (init,
+legality, next-state agreement, bad last) before it
+counts. Caps (`max_frames` / `max_clauses` /
+`max_queries`) and solver Unknowns report `Unknown`
+with the reason named.
+
+Predicate literals come from `Ic3Options::predicates`,
+atoms extracted from `bad`/seed formulas, and Bool
+state variables; supply relational predicates
+(`x <= y`) when the strengthening is relational. Seed
+material is never assumed: `seed_invariant` and each
+`seed_clauses` entry must discharge init + preservation
+or the call refuses by name; the encoder
+`auto_invariant` is validated the same way and
+rejected with a note (search continues without it)
+when it does not discharge. Boundaries, named:
+input/internal-dependent `bad` has no frame meaning
+(encode a state flag or use BMC/`prove_safety`);
+datatype state, spec applications, and quantifiers
+refuse; Int state may not converge under equality
+cubes and then reports cap `Unknown`, not a verdict.
+
+```rust
+let report = prove_safety_ic3(&ts, &bad)?;
+assert!(report.proven(), "{}", report.summary());
+let invariant = report.invariant.expect("discovered invariant");
+```
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):

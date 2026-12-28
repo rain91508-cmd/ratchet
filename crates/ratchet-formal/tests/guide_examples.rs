@@ -866,3 +866,77 @@ fn guide_vacuity_example() {
         Some("resp.vacuity.prop.antecedent")
     );
 }
+
+#[test]
+fn guide_ic3_example() {
+    // docs/FORMAL_GUIDE.md "Safety by IC3/PDR":
+    // phase/count machine, count <= 2 true but not
+    // inductive; IC3 discovers the strengthening.
+    use ratchet_formal::ic3::prove_safety_ic3;
+    if !solver_gate("guide_ic3_example") {
+        return;
+    }
+    let phase = Expr::bool_var("phase");
+    let count = Expr::int_var("count");
+    let en = Expr::bool_var("en");
+    let ts = TransitionSystem {
+        name: "guide-ic3".into(),
+        state: vec![
+            Var {
+                name: "phase".into(),
+                sort: Sort::Bool,
+            },
+            Var {
+                name: "count".into(),
+                sort: Sort::Int,
+            },
+        ],
+        inputs: vec![Var {
+            name: "en".into(),
+            sort: Sort::Bool,
+        }],
+        init: vec![
+            ("phase".into(), Expr::Bool(false)),
+            ("count".into(), Expr::int(0)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "phase".into(),
+                Expr::ite(en.clone(), phase.clone().not(), phase.clone()),
+            ),
+            (
+                "count".into(),
+                Expr::ite(
+                    en,
+                    Expr::ite(
+                        phase.not(),
+                        Expr::add(count.clone(), Expr::int(1)),
+                        Expr::ite(
+                            Expr::uge(count.clone(), Expr::int(2)),
+                            Expr::int(0),
+                            count,
+                        ),
+                    ),
+                    Expr::int_var("count"),
+                ),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let bad = Expr::ugt(Expr::int_var("count"), Expr::int(2));
+    let report = prove_safety_ic3(&ts, &bad).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    let invariant = report.invariant.expect("discovered invariant");
+    let excluded: BTreeMap<String, u128> =
+        BTreeMap::from([("phase".into(), 0), ("count".into(), 2)]);
+    assert_eq!(invariant.eval(&excluded), 0);
+}
