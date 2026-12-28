@@ -1,7 +1,12 @@
 # Frontend emit performance baseline
 
-Measured 2026-12-24 on Linux x86_64, 4 cores, rustc 1.99.0.
+Measured 2026-12-24 on Linux x86_64, 4 cores, rustc 1.99.0,
+except the final Nova TB section (2026-12-27).
 Numbers are host-specific; re-run the benchmark on your machine/CI.
+The stdlib/Nova sections below predate the M3 testbench tier and
+are kept as the historical baseline; current Nova TB numbers are
+in the last section and in
+`docs/BAREMETAL_TB_FRONTEND_ABI_STATUS.md`.
 
 ## Commands
 
@@ -109,3 +114,37 @@ module-level stub cache makes subsequent emits fast.
   codegen 0.022 s, stub 0.048 s). The stub `module_tree` stage drops from
   ~0.36 s clean to ~0.037 s on the edit.
 - Clean full stdlib emit remains ~1.0 s; warm manifest-hit emit is ~0.017 s.
+
+## Nova TB final (2026-12-27, main `c649dcf`)
+
+Nova `2a6896b` `O3CoreBareMetalTb`, `emit-tree-tb`, release
+frontend, measurement VM with 4 vCPUs visible but a ~1.5-CPU
+quota (clean-build absolutes are quota-bound). 2,458 Cranelift
+objects, 0 action fallbacks, 2 helper lowering failures (both
+`encdec`, rustc shim bodies). Correctness: 482/482 ELFs
+byte-identical vs the rustc baseline. Edit scenarios are scratch
+edits in a resident `serve` session, reverted after measuring
+(body: `Scoreboard::unset_req`; const: `CSR_MSTATUS` toggle;
+add-action: new `#[callee]` on `Scoreboard`; shim:
+`O3Core::build` body).
+
+| Scenario | Time |
+|---|---:|
+| Session no-op emit | 0.01–0.03 s |
+| Session warm body-edit emit | 0.42–0.60 s |
+| Body-edit relink (`cargo test --no-run`, no run) | 3.75 s |
+| Const-edit emit (toggle, warm; first-ever 1.64 s) | 0.87–0.96 s |
+| Add-action / signature-edit emit (revert cache-hit 1.37 s) | 7.04 s |
+| Shim-body edit total (emit 0.60 s + stub build 12.72 s) | ~13.3 s |
+| Clean emit, fresh out dir, warm shared caches | 12.9–14.3 s |
+| Clean emit, cold shared caches (fresh `HOME`) | 33.9 s |
+| Clean stub build (`cargo test --no-run`, split crates) | 90.1 s |
+
+What got it here since the sections above: split per-module stub
+crates (iface/decl/layouts/wrap chunks), header/body split parse
+cache, per-key shared module/split caches, dep-ctx cache, stub
+signature skip, resident `serve`/`watch` with model reuse across
+body-only edits and bounded memo eviction, parallel clean
+codegen, and helper-fallback reduction 59 → 2. Remaining cliffs:
+shim-body edits (~13.3 s) and the quota-bound clean stub build;
+see the status doc for caveats.

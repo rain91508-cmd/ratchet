@@ -38,7 +38,14 @@ let cfg = SolverConfig::from_env_map(&|k| map.get(k).cloned())?;
 One engine without explicit single policy refuses by name;
 policy is never silently weakened. Tool absence is
 skip-with-lines; `RATCHET_FORMAL_REQUIRE_SOLVERS=1` (or
-`_REQUIRE_TOOLS=1`) makes absence a failure.
+`_REQUIRE_TOOLS=1`) makes absence a failure. The native-SVA
+Verilator differentials were checked under Verilator 5.055,
+which is the gate's minimum (`MIN_VERILATOR_VERSION`):
+an older Verilator on PATH (e.g. Debian 5.020, which rejects
+`##[m:n]`/`s_eventually`/`always`/`until` in properties)
+skips with lines naming the found and minimum versions,
+or fails under `_REQUIRE_TOOLS=1`; point
+`RATCHET_FORMAL_VERILATOR` at a newer binary to run them.
 
 ## SVA properties (`sva!`)
 

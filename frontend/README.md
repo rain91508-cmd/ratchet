@@ -62,9 +62,9 @@ in [PERF.md](PERF.md).
   If the initial emit is a manifest hit, serve/watch first run a
   byte-identical warm render to fill those memos, so the first edit does
   not pay the fill cost (`RATCHET_FRONTEND_NO_WARM=1` disables this and
-  makes `ready` faster instead). On Nova TB a warm body-edit emit drops
-  from ~1.2s one-shot to ~0.51s in session, and a no-op emit from ~0.28s
-  to ~0.01s.
+  makes `ready` faster instead). On Nova TB a warm body-edit emit is
+  ~0.42–0.60s in session (2,458 objects, main `c649dcf`), and a no-op
+  emit ~0.01–0.03s; full timing table in PERF.md.
 - `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
   subcommand wrapper around the same CLI (`test` aliases `run`, `build`
   aliases `emit`).
@@ -178,7 +178,8 @@ test binary.
 ## Not yet implemented
 
 - Shim bodies (`O3Core::build`, `cl_new`, Sim facade, `bind`,
-  `format!`, Result helpers) remain rustc-compiled in the stub;
+  `format!`, Result helpers, and on Nova the 2 remaining `encdec`
+  helper fallbacks) remain rustc-compiled in the stub;
   fallback count 0 does not mean rustc share 0. See the status doc
   for caveats (big stack frames, name-based
   patch-cache dependencies, manual cache-version bumps).

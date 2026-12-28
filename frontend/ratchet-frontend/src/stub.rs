@@ -86,7 +86,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "12";
+const STUB_MODULE_CACHE_VERSION: &str = "13";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -127,7 +127,7 @@ fn model_shape_hash(model: &Model) -> u64 {
         }
     }
     for (name, c) in &model.consts {
-        let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+        let _ = write!(s, "C{}:{}:{}:{};", name, c.ty.key(), c.value, c.value_known);
     }
     for inst in &model.instantiations {
         let _ = write!(
@@ -443,7 +443,7 @@ impl DepHashes {
         }
         for (name, c) in &model.consts {
             s.clear();
-            let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+            let _ = write!(s, "C{}:{}:{}:{};", name, c.ty.key(), c.value, c.value_known);
             add(&mut acc, name, &s);
             if let Some(bare) = name.rsplit("::").next() {
                 if bare != name {
@@ -2248,7 +2248,7 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOut
             continue;
         }
         let Some(cd) = model.consts.get(&name) else { continue; };
-        if cd.ty.is_scalar() {
+        if cd.ty.is_scalar() && cd.value_known {
             continue;
         }
         let rt = rust_type(&cd.ty, &model.structs);
@@ -5462,7 +5462,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 21;
+const STUB_SIGNATURE_VERSION: u64 = 22;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -9697,6 +9697,30 @@ fn lowercase_const_patterns_match_value_not_binding() {
     assert_eq!(c.classify3(0, false, 1), 0);
     assert_eq!(c.classify3(7, false, 0), 110);
     assert_eq!(c.classify3(3, true, -1), 11);
+}
+"#,
+        );
+    }
+    if has("NestedPatCL") {
+        // Nested testing subpatterns must be guarded by the
+        // outer variant test: field extraction returns null
+        // for a non-matching variant, so evaluating e.g.
+        // `Vm { op: LsOp::Load, .. }` against an `Alu`
+        // scrutinee dereferenced null (Nova snapshot_word).
+        s.push_str(
+            r#"#[test]
+fn nested_variant_patterns_guarded_by_outer_variant() {
+    let mut c = NestedPatCL::construct();
+    assert_eq!(c.classify(0), 6);
+    assert_eq!(c.classify(1), 108);
+    assert_eq!(c.classify(2), 202);
+    assert_eq!(c.classify(3), 303);
+    assert_eq!(c.classify(4), 403);
+    assert_eq!(c.classify(5), 510);
+    assert_eq!(c.classify(6), 609);
+    assert_eq!(c.classify(9), 612);
+    c.recv(2); c.up(); assert_eq!(c.result, 202);
+    c.recv(6); c.up(); assert_eq!(c.result, 609);
 }
 "#,
         );

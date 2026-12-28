@@ -13,7 +13,8 @@ use ratchet_formal::prop::{NamedProp, Prop, PropExpr, PropKind, SysFn};
 use ratchet_formal::smt::Sort;
 use ratchet_formal::sv::{
     append_native_sva, bind_prop, emit_config_for, emit_monitor, emit_native_sva,
-    run_tool, sanitize, tool_gate, BoundClass, BoundLeaf, NativeSvaConfig, Timing,
+    parse_verilator_version, run_tool, sanitize, tool_gate, BoundClass, BoundLeaf,
+    NativeSvaConfig, Timing, MIN_VERILATOR_VERSION,
 };
 use ratchet_sv::{emit, PortKind, SourceFile};
 use std::collections::BTreeSet;
@@ -54,6 +55,22 @@ fn named(kind: PropKind, name: &str, prop: Prop) -> NamedProp {
 
 fn leaf(name: &str) -> Prop {
     Prop::leaf(name)
+}
+
+#[test]
+fn verilator_version_gate_parsing() {
+    assert_eq!(
+        parse_verilator_version("Verilator 5.020 2024-01-01 rev (Debian 5.020-1)"),
+        Some((5, 20))
+    );
+    assert_eq!(
+        parse_verilator_version("Verilator 5.055 2025-11-02 rev v5.055"),
+        Some((5, 55))
+    );
+    assert_eq!(parse_verilator_version("Verilator 6.0"), Some((6, 0)));
+    assert_eq!(parse_verilator_version("not verilator"), None);
+    assert!((5, 20) < MIN_VERILATOR_VERSION);
+    assert!((5, 55) >= MIN_VERILATOR_VERSION);
 }
 
 #[test]

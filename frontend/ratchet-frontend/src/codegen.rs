@@ -782,7 +782,7 @@ fn bits_width_from_seg(
                             let id = tp.path.segments[0].ident.to_string();
                             if let Some(v) = state.const_values.get(&id) {
                                 ArrayLen::Const(*v as usize)
-                            } else if let Some(c) = const_lookup(shared, &id) {
+                            } else if let Some(c) = const_lookup(shared, &id).filter(|c| c.value_known) {
                                 ArrayLen::Const(c.value as usize)
                             } else {
                                 return Err(format!("unknown Bits width `{id}`"));
@@ -825,7 +825,7 @@ fn method_turbofish_const(
                     let id = tp.path.segments[0].ident.to_string();
                     if let Some(v) = state.const_values.get(&id) {
                         ArrayLen::Const(*v as usize)
-                    } else if let Some(c) = const_lookup(shared, &id) {
+                    } else if let Some(c) = const_lookup(shared, &id).filter(|c| c.value_known) {
                         ArrayLen::Const(c.value as usize)
                     } else {
                         return Err(format!("unknown const `{id}` in method turbofish"));
@@ -3669,6 +3669,58 @@ fn subst_ty_simple(ty: &Ty, map: &FastMap<String, Ty>) -> Ty {
     }
 }
 
+/// Lower a module const reference. Scalar consts the
+/// frontend evaluator resolved are immediates; non-scalar
+/// consts and scalar consts whose initializer did not
+/// evaluate (e.g. `privileged_isa_version_ge(..)` const-fn
+/// calls, whose placeholder value is 0) are read through
+/// the `__cl_const_*` stub shim, which copies the real
+/// value out of the stub crate.
+fn lower_const_value(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &crate::model::ConstDef,
+) -> Result<Val, String> {
+    let ty = rewrite_ty_struct_insts(&c.ty, &shared.model.structs);
+    if ty.is_scalar() && c.value_known {
+        let v = emit_iconst(builder, &ty, c.value)?;
+        return Ok(Val {
+            ty,
+            kind: ValKind::Scalar(v),
+        });
+    }
+    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let fname = format!("__cl_const_{}", crate::layouts::sanitize(&c.name));
+    let _ = call_extern(
+        builder,
+        module,
+        shared,
+        &fname,
+        &[types::I64],
+        &[],
+        &[addr],
+    )?;
+    if ty.is_scalar() {
+        let v = load_scalar(
+            builder,
+            &Val {
+                ty: ty.clone(),
+                kind: ValKind::Addr(addr),
+            },
+        )?;
+        return Ok(Val {
+            ty,
+            kind: ValKind::Scalar(v),
+        });
+    }
+    Ok(Val {
+        ty,
+        kind: ValKind::Addr(addr),
+    })
+}
+
 fn lower_path(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -3752,27 +3804,8 @@ fn lower_path(
                 kind: ValKind::Scalar(val),
             });
         }
-        if let Some(c) = const_lookup(shared, &name) {
-            let ty = rewrite_ty_struct_insts(&c.ty, &shared.model.structs);
-            if ty.is_scalar() {
-                let v = emit_iconst(builder, &ty, c.value)?;
-                return Ok(Val {
-                    ty,
-                    kind: ValKind::Scalar(v),
-                });
-            }
-            let addr = alloc_local(builder, state, &ty, shared.model)?;
-            let fname = format!("__cl_const_{}", crate::layouts::sanitize(&c.name));
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64],
-                &[],
-                &[addr],
-            )?;
-            return Ok(Val { ty, kind: ValKind::Addr(addr) });
+        if let Some(c) = const_lookup(shared, &name).cloned() {
+            return lower_const_value(builder, module, shared, state, &c);
         }
         if name == "None" {
             // No expected type (e.g. `let mut x = None; x = Some(..)`):
@@ -3863,16 +3896,8 @@ fn lower_path(
             .iter()
             .map(|x| x.ident.to_string())
             .collect();
-        if let Some(c) = const_lookup_path(shared, state, &segs) {
-            let ty = rewrite_ty_struct_insts(&c.ty, &shared.model.structs);
-            if ty.is_scalar() {
-                let v = emit_iconst(builder, &ty, c.value)?;
-                return Ok(Val { ty, kind: ValKind::Scalar(v) });
-            }
-            let addr = alloc_local(builder, state, &ty, shared.model)?;
-            let fname = format!("__cl_const_{}", crate::layouts::sanitize(&c.name));
-            let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[addr])?;
-            return Ok(Val { ty, kind: ValKind::Addr(addr) });
+        if let Some(c) = const_lookup_path(shared, state, &segs).cloned() {
+            return lower_const_value(builder, module, shared, state, &c);
         }
     }
     Err(format!("unsupported path {}", quote::quote!(#p)))
@@ -7075,7 +7100,7 @@ fn lower_call(
                                                 let id = tp.path.segments[0].ident.to_string();
                                                 if let Some(v) = state.const_values.get(&id) {
                                                     *v
-                                                } else if let Some(c) = const_lookup(shared, &id) {
+                                                } else if let Some(c) = const_lookup(shared, &id).filter(|c| c.value_known) {
                                                     c.value
                                                 } else {
                                                     return Err(format!(
@@ -12281,6 +12306,112 @@ fn struct_field_addr(
 }
 
 
+/// Whether evaluating `pat`'s condition dereferences the
+/// scrutinee address (as opposed to a wildcard/binding, which
+/// always matches and emits no test). Used to decide whether a
+/// nested pattern test must be guarded by the outer variant
+/// test: the enum field-extraction shim returns null for a
+/// non-matching variant, and an Option/Result payload temp is
+/// uninitialized for the other variant, so an unguarded nested
+/// test (e.g. `VMTYPE { f2: Vmlsop::VLM, .. }` against any
+/// other `Instruction`) dereferences null/garbage.
+fn pat_needs_test(
+    shared: &Shared,
+    state: &State,
+    pat: &syn::Pat,
+    ty: &Ty,
+) -> Result<bool, String> {
+    match pat {
+        syn::Pat::Wild(_) => Ok(false),
+        syn::Pat::Ident(pi) => {
+            if let Some((_, sub)) = &pi.subpat {
+                return pat_needs_test(shared, state, sub, ty);
+            }
+            let name = pi.ident.to_string();
+            if ty.is_option() && name == "None" {
+                return Ok(true);
+            }
+            if ty.is_enum() {
+                let ename = match ty {
+                    Ty::Enum(n) | Ty::EnumInst(n, _) => n,
+                    _ => unreachable!(),
+                };
+                if shared
+                    .model
+                    .enums
+                    .get(ename)
+                    .map(|ed| ed.variants.iter().any(|v| v == &name))
+                    .unwrap_or(false)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(const_pat_value(shared, state, &name)?.is_some())
+        }
+        syn::Pat::Or(po) => {
+            for case in &po.cases {
+                if pat_needs_test(shared, state, case, ty)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        syn::Pat::Reference(pr) => pat_needs_test(shared, state, &pr.pat, ty),
+        syn::Pat::Type(pt) => pat_needs_test(shared, state, &pt.pat, ty),
+        syn::Pat::Tuple(tp) => {
+            let elems = ty.tuple_elems().map(|e| e.to_vec()).unwrap_or_default();
+            for (i, ep) in tp.elems.iter().enumerate() {
+                let ety = elems.get(i).cloned().unwrap_or(Ty::Unknown);
+                if pat_needs_test(shared, state, ep, &ety)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
+}
+
+/// Short-circuit `acc && inner`: evaluate `inner` only when
+/// `acc` holds. Pattern conditions cannot be combined with a
+/// plain `band` when the inner test dereferences an address
+/// that is only valid under the outer test (see
+/// `pat_needs_test`).
+fn pat_cond_and<F>(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    acc: Value,
+    inner: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(
+        &mut FunctionBuilder,
+        &mut ObjectModule,
+        &mut Shared,
+        &mut State,
+    ) -> Result<Option<Value>, String>,
+{
+    let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+    let inner_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    let zero = builder.ins().iconst(types::I8, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero, res_addr, 0);
+    builder.ins().brif(acc, inner_block, &[], done_block, &[]);
+    switch_block(builder, state, inner_block);
+    let c = inner(builder, module, shared, state)?;
+    let v = match c {
+        Some(v) => v,
+        None => builder.ins().iconst(types::I8, 1),
+    };
+    builder.ins().store(MemFlagsData::trusted(), v, res_addr, 0);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+    Ok(builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0))
+}
+
 /// Condition under which `pat` matches the value of type `ty`
 /// at `addr`; None means always matches. Supports tuple
 /// patterns of Option/literal/wildcard/binding elements, e.g.
@@ -12430,8 +12561,45 @@ fn pat_cond_inner(
         syn::Pat::TupleStruct(ts) => {
             let vname = ts.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
             if let Some(disc) = variant_disc_cond(builder, module, shared, ty, addr, &vname)? {
-                // Inner pattern condition on the payload.
+                // Inner pattern condition on the payload. The
+                // payload temp is uninitialized when the
+                // discriminant does not match, so a testing
+                // inner pattern must be guarded by `disc`.
                 if let Some(ep) = ts.elems.first() {
+                    let elem_ty = match ty {
+                        Ty::Option(e) => (**e).clone(),
+                        Ty::Result(ok, err) => {
+                            if vname == "Ok" {
+                                (**ok).clone()
+                            } else {
+                                (**err).clone()
+                            }
+                        }
+                        _ => Ty::Unknown,
+                    };
+                    if pat_needs_test(shared, state, ep, &elem_ty)? {
+                        let ty = ty.clone();
+                        let vname = vname.clone();
+                        let ep = ep.clone();
+                        let acc = pat_cond_and(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            disc,
+                            move |builder, module, shared, state| {
+                                match payload_tmp(
+                                    builder, module, shared, state, &ty, addr, &vname,
+                                )? {
+                                    Some((elem, tmp)) => {
+                                        pat_cond(builder, module, shared, state, &ep, &elem, tmp)
+                                    }
+                                    None => Ok(None),
+                                }
+                            },
+                        )?;
+                        return Ok(Some(acc));
+                    }
                     if let Some((elem, tmp)) =
                         payload_tmp(builder, module, shared, state, ty, addr, &vname)?
                     {
@@ -12458,7 +12626,50 @@ fn pat_cond_inner(
                     &ekey,
                     &Val { ty: ty.clone(), kind: ValKind::Addr(addr) },
                 )?;
-                let mut acc = builder.ins().icmp(IntCC::Equal, actual, tag);
+                let acc = builder.ins().icmp(IntCC::Equal, actual, tag);
+                // Field addresses are null when the variant
+                // does not match; guard testing subpatterns.
+                let mut needs_guard = false;
+                for (i, ep) in ts.elems.iter().enumerate() {
+                    let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
+                    if pat_needs_test(shared, state, ep, &fty)? {
+                        needs_guard = true;
+                        break;
+                    }
+                }
+                if needs_guard {
+                    let elems: Vec<syn::Pat> = ts.elems.iter().cloned().collect();
+                    let acc = pat_cond_and(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        acc,
+                        move |builder, module, shared, state| {
+                            let mut inner: Option<Value> = None;
+                            for (i, ep) in elems.iter().enumerate() {
+                                if matches!(ep, syn::Pat::Wild(_)) {
+                                    continue;
+                                }
+                                let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
+                                let faddr = enum_field_addr(
+                                    builder, module, shared, &ekey, &vname, i, addr,
+                                )?;
+                                if let Some(c) =
+                                    pat_cond(builder, module, shared, state, ep, &fty, faddr)?
+                                {
+                                    inner = Some(match inner {
+                                        Some(prev) => builder.ins().band(prev, c),
+                                        None => c,
+                                    });
+                                }
+                            }
+                            Ok(inner)
+                        },
+                    )?;
+                    return Ok(Some(acc));
+                }
+                let mut acc = acc;
                 for (i, ep) in ts.elems.iter().enumerate() {
                     if matches!(ep, syn::Pat::Wild(_)) {
                         continue;
@@ -12510,7 +12721,13 @@ fn pat_cond_inner(
                     &ekey,
                     &Val { ty: ty.clone(), kind: ValKind::Addr(addr) },
                 )?;
-                let mut acc = builder.ins().icmp(IntCC::Equal, actual, tag);
+                let acc = builder.ins().icmp(IntCC::Equal, actual, tag);
+                // Resolve fields up front (errors must not be
+                // hidden inside the guarded block), then guard
+                // testing subpatterns: field addresses are
+                // null when the variant does not match.
+                let mut resolved: Vec<(usize, Ty, syn::Pat)> = Vec::new();
+                let mut needs_guard = false;
                 for fp in &ps.fields {
                     let member = match &fp.member {
                         syn::Member::Named(id) => id.to_string(),
@@ -12520,10 +12737,43 @@ fn pat_cond_inner(
                         return Err(format!("unknown field `{member}` in variant `{vname}`"));
                     };
                     let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
-                    let faddr = enum_field_addr(builder, module, shared, &ekey, &vname, i, addr)?;
-                    if let Some(c) =
-                        pat_cond(builder, module, shared, state, &fp.pat, &fty, faddr)?
-                    {
+                    if pat_needs_test(shared, state, &fp.pat, &fty)? {
+                        needs_guard = true;
+                    }
+                    resolved.push((i, fty, (*fp.pat).clone()));
+                }
+                if needs_guard {
+                    let acc = pat_cond_and(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        acc,
+                        move |builder, module, shared, state| {
+                            let mut inner: Option<Value> = None;
+                            for (i, fty, pat) in &resolved {
+                                let faddr = enum_field_addr(
+                                    builder, module, shared, &ekey, &vname, *i, addr,
+                                )?;
+                                if let Some(c) =
+                                    pat_cond(builder, module, shared, state, pat, fty, faddr)?
+                                {
+                                    inner = Some(match inner {
+                                        Some(prev) => builder.ins().band(prev, c),
+                                        None => c,
+                                    });
+                                }
+                            }
+                            Ok(inner)
+                        },
+                    )?;
+                    return Ok(Some(acc));
+                }
+                let mut acc = acc;
+                for (i, fty, pat) in &resolved {
+                    let faddr =
+                        enum_field_addr(builder, module, shared, &ekey, &vname, *i, addr)?;
+                    if let Some(c) = pat_cond(builder, module, shared, state, pat, fty, faddr)? {
                         acc = builder.ins().band(acc, c);
                     }
                 }
@@ -13733,7 +13983,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "32";
+pub(crate) const CACHE_VERSION: &str = "34";
 
 
 
@@ -14054,7 +14304,7 @@ fn context_hash(model: &Model) -> u64 {
         }
     }
     for (name, c) in &model.consts {
-        let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+        let _ = write!(s, "C{}:{}:{}:{};", name, c.ty.key(), c.value, c.value_known);
     }
     for (name, c) in &model.components {
         let _ = write!(s, "K{}|{}|{}|{}|{}|{}|", name, c.module_path.join("::"), c.rust_path, c.rust_name, c.synth, c.is_generic);
@@ -14842,7 +15092,7 @@ impl DepCtx {
         }
         for (name, c) in &model.consts {
             s.clear();
-            let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+            let _ = write!(s, "C{}:{}:{}:{};", name, c.ty.key(), c.value, c.value_known);
             let mut refs = FastSet::default();
             let mut keys = FastSet::default();
             dep_ty_refs(&c.ty, &mut refs, &mut keys);

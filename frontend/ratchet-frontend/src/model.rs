@@ -3234,7 +3234,11 @@ fn parse_model_inner(
     {
         let mut first: FastMap<String, (Ty, i128)> = FastMap::default();
         for (_, name, cd) in &const_defs {
-            if !cd.ty.is_scalar() {
+            if !cd.ty.is_scalar() || !cd.value_known {
+                // Unknown-value consts are read through a
+                // per-definition stub shim, so duplicates
+                // must not share a key even when their
+                // placeholder values agree.
                 const_differ.insert(name.clone());
             }
             match first.get(name) {
@@ -5132,8 +5136,15 @@ impl Model {
     }
 
     pub fn const_vals(&self) -> FastMap<String, i128> {
+        // Only consts the frontend evaluator resolved: an
+        // unevaluated initializer's placeholder 0 must not
+        // leak into const-generic arguments or const
+        // expressions (those fall back honestly instead).
+        // Ordinary expression uses read the real value
+        // through the `__cl_const_*` stub shim.
         self.consts
             .iter()
+            .filter(|(_, v)| v.value_known)
             .map(|(k, v)| (k.clone(), v.value))
             .collect()
     }
