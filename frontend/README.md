@@ -121,8 +121,10 @@ test binary.
 - Incremental caches (exact-keyed; corrupt/stale = miss; each disableable
   via `RATCHET_FRONTEND_NO_*_CACHE=1`): per-function codegen cache under
   `<out_dir>/.ratchet-cache` including negative caching of lowering
-  failures and plain methods; header/body split parse cache (warm emit
-  syn-parses headers only, bodies materialize on codegen cache miss);
+  failures and plain methods; header/body split parse cache shared
+  under `~/.cache/ratchet-frontend/parse` (warm and fresh-dir emits
+  syn-parse headers only, bodies materialize on codegen cache miss;
+  `RATCHET_FRONTEND_NO_SHARED_PARSE_CACHE=1` keeps it per-output);
   derive-expansion cache shared under `~/.cache/ratchet-frontend/expand`,
   keyed by item text plus expander source hash; per-module patch cache
   with name-based dependency hashes, shared per-key under

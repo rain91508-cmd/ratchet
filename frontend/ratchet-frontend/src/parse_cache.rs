@@ -174,14 +174,44 @@ pub fn cache_enabled() -> bool {
     std::env::var_os("RATCHET_FRONTEND_NO_PARSE_CACHE").is_none()
 }
 
+/// Fragment storage dir: shared across output dirs
+/// ($XDG_CACHE_HOME or ~/.cache, ratchet-frontend/parse,
+/// like the expand/module caches), so a fresh output dir
+/// still parses headers only instead of full-parsing
+/// every file (~3s on Nova TB). Fragments are keyed by
+/// canonical path + file content hash and validated
+/// against a full syn parse at build; decode re-checks
+/// version, file hash, and checksum, so sharing carries
+/// the same trust as the per-output cache did. Override
+/// with RATCHET_FRONTEND_PARSE_CACHE_DIR; disable sharing
+/// (per-output dir) with
+/// RATCHET_FRONTEND_NO_SHARED_PARSE_CACHE=1.
+fn fragment_dir(cache_dir: &Path) -> PathBuf {
+    if std::env::var_os("RATCHET_FRONTEND_NO_SHARED_PARSE_CACHE").is_none() {
+        if let Some(d) = std::env::var_os("RATCHET_FRONTEND_PARSE_CACHE_DIR") {
+            return PathBuf::from(d);
+        }
+        if let Some(x) = std::env::var_os("XDG_CACHE_HOME") {
+            if !x.is_empty() {
+                return PathBuf::from(x).join("ratchet-frontend/parse");
+            }
+        }
+        if let Some(h) = std::env::var_os("HOME") {
+            if !h.is_empty() {
+                return PathBuf::from(h).join(".cache/ratchet-frontend/parse");
+            }
+        }
+    }
+    cache_dir.join("parse")
+}
+
 fn fragment_path(cache_dir: &Path, canon: &Path, file_hash: u64) -> PathBuf {
     let mut h = FastHasher::new();
     h.write_str(&canon.to_string_lossy());
     // Per-content files: a toggle edit (A->B->A) hits the
     // retained fragment instead of re-splitting/re-parsing
     // the file after a session restart.
-    cache_dir
-        .join("parse")
+    fragment_dir(cache_dir)
         .join(format!("{:016x}_{file_hash:016x}.frag", h.finish()))
 }
 
@@ -573,9 +603,9 @@ fn store_fragment(
                     }
                 })
                 .collect();
-            if files.len() > 2048 {
+            if files.len() > 8192 {
                 files.sort_by_key(|(t, _)| *t);
-                for (_, p) in &files[..files.len() - 2048] {
+                for (_, p) in &files[..files.len() - 8192] {
                     let _ = std::fs::remove_file(p);
                 }
             }

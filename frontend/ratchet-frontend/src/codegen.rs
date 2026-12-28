@@ -495,6 +495,54 @@ fn emit_iconst(builder: &mut FunctionBuilder, ty: &Ty, value: i128) -> Result<Va
     Ok(builder.ins().iconst(cty, value as i64))
 }
 
+/// Memo for approx_size/approx_align enum/struct arms:
+/// a payload enum's size walks every variant field, and
+/// size_of_ty falls back to it per copy, so a helper
+/// copying Option<Instruction> (hundreds of variants)
+/// recomputed it thousands of times. Keyed by the model
+/// header/foreign hashes (struct/enum defs are header
+/// items; specialized defs are keyed by mangled name,
+/// which encodes their args) plus def counts; a key
+/// change resets the single-entry memo. Thread-local:
+/// each codegen worker has its own model.
+fn approx_memo(model: &Model, kind: u8, name: &str, compute: impl FnOnce() -> usize) -> usize {
+    thread_local! {
+        static MEMO: std::cell::RefCell<
+            Option<((u64, u64, usize, usize), FastMap<String, [Option<usize>; 4]>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    let model_key = (
+        model.header_hash,
+        model.foreign_hash,
+        model.structs.len(),
+        model.enums.len(),
+    );
+    let hit = MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.as_mut() {
+            Some((k, map)) if *k == model_key => {
+                map.get(name).and_then(|slots| slots[kind as usize])
+            }
+            _ => {
+                *m = Some((model_key, FastMap::default()));
+                None
+            }
+        }
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let v = compute();
+    MEMO.with(|m| {
+        if let Some((k, map)) = m.borrow_mut().as_mut() {
+            if *k == model_key {
+                map.entry(name.to_string()).or_insert([None; 4])[kind as usize] = Some(v);
+            }
+        }
+    });
+    v
+}
+
 fn approx_size(ty: &Ty, model: &Model) -> usize {
     match ty {
         Ty::Unit => 0,
@@ -504,42 +552,46 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Enum(name) | Ty::EnumInst(name, _) => {
             // Tag + largest variant payload; a flat 8 underestimates
             // payload enums and lets locals overwrite neighbours.
-            model
-                .enums
-                .get(name)
-                .map(|ed| {
-                    let payload = ed
-                        .variant_fields
-                        .values()
-                        .map(|fs| fs.iter().map(|f| approx_size(f, model)).sum::<usize>())
-                        .max()
-                        .unwrap_or(0);
-                    align_up(8 + payload, 8)
-                })
-                .unwrap_or(64)
+            approx_memo(model, 0, name, || {
+                model
+                    .enums
+                    .get(name)
+                    .map(|ed| {
+                        let payload = ed
+                            .variant_fields
+                            .values()
+                            .map(|fs| fs.iter().map(|f| approx_size(f, model)).sum::<usize>())
+                            .max()
+                            .unwrap_or(0);
+                        align_up(8 + payload, 8)
+                    })
+                    .unwrap_or(64)
+            })
         }
         // Composite structs (e.g. O3Core<..> of CompHandles) can
         // far exceed one local slot; sum the specialized def's
         // fields (keyed by mangled name) instead of guessing.
         Ty::StructInst(_, _, _) | Ty::Struct(_) => {
             let key = ty.key();
-            let mangled = key.strip_prefix("s_").unwrap_or(&key);
-            model
-                .structs
-                .get(mangled)
-                .map(|sd| {
-                    let mut off = 0usize;
-                    let mut maxa = 1usize;
-                    for f in &sd.fields {
-                        let sz = approx_size(&f.ty, model);
-                        let al = approx_align(&f.ty, model);
-                        off = align_up(off, al);
-                        off += sz;
-                        maxa = maxa.max(al);
-                    }
-                    align_up(off, maxa)
-                })
-                .unwrap_or(64)
+            let mangled = key.strip_prefix("s_").unwrap_or(&key).to_string();
+            approx_memo(model, 1, &mangled, || {
+                model
+                    .structs
+                    .get(&mangled)
+                    .map(|sd| {
+                        let mut off = 0usize;
+                        let mut maxa = 1usize;
+                        for f in &sd.fields {
+                            let sz = approx_size(&f.ty, model);
+                            let al = approx_align(&f.ty, model);
+                            off = align_up(off, al);
+                            off += sz;
+                            maxa = maxa.max(al);
+                        }
+                        align_up(off, maxa)
+                    })
+                    .unwrap_or(64)
+            })
         }
         Ty::Array(e, n) => approx_size(e, model) * n.const_val().unwrap_or(64),
         Ty::Slice(_) => 16,
@@ -591,31 +643,35 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Unit | Ty::Bool => 1,
         Ty::Int(i) => ((i.bits / 8) as usize).max(1),
         Ty::Float(b) => ((*b / 8) as usize).max(1),
-        Ty::Enum(name) | Ty::EnumInst(name, _) => model
-            .enums
-            .get(name)
-            .map(|ed| {
-                ed.variant_fields
-                    .values()
-                    .flat_map(|fs| fs.iter())
-                    .map(|f| approx_align(f, model))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1)
-            })
-            .unwrap_or(8),
+        Ty::Enum(name) | Ty::EnumInst(name, _) => approx_memo(model, 2, name, || {
+            model
+                .enums
+                .get(name)
+                .map(|ed| {
+                    ed.variant_fields
+                        .values()
+                        .flat_map(|fs| fs.iter())
+                        .map(|f| approx_align(f, model))
+                        .max()
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .unwrap_or(8)
+        }),
         Ty::StructInst(_, _, _) => 8,
-        Ty::Struct(n) => model
-            .structs
-            .get(n)
-            .map(|sd| {
-                sd.fields
-                    .iter()
-                    .map(|f| approx_align(&f.ty, model))
-                    .max()
-                    .unwrap_or(1)
-            })
-            .unwrap_or(8),
+        Ty::Struct(n) => approx_memo(model, 3, n, || {
+            model
+                .structs
+                .get(n)
+                .map(|sd| {
+                    sd.fields
+                        .iter()
+                        .map(|f| approx_align(&f.ty, model))
+                        .max()
+                        .unwrap_or(1)
+                })
+                .unwrap_or(8)
+        }),
         Ty::Array(e, _) => approx_align(e, model),
         Ty::Slice(_) => 8,
         Ty::Vec(_) => 8,
@@ -1425,6 +1481,28 @@ fn scan_vec_pushes(
     state: &mut State,
     block: &syn::Block,
 ) -> FastMap<String, Ty> {
+    // The result is only consulted for a direct
+    // unannotated `let x = Vec::new()` / `VecDeque::new()`
+    // in this block (see lower_let); without one the
+    // subtree walk is pure waste. Nested blocks re-scanned
+    // their whole subtree, which is quadratic on deep
+    // sail if/match nests (encdec: ~500k walk nodes).
+    let has_candidate = block.stmts.iter().any(|stmt| {
+        let syn::Stmt::Local(local) = stmt else { return false };
+        if !matches!(&local.pat, syn::Pat::Ident(_)) {
+            return false;
+        }
+        let Some(init) = &local.init else { return false };
+        matches!(&*init.expr, syn::Expr::Call(c)
+            if matches!(&*c.func, syn::Expr::Path(p)
+                if p.path.segments.len() == 2
+                    && p.path.segments[1].ident == "new"
+                    && (p.path.segments[0].ident == "Vec"
+                        || p.path.segments[0].ident == "VecDeque")))
+    });
+    if !has_candidate {
+        return FastMap::default();
+    }
     // Manual recursive walk in source order, maintaining scratch
     // bindings in state (caller pushes/pops the scope).
     fn walk_expr(
@@ -1767,6 +1845,17 @@ fn scan_inferred_lets(
     block: &syn::Block,
     expected: Option<&Ty>,
 ) -> FastMap<String, Ty> {
+    // Only consulted for a direct unannotated ident let
+    // in this block (see lower_let); without one, skip
+    // the subtree return/assign scans (quadratic on deep
+    // sail nests, like scan_vec_pushes).
+    let has_candidate = block.stmts.iter().any(|stmt| {
+        matches!(stmt, syn::Stmt::Local(local)
+            if matches!(&local.pat, syn::Pat::Ident(_)))
+    });
+    if !has_candidate {
+        return FastMap::default();
+    }
     let mut out: FastMap<String, Ty> = FastMap::default();
     fn path_name(e: &syn::Expr) -> Option<String> {
         match e {
@@ -14620,6 +14709,63 @@ fn find_helper_def<'a>(model: &'a Model, inst: &HelperInstance) -> Option<&'a He
     model.helper_fns.get(&inst.name)
 }
 
+/// Name map for a helper's module: parent module names
+/// (definitions the pure submodule uses via `super::`)
+/// overlaid with the pure submodule's own imports, which
+/// win on conflict (duplicate consts imported
+/// differently). Memoized per module path: rebuilding it
+/// cloned both maps for every helper job. Keyed by the
+/// model header/foreign hashes like approx_memo (module
+/// maps derive from header imports); a key change resets
+/// the single-entry memo.
+fn merged_name_map(
+    model: &Model,
+    module_path: &[String],
+) -> std::rc::Rc<FastMap<String, String>> {
+    thread_local! {
+        static MEMO: std::cell::RefCell<
+            Option<((u64, u64), FastMap<Vec<String>, std::rc::Rc<FastMap<String, String>>>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    let model_key = (model.header_hash, model.foreign_hash);
+    let hit = MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.as_mut() {
+            Some((k, map)) if *k == model_key => map.get(module_path).cloned(),
+            _ => {
+                *m = Some((model_key, FastMap::default()));
+                None
+            }
+        }
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let mut merged: FastMap<String, String> = FastMap::default();
+    if module_path.last().map(|x| x.as_str()) == Some("pure") {
+        let parent = &module_path[..module_path.len() - 1];
+        if let Some(m) = model.module_maps.get(parent) {
+            for (k, v) in m.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(m) = model.module_maps.get(module_path) {
+        for (k, v) in m.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let merged = std::rc::Rc::new(merged);
+    MEMO.with(|m| {
+        if let Some((k, map)) = m.borrow_mut().as_mut() {
+            if *k == model_key {
+                map.insert(module_path.to_vec(), merged.clone());
+            }
+        }
+    });
+    merged
+}
+
 fn compile_helper_fn(
     module: &mut ObjectModule,
     shared: &mut Shared,
@@ -14720,29 +14866,9 @@ fn compile_helper_fn(
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
     };
-    {
-        // Pure helpers: parent module names (definitions the
-        // pure submodule uses via `super::`) overlaid with the
-        // pure submodule's own imports, which win on conflict
-        // (duplicate consts imported differently).
-        let mut merged: FastMap<String, String> = FastMap::default();
-        if state.module_path.last().map(|x| x.as_str()) == Some("pure")
-        {
-            let parent = &state.module_path[..state.module_path.len() - 1];
-            if let Some(m) = shared.model.module_maps.get(parent) {
-                for (k, v) in m.iter() {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        if let Some(m) = shared.model.module_maps.get(&state.module_path) {
-            for (k, v) in m.iter() {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        crate::types::set_name_map(std::rc::Rc::new(merged));
-    }
+    crate::types::set_name_map(merged_name_map(shared.model, &state.module_path));
     let body = helper.body.as_ref().ok_or("helper has no body")?;
+    let t_lower = std::time::Instant::now();
     bind_params_copy(&mut builder, module, shared, &mut state, &concrete_args, &arg_ptrs, body)?;
     let body_val = lower_block(&mut builder, module, shared, &mut state, body, Some(concrete_ret))?;
     if !state.terminated {
@@ -14757,8 +14883,19 @@ fn compile_helper_fn(
         builder.seal_block(*b);
     }
     builder.finalize(module.target_config());
+    let t_define = std::time::Instant::now();
     if let Err(e) = module.define_function(fid, &mut ctx) {
         return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+    }
+    if std::env::var_os("RATCHET_FRONTEND_JOB_TIMING").is_some()
+        && t_lower.elapsed().as_secs_f64() > 0.05
+    {
+        eprintln!(
+            "phase {} lower {:.3} define {:.3}",
+            fname,
+            t_define.duration_since(t_lower).as_secs_f64(),
+            t_define.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }
@@ -15076,6 +15213,16 @@ fn frontend_jobs() -> usize {
         .min(8)
 }
 
+/// Misses needed to spawn the worker pool (workers
+/// re-parse the model, ~1.1s CPU each on Nova TB).
+/// RATCHET_FRONTEND_SPAWN_THRESHOLD overrides.
+fn spawn_threshold() -> usize {
+    std::env::var("RATCHET_FRONTEND_SPAWN_THRESHOLD")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(256)
+}
+
 /// One compilable unit, identified by name so a worker
 /// can find it in its own model. All fields are owned
 /// Send data; no syn nodes cross threads.
@@ -15232,6 +15379,7 @@ fn run_job(
     layouts: &LayoutPlan,
     job: &Job,
 ) -> JobOutcome {
+    let t_job = std::time::Instant::now();
     let mut attempt_stack = job.stack;
     let compiled = loop {
         set_stack_size(attempt_stack);
@@ -15247,6 +15395,21 @@ fn run_job(
         }
     };
     set_stack_size(STACK_SIZE);
+    if std::env::var_os("RATCHET_FRONTEND_JOB_TIMING").is_some() {
+        let label = match &job.kind {
+            JobKind::Action { comp, idx } => format!("action {comp}#{idx}"),
+            JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
+            JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
+            JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
+        };
+        eprintln!(
+            "job {:.4} {} stack={} ok={}",
+            t_job.elapsed().as_secs_f64(),
+            label,
+            attempt_stack,
+            compiled.is_ok()
+        );
+    }
     (compiled, attempt_stack)
 }
 
@@ -15469,16 +15632,20 @@ struct EmitCtx<'a> {
 
 impl EmitCtx<'_> {
     /// Parallel batch if worthwhile: pool already up and
-    /// at least 8 misses, or at least 1024 misses (worth
-    /// spawning workers that must re-parse the model;
-    /// Nova actions are 571 misses / 1.8s serial and do
-    /// not pay for worker parse, helpers are 1675 / 15s).
-    /// Warm/shim edits (a handful of misses) stay serial
-    /// and never spawn.
+    /// at least 8 misses, or at least spawn_threshold()
+    /// misses (worth spawning workers that must re-parse
+    /// the model). The threshold is 256, not the old
+    /// 1024: spawning at the actions section (Nova 571
+    /// misses) overlaps worker parse with action compiles
+    /// and leaves the pool warm for plain methods and
+    /// helpers (~1.2s off clean emit on the 1.5-CPU VM;
+    /// more on a real multicore host). Warm/shim edits
+    /// (a handful of misses) stay serial and never spawn.
     fn run_misses(&mut self, jobs: Vec<Job>) -> Vec<JobOutcome> {
         let parallel = self.jobs > 1
             && self.source.is_some()
-            && ((self.pool.is_some() && jobs.len() >= 8) || jobs.len() >= 128);
+            && ((self.pool.is_some() && jobs.len() >= 8)
+                || jobs.len() >= spawn_threshold());
         if parallel {
             if self.pool.is_none() {
                 let source = self.source.unwrap();
@@ -15498,10 +15665,11 @@ impl EmitCtx<'_> {
         let miss_idx: Vec<usize> = (0..n)
             .filter(|&i| matches!(entries[i].init, EntryInit::Miss(_)))
             .collect();
+        let spawn_threshold = spawn_threshold();
         let parallel = self.jobs > 1
             && self.source.is_some()
             && ((self.pool.is_some() && miss_idx.len() >= 8)
-                || (allow_spawn && miss_idx.len() >= 1024));
+                || (allow_spawn && miss_idx.len() >= spawn_threshold));
         // Compile misses (parallel when worthwhile, else
         // serial in entry order). Results are identical
         // either way: fault codes depend only on entry
