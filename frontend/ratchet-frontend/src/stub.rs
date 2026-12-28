@@ -1141,7 +1141,11 @@ struct SourceManifest {
 
 fn frontend_version() -> String {
     format!(
-        "{}:{}:{}:{}:{:016x}:{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{:016x}:{}:{}:{}:{}:{}",
+        // Binary version stamp (release version + git
+        // hash): a frontend upgrade must not take the
+        // manifest fast path and keep stale output.
+        crate::VERSION,
         crate::codegen::CACHE_VERSION,
         STUB_SIGNATURE_VERSION,
         SPLIT_RENDER_CACHE_VERSION,

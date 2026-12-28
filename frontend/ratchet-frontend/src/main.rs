@@ -12,6 +12,18 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+/// Binary version stamp: release version (tag, via
+/// RATCHET_RELEASE_VERSION at build time, else the crate
+/// version) plus the git hash the binary was built from.
+/// Included in the emit manifest version (stub.rs) so a
+/// frontend upgrade invalidates the manifest fast path.
+pub(crate) const VERSION: &str = concat!(
+    env!("RATCHET_RELEASE_VERSION"),
+    " (",
+    env!("RATCHET_GIT_HASH"),
+    ")"
+);
+
 fn usage() -> ! {
     eprintln!("usage: ratchet-frontend emit <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend run  <model.rs> <out_dir> [extra.rs]");
@@ -24,6 +36,7 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
+    eprintln!("       ratchet-frontend --version");
     std::process::exit(2);
 }
 
@@ -251,6 +264,10 @@ fn watch(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    if matches!(cmd, "--version" | "-V" | "version") {
+        println!("ratchet-frontend {VERSION}");
+        return;
+    }
     let model = args
         .get(2)
         .map(PathBuf::from)

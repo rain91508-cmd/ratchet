@@ -5,9 +5,32 @@ Custom CL frontend: parses CL model source with `syn`, reuses
 to a Cranelift ELF object, and emits a plain-Rust stub crate that rustc
 compiles and links with the testbench and `ratchet` runtime.
 
+## Install
+
+`ratchet-frontend` (this Variant B frontend) is the headline
+binary of a ratchet release, shipped with the `cargo-ratchet`
+wrapper. Download the tarball for your platform from the
+[GitHub releases](https://github.com/rain91508-cmd/ratchet/releases)
+(`ratchet-<version>-<target>.tar.gz`, targets
+`x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`, each
+with a `.sha256` sidecar), then:
+
+```sh
+tar xzf ratchet-<version>-<target>.tar.gz
+# put both binaries on PATH, keeping them in the same directory:
+export PATH="$PWD/ratchet-<version>-<target>:$PATH"
+ratchet-frontend --version   # e.g. ratchet-frontend 0.1.0 (abc123def456)
+cargo ratchet --version
+```
+
+The version stamp (release version + git hash) is included in
+the emit manifest version, so upgrading the binary never
+reuses stale emit output via the manifest fast path.
+
 ## Usage
 
-Build the release binary (the default for `cargo ratchet` and CI):
+Or build the release binary from source (the default for
+`cargo ratchet` and CI):
 
 ```sh
 cd frontend

@@ -167,10 +167,12 @@ on an unquota'd host the split crates compile in parallel.
   its components' types) would stale-hit. Oracle +
   byte-identical checks pass; this is the main correctness
   risk to review.
-- Cache invalidation on frontend-binary change is manual
-  (version constants), except the expansion cache, which
-  hashes the expander source. Emit manifest does not hash the
-  frontend binary.
+- Cache invalidation on frontend-binary change: the emit
+  manifest version includes the binary version stamp
+  (release version + git hash, `--version`), so an upgrade
+  never takes the manifest fast path; the expansion cache
+  hashes the expander source. Object/module cache keys still
+  rely on manual version constants.
 - Alias expansion is name-keyed: ambiguous alias names refuse
   rather than guess; alias instantiations referenced only from
   method bodies honest-fallback.

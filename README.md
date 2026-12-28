@@ -34,6 +34,16 @@ compiler/check-fixtures.sh   # driver rejection/acceptance fixtures
 Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
 Agents writing UVM-style tests: see `skills/ratchet-uvm-verify/SKILL.md`.
 
+## Release binaries
+
+The headline binary of a release is `ratchet-frontend`, the
+Variant B CL frontend (custom frontend compiling CL action
+bodies to Cranelift objects plus a plain-Rust stub for rustc),
+shipped with the `cargo-ratchet` wrapper. Prebuilt tarballs
+(linux x86_64, macOS arm64, with sha256 checksums) are attached
+to [GitHub releases](https://github.com/rain91508-cmd/ratchet/releases)
+on `v*` tags; install and usage: `frontend/README.md`.
+
 ## Using Ratchet from a model crate
 
 A model crate outside this workspace needs three things in its

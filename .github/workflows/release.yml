@@ -1,0 +1,92 @@
+# Release binaries: the headline artifact is
+# ratchet-frontend (the Variant B CL frontend), plus the
+# cargo-ratchet wrapper, packaged per target as
+# ratchet-<version>-<target>.tar.gz with a .sha256 sidecar.
+#
+# Push a v* tag to build and attach the tarballs to a
+# GitHub release. workflow_dispatch is a dry run: it
+# builds and packages the same tarballs and uploads them
+# as workflow artifacts, without creating a release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for the dry-run tarballs"
+        required: false
+        default: "v0.0.0-dry-run"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so build.rs can stamp the git hash.
+          fetch-depth: 0
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${version#v}" >> "$GITHUB_OUTPUT"
+      # rust-toolchain.toml pins stable exactly; rustup on
+      # the runner installs it on first cargo invocation.
+      - name: Build release binaries
+        working-directory: frontend
+        env:
+          RATCHET_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          RATCHET_GIT_HASH: ${{ github.sha }}
+        run: cargo build --release --locked -p ratchet-frontend --bins
+      - name: Smoke test --version
+        run: |
+          frontend/target/release/ratchet-frontend --version
+          frontend/target/release/cargo-ratchet --version
+      - name: Package tarball
+        run: |
+          scripts/package-release.sh \
+            "${{ steps.version.outputs.version }}" \
+            "${{ matrix.target }}" \
+            frontend/target/release \
+            dist
+          ls -l dist
+      - name: Upload dry-run artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratchet-${{ steps.version.outputs.version }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Attach to GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          if ! gh release view "$version" >/dev/null 2>&1; then
+            gh release create "$version" \
+              --title "ratchet $version" \
+              --notes "Release binaries: \`ratchet-frontend\` (Variant B CL frontend) + \`cargo-ratchet\` wrapper, per target tarballs with sha256 checksums. See frontend/README.md for install and usage." \
+              --verify-tag
+          fi
+          gh release upload "$version" dist/* --clobber
