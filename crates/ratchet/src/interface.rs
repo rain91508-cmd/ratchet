@@ -19,7 +19,7 @@
 //! is rejected — it would break topology-is-config.
 
 use crate::summary::{Summary, Vis};
-use crate::{Caller, CompHandle, MethodRef};
+use crate::{Caller, ClOpt, CompHandle, MethodRef};
 use std::marker::PhantomData;
 
 /// Per-method summary bound: maximum count of each derived-summary
@@ -184,6 +184,9 @@ impl<M: MethodContract> ContractCaller<M> {
     }
     pub fn try_call(&self, args: M::Arg) -> Option<M::Ret> {
         self.inner.try_call(args)
+    }
+    pub fn try_call_canon(&self, args: M::Arg) -> ClOpt<M::Ret> {
+        self.try_call(args).into()
     }
     pub fn contract() -> ContractInfo {
         M::info()

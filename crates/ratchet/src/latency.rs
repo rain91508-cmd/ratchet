@@ -14,7 +14,7 @@
 use crate::trace::{
     leaf_x, LatencyTraceMeta, TraceKind, TraceLeaf, TraceSignalDef,
 };
-use crate::{Caller, CompHandle, MethodRef, Summary, Vis};
+use crate::{Caller, ClOpt, CompHandle, MethodRef, Summary, Vis};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -230,6 +230,9 @@ impl<A, R> LatencyCaller<A, R> {
     pub fn try_call(&self, args: A) -> Option<()> {
         self.inner.try_call(args)
     }
+    pub fn try_call_canon(&self, args: A) -> ClOpt<()> {
+        self.try_call(args).into()
+    }
 }
 
 impl<A, R: 'static> LatencyCaller<A, R> {
@@ -257,6 +260,9 @@ impl<A, R: 'static> LatencyCaller<A, R> {
     }
     pub fn try_resp(&self) -> Option<R> {
         self.state().borrow_mut().try_resp()
+    }
+    pub fn try_resp_canon(&self) -> ClOpt<R> {
+        self.try_resp().into()
     }
 }
 

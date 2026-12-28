@@ -198,6 +198,12 @@ impl<T: Copy> Pending<T> {
 
     /// Consume iff valid; on an invalid slot, no-op returning `None`.
     /// After it, the slot is invalid-or-consumed on every path (§3).
+    /// Canonical-layout variant used by frontend stub bodies
+    /// (batch 4): same semantics, `ClOpt` result.
+    pub fn try_consume_canon(&mut self) -> ClOpt<T> {
+        self.try_consume().into()
+    }
+
     pub fn try_consume(&mut self) -> Option<T> {
         if self.valid != 1 {
             None
@@ -899,6 +905,11 @@ impl<A, R> Caller<A, R> {
     /// `Some(retval)`; otherwise no side effects and `None`.
     /// (Spec: `bool` for unit methods, `Option<Ret>` otherwise;
     /// this encoding returns `Option<R>` uniformly.)
+    /// Canonical-layout variant used by frontend stub bodies.
+    pub fn try_call_canon(&self, args: A) -> ClOpt<R> {
+        self.try_call(args).into()
+    }
+
     pub fn try_call(&self, args: A) -> Option<R> {
         if self.rdy() {
             let f = self

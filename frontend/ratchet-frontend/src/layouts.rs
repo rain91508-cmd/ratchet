@@ -86,14 +86,14 @@ pub struct LayoutField {
     /// field (docs/FRONTEND_RUNTIME_EMIT.md, batch 3), when
     /// the type it describes has a canonical layout.
     pub canonical_value: Option<u64>,
-    /// True when `expr` is the canonical value as a frontend
-    /// literal: the field's type class is migrated, meaning
-    /// canonical layout provably equals the rustc layout the
-    /// stub still produces, so the descriptor no longer
-    /// needs a rustc `size_of!`/`offset_of!` expr. Fields of
-    /// unmigrated types keep their rustc expr during the
-    /// transition; their canonical value is exported for
-    /// the layout differential only.
+    /// True when the descriptor value is canonical and
+    /// frontend-known (batch 4c flip): typed stub layout is
+    /// canonical by construction, so the typed
+    /// `size_of!`/`offset_of!` expr value equals
+    /// `canonical_value` — hard-checked by the layout
+    /// differential — and hosts can build the descriptor
+    /// from the sidecar known value with no rustc. The expr
+    /// itself stays typed until stub deletion.
     pub migrated: bool,
 }
 
@@ -112,14 +112,12 @@ pub struct VariantLayout {
 /// ABI in docs/FRONTEND_RUNTIME_EMIT.md: declaration order,
 /// no niche packing, no field reordering, target-independent
 /// 64-bit words. `migrated` is the per-type transition flag:
-/// true only for classes whose canonical layout equals
-/// rustc's by construction (scalars, Bits, arrays / single-
-/// field structs / 0-1-tuples thereof, pointer and std
-/// Vec/String/Box headers), so their descriptor values can
-/// become frontend literals while stub shims still produce
-/// rustc-layout values. Everything else is computed and
-/// exported but keeps rustc descriptor exprs until its
-/// family is emitted against the canonical layout.
+/// true when typed stub layout equals canonical layout by
+/// construction (batch 4: repr(C) structs/enums/slots/
+/// handles, ClOpt/ClRes/ClTuple containers, transition
+/// blobs at typed sizes), so descriptor values are
+/// canonical and frontend-known. A type containing an
+/// unmigrated/uncovered component does not migrate.
 #[derive(Clone, Debug)]
 pub struct CanonicalLayout {
     pub size: u64,
@@ -368,7 +366,10 @@ impl<'m> Canon<'m> {
         field_tys: Vec<(String, Ty)>,
     ) -> Result<CanonicalLayout, String> {
         let mut sizes = Vec::with_capacity(field_tys.len());
-        let mut migrated = field_tys.len() <= 1;
+        // Batch 4c: typed layout is canonical (repr(C)
+        // struct, canonical field types), so a struct
+        // migrates when every field does.
+        let mut migrated = true;
         for (_, fty) in &field_tys {
             if ty_has_param(fty) {
                 return Err(format!(
@@ -425,6 +426,10 @@ impl<'m> Canon<'m> {
             }
         }
         let mut shapes: Vec<Vec<(u64, u64)>> = Vec::with_capacity(variants.len());
+        // Batch 4c: repr(C) enum / ClOpt / ClRes typed layout
+        // is the canonical tagged union, so it migrates when
+        // every variant field does.
+        let mut migrated = true;
         for (_, fields) in &variants {
             let mut shape = Vec::with_capacity(fields.len());
             for fty in fields {
@@ -435,6 +440,9 @@ impl<'m> Canon<'m> {
                     ));
                 }
                 let fl = self.layout(fty)?;
+                if !fl.migrated {
+                    migrated = false;
+                }
                 shape.push((fl.size, fl.align));
             }
             shapes.push(shape);
@@ -444,9 +452,7 @@ impl<'m> Canon<'m> {
         Ok(CanonicalLayout {
             size,
             align,
-            // Rustc discriminant size/placement and niche
-            // packing differ; never migrated.
-            migrated: false,
+            migrated,
             field_offsets: Vec::new(),
             variants: variants
                 .into_iter()
@@ -495,7 +501,8 @@ impl<'m> Canon<'m> {
             }
             Ty::Tuple(es) => {
                 let mut sizes = Vec::with_capacity(es.len());
-                let mut migrated = es.len() <= 1;
+                // ClTupleN repr(C) declaration order (batch 4c).
+                let mut migrated = true;
                 for e in es {
                     let el = self.layout(e)?;
                     if !el.migrated {
@@ -729,13 +736,13 @@ impl<'m> Canon<'m> {
             }),
             // CompHandle transition blob: typed repr(C)
             // {sim, id, rc} is 24/8 until the construction
-            // batch replaces it with the 16-byte handle. Not
-            // migrated yet: the descriptor keeps the typed
-            // expr, whose value is the transition size.
+            // batch replaces it with the 16-byte handle.
+            // Migrated at the transition size (batch 4c);
+            // the layout differential checks typed == 24.
             Ty::CompHandle(_) => Ok(CanonicalLayout {
                 size: 24,
                 align: 8,
-                migrated: false,
+                migrated: true,
                 field_offsets: vec![
                     ("sim".to_string(), 0),
                     ("id".to_string(), 8),
@@ -748,8 +755,8 @@ impl<'m> Canon<'m> {
             // (verified by the layout differential), so they
             // migrate; VecDeque/HashMap are transition blobs
             // at their typed std sizes until the alloc batch
-            // replaces them with arena ids, and do not
-            // migrate yet (descriptor keeps the typed expr).
+            // replaces them with arena ids, migrated at the
+            // transition size (batch 4c, differential-checked).
             Ty::Vec(_) | Ty::String => Ok(CanonicalLayout {
                 size: 24,
                 align: 8,
@@ -768,8 +775,8 @@ impl<'m> Canon<'m> {
                 field_offsets: vec![("ptr".to_string(), 0)],
                 variants: Vec::new(),
             }),
-            Ty::VecDeque(_) => Ok(CanonicalLayout::plain(32, 8, false)),
-            Ty::HashMap(_, _) => Ok(CanonicalLayout::plain(48, 8, false)),
+            Ty::VecDeque(_) => Ok(CanonicalLayout::plain(32, 8, true)),
+            Ty::HashMap(_, _) => Ok(CanonicalLayout::plain(48, 8, true)),
             // Fat pair {ptr, len}; thin reference one word.
             Ty::Slice(_) | Ty::Str => Ok(CanonicalLayout {
                 size: 16,
@@ -1108,10 +1115,13 @@ impl LayoutPlan {
             }
             let (canonical_value, migrated) =
                 field_values.get(&key).copied().unwrap_or((None, false));
-            let expr = match (migrated, canonical_value) {
-                (true, Some(v)) => format!("{v}usize"),
-                _ => expr,
-            };
+            // Batch 4c descriptor flip: migrated means the
+            // descriptor value is canonical and frontend-known
+            // (sidecar known_value). The expr stays the typed
+            // size_of/offset_of form until stub deletion: its
+            // value must equal the canonical value, which the
+            // layout differential hard-checks, so typed layout
+            // remains verified against canonical layout.
             let idx = fields.len();
             let name = sanitize(&key);
             fields.push(LayoutField { name, expr, canonical_value, migrated });
@@ -1398,7 +1408,7 @@ impl LayoutPlan {
                 }
                 Ty::Option(elem) => {
                     let ety = rust_type(elem, &model.structs);
-                    let opt_ty = format!("Option<{ety}>");
+                    let opt_ty = format!("::ratchet::ClOpt<{ety}>");
                     push(
                         format!("{prefix}.size"),
                         format!("std::mem::size_of::<{opt_ty}>()"),
@@ -1522,7 +1532,21 @@ pub fn sanitize(key: &str) -> String {
         .collect()
 }
 
+/// Typed stub type for a model type: canonical container
+/// types (batch 4c) — `Option`/`Result`/tuples become
+/// `::ratchet::ClOpt`/`ClRes`/`ClTupleN`, whose repr(C)
+/// layout is the canonical ABI layout.
 pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
+    rust_type_inner(ty, structs, true)
+}
+
+/// Std form (`Option`/`Result`/tuple), for conversion
+/// boundaries where a retained rustc body still speaks std.
+pub fn rust_type_std(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
+    rust_type_inner(ty, structs, false)
+}
+
+fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bool) -> String {
     match ty {
         Ty::Unit => "()".to_string(),
         Ty::Bool => "bool".to_string(),
@@ -1537,7 +1561,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
                 .get(n)
                 .map(|sd| sd.rust_path.clone())
                 .unwrap_or_else(|| n.clone());
-            let mut parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
+            let mut parts: Vec<String> = ts.iter().map(|t| rust_type_inner(t, structs, canonical)).collect();
             for c in cs {
                 parts.push(match c {
                     crate::types::ArrayLen::Const(v) => v.to_string(),
@@ -1548,7 +1572,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         }
         Ty::Enum(n) => enum_rust_path(n),
         Ty::EnumInst(n, ts) => {
-            let parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
+            let parts: Vec<String> = ts.iter().map(|t| rust_type_inner(t, structs, canonical)).collect();
             format!("{}<{}>", enum_rust_path(n), parts.join(", "))
         }
         Ty::Param(n) => n.clone(),
@@ -1557,16 +1581,16 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
                 crate::types::ArrayLen::Const(n) => n.to_string(),
                 crate::types::ArrayLen::Param(p) => p.clone(),
             };
-            format!("[{}; {}]", rust_type(e, structs), l)
+            format!("[{}; {}]", rust_type_inner(e, structs, canonical), l)
         }
-        Ty::Slice(e) => format!("[{}]", rust_type(e, structs)),
-        Ty::Vec(e) => format!("::std::vec::Vec<{}>", rust_type(e, structs)),
+        Ty::Slice(e) => format!("[{}]", rust_type_inner(e, structs, canonical)),
+        Ty::Vec(e) => format!("::std::vec::Vec<{}>", rust_type_inner(e, structs, canonical)),
         Ty::PendingBatch(e, n) => {
             let l = match n {
                 crate::types::ArrayLen::Const(v) => v.to_string(),
                 crate::types::ArrayLen::Param(p) => p.clone(),
             };
-            format!("PendingBatch<{}, {}>", rust_type(e, structs), l)
+            format!("PendingBatch<{}, {}>", rust_type_inner(e, structs, canonical), l)
         }
         Ty::Bits(n) => {
             let l = match n {
@@ -1576,29 +1600,47 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
             format!("Bits<{l}>")
         }
         Ty::Tuple(es) => {
-            let parts: Vec<String> = es.iter().map(|e| rust_type(e, structs)).collect();
-            format!("({})", parts.join(", "))
+            let parts: Vec<String> = es.iter().map(|e| rust_type_inner(e, structs, canonical)).collect();
+            if canonical && !es.is_empty() && es.len() <= 8 {
+                format!("::ratchet::ClTuple{}<{}>", es.len(), parts.join(", "))
+            } else if es.len() == 1 {
+                format!("({},)", parts[0])
+            } else {
+                format!("({})", parts.join(", "))
+            }
         }
-        Ty::Option(e) => format!("Option<{}>", rust_type(e, structs)),
-        Ty::Pending(e) => format!("Pending<{}>", rust_type(e, structs)),
-        Ty::Next(e) => format!("Next<{}>", rust_type(e, structs)),
-        Ty::Poison(e) => format!("Poison<{}>", rust_type(e, structs)),
-        Ty::Probe(e) => format!("Probe<{}>", rust_type(e, structs)),
-        Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
-        Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
+        Ty::Option(e) => {
+            if canonical {
+                format!("::ratchet::ClOpt<{}>", rust_type_inner(e, structs, canonical))
+            } else {
+                format!("Option<{}>", rust_type_inner(e, structs, canonical))
+            }
+        }
+        Ty::Pending(e) => format!("Pending<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::Next(e) => format!("Next<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::Poison(e) => format!("Poison<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::Probe(e) => format!("Probe<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type_inner(a, structs, canonical), rust_type_inner(r, structs, canonical)),
+        Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type_inner(a, structs, canonical), rust_type_inner(r, structs, canonical)),
         Ty::CompHandle(n) => {
             let rn = structs.get(n).map(|sd| sd.rust_path.clone()).unwrap_or_else(|| n.clone());
             format!("CompHandle<{rn}>")
         }
         Ty::Str => "&'static str".to_string(),
         Ty::String => "::std::string::String".to_string(),
-        Ty::Box(e) => format!("::std::boxed::Box<{}>", rust_type(e, structs)),
-        Ty::HashMap(k, v) => format!("::std::collections::HashMap<{}, {}>", rust_type(k, structs), rust_type(v, structs)),
-        Ty::VecDeque(e) => format!("::std::collections::VecDeque<{}>", rust_type(e, structs)),
-        Ty::Result(o, e) => format!("::std::result::Result<{}, {}>", rust_type(o, structs), rust_type(e, structs)),
+        Ty::Box(e) => format!("::std::boxed::Box<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::HashMap(k, v) => format!("::std::collections::HashMap<{}, {}>", rust_type_inner(k, structs, canonical), rust_type_inner(v, structs, canonical)),
+        Ty::VecDeque(e) => format!("::std::collections::VecDeque<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::Result(o, e) => {
+            if canonical {
+                format!("::ratchet::ClRes<{}, {}>", rust_type_inner(o, structs, canonical), rust_type_inner(e, structs, canonical))
+            } else {
+                format!("::std::result::Result<{}, {}>", rust_type_inner(o, structs, canonical), rust_type_inner(e, structs, canonical))
+            }
+        }
         Ty::Opaque(n) => n.clone(),
-        Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
-        Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
+        Ty::Ref(e) => format!("&{}", rust_type_inner(e, structs, canonical)),
+        Ty::RefMut(e) => format!("&mut {}", rust_type_inner(e, structs, canonical)),
         Ty::Unknown => "()".to_string(),
     }
 }

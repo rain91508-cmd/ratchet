@@ -4,23 +4,22 @@
 Compares the frontend-computed canonical layout exported in
 a wasm sidecar (runtime.layout_fields / runtime.types)
 against the descriptor values the generated stub actually
-produces (rustc size_of!/offset_of! for unmigrated types,
-frontend literals for migrated types), extracted by building
+produces (typed size_of!/offset_of! exprs; since batch 4c
+the typed layout itself is canonical, so migrated values
+must equal the canonical values), extracted by building
 a tiny example against the native emit's stub crate.
 
 Hard failures:
   - a migrated / known-value descriptor field whose stub
-    value differs from the frontend literal (the literal
-    would silently change compiled-code behavior);
+    value differs from the canonical value (typed and
+    canonical layout disagree);
   - a covered type with a descriptor field that has no
     canonical value.
 
-Everything else is reported, not failed: canonical layout
-is expected to diverge from rustc layout for unmigrated
-classes (tagged unions vs niche packing, declaration order
-vs field reordering, Pending/Caller runtime shapes). The
-counts by field kind and type kind are the migration
-surface for later batches.
+Everything else is reported, not failed. Since batch 4c
+divergence should be zero for covered types; any nonzero
+count is a typed-vs-canonical layout bug in a definition
+site the canonical rewriting missed.
 
 Usage (Nova):
   ratchet-frontend emit-tree-tb-wasm ~/workspace/nova/src/lib.rs /tmp/nova.wasm
