@@ -20,7 +20,9 @@
 //! Native spelling expands to the boolean `$past`
 //! formula over match starts: named/inline `.triggered`
 //! is rejected by Verilator 5.055 (checked). Liveness /
-//! unbounded operands and `.matched` refuse by name.
+//! unbounded `.triggered` operands refuse by name;
+//! `.matched` is multi-clock authoring, native-only
+//! (2026-12-27, sva_multiclock_checker).
 //! Differential: evaluator vs SMT (pair-required),
 //! monitor RTL vs native SVA under Verilator at exact
 //! cycles. Mutation controls: attempt-cycle sequence
@@ -189,13 +191,20 @@ fn tail_surfaces_and_refusals() {
         parse_prop(&e).unwrap(),
         Prop::triggered(Prop::Goto(Box::new(leaf("a")), 2, 4))
     );
+    // .matched parses to the native-only form.
+    let e: syn::Expr = syn::parse_str("goto(a, 2, 4).matched").unwrap();
+    let matched = parse_prop(&e).unwrap();
+    assert_eq!(
+        matched,
+        Prop::matched(Prop::Goto(Box::new(leaf("a")), 2, 4))
+    );
+    assert!(matched.native_only_error().unwrap().contains(".matched"));
     // Refusals by name: non-leaf $isunknown, liveness
-    // .triggered operand, .matched.
+    // .triggered operand.
     for (text, needle) in [
         ("isunknown(a && b)", "census leaf path"),
         ("triggered(s_eventually(a))", ".triggered operand"),
         ("triggered(always(a))", ".triggered operand"),
-        ("goto(a, 2, 4).matched", ".matched"),
     ] {
         let e: syn::Expr = syn::parse_str(text).unwrap();
         let err = parse_prop(&e).expect_err(text);
@@ -246,20 +255,19 @@ fn tail_surfaces_and_refusals() {
         Prop::Triggered(inner) if matches!(**inner, Prop::FirstMatch(_))
     ));
 
+    // sva! .matched parses native-only.
+    for text in [
+        "census(a, b); sequence s; a ##1 b; endsequence \
+         assert property (@(posedge clk) s.matched);",
+        "census(a, b); assert property (@(posedge clk) (a ##1 b).matched);",
+    ] {
+        assert!(ratchet_derive::expand_sva(text.parse().unwrap()).is_ok(), "{text}");
+    }
     // sva! refusals by name.
     for (text, needle) in [
         (
             "census(a, b); assert property (@(posedge clk) $isunknown(a && b));",
             "$isunknown",
-        ),
-        (
-            "census(a, b); sequence s; a ##1 b; endsequence \
-             assert property (@(posedge clk) s.matched);",
-            ".matched",
-        ),
-        (
-            "census(a, b); assert property (@(posedge clk) (a ##1 b).matched);",
-            ".matched",
         ),
         (
             "census(count); assert property (@(posedge clk) $isunknown(nope));",

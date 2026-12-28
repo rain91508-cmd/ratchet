@@ -197,6 +197,25 @@ fn guide_let_clocking_examples() {
 }
 
 #[test]
+fn guide_multiclock_checker_examples() {
+    let multiclock = ratchet::sva! {
+        census(req, grant, reset);
+        clocking cb @(posedge clk2); endclocking
+        p1: assert property (@cb req |-> @(posedge clk) grant);
+        sequence hs; req ##1 grant; endsequence
+        p2: assert property (@(posedge clk2) hs.matched |-> grant);
+        checker chk(input logic clk2, req, grant);
+            p3: assert property (@(posedge clk2) req |-> grant);
+            p4: cover property (@(posedge clk) grant);
+        endchecker : chk
+    };
+    assert_eq!(multiclock.len(), 4);
+    assert!(multiclock
+        .iter()
+        .all(|p| p.prop.native_only_error().is_some()));
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

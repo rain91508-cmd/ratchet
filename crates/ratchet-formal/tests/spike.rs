@@ -564,7 +564,13 @@ fn g3_sva_dsl_refusals() {
     for (src, needle) in [
         ("census(a,b); assert property (@(posedge clk) a[*+]);", "[*+]"),
         ("census(a,b); assert property (@(posedge clk) a[=0] |-> b);", "count"),
-        ("census(a,b); assert property (@(negedge clk) a |-> b);", "posedge clk"),
+        // Multi-clock authoring landed 2026-12-27:
+        // @(negedge clk) spells natively only; a
+        // clocking-event expression still refuses.
+        (
+            "census(a,b); assert property (@(posedge clk + b) a |-> b);",
+            "clocking event expression",
+        ),
         ("census(a); assert property (@(posedge clk) unknown_leaf);", "unknown_leaf"),
         ("census(a,b); assert property (@(posedge clk) s_always [1:$] a);", "s_always"),
     ] {
