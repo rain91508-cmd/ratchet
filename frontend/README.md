@@ -57,6 +57,23 @@ in [PERF.md](PERF.md).
   Nova numbers: `docs/BAREMETAL_TB_FRONTEND_ABI_STATUS.md`.
 - `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
   emitting; `emit`/`emit-tree` run the same checks first.
+- `emit-wasm <model.rs> <out.wasm> [extra.rs]` /
+  `emit-tree-wasm <lib.rs> <out.wasm>` translate the captured CLIF to one
+  WebAssembly module plus a `<out>.wasm.json` sidecar (imports, exports,
+  layout keys in descriptor order, faults, fallbacks, op histogram).
+  Dispatch-loop control flow (`br_table` on a pc local), i64-internal
+  values with i32 wrap at load/store boundaries, i128 as i64 pairs,
+  native floats, explicit stack frames in linear memory under the
+  exported `__cl_sp` global. Imports are `env.memory` plus the same
+  shim externs the native objects use; exports are the `__cl_*`
+  functions behind i32<->i64 wrappers, plus `__cl_table` (every
+  function at its index, for `func_addr`/`call_indirect`),
+  `__cl_data_end`, and `__cl_fault_table(+_len)` (string literals and
+  the fault table are data segments from 1024). Layout descriptor
+  values are host-supplied, as natively. A function the translator
+  cannot handle becomes a shim import (re-exported under its name)
+  and is counted in the sidecar fallbacks. Differential harness
+  against the native objects: `scripts/wasm-differential/`.
 - `serve <emit-cmd> <model.rs> <out_dir> [extra.rs]` is a resident
   session: it emits once, prints `ready ok <ms>` (or `ready error <msg>`),
   then serves line commands on stdin, one reply line each on stdout:
