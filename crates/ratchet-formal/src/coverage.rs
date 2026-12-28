@@ -3,7 +3,8 @@
 //! leaves, bins (ranges/values), ignore_bins, illegal_bins,
 //! crosses (with ignore/illegal combinations), collection over
 //! campaign traces (runtime on/off, default on), reporting
-//! with per-bin counts and JSON export, and cover-directed generation
+//! with per-bin counts, JSON export and UCIS 1.0 XML
+//! interchange export, and cover-directed generation
 //! targets. See docs/FORMAL_CRG.md for the feature ledger.
 //!
 //! Semantics choices (named, SV-aligned where the surface
@@ -477,6 +478,219 @@ impl CoverReport {
     }
 }
 
+fn xml_escape(s: &str, attr: bool, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attr => out.push_str("&quot;"),
+            '\'' if attr => out.push_str("&apos;"),
+            // Control characters (incl. tab/newline/CR in
+            // attributes, which XML would normalize away)
+            // as character references, so names round-trip.
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("&#x{:X};", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn xml_attr(s: &str) -> String {
+    let mut out = String::new();
+    xml_escape(s, true, &mut out);
+    out
+}
+
+fn xml_text(s: &str) -> String {
+    let mut out = String::new();
+    xml_escape(s, false, &mut out);
+    out
+}
+
+fn xml_user_attr(out: &mut String, indent: &str, key: &str, value: &str) {
+    out.push_str(&format!(
+        "{indent}<userAttr key=\"{key}\" type=\"str\">{}</userAttr>\n",
+        xml_text(value)
+    ));
+}
+
+impl CoverReport {
+    /// UCIS 1.0 XML interchange export (Accellera Unified
+    /// Coverage Interoperability Standard), functional
+    /// coverage subset: one `instanceCoverages` holding one
+    /// `covergroupCoverage` with a single `cgInstance`
+    /// (type data, `per_instance="false"` — Ratchet has no
+    /// design hierarchy or per-instance covergroups).
+    /// Coverpoints carry every bin (`type="bins"` /
+    /// `"ignore"` / `"illegal"`, `range from/to` exact
+    /// decimal, `contents coverageCount` incl. zeros) with
+    /// `auto_bin_max="0"` (all bins explicit, no consumer
+    /// auto-binning); crosses carry `crossExpr` per point
+    /// and one `crossBin` per regular combination (bin
+    /// indices into each point's regular bins) plus
+    /// ignore/illegal combinations (indices -1, count 0).
+    /// Weights map to `options weight`; the sampled leaf
+    /// rides the coverpoint `options comment`. Ratchet-only
+    /// data with no UCIS home (stable hierarchical id,
+    /// enabled, samples, illegal_hits) rides `userAttr`.
+    /// Hand-rolled: no new dependency. Boundary: not
+    /// validated against `ucis.xsd` (no schema or UCIS
+    /// consumer on the build host); element/attribute
+    /// shapes follow the UCIS 1.0 XML schema chapter.
+    pub fn to_ucis_xml(&self) -> String {
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n");
+        out.push_str("  <sourceFiles>\n");
+        out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
+        out.push_str("  </sourceFiles>\n");
+        out.push_str("  <historyNodes>\n");
+        out.push_str("    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n");
+        out.push_str("  </historyNodes>\n");
+        out.push_str(&format!(
+            "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
+            xml_attr(&self.name)
+        ));
+        out.push_str("    <covergroupCoverage weight=\"1\">\n");
+        out.push_str(&format!(
+            "      <cgInstance name=\"{}\" key=\"0\">\n",
+            xml_attr(&self.name)
+        ));
+        out.push_str(
+            "        <options weight=\"1\" goal=\"100\" at_least=\"1\" \
+             per_instance=\"false\" merge_instances=\"true\" auto_bin_max=\"0\"/>\n",
+        );
+        out.push_str(&format!(
+            "        <cgId cgName=\"{0}\" moduleName=\"{0}\">\n",
+            xml_attr(&self.name)
+        ));
+        out.push_str("          <cginstSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
+        out.push_str("          <cgSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
+        out.push_str("        </cgId>\n");
+        for (pi, point) in self.point_details.iter().enumerate() {
+            out.push_str(&format!(
+                "        <coverpoint name=\"{}\" key=\"{pi}\">\n",
+                xml_attr(&point.name)
+            ));
+            out.push_str(&format!(
+                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
+                 auto_bin_max=\"0\" comment=\"{}\"/>\n",
+                point.weight,
+                xml_attr(&format!("leaf={}", point.leaf))
+            ));
+            let mut key = 0usize;
+            for (bins, kind) in [
+                (&point.bins, "bins"),
+                (&point.ignore_bins, "ignore"),
+                (&point.illegal_bins, "illegal"),
+            ] {
+                for bin in bins {
+                    out.push_str(&format!(
+                        "          <coverpointBin name=\"{}\" key=\"{key}\" \
+                         type=\"{kind}\">\n",
+                        xml_attr(&bin.name)
+                    ));
+                    key += 1;
+                    out.push_str(&format!(
+                        "            <range from=\"{}\" to=\"{}\">\n",
+                        bin.lo, bin.hi
+                    ));
+                    out.push_str(&format!(
+                        "              <contents coverageCount=\"{}\"/>\n",
+                        bin.count
+                    ));
+                    out.push_str("            </range>\n");
+                    xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
+                    out.push_str("          </coverpointBin>\n");
+                }
+            }
+            out.push_str("        </coverpoint>\n");
+        }
+        for (ci, cross) in self.cross_details.iter().enumerate() {
+            out.push_str(&format!(
+                "        <cross name=\"{}\" key=\"{ci}\">\n",
+                xml_attr(&cross.name)
+            ));
+            out.push_str(&format!(
+                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
+                cross.weight
+            ));
+            for point in &cross.points {
+                out.push_str(&format!(
+                    "          <crossExpr>{}</crossExpr>\n",
+                    xml_text(point)
+                ));
+            }
+            // Bin index of a combination component within
+            // its coverpoint's regular bins (-1 when the
+            // report does not resolve it, and for every
+            // ignore/illegal combination).
+            let bin_index = |point_name: &str, bin_name: &str| -> i64 {
+                self.point_details
+                    .iter()
+                    .find(|p| p.name == point_name)
+                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            };
+            let mut key = 0usize;
+            let mut cross_bin =
+                |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
+                    out.push_str(&format!(
+                        "          <crossBin name=\"&lt;{}&gt;\" key=\"{key}\" \
+                     type=\"{kind}\">\n",
+                        xml_attr(&bins.join(","))
+                    ));
+                    key += 1;
+                    for (point, bin) in cross.points.iter().zip(bins.iter()) {
+                        let index = if indices { bin_index(point, bin) } else { -1 };
+                        out.push_str(&format!("            <index>{index}</index>\n"));
+                    }
+                    out.push_str(&format!(
+                        "            <contents coverageCount=\"{count}\"/>\n"
+                    ));
+                    out.push_str("          </crossBin>\n");
+                };
+            for combo in &cross.combos {
+                cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+            }
+            for combo in &cross.ignore_combos {
+                cross_bin(&mut out, combo, "ignore", 0, false);
+            }
+            for combo in &cross.illegal_combos {
+                cross_bin(&mut out, combo, "illegal", 0, false);
+            }
+            out.push_str("        </cross>\n");
+        }
+        out.push_str("      </cgInstance>\n");
+        xml_user_attr(&mut out, "      ", "ratchet_id", &self.id);
+        xml_user_attr(
+            &mut out,
+            "      ",
+            "ratchet_enabled",
+            if self.enabled { "true" } else { "false" },
+        );
+        xml_user_attr(
+            &mut out,
+            "      ",
+            "ratchet_samples",
+            &self.samples.to_string(),
+        );
+        xml_user_attr(
+            &mut out,
+            "      ",
+            "ratchet_illegal_hits",
+            &self.illegal_hits.to_string(),
+        );
+        out.push_str("    </covergroupCoverage>\n");
+        out.push_str("  </instanceCoverages>\n");
+        out.push_str("</UCIS>\n");
+        out
+    }
+}
+
 /// One uncovered bin/combination as a directed-generation
 /// target: a hard constraint over one tick's leaf expressions.
 #[derive(Clone, Debug)]
@@ -814,6 +1028,18 @@ impl Covergroup {
     /// Write the JSON export to `path` (created/truncated).
     pub fn export_json_to(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         std::fs::write(path, self.export_json())
+    }
+
+    /// UCIS 1.0 XML interchange export of the current
+    /// report (`CoverReport::to_ucis_xml`).
+    pub fn export_ucis_xml(&self) -> String {
+        self.report().to_ucis_xml()
+    }
+
+    /// Write the UCIS XML export to `path`
+    /// (created/truncated).
+    pub fn export_ucis_xml_to(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.export_ucis_xml())
     }
 
     fn bin_expr(&self, ts: &TransitionSystem, point: &Coverpoint, bin: &Bin) -> Expr {
@@ -1414,4 +1640,19 @@ pub fn merge_coverage_json(inputs: &[&str]) -> Res<String> {
         .map(|text| report_from_json(text))
         .collect::<Res<Vec<_>>>()?;
     Ok(merge_reports(&reports)?.to_json())
+}
+
+/// Consolidate multiple run exports (`ratchet.coverage/1`
+/// JSON texts) into one full test-run coverage report,
+/// exported as UCIS 1.0 XML (`CoverReport::to_ucis_xml`).
+/// Same refusal rules as `merge_coverage_json`.
+pub fn merge_coverage_ucis_xml(inputs: &[&str]) -> Res<String> {
+    if inputs.is_empty() {
+        return Err(merge_refused("no input JSON documents".into()));
+    }
+    let reports: Vec<CoverReport> = inputs
+        .iter()
+        .map(|text| report_from_json(text))
+        .collect::<Res<Vec<_>>>()?;
+    Ok(merge_reports(&reports)?.to_ucis_xml())
 }
