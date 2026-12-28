@@ -12,6 +12,7 @@ pub mod corpus;
 pub mod coverage;
 pub mod crg;
 pub mod encode;
+pub mod ic3;
 pub mod lean_corpus;
 pub mod lean_scanner;
 pub mod leanspec;
@@ -32,6 +33,10 @@ pub mod vcgen;
 
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;
+pub use ic3::{
+    prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,
+    Ic3Options, Ic3Report, Ic3Verdict,
+};
 pub use encode::{
     encode, transcription_details, ActionFaults, ActionProgram, BodyInfer, BodyTySite, CallerSite,
     CensusField, EncodeConfig, Encoded, HelperArg, HelperTySite, LocalEvent, LocalOrigin,
