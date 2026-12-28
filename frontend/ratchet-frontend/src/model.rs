@@ -3876,6 +3876,12 @@ fn parse_model_inner(
             }
         }
         let mut args = Vec::new();
+        // Non-identifier parameter patterns (destructuring
+        // `Regidx::Regidx { value: i }: Regidx`, `_`, `x @ pat`):
+        // bind a synthesized arg name and prepend a `let <pat> =
+        // __argN;` to the body, so the helper is collectable
+        // instead of every caller falling back.
+        let mut param_pats: Vec<Option<syn::Pat>> = Vec::new();
         let mut ok = true;
         for input in &f.sig.inputs {
             match input {
@@ -3885,10 +3891,13 @@ fn parse_model_inner(
                 }
                 syn::FnArg::Typed(pt) => {
                     let aname = match &*pt.pat {
-                        syn::Pat::Ident(pi) => pi.ident.to_string(),
-                        _ => {
-                            ok = false;
-                            break;
+                        syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+                            param_pats.push(None);
+                            pi.ident.to_string()
+                        }
+                        pat => {
+                            param_pats.push(Some(pat.clone()));
+                            format!("__arg{}", args.len())
                         }
                     };
                     match resolve_type_with_generics(
@@ -3954,7 +3963,22 @@ fn parse_model_inner(
             body: if module.as_deref().map(|m| m.starts_with("ratchet_stdlib")).unwrap_or(false) {
                 None
             } else {
-                Some((*f.block).clone())
+                let mut block = (*f.block).clone();
+                if param_pats.iter().any(|p| p.is_some()) {
+                    let mut stmts: Vec<syn::Stmt> = Vec::new();
+                    for (i, pat) in param_pats.iter().enumerate() {
+                        if let Some(pat) = pat {
+                            let arg = syn::Ident::new(
+                                &format!("__arg{i}"),
+                                proc_macro2::Span::call_site(),
+                            );
+                            stmts.push(syn::parse_quote! { let #pat = #arg; });
+                        }
+                    }
+                    stmts.extend(block.stmts);
+                    block.stmts = stmts;
+                }
+                Some(block)
             },
             body_info: if module.as_deref().map(|m| m.starts_with("ratchet_stdlib")).unwrap_or(false) {
                 None

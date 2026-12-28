@@ -661,6 +661,129 @@ fn alloc_local(_builder: &mut FunctionBuilder, state: &mut State, ty: &Ty, model
     Ok(state.local_addrs[idx])
 }
 
+/// Bind entry parameters by value: copy each argument into a
+/// fresh local slot. Aliasing the caller's arg pointer lets a
+/// `mut` parameter (or field assignment through it) write back
+/// into the caller's storage — e.g. `log2_pow2(mut n)` called
+/// with a const-generic slot mutated that slot 64 -> 1 for
+/// every later cycle. Ref params copy the pointer itself.
+fn place_root_name(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Field(f) => place_root_name(&f.base),
+        syn::Expr::Index(i) => place_root_name(&i.expr),
+        syn::Expr::Paren(p) => place_root_name(&p.expr),
+        syn::Expr::Group(g) => place_root_name(&g.expr),
+        syn::Expr::Reference(r) => place_root_name(&r.expr),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+            place_root_name(&u.expr)
+        }
+        _ => None,
+    }
+}
+
+/// Does the body mutate the named parameter (assign through
+/// it, take `&mut` of it, or call a method on it)? Only then
+/// must entry copy it; copying every param is both slow and
+/// unsafe for types whose exact size exceeds the approx slot.
+fn param_mutated(body: &syn::Block, name: &str) -> bool {
+    struct Scan<'a> {
+        name: &'a str,
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Scan<'_> {
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            if place_root_name(&node.left).as_deref() == Some(self.name) {
+                self.found = true;
+            }
+            syn::visit::visit_expr_assign(self, node);
+        }
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            use syn::BinOp::*;
+            if matches!(
+                node.op,
+                AddAssign(_)
+                    | SubAssign(_)
+                    | MulAssign(_)
+                    | DivAssign(_)
+                    | RemAssign(_)
+                    | BitAndAssign(_)
+                    | BitOrAssign(_)
+                    | BitXorAssign(_)
+                    | ShlAssign(_)
+                    | ShrAssign(_)
+            ) && place_root_name(&node.left).as_deref() == Some(self.name)
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_binary(self, node);
+        }
+        fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+            if node.mutability.is_some()
+                && place_root_name(&node.expr).as_deref() == Some(self.name)
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_reference(self, node);
+        }
+        // Method calls on the param are not counted: most are
+        // &self, and copying every receiver segfaulted on
+        // large/opaque param types. &mut method receivers
+        // still leak (pre-existing), assign/&mut do not.
+        // Closures capturing the param by &mut are handled by
+        // capture lowering; inner fns cannot see it.
+        fn visit_item_fn(&mut self, _node: &'ast syn::ItemFn) {}
+    }
+    let mut scan = Scan { name, found: false };
+    scan.visit_block(body);
+    scan.found
+}
+
+fn bind_params_copy(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    args: &[(String, Ty)],
+    arg_ptrs: &[Value],
+    body: &syn::Block,
+) -> Result<(), String> {
+    for ((aname, aty), aptr) in args.iter().zip(arg_ptrs.iter()) {
+        // Ref params always copy the pointer (assigning to the
+        // param itself must not write the caller's temp);
+        // by-value params copy only when the body mutates them.
+        // Composite params (e.g. sail SysState, ~10KB) stay
+        // aliased: exact size can exceed the approx slot and
+        // the copy smashes the frame (Nova tick-0 segfault);
+        // callers pass temps for those in practice.
+        // Ref params: arg ptr points at the referent, so the
+        // local slot must hold that pointer value (aliasing
+        // the arg ptr would deref the referent as a pointer).
+        if matches!(aty, Ty::Ref(_) | Ty::RefMut(_)) && !is_fat_ref(aty) {
+            let slot = alloc_local(builder, state, aty, shared.model)?;
+            builder.ins().store(MemFlagsData::trusted(), *aptr, slot, 0);
+            state.bind(aname.clone(), Local { ty: aty.clone(), addr: slot });
+            continue;
+        }
+        let small = matches!(aty, Ty::Int(_) | Ty::Bool | Ty::Float(_));
+        let copy = small && param_mutated(body, aname);
+        if copy {
+            let slot = alloc_local(builder, state, aty, shared.model)?;
+            // Exact layout size when known: approx_size
+            // truncates types it only guesses at
+            // (Unknown/Opaque), corrupting pointer params.
+            let len = size_of_ty(builder, shared, state, aty)?;
+            emit_copy(builder, module, shared, slot, *aptr, len)?;
+            state.bind(aname.clone(), Local { ty: aty.clone(), addr: slot });
+        } else {
+            state.bind(aname.clone(), Local { ty: aty.clone(), addr: *aptr });
+        }
+    }
+    Ok(())
+}
+
 fn load_layout(builder: &mut FunctionBuilder, shared: &Shared, state: &State, key: &str) -> Result<Value, String> {
     let idx = shared
         .layouts
@@ -1631,6 +1754,162 @@ fn register_inner_items(
     Ok(())
 }
 
+/// Types for unannotated `let` bindings that the initializer
+/// alone cannot determine:
+/// - sail-style `let __ret = { ... Ok(x) ... }; (__ret, __ctx)`
+///   where the block's expected tuple type fixes `__ret`
+///   (Ok/Err otherwise have no expected Result type);
+/// - `let opc;` assigned on all paths before use, typed by
+///   the (agreeing) assignment right-hand sides.
+fn scan_inferred_lets(
+    shared: &Shared,
+    state: &State,
+    block: &syn::Block,
+    expected: Option<&Ty>,
+) -> FastMap<String, Ty> {
+    let mut out: FastMap<String, Ty> = FastMap::default();
+    fn path_name(e: &syn::Expr) -> Option<String> {
+        match e {
+            syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                Some(p.path.segments[0].ident.to_string())
+            }
+            syn::Expr::Paren(p) => path_name(&p.expr),
+            syn::Expr::Group(g) => path_name(&g.expr),
+            _ => None,
+        }
+    }
+    if let (Some(exp), Some(syn::Stmt::Expr(tail, None))) = (expected, block.stmts.last()) {
+        match (exp, tail) {
+            (Ty::Tuple(elems), syn::Expr::Tuple(t)) if t.elems.len() == elems.len() => {
+                for (e, ty) in t.elems.iter().zip(elems.iter()) {
+                    if let Some(name) = path_name(e) {
+                        out.insert(name, ty.clone());
+                    }
+                }
+            }
+            _ => {
+                if let Some(name) = path_name(tail) {
+                    out.insert(name, exp.clone());
+                }
+            }
+        }
+    }
+    // Sail scattered clauses: `let __ret = { ... Ok(x) ... };
+    // return (__ret, __ctx);` inside a nested block whose own
+    // expected type is unknown; the function return type fixes it.
+    {
+        struct ReturnScan {
+            found: Vec<syn::Expr>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for ReturnScan {
+            fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+                if let Some(e) = &node.expr {
+                    self.found.push((**e).clone());
+                }
+                syn::visit::visit_expr_return(self, node);
+            }
+            // Do not descend into closures/inner fns: their
+            // returns are not this function's.
+            fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {}
+            fn visit_item_fn(&mut self, _node: &'ast syn::ItemFn) {}
+        }
+        let mut scan = ReturnScan { found: Vec::new() };
+        scan.visit_block(block);
+        for e in &scan.found {
+            match (&state.ret_ty, e) {
+                (Ty::Tuple(elems), syn::Expr::Tuple(t)) if t.elems.len() == elems.len() => {
+                    for (elem, ty) in t.elems.iter().zip(elems.iter()) {
+                        if let Some(name) = path_name(elem) {
+                            match out.get(&name) {
+                                Some(prev) if prev != ty => {
+                                    out.remove(&name);
+                                }
+                                _ => {
+                                    out.insert(name, ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(name) = path_name(e) {
+                        out.entry(name).or_insert_with(|| state.ret_ty.clone());
+                    }
+                }
+            }
+        }
+    }
+    // `let x;` with no annotation: collect assignment RHS types.
+    let mut no_init: Vec<String> = Vec::new();
+    for stmt in &block.stmts {
+        if let syn::Stmt::Local(local) = stmt {
+            if local.init.is_none() {
+                if let syn::Pat::Ident(pi) = &local.pat {
+                    no_init.push(pi.ident.to_string());
+                }
+            }
+        }
+    }
+    if !no_init.is_empty() {
+        struct AssignScan<'a> {
+            names: &'a [String],
+            found: Vec<(String, syn::Expr)>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for AssignScan<'_> {
+            fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+                if let syn::Expr::Path(p) = &*node.left {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        if self.names.contains(&name) {
+                            self.found.push((name, (*node.right).clone()));
+                        }
+                    }
+                }
+                syn::visit::visit_expr_assign(self, node);
+            }
+        }
+        let mut scan = AssignScan { names: &no_init, found: Vec::new() };
+        scan.visit_block(block);
+        for name in &no_init {
+            let mut agreed: Option<Ty> = None;
+            let mut conflict = false;
+            for (n, rhs) in &scan.found {
+                if n != name {
+                    continue;
+                }
+                if let Some(t) = infer_expr_ty(shared, state, rhs) {
+                    match &agreed {
+                        None => agreed = Some(t),
+                        Some(prev) if *prev == t => {}
+                        Some(_) => conflict = true,
+                    }
+                }
+            }
+            if !conflict {
+                if let Some(t) = agreed {
+                    out.entry(name.clone()).or_insert(t);
+                }
+            }
+        }
+    }
+    // Shadowing guard: an inferred type is only sound for the
+    // single binding of that name in this block.
+    let mut let_counts: FastMap<String, usize> = FastMap::default();
+    for stmt in &block.stmts {
+        if let syn::Stmt::Local(local) = stmt {
+            let pat = match &local.pat {
+                syn::Pat::Type(pt) => &*pt.pat,
+                p => p,
+            };
+            if let syn::Pat::Ident(pi) = pat {
+                *let_counts.entry(pi.ident.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    out.retain(|name, _| let_counts.get(name).copied().unwrap_or(0) == 1);
+    out
+}
+
 fn lower_block(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -1699,6 +1978,7 @@ fn lower_block(
         state.pop_scope();
         m
     };
+    let inferred_lets = scan_inferred_lets(shared, state, block, expected);
     let mut tail: Option<Val> = None;
     let n = block.stmts.len();
     for (i, stmt) in block.stmts.iter().enumerate() {
@@ -1707,14 +1987,25 @@ fn lower_block(
         }
         match stmt {
             syn::Stmt::Local(local) => {
-                lower_let(builder, module, shared, state, local, &inferred_vecs)?;
+                lower_let(builder, module, shared, state, local, &inferred_vecs, &inferred_lets)?;
                 free_temp_guards(builder, module, shared, state)?;
             }
             syn::Stmt::Expr(expr, semi) => {
                 if semi.is_none() && i + 1 == n {
                     tail = Some(lower_expr(builder, module, shared, state, expr, expected)?);
                 } else {
+                    // Discarded-value statement: every temp it
+                    // allocated is dead at the semicolon (bindings
+                    // only escape via `let`, handled above), so
+                    // restore the bump pointer and let the next
+                    // statement reuse the slots. Without this,
+                    // sail bodies with hundreds of sequential
+                    // statements exhaust the 256-slot frame.
+                    let checkpoint = state.next_local_idx;
                     let _ = lower_expr(builder, module, shared, state, expr, None)?;
+                    free_temp_guards(builder, module, shared, state)?;
+                    state.next_local_idx = checkpoint;
+                    continue;
                 }
                 free_temp_guards(builder, module, shared, state)?;
             }
@@ -1723,8 +2014,10 @@ fn lower_block(
                 // use/fn by register_inner_items).
             }
             syn::Stmt::Macro(m) => {
+                let checkpoint = state.next_local_idx;
                 let _ = lower_macro(builder, module, shared, state, &m.mac)?;
                 free_temp_guards(builder, module, shared, state)?;
+                state.next_local_idx = checkpoint;
             }
         }
     }
@@ -1753,6 +2046,7 @@ fn lower_let(
     state: &mut State,
     local: &syn::Local,
     inferred_vecs: &FastMap<String, Ty>,
+    inferred_lets: &FastMap<String, Ty>,
 ) -> Result<(), String> {
     let (pat, mut ann_ty) = match &local.pat {
         syn::Pat::Type(pt) => {
@@ -1761,6 +2055,13 @@ fn lower_let(
         }
         p => (p, None),
     };
+    if ann_ty.is_none() {
+        if let syn::Pat::Ident(pi) = pat {
+            if let Some(t) = inferred_lets.get(&pi.ident.to_string()) {
+                ann_ty = Some(t.clone());
+            }
+        }
+    }
     if local.init.is_none() {
         // `let ops: u64;` assigned on all paths before use.
         let ty = ann_ty.ok_or_else(|| {
@@ -1798,6 +2099,78 @@ fn lower_let(
                 state.bind_drain_iter(pi.ident.to_string(), di);
                 return Ok(());
             }
+        }
+    }
+    // Reserve-first slot reuse: with a known annotation type,
+    // allocate the binding slot(s) before lowering the
+    // initializer, then restore the bump pointer so initializer
+    // temps are reused by later statements. Sail bodies are
+    // deep nests of annotated lets whose initializer temps
+    // otherwise accumulate for the whole function. Excluded:
+    // reference-typed bindings and `&...` initializers, whose
+    // value may point into an initializer temp.
+    if init.diverge.is_none()
+        && !matches!(&*init.expr, syn::Expr::Reference(_))
+        && ann_ty
+            .as_ref()
+            .map(|t| !matches!(t, Ty::Ref(_) | Ty::RefMut(_) | Ty::Str))
+            .unwrap_or(false)
+    {
+        let ty = ann_ty.clone().unwrap();
+        match pat {
+            syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+                let addr = alloc_local(builder, state, &ty, shared.model)?;
+                let checkpoint = state.next_local_idx;
+                let val = lower_expr(builder, module, shared, state, &init.expr, Some(&ty))?;
+                let val = coerce_val_state(builder, module, shared, state, &val, &ty)?;
+                store_value_state(builder, module, shared, state, &val, addr)?;
+                state.next_local_idx = checkpoint;
+                state.bind(pi.ident.to_string(), Local { ty, addr });
+                return Ok(());
+            }
+            syn::Pat::Tuple(tp) => {
+                if let Some(elems) = ty.tuple_elems().map(|e| e.to_vec()) {
+                    if elems.len() == tp.elems.len() {
+                        let mut laddrs = Vec::new();
+                        for ety in &elems {
+                            laddrs.push(alloc_local(builder, state, ety, shared.model)?);
+                        }
+                        let checkpoint = state.next_local_idx;
+                        let val =
+                            lower_expr(builder, module, shared, state, &init.expr, Some(&ty))?;
+                        let val = coerce_val_state(builder, module, shared, state, &val, &ty)?;
+                        let src = match &val.kind {
+                            ValKind::Addr(a) => *a,
+                            _ => {
+                                return Err(
+                                    "tuple pattern initializer must be an aggregate".to_string()
+                                )
+                            }
+                        };
+                        let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
+                        for (i, ety) in elems.iter().enumerate() {
+                            let eaddr = builder.ins().iadd(src, offsets[i]);
+                            let len = size_of_ty(builder, shared, state, ety)?;
+                            emit_copy(builder, module, shared, laddrs[i], eaddr, len)?;
+                        }
+                        state.next_local_idx = checkpoint;
+                        for (i, ep) in tp.elems.iter().enumerate() {
+                            bind_pat_at(builder, module, shared, state, ep, &elems[i], laddrs[i])?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            syn::Pat::Struct(_) | syn::Pat::TupleStruct(_) | syn::Pat::Reference(_) => {
+                let copy_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let checkpoint = state.next_local_idx;
+                let val = lower_expr(builder, module, shared, state, &init.expr, Some(&ty))?;
+                let val = coerce_val_state(builder, module, shared, state, &val, &ty)?;
+                store_value_state(builder, module, shared, state, &val, copy_addr)?;
+                state.next_local_idx = checkpoint;
+                return bind_pat_at(builder, module, shared, state, pat, &ty, copy_addr);
+            }
+            _ => {}
         }
     }
     let val = lower_expr(
@@ -1916,6 +2289,40 @@ fn index_i64(builder: &mut FunctionBuilder, v: &Val) -> Result<Value, String> {
     Ok(raw)
 }
 
+/// True when `expr` denotes storage `lower_place` can address
+/// directly (path/field/index/deref, through parens/groups).
+/// Anything else (call, struct/tuple literal, block, if/match)
+/// is a value: field/index bases of that form materialize into
+/// a temp first, e.g. `(Mk_Foo(x)).bits`, `(__a0, __a1).0`,
+/// `({ let (__r, __c) = f(); __ctx = __c; __r }).bits`.
+fn is_place_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_) => true,
+        syn::Expr::Unary(u) => matches!(u.op, syn::UnOp::Deref(_)),
+        syn::Expr::Paren(p) => is_place_expr(&p.expr),
+        syn::Expr::Group(g) => is_place_expr(&g.expr),
+        _ => false,
+    }
+}
+
+fn lower_base_place(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    expr: &syn::Expr,
+) -> Result<(Value, Ty), String> {
+    if is_place_expr(expr) {
+        lower_place(builder, module, shared, state, expr)
+    } else {
+        let v = lower_expr(builder, module, shared, state, expr, None)?;
+        match v.kind {
+            ValKind::Addr(a) => Ok((a, v.ty)),
+            _ => Err("field/index base is not an aggregate value".to_string()),
+        }
+    }
+}
+
 fn lower_place(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -1959,15 +2366,8 @@ fn lower_place(
             Ok((l.addr, l.ty))
         }
         syn::Expr::Field(f) => {
-            let (base_addr, mut base_ty) = if matches!(&*f.base, syn::Expr::Call(_) | syn::Expr::MethodCall(_)) {
-                let v = lower_expr(builder, module, shared, state, &f.base, None)?;
-                match v.kind {
-                    ValKind::Addr(a) => (a, v.ty),
-                    _ => return Err("field access on non-address call result".to_string()),
-                }
-            } else {
-                lower_place(builder, module, shared, state, &f.base)?
-            };
+            let (base_addr, mut base_ty) =
+                lower_base_place(builder, module, shared, state, &f.base)?;
             if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
                 base_ty = (**inner).clone();
             }
@@ -2002,6 +2402,13 @@ fn lower_place(
                     } else {
                         n.clone()
                     }
+                }
+                // Specialized generic struct that rewrite_ty_struct_insts
+                // did not rewrite (e.g. helper arg type): the def is
+                // keyed by the mangled instantiation name.
+                Ty::StructInst(_, _, _) => {
+                    let key = base_ty.key();
+                    key.strip_prefix("s_").unwrap_or(&key).to_string()
                 }
                 _ => return Err(format!("field access on non-struct {}", base_ty.key())),
             };
@@ -2072,17 +2479,10 @@ fn lower_place(
                     }
                 }
             }
-            let (mut base_addr, mut base_ty) = if matches!(&*ix.expr, syn::Expr::Call(_) | syn::Expr::MethodCall(_)) {
-                // e.g. `self.pending.peek()[tid]`: peek returns the
-                // array by value into a temp; index into that temp.
-                let v = lower_expr(builder, module, shared, state, &ix.expr, None)?;
-                match v.kind {
-                    ValKind::Addr(a) => (a, v.ty),
-                    _ => return Err("index base call result must be an address".to_string()),
-                }
-            } else {
-                lower_place(builder, module, shared, state, &ix.expr)?
-            };
+            // e.g. `self.pending.peek()[tid]`: peek returns the
+            // array by value into a temp; index into that temp.
+            let (mut base_addr, mut base_ty) =
+                lower_base_place(builder, module, shared, state, &ix.expr)?;
             if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
                 base_ty = (**inner).clone();
             }
@@ -2940,7 +3340,24 @@ fn lower_unary(
             }
         }
         syn::UnOp::Not(_) => {
-            let v = lower_expr(builder, module, shared, state, &u.expr, Some(&Ty::Bool))?;
+            // `!0x600` in a u64 context is bitwise-not of a u64
+            // literal, not bool-not: propagate an integer/Bits
+            // expected type instead of forcing Bool (which
+            // defaulted the literal to i32 and produced a
+            // verifier type mismatch downstream).
+            let exp = match expected {
+                Some(t) if t.is_int() || matches!(t, Ty::Bits(_)) => Some(t),
+                _ => None,
+            };
+            let bool_ty = Ty::Bool;
+            let v = lower_expr(
+                builder,
+                module,
+                shared,
+                state,
+                &u.expr,
+                exp.or(Some(&bool_ty)),
+            )?;
             if let Ty::Bits(ArrayLen::Const(n)) = &v.ty {
                 let n = *n;
                 shared.bits_widths.insert(n);
@@ -3307,14 +3724,30 @@ fn lower_binary(
         | syn::BinOp::RemAssign(_)
         | syn::BinOp::BitAndAssign(_)
         | syn::BinOp::BitOrAssign(_)
-        | syn::BinOp::BitXorAssign(_) => {
+        | syn::BinOp::BitXorAssign(_)
+        | syn::BinOp::ShlAssign(_)
+        | syn::BinOp::ShrAssign(_) => {
             let (addr, ty) = lower_place(builder, module, shared, state, &b.left)?;
             if let Ty::Bits(ArrayLen::Const(n)) = &ty {
                 let n = *n;
                 shared.bits_widths.insert(n);
                 let bits_ty = Ty::Bits(ArrayLen::Const(n));
-                let rhs = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
-                let rhs_ptr = val_ptr(builder, module, shared, state, &rhs)?;
+                let is_shift = matches!(b.op, syn::BinOp::ShlAssign(_) | syn::BinOp::ShrAssign(_));
+                let rhs_ptr = if is_shift {
+                    // Bits shift shims take the amount as an i64 value.
+                    let rhs = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &b.right,
+                        Some(&Ty::Int(IntTy::usize())),
+                    )?;
+                    index_i64(builder, &rhs)?
+                } else {
+                    let rhs = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
+                    val_ptr(builder, module, shared, state, &rhs)?
+                };
                 let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
                 let op = match b.op {
                     syn::BinOp::AddAssign(_) => "add",
@@ -3322,6 +3755,8 @@ fn lower_binary(
                     syn::BinOp::BitAndAssign(_) => "and",
                     syn::BinOp::BitOrAssign(_) => "or",
                     syn::BinOp::BitXorAssign(_) => "xor",
+                    syn::BinOp::ShlAssign(_) => "shl",
+                    syn::BinOp::ShrAssign(_) => "shr",
                     _ => return Err("unsupported Bits assign op".to_string()),
                 };
                 let fname = format!("{}_{op}", bits_prefix(n));
@@ -3364,12 +3799,27 @@ fn lower_binary(
                 }
                 syn::BinOp::BitAndAssign(_)
                 | syn::BinOp::BitOrAssign(_)
-                | syn::BinOp::BitXorAssign(_) => {
+                | syn::BinOp::BitXorAssign(_)
+                | syn::BinOp::ShlAssign(_)
+                | syn::BinOp::ShrAssign(_) => {
+                    // Coerce rhs to the place width: a narrower
+                    // mask/shift amount would otherwise reach
+                    // band/ishl at the wrong Cranelift type.
+                    let rhs = coerce_val(builder, &rhs, &ty)?;
                     let rv = load_scalar(builder, &rhs)?;
+                    let signed = ty.int().map(|i| i.signed).unwrap_or(false);
                     let v = match b.op {
                         syn::BinOp::BitAndAssign(_) => builder.ins().band(cur, rv),
                         syn::BinOp::BitOrAssign(_) => builder.ins().bor(cur, rv),
                         syn::BinOp::BitXorAssign(_) => builder.ins().bxor(cur, rv),
+                        syn::BinOp::ShlAssign(_) => builder.ins().ishl(cur, rv),
+                        syn::BinOp::ShrAssign(_) => {
+                            if signed {
+                                builder.ins().sshr(cur, rv)
+                            } else {
+                                builder.ins().ushr(cur, rv)
+                            }
+                        }
                         _ => unreachable!(),
                     };
                     Val { ty: ty.clone(), kind: ValKind::Scalar(v) }
@@ -4100,6 +4550,50 @@ fn lower_cast(
 ) -> Result<Val, String> {
     let v = lower_expr(builder, module, shared, state, &c.expr, None)?;
     let target = resolve_state_ty(&c.ty, shared, state)?;
+    // Fieldless enum -> int cast is the discriminant, not the
+    // variant index the tag shim returns; the disc shim matches
+    // on the variant and yields `variant as i64`.
+    if matches!(v.ty, Ty::Enum(_) | Ty::EnumInst(_, _)) && target.is_int() {
+        let ekey = v.ty.key();
+        let disc = match &v.kind {
+            ValKind::Addr(addr) => {
+                let name = format!("__cl_enum_{ekey}_disc");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &name,
+                    &[types::I64],
+                    &[types::I64],
+                    &[*addr],
+                )?;
+                res[0]
+            }
+            ValKind::EnumConst { variant, .. } => {
+                // Materialize the variant, then take its disc.
+                let addr = alloc_local(builder, state, &v.ty, shared.model)?;
+                store_value_state(builder, module, shared, state, &v, addr)?;
+                let _ = variant;
+                let name = format!("__cl_enum_{ekey}_disc");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &name,
+                    &[types::I64],
+                    &[types::I64],
+                    &[addr],
+                )?;
+                res[0]
+            }
+            _ => return Err(format!("cast of non-enum value {}", v.ty.key())),
+        };
+        let dv = Val {
+            ty: Ty::Int(IntTy::new(true, 64)),
+            kind: ValKind::Scalar(disc),
+        };
+        return coerce_val(builder, &dv, &target);
+    }
     coerce_val(builder, &v, &target)
 }
 
@@ -4224,6 +4718,33 @@ fn lower_struct_lit(
         }
         if cands.len() == 1 {
             name = cands.pop().unwrap();
+        }
+    }
+    // Type-alias struct literal (`VecExtractOperands { .. }`
+    // where `type VecExtractOperands = VecComputeOperands;`):
+    // resolve through the alias map, verified by field names
+    // so an ambiguous alias cannot silently pick a wrong def.
+    if !shared.model.structs.contains_key(&name) {
+        let mut cur = name.clone();
+        for _ in 0..8 {
+            match shared.model.type_aliases.get(&cur) {
+                Some(target) if target != &cur => cur = target.clone(),
+                _ => break,
+            }
+            if shared.model.structs.contains_key(&cur) {
+                break;
+            }
+        }
+        if let Some(sd) = shared.model.structs.get(&cur) {
+            let fields_ok = s.fields.iter().all(|fv| match &fv.member {
+                syn::Member::Named(id) => {
+                    sd.fields.iter().any(|f| f.name == id.to_string())
+                }
+                syn::Member::Unnamed(_) => false,
+            });
+            if fields_ok {
+                name = cur;
+            }
         }
     }
     let ty = Ty::Struct(name.clone());
@@ -9014,6 +9535,8 @@ fn lower_int_method(
         "count_ones" => builder.ins().popcnt(lv),
         "leading_zeros" => builder.ins().clz(lv),
         "trailing_zeros" => builder.ins().ctz(lv),
+        "swap_bytes" => builder.ins().bswap(lv),
+        "reverse_bits" => builder.ins().bitrev(lv),
         _ => return Err(format!("unsupported integer method `{method}` on {}", ty.key())),
     };
     Ok(Val { ty: out_ty, kind: ValKind::Scalar(v) })
@@ -10818,6 +11341,14 @@ fn lower_if(
         }
     }
     let mut result_addr: Option<Value> = None;
+    // Slot reuse: branch temps are dead once the branch result
+    // is stored, so both branches allocate from the same floor
+    // (result slot pre-allocated below the floor when its type
+    // is known up front).
+    if let Some(t) = &result_ty {
+        result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+    }
+    let mut floor = state.next_local_idx;
     let then_block = new_block(builder, state);
     let else_block = new_block(builder, state);
     let merge_block = new_block(builder, state);
@@ -10836,8 +11367,13 @@ fn lower_if(
     if result_ty.is_none() && i.else_branch.is_some() && !then_val.ty.is_unit() {
         result_ty = Some(then_val.ty.clone());
     }
-    if let Some(t) = &result_ty {
-        result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+    if result_addr.is_none() {
+        if let Some(t) = &result_ty {
+            result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+            // Result slot sits above the then-branch temps;
+            // keep both (else branch reuses above this floor).
+            floor = state.next_local_idx;
+        }
     }
     if !state.terminated {
         if let (Some(addr), Some(t)) = (&result_addr, &result_ty) {
@@ -10849,6 +11385,7 @@ fn lower_if(
         builder.ins().jump(merge_block, &[]);
         state.terminated = true;
     }
+    state.next_local_idx = floor;
     switch_block(builder, state, else_block);
     if let Some((_, else_branch)) = &i.else_branch {
         let else_val = lower_expr(
@@ -10876,6 +11413,7 @@ fn lower_if(
             state.terminated = true;
         }
     }
+    state.next_local_idx = floor;
     switch_block(builder, state, merge_block);
     match (result_ty, result_addr) {
         (Some(t), Some(addr)) => load_from_addr(builder, &t, addr),
@@ -10937,11 +11475,15 @@ fn lower_guard(
     scrut_addr: Value,
 ) -> Result<Value, String> {
     let guard = &arm.guard.as_ref().unwrap().1;
+    let mark = state.next_local_idx;
     state.push_scope();
     let out = bind_match_pat(builder, module, shared, state, arm, scrut_ty, scrut_addr)
         .and_then(|_| lower_expr(builder, module, shared, state, guard, Some(&Ty::Bool)))
         .and_then(|v| load_scalar(builder, &v));
     state.pop_scope();
+    // Guard bindings/temps are dead once the bool is loaded;
+    // the arm body rebinds what it needs.
+    state.next_local_idx = mark;
     out
 }
 
@@ -11080,6 +11622,24 @@ fn struct_field_addr(
 /// patterns of Option/literal/wildcard/binding elements, e.g.
 /// `if let (Some(a), Some(d)) = (sta, std_i)`.
 fn pat_cond(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    pat: &syn::Pat,
+    ty: &Ty,
+    addr: Value,
+) -> Result<Option<Value>, String> {
+    // Payload temps are dead once the condition scalar is
+    // computed; nested calls preserve outer temps (their
+    // mark is above them).
+    let mark = state.next_local_idx;
+    let out = pat_cond_inner(builder, module, shared, state, pat, ty, addr);
+    state.next_local_idx = mark;
+    out
+}
+
+fn pat_cond_inner(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
     shared: &mut Shared,
@@ -11493,9 +12053,21 @@ fn lower_match(
         }
     }
     let mut result_addr: Option<Value> = None;
+    // Slot reuse across arms: cond/guard/body temps of one arm
+    // are dead once its result is stored (pattern bindings are
+    // scoped to the arm), so every arm allocates from the same
+    // floor. The result slot is pre-allocated below the floor
+    // when its type is known; when an arm discovers it, the
+    // floor rises past that arm's temps + result slot.
+    if let Some(t) = &result_ty {
+        result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+    }
+    let mut floor = state.next_local_idx;
+    let mut result_end: Option<usize> = result_addr.map(|_| floor);
     let merge_block = new_block(builder, state);
     let arms = &m.arms;
     for (ai, arm) in arms.iter().enumerate() {
+        state.next_local_idx = floor;
         let is_last = ai + 1 == arms.len();
         // Determine whether this arm is a wildcard/binding (always matches)
         // and, if not, the condition under which it matches.
@@ -11789,6 +12361,7 @@ fn lower_match(
                     scrut_addr,
                     &mut result_ty,
                     &mut result_addr,
+                    &mut result_end,
                     merge_block,
                 )?;
                 switch_block(builder, state, nb);
@@ -11815,6 +12388,7 @@ fn lower_match(
                     scrut_addr,
                     &mut result_ty,
                     &mut result_addr,
+                    &mut result_end,
                     merge_block,
                 )?;
                 break;
@@ -11845,6 +12419,7 @@ fn lower_match(
                     scrut_addr,
                     &mut result_ty,
                     &mut result_addr,
+                    &mut result_end,
                     merge_block,
                 )?;
                 break;
@@ -11862,6 +12437,7 @@ fn lower_match(
                     scrut_addr,
                     &mut result_ty,
                     &mut result_addr,
+                    &mut result_end,
                     merge_block,
                 )?;
                 switch_block(builder, state, nb);
@@ -11906,6 +12482,7 @@ fn lower_match(
             if let Some(t) = &result_ty {
                 if result_addr.is_none() {
                     result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+                    result_end = Some(state.next_local_idx);
                 }
                 if !state.terminated {
                     let v = coerce_val(builder, &body_val, t)?;
@@ -11926,7 +12503,14 @@ fn lower_match(
             }
             break;
         }
+        if let Some(end) = result_end {
+            floor = floor.max(end);
+        }
     }
+    if let Some(end) = result_end {
+        floor = floor.max(end);
+    }
+    state.next_local_idx = floor;
     switch_block(builder, state, merge_block);
     match (result_ty, result_addr) {
         (Some(t), Some(addr)) => load_from_addr(builder, &t, addr),
@@ -12307,6 +12891,7 @@ fn lower_match_arm(
     scrut_addr: Value,
     result_ty: &mut Option<Ty>,
     result_addr: &mut Option<Value>,
+    result_end: &mut Option<usize>,
     merge_block: Block,
 ) -> Result<(), String> {
     state.push_scope();
@@ -12325,6 +12910,7 @@ fn lower_match_arm(
     if let Some(t) = result_ty.as_ref() {
         if result_addr.is_none() {
             *result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+            *result_end = Some(state.next_local_idx);
         }
         if !state.terminated {
             store_value_state(
@@ -12345,7 +12931,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "27";
+pub(crate) const CACHE_VERSION: &str = "31";
 
 
 
@@ -13942,16 +14528,8 @@ fn compile_helper_fn(
         }
         crate::types::set_name_map(std::rc::Rc::new(merged));
     }
-    for ((aname, aty), aptr) in concrete_args.iter().zip(arg_ptrs.iter()) {
-        if matches!(aty, Ty::Ref(_) | Ty::RefMut(_)) && !is_fat_ref(aty) {
-            let slot = alloc_local(&mut builder, &mut state, aty, shared.model)?;
-            builder.ins().store(MemFlagsData::trusted(), *aptr, slot, 0);
-            state.bind(aname.clone(), Local { ty: aty.clone(), addr: slot });
-        } else {
-            state.bind(aname.clone(), Local { ty: aty.clone(), addr: *aptr });
-        }
-    }
     let body = helper.body.as_ref().ok_or("helper has no body")?;
+    bind_params_copy(&mut builder, module, shared, &mut state, &concrete_args, &arg_ptrs, body)?;
     let body_val = lower_block(&mut builder, module, shared, &mut state, body, Some(concrete_ret))?;
     if !state.terminated {
         if !concrete_ret.is_unit() {
@@ -13983,12 +14561,42 @@ fn compile_one_helper(
     const_values: FastMap<String, i128>,
     const_types: FastMap<String, Ty>,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
-    // Materialize lazy body on cache miss.
+    // Materialize lazy body on cache miss. A body holding
+    // only synthesized `let <pat> = __argN;` param-pattern
+    // lets is also lazy: model collection prepends those to
+    // an empty placeholder block, which used to defeat the
+    // empty check and compile a body with no tail (worker
+    // models parse cached; main model has real bodies, so
+    // the miscompile depended on job scheduling).
     let helper_owned;
+    let is_param_let = |stmt: &syn::Stmt| -> bool {
+        match stmt {
+            syn::Stmt::Local(local) => match &local.init {
+                Some(init) => match &*init.expr {
+                    syn::Expr::Path(p) => {
+                        p.path.segments.len() == 1
+                            && p.path.segments[0]
+                                .ident
+                                .to_string()
+                                .starts_with("__arg")
+                    }
+                    _ => false,
+                },
+                None => false,
+            },
+            _ => false,
+        }
+    };
     let helper = match (&helper.body_info, &helper.body) {
-        (Some(info), Some(body)) if body.stmts.is_empty() => {
+        (Some(info), Some(body))
+            if body.stmts.iter().all(|s| is_param_let(s)) =>
+        {
             let mut h = helper.clone();
-            h.body = Some(info.materialize()?);
+            let mut block = info.materialize()?;
+            let mut stmts = body.stmts.clone();
+            stmts.extend(block.stmts);
+            block.stmts = stmts;
+            h.body = Some(block);
             helper_owned = h;
             &helper_owned
         }
@@ -14278,15 +14886,42 @@ struct Job {
     kind: JobKind,
     stack: usize,
     /// Stack-frame retry ceiling on overflow (0 = no
-    /// retry). Actions/TB retry to 1 MB; helpers do not
-    /// retry: Cranelift-compiling the huge sail matches
-    /// that overflow (encdec_* etc) cost +32 s clean emit
-    /// at a 256 KB cap for ~15 objects and a barely
-    /// smaller stub (measured 2026-12-27).
+    /// retry). Actions/TB retry to 1 MB. Helpers retry
+    /// only when the body is small (see
+    /// helper_retry_stack_max): Cranelift-compiling the
+    /// huge sail matches that overflow (encdec_* etc)
+    /// cost +32 s clean emit at a 256 KB cap for ~15
+    /// objects and a barely smaller stub (measured
+    /// 2026-12-27), but moderate helpers that overflow
+    /// the 256-slot frame compile in well under a second
+    /// and remove their retained rustc bodies.
     retry_stack_max: usize,
 }
 
 type JobOutcome = (Result<(Vec<u8>, CodegenOutput), String>, usize);
+
+/// Retry ceiling for a helper job: 1 MB frame for bodies
+/// up to 128 KB of source, no retry above that. Body
+/// length is exact for lazy bodies (fragment/text len);
+/// materialized bodies are measured by token text.
+fn helper_retry_stack_max(h: &HelperDef) -> usize {
+    const MAX_BODY_BYTES: usize = 128 * 1024;
+    let len = match &h.body_info {
+        Some(info) => match &info.source {
+            crate::parse_cache::BodySource::Text(t) => t.len(),
+            crate::parse_cache::BodySource::Fragment { len, .. } => *len as usize,
+        },
+        None => match &h.body {
+            Some(body) => quote::quote!(#body).to_string().len(),
+            None => return 0,
+        },
+    };
+    if len <= MAX_BODY_BYTES {
+        1 << 20
+    } else {
+        0
+    }
+}
 
 fn run_job_once(
     isa: &cranelift_codegen::isa::OwnedTargetIsa,
@@ -15008,7 +15643,7 @@ pub fn emit_object(
                     ret: h.ret.clone(),
                 },
                 stack: STACK_SIZE,
-                retry_stack_max: 0,
+                retry_stack_max: helper_retry_stack_max(h),
             }),
         };
         entries.push(Entry {
@@ -15063,7 +15698,7 @@ pub fn emit_object(
                 CacheLoad::Miss => EntryInit::Miss(Job {
                     kind: JobKind::Instance { inst: inst.clone(), fname },
                     stack: STACK_SIZE,
-                    retry_stack_max: 0,
+                    retry_stack_max: helper_retry_stack_max(h),
                 }),
             };
             entries.push(Entry {
@@ -15224,14 +15859,12 @@ fn compile_action_named(
             addr: self_ptr,
         },
     );
+    // Actions: alias arg ptrs (shim passes addr of its own
+    // copy; compiled callers pass temps). Copying mutated
+    // action params segfaulted Nova tick 0 — cause not yet
+    // isolated; helpers (the log2_pow2 const-slot bug) copy.
     for ((aname, aty), aptr) in action.args.iter().zip(arg_ptrs.iter()) {
-        state.bind(
-            aname.clone(),
-            Local {
-                ty: aty.clone(),
-                addr: *aptr,
-            },
-        );
+        state.bind(aname.clone(), Local { ty: aty.clone(), addr: *aptr });
     }
 
     let body_val = lower_block(

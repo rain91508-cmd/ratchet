@@ -2640,6 +2640,38 @@ pub extern "C" fn __cl_enum_{key}_tag(ptr: *const u8) -> usize {{
 
 "#
                 ));
+                // Discriminant shim for enum -> int casts. Only
+                // fieldless enums can be cast in Rust, and only
+                // they get a disc shim (`variant as i64`).
+                let fieldless = ed
+                    .map(|ed| {
+                        !ed.variants.is_empty()
+                            && ed
+                                .variants
+                                .iter()
+                                .all(|v| ed.variant_fields.get(v).map(|f| f.is_empty()).unwrap_or(true))
+                    })
+                    .unwrap_or(false);
+                if fieldless {
+                    let mut disc_arms = String::new();
+                    if let Some(ed) = ed {
+                        for v in &ed.variants {
+                            disc_arms.push_str(&format!(
+                                "        {eexpr}::{v} => {eexpr}::{v} as i64,\n"
+                            ));
+                        }
+                    }
+                    s.push_str(&format!(
+                        r#"#[no_mangle]
+pub extern "C" fn __cl_enum_{key}_disc(ptr: *const u8) -> i64 {{
+    let v = unsafe {{ &*(ptr as *const {rty}) }};
+    match v {{
+{disc_arms}    }}
+}}
+
+"#
+                    ));
+                }
             }
             _ => {}
         }
@@ -5240,7 +5272,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 20;
+const STUB_SIGNATURE_VERSION: u64 = 21;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6858,7 +6890,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 14;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 15;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
