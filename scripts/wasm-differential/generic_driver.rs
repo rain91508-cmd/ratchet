@@ -156,67 +156,6 @@ unsafe fn batch_op(ptr: *mut u8, arg: *mut u8, cap: usize, esize: usize,
     }
 }
 
-// op: 0 some, 1 none, 2 is_some, 3 payload, 4 or, 5 and,
-//     6 eq, 7 unwrap_or. small = bool/unit byte encoding.
-unsafe fn opt_op(a: *mut u8, b: *mut u8, out: *mut u8, size: usize,
-                 psize: usize, small: bool, is_bool: bool, op: u8) -> i32 {
-    let is_some = |p: *const u8| -> bool {
-        if small { *p != 0 } else { *p.add(size - 1) != 0 }
-    };
-    let write_payload = |p: *const u8, o: *mut u8| {
-        if small {
-            if psize > 0 { *o = if *p == 2 { 1 } else { 0 }; }
-        } else if psize > 0 {
-            std::ptr::copy_nonoverlapping(p, o, psize);
-        }
-    };
-    match op {
-        0 => {
-            if small {
-                *out = if is_bool && *a == 0 { 1 } else { 2 };
-            } else {
-                std::ptr::write_bytes(out, 0, size);
-                if psize > 0 { std::ptr::copy_nonoverlapping(a, out, psize); }
-                *out.add(size - 1) = 1;
-            }
-            0
-        }
-        1 => { std::ptr::write_bytes(out, 0, size.max(1)); 0 }
-        2 => if is_some(a) { 1 } else { 0 },
-        3 => { if is_some(b) { write_payload(b, a); } 0 }
-        4 => {
-            let src = if is_some(a) { a } else if is_some(b) { b } else { std::ptr::null_mut() };
-            if src.is_null() {
-                std::ptr::write_bytes(out, 0, size.max(1));
-            } else {
-                std::ptr::copy_nonoverlapping(src, out, size.max(1));
-            }
-            0
-        }
-        5 => {
-            if !is_some(a) || !is_some(b) {
-                std::ptr::write_bytes(out, 0, size.max(1));
-            } else {
-                std::ptr::copy_nonoverlapping(b, out, size.max(1));
-            }
-            0
-        }
-        6 => {
-            if is_some(a) != is_some(b) { return 0; }
-            if !is_some(a) { return 1; }
-            for i in 0..psize {
-                if *a.add(i) != *b.add(i) { return 0; }
-            }
-            1
-        }
-        _ => {
-            if is_some(a) { write_payload(a, out); }
-            else if psize > 0 { std::ptr::copy_nonoverlapping(b, out, psize); }
-            0
-        }
-    }
-}
-
 unsafe fn bits_read(ptr: *const u8, w: usize) -> [u64; 8] {
     let mut v = [0u64; 8];
     for i in 0..8 { v[i] = rd64(ptr.add(i * 8)); }

@@ -2087,6 +2087,180 @@ fn enum_make_inline(
     Ok(())
 }
 
+
+/// Variant field types of an Option/Result tagged union.
+fn tagged_variant_tys(ty: &Ty) -> Vec<Vec<Ty>> {
+    match ty {
+        Ty::Option(e) => vec![Vec::new(), vec![(**e).clone()]],
+        Ty::Result(ok, err) => vec![vec![(**ok).clone()], vec![(**err).clone()]],
+        _ => Vec::new(),
+    }
+}
+
+/// Canonical payload offset of an Option/Result: immediate
+/// when covered, descriptor-align formula otherwise.
+fn tagged_payload_off(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+) -> Result<Value, String> {
+    if let Some(cl) = shared.layouts.canonical.get(&ty.key()) {
+        if let Some(v) = cl.variants.first() {
+            return Ok(builder.ins().iconst(types::I64, v.payload_off as i64));
+        }
+    }
+    tagged_payload_off_dynamic(builder, shared, state, &tagged_variant_tys(ty))
+}
+
+fn opt_is_some(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    let tag = load_tag(builder, addr);
+    builder.ins().icmp_imm_s(IntCC::NotEqual, tag, 0)
+}
+
+fn res_is_ok(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    let tag = load_tag(builder, addr);
+    builder.ins().icmp_imm_s(IntCC::Equal, tag, 0)
+}
+
+/// Inline Option/Result construction (batch 4e): zero the
+/// value, store the tag (None/Ok = 0, Some/Err = 1), copy
+/// the payload to the canonical offset.
+fn tagged_make(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    tag: i64,
+    payload: Option<(&Ty, Value)>,
+    out: Value,
+) -> Result<(), String> {
+    let size = size_of_ty(builder, shared, state, ty)?;
+    emit_zero(builder, state, out, size)?;
+    let tag_v = builder.ins().iconst(types::I64, tag);
+    store_tag(builder, out, tag_v);
+    if let Some((pty, ptr)) = payload {
+        if !matches!(pty, Ty::Unit) {
+            let off = tagged_payload_off(builder, shared, state, ty)?;
+            let dst = builder.ins().iadd(out, off);
+            let len = size_of_ty(builder, shared, state, pty)?;
+            emit_copy(builder, state, dst, ptr, len)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy an Option/Result payload to `dst` only when the tag
+/// matches `expected_tag`, preserving the old helper
+/// semantics (output left untouched otherwise; callers read
+/// it only under the matching condition).
+fn tagged_payload_copy(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    src: Value,
+    dst: Value,
+    payload_ty: &Ty,
+    expected_tag: i64,
+) -> Result<(), String> {
+    if matches!(payload_ty, Ty::Unit) {
+        return Ok(());
+    }
+    let tag = load_tag(builder, src);
+    let matches = builder.ins().icmp_imm_s(IntCC::Equal, tag, expected_tag);
+    let copy_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().brif(matches, copy_block, &[], merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, copy_block);
+    let off = tagged_payload_off(builder, shared, state, ty)?;
+    let psrc = builder.ins().iadd(src, off);
+    let len = size_of_ty(builder, shared, state, payload_ty)?;
+    emit_copy(builder, state, dst, psrc, len)?;
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, merge_block);
+    Ok(())
+}
+
+/// Inline `Option::or` / `Option::and`: whole-value copy of
+/// the selected side.
+fn opt_or_and(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    method: &str,
+    a: Value,
+    b: Value,
+    out: Value,
+) -> Result<(), String> {
+    let is_some = opt_is_some(builder, a);
+    let (some_src, none_src) = if method == "or" { (a, b) } else { (b, a) };
+    let size = size_of_ty(builder, shared, state, ty)?;
+    let some_block = new_block(builder, state);
+    let none_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, some_block);
+    emit_copy(builder, state, out, some_src, size)?;
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, none_block);
+    emit_copy(builder, state, out, none_src, size)?;
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, merge_block);
+    Ok(())
+}
+
+/// Inline `Option::unwrap_or`.
+fn opt_unwrap_or_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    ty: &Ty,
+    elem: &Ty,
+    opt: Value,
+    default_ptr: Value,
+    out: Value,
+) -> Result<(), String> {
+    if matches!(elem, Ty::Unit) {
+        return Ok(());
+    }
+    let is_some = opt_is_some(builder, opt);
+    let len = size_of_ty(builder, shared, state, elem)?;
+    let some_block = new_block(builder, state);
+    let none_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, some_block);
+    let off = tagged_payload_off(builder, shared, state, ty)?;
+    let psrc = builder.ins().iadd(opt, off);
+    emit_copy(builder, state, out, psrc, len)?;
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, none_block);
+    emit_copy(builder, state, out, default_ptr, len)?;
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, merge_block);
+    Ok(())
+}
+
 fn load_scalar(builder: &mut FunctionBuilder, val: &Val) -> Result<Value, String> {
     match &val.kind {
         ValKind::Scalar(v) => Ok(*v),
@@ -4010,17 +4184,7 @@ fn lower_expr(
                 }
                 let elem = val.ty.option_elem().cloned().unwrap();
                 let opt_addr = val_ptr(builder, module, shared, state, &val)?;
-                let fname = option_helper(shared, &val.ty, "is_some")?;
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I32],
-                    &[opt_addr],
-                )?;
-                let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                let is_some = opt_is_some(builder, opt_addr);
                 let some_block = new_block(builder, state);
                 let none_block = new_block(builder, state);
                 builder.ins().brif(is_some, some_block, &[], none_block, &[]);
@@ -4028,16 +4192,7 @@ fn lower_expr(
                 switch_block(builder, state, none_block);
                 let ret_ty = state.ret_ty.clone();
                 let none_addr = alloc_local(builder, state, &ret_ty, shared.model)?;
-                let none_fname = option_helper(shared, &ret_ty, "none")?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &none_fname,
-                    &[types::I64],
-                    &[],
-                    &[none_addr],
-                )?;
+                tagged_make(builder, shared, state, &ret_ty, 0, None, none_addr)?;
                 let none_val = Val { ty: ret_ty, kind: ValKind::Addr(none_addr) };
                 store_value_state(builder, module, shared, state, &none_val, state.out_ptr)?;
                 let zero = builder.ins().iconst(types::I32, 0);
@@ -4045,24 +4200,15 @@ fn lower_expr(
                 state.terminated = true;
                 switch_block(builder, state, some_block);
                 let tmp = alloc_local(builder, state, &elem, shared.model)?;
-                let payload_fname = option_helper(shared, &val.ty, "payload")?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &payload_fname,
-                    &[types::I64, types::I64],
-                    &[],
-                    &[opt_addr, tmp],
+                tagged_payload_copy(
+                    builder, shared, state, &val.ty.clone(), opt_addr, tmp, &elem, 1,
                 )?;
                 load_from_addr(builder, &elem, tmp)
             } else if let Ty::Result(ok, err) = &val.ty {
                 let (ok, err) = ((**ok).clone(), (**err).clone());
                 let res_ty = val.ty.clone();
                 let res_addr = val_ptr(builder, module, shared, state, &val)?;
-                let fname = result_helper(shared, &res_ty, "is_ok")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[res_addr])?;
-                let is_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                let is_ok = res_is_ok(builder, res_addr);
                 let ok_block = new_block(builder, state);
                 let err_block = new_block(builder, state);
                 let merge_block = new_block(builder, state);
@@ -4078,14 +4224,15 @@ fn lower_expr(
                 }
                 let err_addr = alloc_local(builder, state, &ret_ty, shared.model)?;
                 if matches!(err, Ty::Unit) {
-                    let efname = result_helper(shared, &ret_ty, "err")?;
-                    let _ = call_extern(builder, module, shared, &efname, &[types::I64, types::I64], &[], &[res_addr, err_addr])?;
+                    tagged_make(builder, shared, state, &ret_ty, 1, None, err_addr)?;
                 } else {
                     let tmp = alloc_local(builder, state, &err, shared.model)?;
-                    let pfname = result_helper(shared, &res_ty, "payload_err")?;
-                    let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[res_addr, tmp])?;
-                    let efname = result_helper(shared, &ret_ty, "err")?;
-                    let _ = call_extern(builder, module, shared, &efname, &[types::I64, types::I64], &[], &[tmp, err_addr])?;
+                    tagged_payload_copy(
+                        builder, shared, state, &res_ty, res_addr, tmp, &err, 1,
+                    )?;
+                    tagged_make(
+                        builder, shared, state, &ret_ty, 1, Some((&err, tmp)), err_addr,
+                    )?;
                 }
                 let err_val = Val { ty: ret_ty, kind: ValKind::Addr(err_addr) };
                 store_value_state(builder, module, shared, state, &err_val, state.out_ptr)?;
@@ -4100,8 +4247,9 @@ fn lower_expr(
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 } else {
                     let tmp = alloc_local(builder, state, &ok, shared.model)?;
-                    let pfname = result_helper(shared, &res_ty, "payload_ok")?;
-                    let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[res_addr, tmp])?;
+                    tagged_payload_copy(
+                        builder, shared, state, &res_ty, res_addr, tmp, &ok, 0,
+                    )?;
                     let out = load_from_addr(builder, &ok, tmp)?;
                     builder.ins().jump(merge_block, &[]);
                     state.terminated = true;
@@ -4477,16 +4625,7 @@ fn lower_path(
                 return Err("None used with non-Option expected type".to_string());
             }
             let addr = alloc_local(builder, state, &ty, shared.model)?;
-            let fname = option_helper(shared, &ty, "none")?;
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &fname,
-                &[types::I64],
-                &[],
-                &[addr],
-            )?;
+            tagged_make(builder, shared, state, &ty, 0, None, addr)?;
             return Ok(Val {
                 ty,
                 kind: ValKind::Addr(addr),
@@ -4768,32 +4907,17 @@ fn lower_eq_at(
             Ok(acc)
         }
         Ty::Option(elem) => {
-            if elem.is_scalar() {
-                let fname = option_helper(shared, ty, "eq")?;
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64],
-                    &[types::I32],
-                    &[laddr, raddr],
-                )?;
-                return Ok(builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0));
-            }
             // Both-None, or both-Some with equal payloads. The
             // payload compare runs only in the both-Some branch:
-            // the payload helper leaves its output uninitialized
-            // for None, and comparing that (e.g. dereferencing a
-            // garbage Box) would be unsound.
-            let is_some_fname = option_helper(shared, ty, "is_some")?;
-            let lres = call_extern(builder, module, shared, &is_some_fname, &[types::I64], &[types::I32], &[laddr])?;
-            let rres = call_extern(builder, module, shared, &is_some_fname, &[types::I64], &[types::I32], &[raddr])?;
-            let same_disc = builder.ins().icmp(IntCC::Equal, lres[0], rres[0]);
+            // comparing an uninitialized None payload (e.g.
+            // dereferencing a garbage Box) would be unsound.
+            let ltag = load_tag(builder, laddr);
+            let rtag = load_tag(builder, raddr);
+            let same_disc = builder.ins().icmp(IntCC::Equal, ltag, rtag);
             let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
             builder.ins().store(MemFlagsData::trusted(), same_disc, res_addr, 0);
-            let l_some = builder.ins().icmp_imm_s(IntCC::NotEqual, lres[0], 0);
-            let r_some = builder.ins().icmp_imm_s(IntCC::NotEqual, rres[0], 0);
+            let l_some = builder.ins().icmp_imm_s(IntCC::NotEqual, ltag, 0);
+            let r_some = builder.ins().icmp_imm_s(IntCC::NotEqual, rtag, 0);
             let both_some = builder.ins().band(l_some, r_some);
             let some_block = new_block(builder, state);
             let merge_block = new_block(builder, state);
@@ -4802,9 +4926,8 @@ fn lower_eq_at(
             switch_block(builder, state, some_block);
             let ltmp = alloc_local(builder, state, elem, shared.model)?;
             let rtmp = alloc_local(builder, state, elem, shared.model)?;
-            let pfname = option_helper(shared, ty, "payload")?;
-            let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[laddr, ltmp])?;
-            let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[raddr, rtmp])?;
+            tagged_payload_copy(builder, shared, state, ty, laddr, ltmp, elem, 1)?;
+            tagged_payload_copy(builder, shared, state, ty, raddr, rtmp, elem, 1)?;
             let payload_eq = lower_eq_at(builder, module, shared, state, elem, ltmp, rtmp)?;
             if !state.terminated {
                 builder.ins().store(MemFlagsData::trusted(), payload_eq, res_addr, 0);
@@ -5359,32 +5482,6 @@ fn lower_binary(
                 };
                 let v = builder.ins().icmp(cc, res[0], zero);
                 return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(v) });
-            }
-            if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
-                if let Ty::Option(elem) = &l.ty {
-                    if elem.is_scalar() {
-                        let r = lower_expr(builder, module, shared, state, &b.right, Some(&l.ty))?;
-                        let lp = val_ptr(builder, module, shared, state, &l)?;
-                        let rp = val_ptr(builder, module, shared, state, &r)?;
-                        let fname = option_helper(shared, &l.ty, "eq")?;
-                        let res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64, types::I64],
-                            &[types::I32],
-                            &[lp, rp],
-                        )?;
-                        let cc = if matches!(b.op, syn::BinOp::Eq(_)) {
-                            IntCC::NotEqual
-                        } else {
-                            IntCC::Equal
-                        };
-                        let v = builder.ins().icmp_imm_s(cc, res[0], 0);
-                        return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(v) });
-                    }
-                }
             }
             if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_))
                 && !l.ty.is_scalar()
@@ -7301,8 +7398,10 @@ fn lower_call(
                 // Val Addr is the pointee, but the helper
                 // ptr::reads the payload value (the pointer).
                 let payload = arg_ptr(builder, module, shared, state, &v)?;
-                let fname = result_helper(shared, &ty, if name == "Ok" { "ok" } else { "err" })?;
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[payload, addr])?;
+                let tag = if name == "Ok" { 0 } else { 1 };
+                tagged_make(
+                    builder, shared, state, &ty, tag, Some((&payload_ty, payload)), addr,
+                )?;
                 return Ok(Val { ty, kind: ValKind::Addr(addr) });
             }
             if name == "Some" {
@@ -7325,15 +7424,8 @@ fn lower_call(
                 // arg_ptr, not val_ptr: see Ok/Err above
                 // (Some(&x) must store the pointer, not x).
                 let payload = arg_ptr(builder, module, shared, state, &v)?;
-                let fname = option_helper(shared, &ty, "some")?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64],
-                    &[],
-                    &[payload, addr],
+                tagged_make(
+                    builder, shared, state, &ty, 1, Some((&elem, payload)), addr,
                 )?;
                 return Ok(Val {
                     ty,
@@ -7946,7 +8038,7 @@ fn lower_call(
 
 fn lower_drain_iter_method(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     di: &DrainIter,
@@ -7960,16 +8052,7 @@ fn lower_drain_iter_method(
             }
             let opt_ty = Ty::Option(Box::new(di.elem_ty.clone()));
             let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
-            let none_fname = option_helper(shared, &opt_ty, "none")?;
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &none_fname,
-                &[types::I64],
-                &[],
-                &[opt_addr],
-            )?;
+            tagged_make(builder, shared, state, &opt_ty, 0, None, opt_addr)?;
             let idx_v = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), di.idx_addr, 0);
@@ -7985,15 +8068,8 @@ fn lower_drain_iter_method(
             let esize = size_of_ty(builder, shared, state, &di.elem_ty)?;
             let off = builder.ins().imul(idx_v, esize);
             let eaddr = builder.ins().iadd(di.arr_addr, off);
-            let some_fname = option_helper(shared, &opt_ty, "some")?;
-            let _ = call_extern(
-                builder,
-                module,
-                shared,
-                &some_fname,
-                &[types::I64, types::I64],
-                &[],
-                &[eaddr, opt_addr],
+            tagged_make(
+                builder, shared, state, &opt_ty, 1, Some((&di.elem_ty, eaddr)), opt_addr,
             )?;
             let next_idx = builder.ins().iadd_imm_s(idx_v, 1);
             builder.ins().store(MemFlagsData::trusted(), next_idx, di.idx_addr, 0);
@@ -8183,9 +8259,7 @@ fn lower_collect_seq(
                 let opt_ty = Ty::Option(Box::new(out_elem.clone()));
                 let res = apply_closure(builder, module, shared, state, closure, &[cur_val], Some(&opt_ty))?;
                 let res_addr = val_ptr(builder, module, shared, state, &res)?;
-                let fname = option_helper(shared, &opt_ty, "is_some")?;
-                let r = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[res_addr])?;
-                let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, r[0], 0);
+                let is_some = opt_is_some(builder, res_addr);
                 let some_block = new_block(builder, state);
                 let none_block = new_block(builder, state);
                 builder.ins().brif(is_some, some_block, &[], none_block, &[]);
@@ -8195,8 +8269,9 @@ fn lower_collect_seq(
                 state.terminated = true;
                 switch_block(builder, state, some_block);
                 let tmp = alloc_local(builder, state, &out_elem, shared.model)?;
-                let pfname = option_helper(shared, &opt_ty, "payload")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[res_addr, tmp])?;
+                tagged_payload_copy(
+                    builder, shared, state, &opt_ty, res_addr, tmp, &out_elem, 1,
+                )?;
                 cur_val = Val { ty: out_elem.clone(), kind: ValKind::Addr(tmp) };
                 cur_ty = out_elem.clone();
                 skip_block = Some(none_block);
@@ -8676,27 +8751,25 @@ fn lower_method_call(
         match &recv_ty {
             Ty::Result(ok, _) => {
                 let ok = (**ok).clone();
-                let fname = result_helper(shared, &recv_ty, "is_ok")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[recv_addr])?;
-                let is_err = builder.ins().icmp_imm_s(IntCC::Equal, res[0], 0);
+                let is_err = opt_is_some(builder, recv_addr);
                 emit_cond_fault(builder, state, is_err, code);
                 if matches!(ok, Ty::Unit) {
                     return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
                 }
                 let tmp = alloc_local(builder, state, &ok, shared.model)?;
-                let pfname = result_helper(shared, &recv_ty, "payload_ok")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, tmp])?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, &ok, 0,
+                )?;
                 return load_from_addr(builder, &ok, tmp);
             }
             Ty::Option(elem) => {
                 let elem = (**elem).clone();
-                let fname = option_helper(shared, &recv_ty, "is_some")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[recv_addr])?;
-                let is_none = builder.ins().icmp_imm_s(IntCC::Equal, res[0], 0);
+                let is_none = res_is_ok(builder, recv_addr);
                 emit_cond_fault(builder, state, is_none, code);
                 let tmp = alloc_local(builder, state, &elem, shared.model)?;
-                let pfname = option_helper(shared, &recv_ty, "payload")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, tmp])?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, &elem, 1,
+                )?;
                 return load_from_addr(builder, &elem, tmp);
             }
             _ => {}
@@ -8714,9 +8787,7 @@ fn lower_method_call(
             };
             let out_ty = Ty::Result(Box::new(ok.clone()), Box::new(new_err.clone()));
             let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-            let is_ok_fname = result_helper(shared, &recv_ty, "is_ok")?;
-            let res = call_extern(builder, module, shared, &is_ok_fname, &[types::I64], &[types::I32], &[recv_addr])?;
-            let is_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+            let is_ok = res_is_ok(builder, recv_addr);
             let ok_block = new_block(builder, state);
             let err_block = new_block(builder, state);
             let merge_block = new_block(builder, state);
@@ -8724,28 +8795,29 @@ fn lower_method_call(
             state.terminated = true;
             switch_block(builder, state, ok_block);
             if matches!(ok, Ty::Unit) {
-                let fname = result_helper(shared, &out_ty, "ok")?;
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
             } else {
                 let tmp = alloc_local(builder, state, &ok, shared.model)?;
-                let pfname = result_helper(shared, &recv_ty, "payload_ok")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, tmp])?;
-                let fname = result_helper(shared, &out_ty, "ok")?;
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[tmp, out_addr])?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, &ok, 0,
+                )?;
+                tagged_make(
+                    builder, shared, state, &out_ty, 0, Some((&ok, tmp)), out_addr,
+                )?;
             }
             builder.ins().jump(merge_block, &[]);
             state.terminated = true;
             switch_block(builder, state, err_block);
             let err_tmp = alloc_local(builder, state, &err, shared.model)?;
-            if !matches!(err, Ty::Unit) {
-                let pfname = result_helper(shared, &recv_ty, "payload_err")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, err_tmp])?;
-            }
+            tagged_payload_copy(
+                builder, shared, state, &recv_ty, recv_addr, err_tmp, &err, 1,
+            )?;
             let err_val = Val { ty: err.clone(), kind: ValKind::Addr(err_tmp) };
             let mapped = apply_closure(builder, module, shared, state, closure, &[err_val], Some(&new_err))?;
             let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
-            let fname = result_helper(shared, &out_ty, "err")?;
-            let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[mapped_ptr, out_addr])?;
+            tagged_make(
+                builder, shared, state, &out_ty, 1, Some((&new_err, mapped_ptr)), out_addr,
+            )?;
             if !state.terminated {
                 builder.ins().jump(merge_block, &[]);
                 state.terminated = true;
@@ -9099,29 +9171,13 @@ fn lower_method_call(
                     builder.ins().brif(is_some, some_b, &[], none_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, some_b);
-                    let some_fname = option_helper(shared, &opt_ty, "some")?;
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &some_fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[tmp, opt_addr],
+                    tagged_make(
+                        builder, shared, state, &opt_ty, 1, Some((elem, tmp)), opt_addr,
                     )?;
                     builder.ins().jump(merge_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, none_b);
-                    let none_fname = option_helper(shared, &opt_ty, "none")?;
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &none_fname,
-                        &[types::I64],
-                        &[],
-                        &[opt_addr],
-                    )?;
+                    tagged_make(builder, shared, state, &opt_ty, 0, None, opt_addr)?;
                     builder.ins().jump(merge_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, merge_b);
@@ -9368,29 +9424,13 @@ fn lower_method_call(
                     builder.ins().brif(is_some, some_b, &[], none_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, some_b);
-                    let some_fname = option_helper(shared, &opt_ty, "some")?;
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &some_fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[ret_tmp, opt_addr],
+                    tagged_make(
+                        builder, shared, state, &opt_ty, 1, Some((ret_ty, ret_tmp)), opt_addr,
                     )?;
                     builder.ins().jump(merge_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, none_b);
-                    let none_fname = option_helper(shared, &opt_ty, "none")?;
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &none_fname,
-                        &[types::I64],
-                        &[],
-                        &[opt_addr],
-                    )?;
+                    tagged_make(builder, shared, state, &opt_ty, 0, None, opt_addr)?;
                     builder.ins().jump(merge_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, merge_b);
@@ -10142,23 +10182,21 @@ fn lower_method_call(
                 };
                 let out_ty = Ty::Option(Box::new(out_elem.clone()));
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                let fname = option_helper(shared, &recv_ty, "is_some")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[recv_addr])?;
-                let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                let is_some = opt_is_some(builder, recv_addr);
                 let some_block = new_block(builder, state);
                 let none_block = new_block(builder, state);
                 let merge_block = new_block(builder, state);
                 builder.ins().brif(is_some, some_block, &[], none_block, &[]);
                 state.terminated = true;
                 switch_block(builder, state, none_block);
-                let none_fname = option_helper(shared, &out_ty, "none")?;
-                let _ = call_extern(builder, module, shared, &none_fname, &[types::I64], &[], &[out_addr])?;
+                tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
                 builder.ins().jump(merge_block, &[]);
                 state.terminated = true;
                 switch_block(builder, state, some_block);
                 let tmp = alloc_local(builder, state, elem, shared.model)?;
-                let pfname = option_helper(shared, &recv_ty, "payload")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, tmp])?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                )?;
                 // Reference convention: Val{Ref, Addr(a)} means
                 // `a` is the pointee address. The payload slot
                 // holds the reference value itself, so load it
@@ -10175,8 +10213,9 @@ fn lower_method_call(
                 let elem_val = Val { ty: (**elem).clone(), kind: ValKind::Addr(elem_addr) };
                 let mapped = apply_closure(builder, module, shared, state, closure, &[elem_val], Some(&out_elem))?;
                 let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
-                let some_fname = option_helper(shared, &out_ty, "some")?;
-                let _ = call_extern(builder, module, shared, &some_fname, &[types::I64, types::I64], &[], &[mapped_ptr, out_addr])?;
+                tagged_make(
+                    builder, shared, state, &out_ty, 1, Some((&out_elem, mapped_ptr)), out_addr,
+                )?;
                 if !state.terminated {
                     builder.ins().jump(merge_block, &[]);
                     state.terminated = true;
@@ -10199,12 +10238,11 @@ fn lower_method_call(
                 if method == "cloned" && !inner.is_scalar() {
                     return Err("Option::cloned on non-scalar elem".to_string());
                 }
-                let fname = option_helper(shared, &recv_ty, "is_some")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[recv_addr])?;
-                let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                let is_some = opt_is_some(builder, recv_addr);
                 let tmp = alloc_local(builder, state, elem, shared.model)?;
-                let pfname = option_helper(shared, &recv_ty, "payload")?;
-                let _ = call_extern(builder, module, shared, &pfname, &[types::I64, types::I64], &[], &[recv_addr, tmp])?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                )?;
                 // tmp holds the reference value; the pointee is
                 // the payload to copy. (For None, tmp is
                 // uninitialized and the loaded pointer is garbage,
@@ -10220,60 +10258,25 @@ fn lower_method_call(
                 let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(&recv_ty))?;
                 let arg_addr = val_ptr(builder, module, shared, state, &arg)?;
                 let res_addr = alloc_local(builder, state, &recv_ty, shared.model)?;
-                let fname = option_helper(shared, &recv_ty, &method)?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64, types::I64],
-                    &[],
-                    &[recv_addr, arg_addr, res_addr],
+                opt_or_and(
+                    builder, shared, state, &recv_ty, &method, recv_addr, arg_addr, res_addr,
                 )?;
                 Ok(Val { ty: recv_ty.clone(), kind: ValKind::Addr(res_addr) })
             }
             "is_some" | "is_none" => {
-                let fname = option_helper(shared, &recv_ty, "is_some")?;
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I32],
-                    &[recv_addr],
-                )?;
-                let zero = builder.ins().iconst(types::I32, 0);
                 let b = if method == "is_some" {
-                    builder.ins().icmp(IntCC::NotEqual, res[0], zero)
+                    opt_is_some(builder, recv_addr)
                 } else {
-                    builder.ins().icmp(IntCC::Equal, res[0], zero)
+                    res_is_ok(builder, recv_addr)
                 };
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "unwrap" => {
-                let fname = option_helper(shared, &recv_ty, "is_some")?;
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I32],
-                    &[recv_addr],
-                )?;
-                let is_none = builder.ins().icmp_imm_s(IntCC::Equal, res[0], 0);
+                let is_none = res_is_ok(builder, recv_addr);
                 emit_cond_fault(builder, state, is_none, 5001);
                 let tmp = alloc_local(builder, state, elem, shared.model)?;
-                let payload_fname = option_helper(shared, &recv_ty, "payload")?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &payload_fname,
-                    &[types::I64, types::I64],
-                    &[],
-                    &[recv_addr, tmp],
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
                 )?;
                 load_from_addr(builder, elem, tmp)
             }
@@ -10284,15 +10287,8 @@ fn lower_method_call(
                 let default = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                 let default_ptr = val_ptr(builder, module, shared, state, &default)?;
                 let res_addr = alloc_local(builder, state, elem, shared.model)?;
-                let fname = option_helper(shared, &recv_ty, "unwrap_or")?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64, types::I64],
-                    &[],
-                    &[recv_addr, default_ptr, res_addr],
+                opt_unwrap_or_inline(
+                    builder, shared, state, &recv_ty, elem, recv_addr, default_ptr, res_addr,
                 )?;
                 load_from_addr(builder, elem, res_addr)
             }
@@ -10326,13 +10322,13 @@ fn emit_option_from_cond(
     builder.ins().brif(is_some, some_block, &[], none_block, &[]);
     state.terminated = true;
     switch_block(builder, state, some_block);
-    let some_fname = option_helper(shared, &out_ty, "some")?;
-    let _ = call_extern(builder, module, shared, &some_fname, &[types::I64, types::I64], &[], &[payload_ptr, out_addr])?;
+    tagged_make(
+        builder, shared, state, &out_ty, 1, Some((elem, payload_ptr)), out_addr,
+    )?;
     builder.ins().jump(merge_block, &[]);
     state.terminated = true;
     switch_block(builder, state, none_block);
-    let none_fname = option_helper(shared, &out_ty, "none")?;
-    let _ = call_extern(builder, module, shared, &none_fname, &[types::I64], &[], &[out_addr])?;
+    tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
     builder.ins().jump(merge_block, &[]);
     state.terminated = true;
     switch_block(builder, state, merge_block);
@@ -12879,49 +12875,37 @@ fn lower_guard(
 /// whose result is ANDed with the discriminant test).
 fn payload_tmp(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     ty: &Ty,
     addr: Value,
     vname: &str,
 ) -> Result<Option<(Ty, Value)>, String> {
-    let (elem, fname) = match (ty, vname) {
-        (Ty::Option(e), "Some") => ((**e).clone(), option_helper(shared, ty, "payload")?),
-        (Ty::Result(ok, _), "Ok") => ((**ok).clone(), result_helper(shared, ty, "payload_ok")?),
-        (Ty::Result(_, err), "Err") => ((**err).clone(), result_helper(shared, ty, "payload_err")?),
+    let (elem, expected_tag) = match (ty, vname) {
+        (Ty::Option(e), "Some") => ((**e).clone(), 1),
+        (Ty::Result(ok, _), "Ok") => ((**ok).clone(), 0),
+        (Ty::Result(_, err), "Err") => ((**err).clone(), 1),
         _ => return Ok(None),
     };
-    if matches!(elem, Ty::Unit) {
-        let tmp = alloc_local(builder, state, &elem, shared.model)?;
-        return Ok(Some((elem, tmp)));
-    }
     let tmp = alloc_local(builder, state, &elem, shared.model)?;
-    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[addr, tmp])?;
+    tagged_payload_copy(builder, shared, state, ty, addr, tmp, &elem, expected_tag)?;
     Ok(Some((elem, tmp)))
 }
 
 /// Discriminant condition for `Some`/`Ok`/`Err` patterns.
 fn variant_disc_cond(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
-    shared: &mut Shared,
+    _module: &mut ObjectModule,
+    _shared: &mut Shared,
     ty: &Ty,
     addr: Value,
     vname: &str,
 ) -> Result<Option<Value>, String> {
     match (ty, vname) {
-        (Ty::Option(_), "Some") => {
-            let fname = option_helper(shared, ty, "is_some")?;
-            let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[addr])?;
-            Ok(Some(builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0)))
-        }
-        (Ty::Result(_, _), "Ok") | (Ty::Result(_, _), "Err") => {
-            let fname = result_helper(shared, ty, "is_ok")?;
-            let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[addr])?;
-            let cc = if vname == "Ok" { IntCC::NotEqual } else { IntCC::Equal };
-            Ok(Some(builder.ins().icmp_imm_s(cc, res[0], 0)))
-        }
+        (Ty::Option(_), "Some") => Ok(Some(opt_is_some(builder, addr))),
+        (Ty::Result(_, _), "Ok") => Ok(Some(res_is_ok(builder, addr))),
+        (Ty::Result(_, _), "Err") => Ok(Some(opt_is_some(builder, addr))),
         _ => Ok(None),
     }
 }
@@ -13177,10 +13161,7 @@ fn pat_cond_inner(
                 return pat_cond(builder, module, shared, state, sub, ty, addr);
             }
             if ty.is_option() && pi.ident == "None" {
-                let fname = option_helper(shared, ty, "is_some")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[addr])?;
-                let zero = builder.ins().iconst(types::I32, 0);
-                Ok(Some(builder.ins().icmp(IntCC::Equal, res[0], zero)))
+                Ok(Some(res_is_ok(builder, addr)))
             } else if ty.is_enum() {
                 // Bare variant name as a nested pattern
                 // (`(Variant, x)`): a discriminant test, not a
@@ -13238,10 +13219,7 @@ fn pat_cond_inner(
                 && (segs.len() == 1
                     || segs.get(segs.len() - 2).map(|x| x.as_str()) == Some("Option"));
             if ty.is_option() && is_none_path {
-                let fname = option_helper(shared, ty, "is_some")?;
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I32], &[addr])?;
-                let zero = builder.ins().iconst(types::I32, 0);
-                Ok(Some(builder.ins().icmp(IntCC::Equal, res[0], zero)))
+                Ok(Some(res_is_ok(builder, addr)))
             } else if ty.is_enum() {
                 match enum_variant_fields(shared, ty, &name) {
                     Some((ekey, _, _)) => {
@@ -13919,18 +13897,7 @@ fn lower_match(
                     )?;
                     bind_ident = Some(ident);
                 } else if scrut_ty.is_option() && ident == "None" {
-                    let fname = option_helper(shared, &scrut_ty, "is_some")?;
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[scrut_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    cond = Some(builder.ins().icmp(IntCC::Equal, res[0], zero));
+                    cond = Some(res_is_ok(builder, scrut_addr));
                 } else if scrut_ty.is_enum() {
                     let ename = match &scrut_ty {
                         Ty::Enum(n) | Ty::EnumInst(n, _) => n.clone(),
@@ -14004,18 +13971,7 @@ fn lower_match(
                     && (segs.len() == 1
                         || segs.get(segs.len() - 2).map(|x| x.as_str()) == Some("Option"));
                 if scrut_ty.is_option() && is_none_path {
-                    let fname = option_helper(shared, &scrut_ty, "is_some")?;
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[scrut_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    cond = Some(builder.ins().icmp(IntCC::Equal, res[0], zero));
+                    cond = Some(res_is_ok(builder, scrut_addr));
                 } else if scrut_ty.is_enum() {
                     let ekey = scrut_ty.key();
                     let key = format!("ty.{ekey}.v.{vname}.tag");
@@ -14667,15 +14623,8 @@ fn bind_match_pat(
                 if let Some(ep) = ts.elems.first() {
                     if let Some(elem) = scrut_ty.option_elem() {
                         let tmp = alloc_local(builder, state, elem, shared.model)?;
-                        let fname = option_helper(shared, &scrut_ty, "payload")?;
-                        let _ = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64, types::I64],
-                            &[],
-                            &[scrut_addr, tmp],
+                        tagged_payload_copy(
+                            builder, shared, state, &scrut_ty, scrut_addr, tmp, elem, 1,
                         )?;
                         bind_pat_at(builder, module, shared, state, ep, elem, tmp)?;
                     }
@@ -14841,7 +14790,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "41";
+pub(crate) const CACHE_VERSION: &str = "42";
 
 
 
@@ -16610,24 +16559,6 @@ pub fn capture_model(
 
 fn request_std_shim(shared: &mut Shared, kind: &str, ty: &Ty) {
     shared.std_shims.entry(format!("{kind}:{}", ty.key())).or_insert_with(|| ty.clone());
-}
-
-fn option_helper(shared: &mut Shared, opt_ty: &Ty, op: &str) -> Result<String, String> {
-    let Ty::Option(elem) = opt_ty else {
-        return Err(format!("expected Option type, got {}", opt_ty.key()));
-    };
-    let key = opt_ty.key();
-    shared.option_helpers.entry(key.clone()).or_insert((**elem).clone());
-    Ok(format!("__cl_opt_{op}_{key}"))
-}
-
-fn result_helper(shared: &mut Shared, res_ty: &Ty, op: &str) -> Result<String, String> {
-    let Ty::Result(_, _) = res_ty else {
-        return Err(format!("expected Result type, got {}", res_ty.key()));
-    };
-    let key = res_ty.key();
-    shared.result_helpers.entry(key.clone()).or_insert(res_ty.clone());
-    Ok(format!("__cl_res_{op}_{key}"))
 }
 
 // ---- synthetic pure functions (batch 2) ----

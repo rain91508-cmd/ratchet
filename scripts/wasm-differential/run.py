@@ -497,31 +497,6 @@ def gen_shims(sidecar, L, overrides):
             body = f"unsafe {{ {call} }}" if returns else f"unsafe {{ {call}; }}"
             if returns == ["i32"]:
                 body = f"unsafe {{ {call} as i32 }}"
-        elif (m := re.match(r"^__cl_opt_(some|none|is_some|payload|or|and|eq|unwrap_or)_(o_.+)$", name)) \
-                and f"ty.{m.group(2)}.size" in L:
-            op, key = m.group(1), m.group(2)
-            payload = key[2:]
-            size, psize = L[f"ty.{key}.size"], L[f"ty.{payload}.size"]
-            small = size <= 1
-            opn = ["some", "none", "is_some", "payload", "or", "and",
-                   "eq", "unwrap_or"].index(op)
-            ptr = lambda x: f"{x} as usize as *mut u8"
-            null = "std::ptr::null_mut()"
-            args = {
-                "some": (ptr("a0"), null, ptr("a1")),
-                "none": (null, null, ptr("a0")),
-                "is_some": (ptr("a0"), null, null),
-                "payload": (ptr("a1"), ptr("a0"), null),
-                "or": (ptr("a0"), ptr("a1"), ptr("a2")),
-                "and": (ptr("a0"), ptr("a1"), ptr("a2")),
-                "eq": (ptr("a0"), ptr("a1"), null),
-                "unwrap_or": (ptr("a0"), ptr("a1"), ptr("a2")),
-            }[op]
-            body = (f"unsafe {{ opt_op({args[0]}, {args[1]}, {args[2]}, "
-                    f"{size}, {psize}, {str(small).lower()}, "
-                    f"{str(payload == 'bool').lower()}, {opn}) }}")
-            if not returns:
-                body += ";"
         elif (m := match_key(L, name, "caller", ["try_call", "call", "rdy"])):
             key, op = m
             opn = ["try_call", "call", "rdy"].index(op)

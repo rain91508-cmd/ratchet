@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "44";
+const STUB_MODULE_CACHE_VERSION: &str = "45";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -5009,8 +5009,6 @@ pub fn emit_stub(
     out.push_str(&sim_facade_source(model, cg));
     out.push_str(&plain_call_shims_source(model, cg));
     out.push_str(&std_shims_source(layouts, model, cg));
-    out.push_str(&option_helpers_source(cg, model));
-    out.push_str(&result_helpers_source(cg, model));
     out.push_str(&format_shims_source(cg, model));
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&fault_message_source(&cg.faults));
@@ -6051,88 +6049,6 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 ));
             }
             _ => {}
-        }
-    }
-    s
-}
-
-fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
-    let mut s = String::new();
-    for (key, elem) in &cg.option_helpers {
-        let erty = rust_type(elem, &model.structs);
-        let opt_ty = format!("::ratchet::ClOpt<{erty}>");
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_opt_none_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::None); }}\n}}\n\n"
-        ));
-        if matches!(elem, Ty::Unit) {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(_payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::Some(())); }}\n}}\n\n"
-            ));
-        } else {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ let v = std::ptr::read(payload as *const {erty}); std::ptr::write(out as *mut {opt_ty}, ::ratchet::ClOpt::Some(v)); }}\n}}\n\n"
-            ));
-        }
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_opt_is_some_{key}(opt: *const u8) -> i32 {{\n    unsafe {{ if (*(opt as *const {opt_ty})).is_some() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
-        ));
-        if !matches!(elem, Ty::Unit) {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_payload_{key}(opt: *const u8, out: *mut u8) {{\n    unsafe {{ let o = std::ptr::read(opt as *const {opt_ty}); if let ::ratchet::ClOpt::Some(v) = o {{ std::ptr::write(out as *mut {erty}, v); }} }}\n}}\n\n"
-            ));
-        }
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_opt_or_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.or(y)); }}\n}}\n\n"
-        ));
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_opt_and_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.and(y)); }}\n}}\n\n"
-        ));
-        if elem.is_scalar() {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_eq_{key}(a: *const u8, b: *const u8) -> i32 {{\n    unsafe {{ if *(a as *const {opt_ty}) == *(b as *const {opt_ty}) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
-            ));
-        }
-        if matches!(elem, Ty::Unit) {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, _default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); std::ptr::write(out as *mut (), x.unwrap_or(())); }}\n}}\n\n"
-            ));
-        } else {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); let d = std::ptr::read(default as *const {erty}); std::ptr::write(out as *mut {erty}, x.unwrap_or(d)); }}\n}}\n\n"
-            ));
-        }
-    }
-    s
-}
-
-fn result_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
-    let mut s = String::new();
-    for (key, ty) in &cg.result_helpers {
-        let Ty::Result(ok, err) = ty else { continue };
-        let rty = rust_type(ty, &model.structs);
-        let okty = rust_type(ok, &model.structs);
-        let errty = rust_type(err, &model.structs);
-        // Unit payloads have no readable value; construct directly.
-        let ok_read = if matches!(**ok, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {okty})") };
-        let err_read = if matches!(**err, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {errty})") };
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_res_ok_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::ratchet::ClRes::Ok({ok_read})); }}\n}}\n\n"
-        ));
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_res_err_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::ratchet::ClRes::Err({err_read})); }}\n}}\n\n"
-        ));
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_res_is_ok_{key}(res: *const u8) -> i32 {{\n    unsafe {{ if (*(res as *const {rty})).is_ok() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
-        ));
-        if !matches!(**ok, Ty::Unit) {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_ok_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let ::ratchet::ClRes::Ok(v) = r {{ std::ptr::write(out as *mut {okty}, v); }} }}\n}}\n\n"
-            ));
-        }
-        if !matches!(**err, Ty::Unit) {
-            s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_err_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let ::ratchet::ClRes::Err(v) = r {{ std::ptr::write(out as *mut {errty}, v); }} }}\n}}\n\n"
-            ));
         }
     }
     s
@@ -8356,7 +8272,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 49;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 50;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -9478,8 +9394,6 @@ fn emit_split_crates(
     wrap_raw.push_str(&sim_facade_source(model, cg));
     wrap_raw.push_str(&plain_call_shims_source(model, cg));
     wrap_raw.push_str(&std_shims_source(layouts, model, cg));
-    wrap_raw.push_str(&option_helpers_source(cg, model));
-    wrap_raw.push_str(&result_helpers_source(cg, model));
     wrap_raw.push_str(&format_shims_source(cg, model));
     wrap_raw.push_str(&struct_binop_wrappers_source(model, cg));
     let mut wrap_crate_names: Vec<String> = Vec::new();

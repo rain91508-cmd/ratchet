@@ -83,52 +83,6 @@ function bitsWrite(ptr, w, v) {
   mem().fill(0, ptr, ptr + 64);
   for (let i = 0; i < 8; i++) { dv().setBigUint64(ptr + i * 8, v & 0xffffffffffffffffn, true); v >>= 64n; }
 }
-function optShim(key, op) {
-  // key is o_<payload>
-  const payload = key.slice(2), size = tySize(key), psize = tySize(payload);
-  const small = size <= 1; // bool/unit niche encoding in byte 0
-  const isSome = (ptr) => small ? mem()[ptr] !== 0 : mem()[ptr + size - 1] !== 0;
-  const writeSome = (out, arg) => {
-    if (small) { mem()[out] = payload === 'bool' && !mem()[arg] ? 1 : 2; return; }
-    mem().fill(0, out, out + size);
-    if (psize) mem().copyWithin(out, arg, arg + psize);
-    mem()[out + size - 1] = 1;
-  };
-  const writeNone = (out) => { mem().fill(0, out, out + Math.max(size, 1)); };
-  const writePayload = (ptr, out) => {
-    if (small) { if (psize) mem()[out] = mem()[ptr] === 2 ? 1 : 0; return; }
-    if (psize) mem().copyWithin(out, ptr, ptr + psize);
-  };
-  switch (op) {
-    case 'some': return (arg, out) => writeSome(Number(out), Number(arg));
-    case 'none': return (out) => writeNone(Number(out));
-    case 'is_some': return (ptr) => isSome(Number(ptr)) ? 1 : 0;
-    case 'payload': return (ptr, out) => { if (isSome(Number(ptr))) writePayload(Number(ptr), Number(out)); };
-    case 'or': return (a, b, out) => {
-      a = Number(a); b = Number(b); out = Number(out);
-      const src = isSome(a) ? a : isSome(b) ? b : -1;
-      if (src < 0) writeNone(out); else mem().copyWithin(out, src, src + Math.max(size, 1));
-    };
-    case 'and': return (a, b, out) => {
-      a = Number(a); b = Number(b); out = Number(out);
-      if (!isSome(a) || !isSome(b)) writeNone(out);
-      else mem().copyWithin(out, b, b + Math.max(size, 1));
-    };
-    case 'eq': return (a, b) => {
-      a = Number(a); b = Number(b);
-      if (isSome(a) !== isSome(b)) return 0;
-      if (!isSome(a)) return 1;
-      for (let i = 0; i < psize; i++) if (mem()[a + i] !== mem()[b + i]) return 0;
-      return 1;
-    };
-    case 'unwrap_or': return (ptr, dflt, out) => {
-      ptr = Number(ptr); out = Number(out);
-      if (isSome(ptr)) writePayload(ptr, out);
-      else if (psize) mem().copyWithin(out, Number(dflt), Number(dflt) + psize);
-    };
-  }
-  return null;
-}
 function makeShim(name) {
   const ov = spec.shim_overrides?.[name];
   if (ov?.kind === 'bits_const')
@@ -244,9 +198,6 @@ function makeShim(name) {
       }
     };
   }
-  if ((m = name.match(/^__cl_opt_(some|none|is_some|payload|or|and|eq|unwrap_or)_(o_.+)$/))
-      && tySize(m[2]) !== undefined)
-    return optShim(m[2], m[1]);
   if ((m = matchKey(name, 'caller', ['try_call', 'call', 'rdy'])))
     return callerShim(m[0], m[1]);
   if ((m = matchKey(name, 'vec', ['len', 'data', 'clear']))) {

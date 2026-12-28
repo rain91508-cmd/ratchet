@@ -747,6 +747,38 @@ differential byte-identical.
    this expansion before the shim). No budget/shim
    remainder is kept: `__cl_op_eq_*` generation deleted.
 
+### 4e: Option/Result inline (implemented)
+
+Option/Result layout shims are gone; **layout imports
+reach 0**. Nova imports 2,270 -> 1,459 (runtime 1,099,
+construction 269, alloc 85, driver 6), 0 fallbacks
+native + wasm. Layout differential divergence stays 0;
+driver spot differential byte-identical.
+
+1. **Tagged-union ops inline**: make = zero + tag store
+   (None/Ok = 0, Some/Err = 1) + payload copy to the
+   canonical payload offset (descriptor-align formula
+   for uncovered types); is_some/is_ok = tag compare;
+   payload extraction copies only on tag match,
+   preserving the old helper's leave-output-untouched
+   semantics; `or`/`and` are whole-value copies of the
+   selected side; `unwrap_or` selects payload or
+   default. Option equality (scalar and aggregate) is
+   tag equality plus both-Some payload equality.
+2. Stub generation for `__cl_opt_*` / `__cl_res_*`
+   deleted; wasm-differential harness Option shim
+   generators deleted (generic.mjs, run.py,
+   generic_driver.rs) so a regression import fails
+   loudly. The legacy pipeline-specific
+   harness.mjs/driver.rs still carry invented
+   enum/Option shims but are not used by run.py.
+
+Batch 4 acceptance: layout family 2,529 -> 0, total
+Nova imports 3,988 -> 1,459, descriptor canonical for
+every covered type (10,341 migrated, 39,564/39,631
+known values, layout differential divergence 0).
+Next scope is batch 5 (runtime family).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
