@@ -111,28 +111,43 @@ let cb = ratchet::sva! {
 };
 ```
 
-Sampled-value system functions over a census leaf, exact
-IEEE 1800 semantics: `$rose(x)`/`$fell(x)` test the leaf's
-least significant bit against the previous cycle,
-`$stable(x)`/`$changed(x)` the full value (so
+Sampled-value system functions over an expression, exact
+IEEE 1800 semantics: `$rose(e)`/`$fell(e)` test the
+operand's least significant bit against the previous
+cycle, `$stable(e)`/`$changed(e)` the full value (so
 `$stable(count)` fails on `2 -> 3`, where nonzero-ness is
-stable), `$onehot(x)`/`$onehot0(x)` exactly/at most one bit
-set, and `$countones(x)` as an arithmetic term in a
-comparison. History functions (`$rose`/`$fell`/`$stable`/
-`$changed`) are undecided at attempt cycle 0, like `$past`;
-bit functions decide immediately. Combinator forms
-`rose(x)`, `stable(x)`, `onehot(x)`, `countones(x) <= 1`
-lower to the identical AST. A boolean-expression argument
-to `$rose`/`$fell`/`$stable`/`$changed` keeps the boolean
-desugaring; bit functions refuse non-leaf arguments by
-name, and `$onehot`/`$countones` on an Int-sorted leaf
-refuse in SMT compilation (no width; Bool/BV leaves are
-exact in evaluator, SMT, monitor, and native SVA).
+stable), `$onehot(e)`/`$onehot0(e)` exactly/at most one
+bit set, and `$countones(e)` as an arithmetic term in a
+comparison. The operand is an arbitrary expression, not
+only a census leaf (`$onehot(grant & mask)`,
+`$stable(count + 1)`, `$countones($past(grant))`),
+evaluated self-determined at its own width: bound
+routes (SMT, monitor, native SVA, `eval_with_widths`)
+wrap it there (`$countones(count + count)` on a 4-bit
+count is 3 at count 15, not the mathematical 4); the
+unbound evaluator is exact for width-independent
+operands and undecided for width-sensitive ones, never
+a mathematical-width guess. History functions
+(`$rose`/`$fell`/`$stable`/`$changed`) are undecided at
+attempt cycle 0, like `$past`; bit functions decide
+immediately. Combinator forms `rose(x)`, `stable(x)`,
+`onehot(grant & mask)`, `countones(x) <= 1` and
+`Prop::sysfn_expr(kind, expr)` lower to the identical
+AST. A temporal-sequence operand, an unknown leaf in
+the operand, and `$onehot`/`$countones` on an
+Int-sorted operand refuse by name (no width; Bool/BV
+operands are exact in evaluator, SMT, monitor, and
+native SVA). The optional clock argument of
+`$rose`/`$fell`/`$stable`/`$changed`/`$onehot`/
+`$onehot0`/`$isunknown` must spell `@(posedge clk)`
+exactly; `$countones` takes no clock argument (IEEE).
 
 `$past(expr[, n[, enable[, @(posedge clk)]]])` and
 `$sampled(expr)` (IEEE 1800 16.9.3), in boolean and
 arithmetic position (`$past(count, 2) == 3`): depth `n`
-is a literal 0..=128 (empty = 1; `n = 0` is `$sampled`),
+is a constant expression 0..=128 (empty = 1; in-block
+parameters substitute, `$past(req, LAT)`; `n = 0` is
+`$sampled`),
 fixed history exact on every route, undecided before
 cycle `n`. `$sampled` is the identity in the cycle model
 (census leaves are sampled at the tick). The `enable`
@@ -145,10 +160,9 @@ undecided in the evaluator; native `$past` returns `x`
 there in a 4-state tool, and Verilator 5.055 rejects
 the enable argument, checked — native enable text is
 for external formal tools). The clock argument must
-spell `@(posedge clk)` exactly (also accepted on
-`$rose`/`$fell`/`$stable`/`$changed`); any other clock,
-a constant-expression depth, and extra arguments
-refuse by name. Combinators: `Prop::past_n(p, n)`,
+spell `@(posedge clk)` exactly; any other clock, a
+non-constant depth, and extra arguments refuse by
+name. Combinators: `Prop::past_n(p, n)`,
 `Prop::past_enabled(p, n, enable)`, `Prop::sampled(p)`.
 
 ```rust
@@ -157,6 +171,7 @@ let sys = ratchet::sva! {
     edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
     quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+    masked: assert property (@(posedge clk) $onehot(grant & count, @(posedge clk)));
     prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
     gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
 };
@@ -286,8 +301,8 @@ are constant-false and `!$isunknown(x)` is vacuous on
 those routes; monitor RTL and native SVA spell
 `$isunknown(x)` natively, live only in a 4-state tool
 (Verilator folds X/Z to 2-state, checked, so it cannot
-witness X). Combinator `isunknown(x)`; non-leaf
-arguments refuse by name. `.triggered` spellings:
+witness X). Combinator `isunknown(x)`; expression
+arguments are exact like the other bit functions. `.triggered` spellings:
 `handshake.triggered` (named sequence), `(a ##1
 b).triggered`, `a[->2 within 4].triggered`,
 `first_match(seq).triggered`, combinator
@@ -786,7 +801,9 @@ IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
 system functions — non-`@(posedge clk)` sampled-value
-clock arguments, constant-expression `$past` depth,
+clock arguments, `$countones` clock/extra arguments,
+temporal-sequence sampled-value operands,
+non-constant `$past` depth,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
 streaming `with [..]` array-range clause and

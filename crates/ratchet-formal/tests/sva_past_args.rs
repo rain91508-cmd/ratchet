@@ -158,8 +158,10 @@ fn past_args_surface_and_refusals() {
         arith_smp: assert property (@(posedge clk) $sampled(count) == 30);
         rose_clk: assert property (@(posedge clk) $rose(a, @(posedge clk)));
         arith_clk: assert property (@(posedge clk) $past(count, 1, en, @(posedge clk)) == 10);
+        dconst: assert property (@(posedge clk) $past(a, 1 + 1));
+        onehot_clk: assert property (@(posedge clk) $onehot(count, @(posedge clk)));
     };
-    assert_eq!(props.len(), 10);
+    assert_eq!(props.len(), 12);
     assert_eq!(props[0].prop, Prop::past_n(leaf("a"), 2));
     assert_eq!(props[1].prop, leaf("a"));
     assert_eq!(props[2].prop, Prop::past_enabled(leaf("a"), 1, leaf("en")));
@@ -195,6 +197,8 @@ fn past_args_surface_and_refusals() {
     );
     assert_eq!(props[8].prop, Prop::rose("a"));
     assert_eq!(props[9].prop, props[6].prop);
+    assert_eq!(props[10].prop, Prop::past_n(leaf("a"), 2));
+    assert_eq!(props[11].prop, Prop::onehot("count"));
 
     for (text, needle) in [
         (
@@ -206,8 +210,8 @@ fn past_args_surface_and_refusals() {
             "depth outside 0..=128",
         ),
         (
-            "census(a); assert property (@(posedge clk) $past(a, 1 + 1));",
-            "constant-expression depth",
+            "census(a); assert property (@(posedge clk) $past(a, a));",
+            "not a constant expression",
         ),
         (
             "census(a, en); assert property (@(posedge clk) $past(a, 1, en, @(negedge clk)));",
@@ -226,7 +230,11 @@ fn past_args_surface_and_refusals() {
             "clock argument is not @(posedge clk)",
         ),
         (
-            "census(a); assert property (@(posedge clk) $onehot(a, @(posedge clk)));",
+            "census(a); assert property (@(posedge clk) $onehot(a, @(negedge clk)));",
+            "clock argument is not @(posedge clk)",
+        ),
+        (
+            "census(a); assert property (@(posedge clk) $countones(a, @(posedge clk)) == 1);",
             "extra argument",
         ),
         (

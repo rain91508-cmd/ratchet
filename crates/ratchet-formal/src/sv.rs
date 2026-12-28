@@ -881,19 +881,12 @@ fn leaf_cmp_expr(
 /// division/remainder and comparisons take the signed
 /// reading. `leaf_expr` resolves a census leaf to its SV
 /// expression at the relevant cycle.
-fn arith_cmp_expr(
-    lhs: &crate::prop::PropExpr,
-    op: &str,
-    rhs: &crate::prop::PropExpr,
-    by_leaf: &BTreeMap<&str, &BoundLeaf>,
-    // Leaf expression at attempt-relative offset; the
-    // native-SVA caller ignores the offset and `Past`
-    // spells `$past(.., n)` instead (native=true).
-    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
-    base: i64,
-    native: bool,
-) -> Result<String, String> {
-    fn arith(
+/// Arithmetic expression SV text: (text, width, signed).
+/// `leaf_expr` resolves a census leaf at an
+/// attempt-relative offset; the native-SVA caller
+/// ignores the offset and `Past` spells `$past(.., n)`
+/// instead (native=true).
+fn arith_expr(
         e: &crate::prop::PropExpr,
         by_leaf: &BTreeMap<&str, &BoundLeaf>,
         leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
@@ -912,17 +905,17 @@ fn arith_cmp_expr(
                 // casts/sized literals, not the context.
                 Ok((leaf_expr(name, off)?, b.width, false))
             }
-            PropExpr::CountOnes(name) => {
-                if !by_leaf.contains_key(name.as_str()) {
-                    return Err(format!(
-                        "leaf `{name}` has no binding (refused by name)"
-                    ));
-                }
-                // $countones is exact in both routes: the
-                // monitor evaluates it on the attempt-relative
-                // leaf value, native SVA on the sampled leaf.
+            PropExpr::CountOnes(inner) => {
+                // $countones(expr) is exact in both
+                // routes: the monitor evaluates the
+                // operand at the attempt-relative offset,
+                // native SVA on sampled values. The
+                // operand is self-determined (bound form
+                // wraps it in its Typed width).
+                let (x, _, _) =
+                    arith_expr(inner, by_leaf, leaf_expr, None, off, native)?;
                 Ok((
-                    format!("$countones({})", leaf_expr(name, off)?),
+                    format!("$countones({x})"),
                     ctx.map(|(_, w)| w).unwrap_or(32),
                     false,
                 ))
@@ -933,7 +926,7 @@ fn arith_cmp_expr(
             }
             PropExpr::Neg(inner) => {
                 let (x, w, signed) =
-                    arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                    arith_expr(inner, by_leaf, leaf_expr, ctx, off, native)?;
                 // Negation at the context width: resize
                 // the operand first.
                 let (x, w) = match ctx {
@@ -950,7 +943,7 @@ fn arith_cmp_expr(
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
-                let (x, xw, xsigned) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
+                let (x, xw, xsigned) = arith_expr(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
                 let text = if xw < *w {
                     // Widening cast extends per the
                     // operand's signedness, not the
@@ -982,7 +975,7 @@ fn arith_cmp_expr(
                 Ok((text, *w, *signed))
             }
             PropExpr::BitNot(inner) => {
-                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                let (x, w, signed) = arith_expr(inner, by_leaf, leaf_expr, ctx, off, native)?;
                 // Bitwise not at the context width:
                 // resize the operand first, then invert
                 // (a cast around ~x would zero-extend
@@ -1001,7 +994,7 @@ fn arith_cmp_expr(
                 Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
             }
             PropExpr::Reduce(op, inner) => {
-                let (x, _, _) = arith(inner, by_leaf, leaf_expr, None, off, native)?;
+                let (x, _, _) = arith_expr(inner, by_leaf, leaf_expr, None, off, native)?;
                 Ok((format!("({op}{x})"), 1, false))
             }
             PropExpr::Ternary(c, a, b) => {
@@ -1065,8 +1058,8 @@ fn arith_cmp_expr(
                     })
                 }
                 let cond = bool_text(c, by_leaf, leaf_expr, off, native)?;
-                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
-                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
+                let (x, wx, sx) = arith_expr(a, by_leaf, leaf_expr, ctx, off, native)?;
+                let (y, wy, sy) = arith_expr(b, by_leaf, leaf_expr, ctx, off, native)?;
                 Ok((
                     format!("({cond} ? {x} : {y})"),
                     wx.max(wy),
@@ -1079,8 +1072,8 @@ fn arith_cmp_expr(
                         "select width {width} outside 1..=128 (named refusal)"
                     ));
                 }
-                let (x, _, _) = arith(base, by_leaf, leaf_expr, None, off, native)?;
-                let (lo_text, _, _) = arith(lo, by_leaf, leaf_expr, None, off, native)?;
+                let (x, _, _) = arith_expr(base, by_leaf, leaf_expr, None, off, native)?;
+                let (lo_text, _, _) = arith_expr(lo, by_leaf, leaf_expr, None, off, native)?;
                 let mask = if *width >= 128 {
                     u128::MAX
                 } else {
@@ -1098,7 +1091,7 @@ fn arith_cmp_expr(
             PropExpr::PastEnabled(inner, n, en) => {
                 if native {
                     let (x, w, signed) =
-                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                        arith_expr(inner, by_leaf, leaf_expr, ctx, off, native)?;
                     let en_text = sva_bool_expr(en, by_leaf)?.ok_or_else(|| {
                         "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
                     })?;
@@ -1110,10 +1103,10 @@ fn arith_cmp_expr(
             PropExpr::Past(inner, n) => {
                 if native {
                     let (x, w, signed) =
-                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                        arith_expr(inner, by_leaf, leaf_expr, ctx, off, native)?;
                     Ok((format!("$past({x}, {n})"), w, signed))
                 } else {
-                    arith(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
+                    arith_expr(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
                 }
             }
             PropExpr::Concat(v) => {
@@ -1189,7 +1182,7 @@ fn arith_cmp_expr(
                             total + w
                         ));
                     }
-                    let (x, xw, _) = arith(
+                    let (x, xw, _) = arith_expr(
                         operand,
                         by_leaf,
                         leaf_expr,
@@ -1218,7 +1211,7 @@ fn arith_cmp_expr(
                         "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
                     ));
                 }
-                let (text, total, _) = arith(
+                let (text, total, _) = arith_expr(
                     &PropExpr::Concat(v.clone()),
                     by_leaf,
                     leaf_expr,
@@ -1272,8 +1265,8 @@ fn arith_cmp_expr(
                 }
             }
             PropExpr::Bin(bop, a, b) => {
-                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
-                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
+                let (x, wx, sx) = arith_expr(a, by_leaf, leaf_expr, ctx, off, native)?;
+                let (y, wy, sy) = arith_expr(b, by_leaf, leaf_expr, ctx, off, native)?;
                 // IEEE signedness: signed only when every
                 // operand is signed (shift: the left
                 // operand alone); one unsigned operand
@@ -1304,8 +1297,17 @@ fn arith_cmp_expr(
             }
         }
     }
-    let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None, base, native)?;
-    let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None, base, native)?;
+fn arith_cmp_expr(
+    lhs: &crate::prop::PropExpr,
+    op: &str,
+    rhs: &crate::prop::PropExpr,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+    base: i64,
+    native: bool,
+) -> Result<String, String> {
+    let (x, _, sx) = arith_expr(lhs, by_leaf, leaf_expr, None, base, native)?;
+    let (y, _, sy) = arith_expr(rhs, by_leaf, leaf_expr, None, base, native)?;
     let (x, y) = if sx && sy {
         (format!("$signed({x})"), format!("$signed({y})"))
     } else {
@@ -1332,12 +1334,9 @@ fn past_depth(prop: &Prop) -> u32 {
         Prop::ArithCmp { lhs, rhs, .. } => {
             lhs.past_depth().max(rhs.past_depth())
         }
-        Prop::SysFn(kind, _) => {
-            if kind.needs_history() {
-                1
-            } else {
-                0
-            }
+        Prop::SysFn(kind, e) => {
+            let own = if kind.needs_history() { 1 } else { 0 };
+            own + e.past_depth()
         }
         Prop::Past(p) => 1 + past_depth(p),
         // Enabled search is unbounded; no fixed cycle
@@ -2352,31 +2351,64 @@ pub fn emit_monitor(
                 }
                 prop_expr(p, d - 1, by_leaf, leaf_at)?
             }
-            Prop::SysFn(kind, name) => {
+            Prop::SysFn(kind, e) => {
                 use crate::prop::SysFn;
-                let b = by_leaf[name.as_str()];
-                let cur = leaf_at(name, d);
+                let leaf_expr = |name: &str, off: i64| {
+                    Ok::<String, String>(leaf_at(name, off))
+                };
+                let (cur, w, _) =
+                    arith_expr(e, by_leaf, &leaf_expr, None, d, false)?;
                 let lsb = |v: &str| -> String {
-                    if b.width <= 1 {
+                    if w <= 1 {
                         v.to_string()
                     } else {
-                        format!("{v}[0]")
+                        format!("({v})[0]")
                     }
                 };
                 match kind {
                     SysFn::Rose => {
-                        let prev = leaf_at(name, d - 1);
+                        let (prev, _, _) = arith_expr(
+                            e,
+                            by_leaf,
+                            &leaf_expr,
+                            None,
+                            d - 1,
+                            false,
+                        )?;
                         format!("({} && !{})", lsb(&cur), lsb(&prev))
                     }
                     SysFn::Fell => {
-                        let prev = leaf_at(name, d - 1);
+                        let (prev, _, _) = arith_expr(
+                            e,
+                            by_leaf,
+                            &leaf_expr,
+                            None,
+                            d - 1,
+                            false,
+                        )?;
                         format!("(!{} && {})", lsb(&cur), lsb(&prev))
                     }
                     SysFn::Stable => {
-                        format!("({cur} == {})", leaf_at(name, d - 1))
+                        let (prev, _, _) = arith_expr(
+                            e,
+                            by_leaf,
+                            &leaf_expr,
+                            None,
+                            d - 1,
+                            false,
+                        )?;
+                        format!("({cur} == {prev})")
                     }
                     SysFn::Changed => {
-                        format!("({cur} != {})", leaf_at(name, d - 1))
+                        let (prev, _, _) = arith_expr(
+                            e,
+                            by_leaf,
+                            &leaf_expr,
+                            None,
+                            d - 1,
+                            false,
+                        )?;
+                        format!("({cur} != {prev})")
                     }
                     SysFn::OneHot => format!("$onehot({cur})"),
                     SysFn::OneHot0 => format!("$onehot0({cur})"),
@@ -4099,10 +4131,10 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
         PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
             v.iter().try_for_each(sva_check_no_division)
         }
+        PropExpr::CountOnes(x) => sva_check_no_division(x),
         PropExpr::Leaf(_)
         | PropExpr::Const(_)
-        | PropExpr::SizedConst(..)
-        | PropExpr::CountOnes(_) => Ok(()),
+        | PropExpr::SizedConst(..) => Ok(()),
     }
 }
 
@@ -4167,17 +4199,18 @@ fn sva_bool_expr(
                 format!("({})", parts.join(" || "))
             })
         }
-        Prop::SysFn(kind, name) => {
-            if !by_leaf.contains_key(name.as_str()) {
-                return Err(format!(
-                    "native SVA: leaf `{name}` has no binding (refused by name)"
-                ));
-            }
-            Some(format!(
-                "{}({})",
-                kind.name(),
-                format!("leaf_{}", sanitize(name))
-            ))
+        Prop::SysFn(kind, e) => {
+            sva_check_no_division(e)?;
+            let (x, _, _) = arith_expr(
+                e,
+                by_leaf,
+                &|name, _off| Ok(format!("leaf_{}", sanitize(name))),
+                None,
+                0,
+                true,
+            )
+            .map_err(|err| format!("native SVA: {err}"))?;
+            Some(format!("{}({x})", kind.name()))
         }
         Prop::Past(_) => {
             // Flatten $past($past(..)) to $past(expr, depth).
@@ -5647,8 +5680,8 @@ fn sva_translate(
                             })?;
                         format!("$past({}, {n}, {en_text})", expr_text(x, by_leaf)?)
                     }
-                    PropExpr::CountOnes(name) => {
-                        format!("$countones(leaf_{})", sanitize(name))
+                    PropExpr::CountOnes(x) => {
+                        format!("$countones({})", expr_text(x, by_leaf)?)
                     }
                     PropExpr::SizedConst(v, w, signed) => {
                         let mask = if *w >= 128 {

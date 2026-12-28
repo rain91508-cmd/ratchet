@@ -12075,7 +12075,9 @@ impl SvaParser {
             && matches!(
                 self.toks.get(self.pos + 1),
                 Some(proc_macro2::TokenTree::Ident(id))
-                    if matches!(id.to_string().as_str(), "past" | "sampled")
+                    if matches!(id.to_string().as_str(), "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown")
             )
             && matches!(
                 self.toks.get(self.pos + 2),
@@ -12155,12 +12157,14 @@ impl SvaParser {
             }
         }
         // Sampled-value system functions:
-        // $past(p), $rose/$fell/$stable/$changed(leaf),
-        // $onehot/$onehot0(leaf), $countones(leaf) cmp rhs.
-        // A leaf argument lowers to the exact SysFn node
-        // (full-value $stable, LSB $rose/$fell); a boolean
-        // -expression argument to $rose/$fell/$stable/
-        // $changed keeps the historical boolean desugaring.
+        // $past(p), $rose/$fell/$stable/$changed(expr),
+        // $onehot/$onehot0/$isunknown(expr),
+        // $countones(expr) cmp rhs. A leaf argument
+        // lowers to the exact SysFn node (full-value
+        // $stable, LSB $rose/$fell); a non-leaf expression
+        // argument routes through the arithmetic-predicate
+        // parser, which builds the same SysFn node over a
+        // PropExpr operand (2026-12-27 sysfn args).
         if self.eat_punct('$') {
             let fname = match self.next() {
                 Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -12196,6 +12200,7 @@ impl SvaParser {
                 return Err(self.refused(&construct));
             }
             let mut sub = self.group()?;
+            let group_toks = sub.toks.clone();
             // $past(expr[, n[, enable[, @(posedge clk)]]]),
             // $sampled(expr), and the sampled-value clock
             // argument of $rose/$fell/$stable/$changed.
@@ -12240,37 +12245,29 @@ impl SvaParser {
                         }
                         if let Some(depth_toks) = args.get(1) {
                             if !depth_toks.is_empty() {
-                                let neg = matches!(
-                                    depth_toks.first(),
-                                    Some(proc_macro2::TokenTree::Punct(punct))
-                                        if punct.as_char() == '-'
-                                );
-                                let lit = match depth_toks.as_slice() {
-                                    [proc_macro2::TokenTree::Literal(l)] => {
-                                        Some(l.to_string())
-                                    }
-                                    [
-                                        proc_macro2::TokenTree::Punct(_),
-                                        proc_macro2::TokenTree::Literal(l),
-                                    ] if neg => Some(l.to_string()),
-                                    _ => None,
+                                // Constant-expression depth
+                                // (in-block parameters visible).
+                                let mut depth_sub = SvaParser {
+                                    toks: depth_toks.clone(),
+                                    pos: 0,
+                                    census: self.census.clone(),
+                                    sequences: self.sequences.clone(),
+                                    specs: self.specs.clone(),
+                                    lets: self.lets.clone(),
+                                    spec_stack: self.spec_stack.clone(),
+                                    params: self.params.clone(),
+                                    clockings: self.clockings.clone(),
                                 };
-                                let Some(lit) = lit else {
+                                let v = depth_sub.bound_expr().map_err(|_| {
+                                    self.refused(
+                                        "$past depth is not a constant expression (declare an in-block parameter/localparam or spell a literal)",
+                                    )
+                                })?;
+                                if depth_sub.peek().is_some() {
                                     return Err(self.refused(
-                                        "$past depth is not an integer literal (constant-expression depth)",
+                                        "$past depth is not a constant expression (declare an in-block parameter/localparam or spell a literal)",
                                     ));
-                                };
-                                let v: i128 =
-                                    lit.trim_end_matches(|c: char| {
-                                        c.is_ascii_alphabetic() || c == '_'
-                                    })
-                                    .parse()
-                                    .map_err(|_| {
-                                        self.refused(
-                                            "$past depth is not an integer literal (constant-expression depth)",
-                                        )
-                                    })?;
-                                let v = if neg { -v } else { v };
+                                }
                                 if !(0..=128).contains(&v) {
                                     return Err(self.refused(&format!(
                                         "$past(expr, {v}) depth outside 0..=128"
@@ -12316,7 +12313,8 @@ impl SvaParser {
                             "$sampled(expr, ..) extra argument (IEEE $sampled takes one argument, no clock argument)",
                         ));
                     }
-                    "rose" | "fell" | "stable" | "changed" => {
+                    "rose" | "fell" | "stable" | "changed" | "onehot"
+                    | "onehot0" | "isunknown" => {
                         if args.len() != 2 || !clock_ok(&args[1]) {
                             return Err(self.refused(&format!(
                                 "${fname}(expr, clock) clock argument is not @(posedge clk) (single-tick clock only)"
@@ -12326,7 +12324,7 @@ impl SvaParser {
                     }
                     _ => {
                         return Err(self.refused(&format!(
-                            "${fname}(expr, ..) extra argument (no clock argument in IEEE for ${fname})"
+                            "${fname}(expr, ..) extra argument (IEEE ${fname} takes one argument, no clock argument)"
                         )));
                     }
                 }
@@ -12407,7 +12405,14 @@ impl SvaParser {
                     }
                     if let Some(kind) = sysfn_kind {
                         let base = quote!(
-                            ::ratchet_formal::prop::Prop::SysFn(#kind, #leaf.to_string())
+                            ::ratchet_formal::prop::Prop::SysFn(
+                                #kind,
+                                Box::new(
+                                    ::ratchet_formal::prop::PropExpr::Leaf(
+                                        #leaf.to_string(),
+                                    ),
+                                ),
+                            )
                         );
                         return self.maybe_repetition(base);
                     }
@@ -12494,7 +12499,11 @@ impl SvaParser {
                     let base = quote!(
                         ::ratchet_formal::prop::Prop::ArithCmp {
                             lhs: ::ratchet_formal::prop::PropExpr::CountOnes(
-                                #leaf.to_string()
+                                Box::new(
+                                    ::ratchet_formal::prop::PropExpr::Leaf(
+                                        #leaf.to_string(),
+                                    ),
+                                ),
                             ),
                             op: #op,
                             rhs: #rhs,
@@ -12502,17 +12511,104 @@ impl SvaParser {
                     );
                     return self.maybe_repetition(base);
                 }
-                if fname == "onehot"
-                    || fname == "onehot0"
-                    || fname == "countones"
-                    || fname == "isunknown"
-                {
+                // Temporal operand refuses at macro time
+                // (the runtime parser would only panic).
+                fn temporal_toks(
+                    toks: &[proc_macro2::TokenTree],
+                ) -> bool {
+                    toks.iter().enumerate().any(|(i, t)| match t {
+                        proc_macro2::TokenTree::Punct(punct) => {
+                            matches!(punct.as_char(), '#' | '@')
+                                || (punct.as_char() == '|'
+                                    && matches!(
+                                        toks.get(i + 1),
+                                        Some(
+                                            proc_macro2::TokenTree::Punct(
+                                                q,
+                                            ),
+                                        ) if matches!(
+                                            q.as_char(),
+                                            '-' | '=' | '#'
+                                        )
+                                    ))
+                        }
+                        proc_macro2::TokenTree::Ident(id) => {
+                            matches!(
+                                id.to_string().as_str(),
+                                "intersect"
+                                    | "throughout"
+                                    | "within"
+                                    | "until"
+                                    | "s_until"
+                                    | "until_with"
+                                    | "s_until_with"
+                                    | "s_eventually"
+                                    | "always"
+                                    | "s_always"
+                                    | "eventually"
+                                    | "first_match"
+                                    | "triggered"
+                                    | "matched"
+                                    | "disable"
+                                    | "accept_on"
+                                    | "reject_on"
+                                    | "sync_accept_on"
+                                    | "sync_reject_on"
+                            )
+                        }
+                        proc_macro2::TokenTree::Group(g) => {
+                            temporal_toks(
+                                &g.stream().into_iter().collect::<Vec<_>>(),
+                            )
+                        }
+                        _ => false,
+                    })
+                }
+                if temporal_toks(&sub.toks) {
                     return Err(self.refused(&format!(
-                        "${fname} of a non-leaf expression (sampled-value bit functions take a census leaf)"
+                        "${fname} of a temporal sequence (sampled-value functions take an expression operand, not a sequence/property)"
                     )));
                 }
-                // $rose/$fell/$stable/$changed of a boolean
-                // expression: historical desugaring below.
+                // Non-leaf expression operand: rebuild
+                // `$fname(<group>)` and route through the
+                // arithmetic-predicate parser (census scan,
+                // spec/let/parameter expansion, runtime
+                // SysFn/CountOnes construction). $countones
+                // here is boolean position (no comparison
+                // followed; that routes earlier), so the
+                // runtime predicate is `!= 0` via into_prop.
+                let mut arith_parser = SvaParser {
+                    toks: vec![
+                        proc_macro2::TokenTree::Punct(
+                            proc_macro2::Punct::new(
+                                '$',
+                                proc_macro2::Spacing::Alone,
+                            ),
+                        ),
+                        proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(
+                                &fname,
+                                proc_macro2::Span::call_site(),
+                            ),
+                        ),
+                        proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                proc_macro2::Delimiter::Parenthesis,
+                                group_toks.into_iter().collect(),
+                            ),
+                        ),
+                    ],
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    lets: self.lets.clone(),
+                    spec_stack: self.spec_stack.clone(),
+                    params: self.params.clone(),
+                    clockings: self.clockings.clone(),
+                };
+                let base = arith_parser.arith_primary(3)?;
+                return self.maybe_repetition(base);
             }
             let inner = sub.prop()?;
             if sub.peek().is_some() {
@@ -13549,7 +13645,9 @@ impl SvaParser {
                     let sampled_fn = prev_dollar
                         && matches!(
                             name.as_str(),
-                            "past" | "sampled" | "countones"
+                            "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                         );
                     prev_dollar = false;
                     // Based-literal specifier (b1010, hff,
@@ -13780,7 +13878,9 @@ impl SvaParser {
                             Some(proc_macro2::TokenTree::Ident(id))
                                 if matches!(
                                     id.to_string().as_str(),
-                                    "past" | "sampled" | "countones"
+                                    "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                                 )
                         );
                     let clock_arg = c == '@'
@@ -13872,7 +13972,9 @@ impl SvaParser {
                             let sampled_fn = prev_dollar
                                 && matches!(
                                     name.as_str(),
-                                    "past" | "sampled" | "countones"
+                                    "past" | "sampled" | "countones" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot" | "onehot0"
+                                | "isunknown"
                                 );
                             prev_dollar = false;
                             if !prev_dot
