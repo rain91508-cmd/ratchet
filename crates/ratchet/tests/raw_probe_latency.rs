@@ -117,6 +117,9 @@ static DESC: RawCompDesc = RawCompDesc {
         rdy: None,
         advance_fn: Some(raw_advance),
         clear_fn: Some(raw_clear),
+        arg_leaves: &[],
+        ret_leaves: &[],
+        resp_leaves: &[],
         summary: &[],
         guard_summary: &[],
     }],
@@ -147,6 +150,7 @@ static DESC: RawCompDesc = RawCompDesc {
             clear_force_fn: Some(raw_clear_force),
         },
     ],
+    trace_fields: &[],
     fault_panic: None,
 };
 

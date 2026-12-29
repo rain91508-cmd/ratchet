@@ -908,6 +908,18 @@ pub struct RawMethodDesc {
     /// methods and when synthesis did not compile.
     pub advance_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
+    /// Trace leaf tables (batch 10c): argument leaves
+    /// (path relative to the method scope, offsets
+    /// relative to the argument tuple), return leaves
+    /// (path under `ret`, offsets relative to the
+    /// return value), and latency response leaves
+    /// (path under `resp`, offsets relative to the
+    /// response value; empty for non-latency methods).
+    /// Empty when the frontend could not cover a type
+    /// (typed trace metadata then serves).
+    pub arg_leaves: &'static [RawTraceLeaf],
+    pub ret_leaves: &'static [RawTraceLeaf],
+    pub resp_leaves: &'static [RawTraceLeaf],
     pub summary: &'static [&'static str],
     pub guard_summary: &'static [&'static str],
 }
@@ -952,6 +964,75 @@ pub struct RawProbeDesc {
     pub clear_force_fn: Option<RawExecFn>,
 }
 
+/// One trace leaf in a descriptor trace table (batch
+/// 10c): the data form of derive `describe_dispatch` /
+/// `sample_dispatch` for one flattened signal.
+/// `path` is dot-joined segments relative to the
+/// section/method scope, with `{0}`/`{1}`/... repeat
+/// placeholders substituted per element (empty path =
+/// the scope itself). `offset`/`byte_len` locate the
+/// value bytes relative to the element/value base.
+/// `mode`: 0 = little-endian integer bits (low
+/// `width` bits), 1 = big-endian byte image (opaque
+/// fallback, MSB byte first), 2 = enum tag mapped
+/// through `tag_map` (discriminants in declaration
+/// order; sample is the variant index), 3 = flag byte
+/// == 1, 4 = flag byte != 0, 5 = constant x,
+/// 6 = conditional little-endian, 7 = conditional
+/// big-endian. Conditional leaves x-fill unless every
+/// condition in `conds` holds: `(offset, value, kind)`
+/// with kind 0 = byte == value, 1 = byte != value,
+/// 2 = u32 tag == value, 3 = u64 word > value
+/// (batch written count vs entry index). `kind`:
+/// 0 Logic, 1 Bit,
+/// 2 Signed, 3 Enum (`enum_names` in declaration
+/// order).
+#[doc(hidden)]
+pub struct RawTraceLeaf {
+    pub path: &'static str,
+    pub width: u32,
+    pub kind: u8,
+    pub enum_names: &'static [&'static str],
+    pub offset: u64,
+    pub byte_len: u64,
+    pub mode: u8,
+    pub conds: &'static [(u64, i64, u8)],
+    pub tag_map: &'static [i64],
+}
+
+/// One repeat dimension of a trace section: `count`
+/// elements at `stride` bytes; the path placeholder
+/// is the dimension index. `count == u64::MAX` marks
+/// the vec dimension (count frozen from the live vec
+/// length at trace start).
+#[doc(hidden)]
+pub struct RawTraceRepeat {
+    pub count: u64,
+    pub stride: u64,
+}
+
+/// One traced-field section in a descriptor (batch
+/// 10c). `repeat_kind`: 0 = single (element base =
+/// instance + `base_offset`), 1 = fixed repeats
+/// (element base adds sum of index*stride), 2 = vec
+/// (element base = vec data pointer read at instance
+/// + `base_offset` + 8, length word at +16; count
+/// frozen at trace start, later shrink x-fills,
+/// growth is ignored), 3 = pending batch entries
+/// (fixed repeats; entry leaves x-fill unless the
+/// written word at instance + `aux_offset` exceeds
+/// the entry index).
+#[doc(hidden)]
+pub struct RawTraceField {
+    pub name: &'static str,
+    pub class: &'static str,
+    pub repeat_kind: u8,
+    pub base_offset: u64,
+    pub aux_offset: u64,
+    pub repeats: &'static [RawTraceRepeat],
+    pub leaves: &'static [RawTraceLeaf],
+}
+
 /// Table-driven registration descriptor for one
 /// component (batch 9c): the frontend-metadata form of
 /// what derive-generated `cl_register` /
@@ -983,6 +1064,14 @@ pub struct RawCompDesc {
     pub auto_commit_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
     pub probes: &'static [RawProbeDesc],
+    /// Trace leaf sections (batch 10c): one section
+    /// per traced field part (vec/batch fields get a
+    /// repeat section; a batch also gets its `len`
+    /// section), differentially checked against the
+    /// typed describe at elaboration and interpreted
+    /// for sampling in place of the typed sample
+    /// closures. Empty when uncovered.
+    pub trace_fields: &'static [RawTraceField],
     /// Stub fault reporter (`__cl_fault_panic`): raw
     /// exec trampolines return fault codes; tick
     /// reports them through here so messages match the

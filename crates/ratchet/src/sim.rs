@@ -623,6 +623,9 @@ pub struct Sim {
     /// trampolines at elaborate (batch 10b).
     raw_probe_count: usize,
     raw_latency_count: usize,
+    /// Trace sections differentially verified and
+    /// substituted for typed sample closures (10c).
+    raw_trace_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -809,6 +812,7 @@ impl Sim {
             raw_hook_count: 0,
             raw_probe_count: 0,
             raw_latency_count: 0,
+            raw_trace_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -1424,6 +1428,159 @@ impl Sim {
         self.raw_latency_count = latencies;
     }
 
+    /// Trace sections substituted from descriptor
+    /// tables after elaborate (batch 10c).
+    #[doc(hidden)]
+    pub fn __cl_raw_trace_count(&self) -> usize {
+        self.raw_trace_count
+    }
+
+    /// Descriptor trace tables (batch 10c):
+    /// differentially check each dual-registered
+    /// component's field sections and each bound
+    /// method's arg/ret/resp leaf tables against the
+    /// typed describe closures (path, width, kind,
+    /// enum names). `trace_layout` then describes and
+    /// samples fields from the tables (vec counts
+    /// frozen at trace start), and the raw trace hook
+    /// captures arg/ret leaves from the tables. A
+    /// mismatch is an elaboration error naming the
+    /// first differing leaf.
+    fn install_raw_trace(&mut self) -> Result<(), ElabError> {
+        fn defs_eq(
+            what: &str,
+            typed: &[TraceSignalDef],
+            table: &[TraceSignalDef],
+        ) -> Result<(), ElabError> {
+            if typed.len() != table.len() {
+                eprintln!(
+                    "raw trace differential: {what} typed {} leaves != table {} leaves",
+                    typed.len(),
+                    table.len()
+                );
+                return err(format!(
+                    "raw trace differential: {what} typed {} leaves != table {} leaves",
+                    typed.len(),
+                    table.len()
+                ));
+            }
+            for (t, r) in typed.iter().zip(table.iter()) {
+                if t.path != r.path
+                    || t.width != r.width
+                    || t.kind != r.kind
+                    || t.enum_names != r.enum_names
+                {
+                    eprintln!(
+                        "raw trace differential: {what} typed {:?} w{} {:?} {:?} != table {:?} w{} {:?} {:?}",
+                        t.path, t.width, t.kind, t.enum_names,
+                        r.path, r.width, r.kind, r.enum_names
+                    );
+                    return err(format!(
+                        "raw trace differential: {what} typed {:?} w{} {:?} {:?} != table {:?} w{} {:?} {:?}",
+                        t.path, t.width, t.kind, t.enum_names,
+                        r.path, r.width, r.kind, r.enum_names
+                    ));
+                }
+            }
+            Ok(())
+        }
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            if raw.desc.trace_fields.is_empty() {
+                continue;
+            }
+            let Some(comp) = self.reg.comps.get(raw.comp) else {
+                continue;
+            };
+            // Typed field describe at empty scope.
+            let mut typed: Vec<TraceSignalDef> = Vec::new();
+            for f in &comp.trace_fields {
+                (f.describe)(&mut Vec::new(), &mut typed);
+            }
+            let mut table: Vec<TraceSignalDef> = Vec::new();
+            for sec in raw.desc.trace_fields {
+                let counts =
+                    crate::trace::raw_section_counts(sec, raw.instance);
+                if counts.iter().any(|&c| c > 1_000_000) {
+                    return err(format!(
+                        "raw trace differential: {}.{} repeat counts {counts:?} implausible (vec header offset/layout divergence)",
+                        raw.desc.mangled, sec.name
+                    ));
+                }
+                crate::trace::raw_section_describe(sec, &[], &counts, &mut table);
+            }
+            defs_eq(
+                &format!("{}.fields", raw.desc.mangled),
+                &typed,
+                &table,
+            )?;
+            count += raw.desc.trace_fields.len();
+        }
+        // Bound method arg/ret/resp tables.
+        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = Default::default();
+        for cf in &self.reg.caller_fields {
+            if seen.insert(cf.state.cell_id()) {
+                cells.push(cf.state.clone());
+            }
+        }
+        for st in &self.external_states {
+            if seen.insert(st.cell_id()) {
+                cells.push(st.clone());
+            }
+        }
+        for cell in &cells {
+            let Some(target) = cell.target() else { continue };
+            let Some(raw) = self.raw_comps.iter().find(|r| r.comp == target.comp)
+            else {
+                continue;
+            };
+            let Some(md) = raw.desc.methods.iter().find(|m| m.name == target.method)
+            else {
+                continue;
+            };
+            if let Some((arg_d, ret_d)) = cell.trace_describe() {
+                if !md.arg_leaves.is_empty() {
+                    let mut typed = Vec::new();
+                    arg_d(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.arg_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} arg", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+                if !md.ret_leaves.is_empty() {
+                    let mut typed = Vec::new();
+                    ret_d(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.ret_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} ret", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+            }
+            if !md.resp_leaves.is_empty() {
+                if let Some(lt) = cell.latency_trace() {
+                    let mut typed = Vec::new();
+                    (lt.resp_describe)(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.resp_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} resp", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+            }
+        }
+        self.raw_trace_count = count;
+        Ok(())
+    }
+
     /// Number of dual-registered raw descriptors.
     #[doc(hidden)]
     pub fn __cl_raw_comp_count(&self) -> usize {
@@ -1694,6 +1851,7 @@ impl Sim {
         self.install_raw_exec();
         self.install_raw_hooks();
         self.install_raw_probe_latency();
+        self.install_raw_trace()?;
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();
@@ -2259,17 +2417,59 @@ impl Sim {
         let mut field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>> =
             Vec::new();
         for (ci, comp) in self.reg.comps.iter().enumerate() {
+            // Descriptor trace sections (batch 10c):
+            // describe + sample from the table, vec
+            // counts frozen here at trace start.
+            let raw = self
+                .raw_comps
+                .iter()
+                .find(|r| r.comp == ci && !r.desc.trace_fields.is_empty());
             let mut comp_field_defs = Vec::new();
             for f in &comp.trace_fields {
-                let mut p = comp_paths[ci].clone();
                 let start = defs.len();
-                (f.describe)(&mut p, &mut defs);
+                match raw {
+                    Some(raw) => {
+                        let sections: Vec<&'static crate::RawTraceField> = raw
+                            .desc
+                            .trace_fields
+                            .iter()
+                            .filter(|sec| sec.name == f.name)
+                            .collect();
+                        let mut frozen: Vec<(&'static crate::RawTraceField, Vec<u64>)> =
+                            Vec::new();
+                        for sec in sections {
+                            let counts = crate::trace::raw_section_counts(
+                                sec,
+                                raw.instance,
+                            );
+                            crate::trace::raw_section_describe(
+                                sec,
+                                &comp_paths[ci],
+                                &counts,
+                                &mut defs,
+                            );
+                            frozen.push((sec, counts));
+                        }
+                        let instance = raw.instance;
+                        field_samples.push(Rc::new(move |out: &mut Vec<TraceLeaf>| {
+                            for (sec, counts) in &frozen {
+                                crate::trace::raw_section_sample(
+                                    sec, instance, counts, out,
+                                );
+                            }
+                        }));
+                    }
+                    None => {
+                        let mut p = comp_paths[ci].clone();
+                        (f.describe)(&mut p, &mut defs);
+                        field_samples.push(f.sample.clone());
+                    }
+                }
                 comp_field_defs.push((
                     f.name.clone(),
                     f.class,
                     defs[start..].to_vec(),
                 ));
-                field_samples.push(f.sample.clone());
             }
             field_defs.push(comp_field_defs);
         }
@@ -2321,11 +2521,28 @@ impl Sim {
             call_def.kind = TraceKind::Bit;
             signals.push(InterfaceSignal { part: InterfacePart::Call, def: call_def });
             let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
+            // Descriptor method leaf tables (batch 10c)
+            // describe arg/ret/resp when present.
+            let md = self
+                .raw_comps
+                .iter()
+                .find(|r| r.comp == t.comp)
+                .and_then(|r| r.desc.methods.iter().find(|m| m.name == t.method));
             let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
                 Some((arg_describe, ret_describe)) => {
                     let mut arg_defs = Vec::new();
-                    let mut ap = p.clone();
-                    arg_describe(&mut ap, &mut arg_defs);
+                    match md.filter(|m| !m.arg_leaves.is_empty()) {
+                        Some(m) => crate::trace::raw_leaves_describe(
+                            m.arg_leaves,
+                            &p,
+                            &[],
+                            &mut arg_defs,
+                        ),
+                        None => {
+                            let mut ap = p.clone();
+                            arg_describe(&mut ap, &mut arg_defs);
+                        }
+                    }
                     let arg_widths: Vec<u32> =
                         arg_defs.iter().map(|d| d.width).collect();
                     signals.extend(arg_defs.into_iter().map(|def| InterfaceSignal {
@@ -2333,8 +2550,18 @@ impl Sim {
                         def,
                     }));
                     let mut ret_defs = Vec::new();
-                    let mut rp = p.clone();
-                    ret_describe(&mut rp, &mut ret_defs);
+                    match md.filter(|m| !m.ret_leaves.is_empty()) {
+                        Some(m) => crate::trace::raw_leaves_describe(
+                            m.ret_leaves,
+                            &p,
+                            &[],
+                            &mut ret_defs,
+                        ),
+                        None => {
+                            let mut rp = p.clone();
+                            ret_describe(&mut rp, &mut ret_defs);
+                        }
+                    }
                     let ret_widths: Vec<u32> =
                         ret_defs.iter().map(|d| d.width).collect();
                     signals.extend(ret_defs.into_iter().map(|def| InterfaceSignal {
@@ -2356,8 +2583,18 @@ impl Sim {
                     def,
                 }));
                 let mut resp_defs = Vec::new();
-                let mut rp = p.clone();
-                (lt.resp_describe)(&mut rp, &mut resp_defs);
+                match md.filter(|m| !m.resp_leaves.is_empty()) {
+                    Some(m) => crate::trace::raw_leaves_describe(
+                        m.resp_leaves,
+                        &p,
+                        &[],
+                        &mut resp_defs,
+                    ),
+                    None => {
+                        let mut rp = p.clone();
+                        (lt.resp_describe)(&mut rp, &mut resp_defs);
+                    }
+                }
                 signals.extend(resp_defs.into_iter().map(|def| InterfaceSignal {
                     part: InterfacePart::Resp,
                     def,

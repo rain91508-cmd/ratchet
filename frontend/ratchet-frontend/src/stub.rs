@@ -5871,6 +5871,21 @@ fn raw_desc_source(
                 Some((c, k)) => (*c as u64, format!("Some({k:?})")),
                 None => (0, "None".to_string()),
             };
+            // Trace leaf tables (batch 10c); empty on
+            // uncovered types (typed metadata serves).
+            let arg_leaves = crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+                .map(|l| crate::trace_table::leaves_source(&l))
+                .unwrap_or_else(|_| "&[]".to_string());
+            let ret_leaves = crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+                .map(|l| crate::trace_table::leaves_source(&l))
+                .unwrap_or_else(|_| "&[]".to_string());
+            let resp_leaves = if a.latency.is_some() {
+                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                    .map(|l| crate::trace_table::leaves_source(&l))
+                    .unwrap_or_else(|_| "&[]".to_string())
+            } else {
+                "&[]".to_string()
+            };
             let (advance_fn, clear_fn) =
                 if a.latency.is_some() && cg.hook_compiled.contains(&comp.name) {
                     (
@@ -5881,7 +5896,7 @@ fn raw_desc_source(
                     ("None".to_string(), "None".to_string())
                 };
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -5891,6 +5906,9 @@ fn raw_desc_source(
                 rdy,
                 advance_fn,
                 clear_fn,
+                arg_leaves,
+                ret_leaves,
+                resp_leaves,
                 summary_refs_source(&a.summary),
                 summary_refs_source(&a.guard_summary),
             )
@@ -5959,9 +5977,13 @@ fn raw_desc_source(
             )
         })
         .collect();
-    let _ = model;
+    // Trace sections (batch 10c); empty table on any
+    // uncovered field (typed closures serve).
+    let trace_fields = crate::trace_table::comp_trace_sections(model, comp, &offset_of)
+        .map(|secs| crate::trace_table::sections_source(&secs))
+        .unwrap_or_default();
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
@@ -5977,6 +5999,7 @@ fn raw_desc_source(
         hook_fn("auto_commit"),
         hook_fn("clear"),
         probes.join(", "),
+        trace_fields,
     ));
     Some(s)
 }
@@ -6296,7 +6319,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 42;
+const STUB_SIGNATURE_VERSION: u64 = 46;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {

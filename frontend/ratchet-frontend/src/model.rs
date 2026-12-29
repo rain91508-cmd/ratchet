@@ -33,6 +33,10 @@ pub struct FieldDef {
 pub struct StructDef {
     pub name: String,
     pub is_component: bool,
+    /// `#[derive(ClTrace)]` present (batch 10c trace
+    /// tables: derived structs flatten, others trace
+    /// as one opaque leaf).
+    pub cl_trace: bool,
     pub fields: Vec<FieldDef>,
     pub rust_name: String,
     pub rust_path: String,
@@ -45,6 +49,8 @@ pub struct StructDef {
 #[derive(Clone, Debug)]
 pub struct EnumDef {
     pub name: String,
+    /// `#[derive(ClTrace)]` present (batch 10c).
+    pub cl_trace: bool,
     pub variants: Vec<String>,
     /// Discriminant per variant (parallel to `variants`):
     /// explicit value evaluated, else previous + 1. `None`
@@ -319,6 +325,25 @@ fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.path().segments.last().map(|s| s.ident == name).unwrap_or(false))
+}
+
+/// `#[derive(.., ClTrace, ..)]` present (batch 10c).
+fn has_cl_trace_derive(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("derive")
+            && a.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            )
+            .map(|paths| {
+                paths.iter().any(|p| {
+                    p.segments
+                        .last()
+                        .map(|seg| seg.ident == "ClTrace")
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
@@ -1982,6 +2007,7 @@ fn specialize_generic_structs(
             StructDef {
                 name: mangled.clone(),
                 is_component: false,
+                cl_trace: structs.get(&name).map(|o| o.cl_trace).unwrap_or(false),
                 fields,
                 rust_name,
                 rust_path: inst_rust_path,
@@ -3513,6 +3539,7 @@ fn parse_model_inner(
                 key.clone(),
                 EnumDef {
                     name: key.clone(),
+                    cl_trace: has_cl_trace_derive(&e.attrs),
                     variants,
                     discriminants,
                     variant_fields,
@@ -3614,6 +3641,7 @@ fn parse_model_inner(
             StructDef {
                 name: key.clone(),
                 is_component,
+                cl_trace: has_cl_trace_derive(&s.attrs),
                 fields,
                 rust_name: rust_name_for(&name, &s.generics),
                 rust_path,
@@ -4312,6 +4340,7 @@ fn parse_model_inner(
         let sdef = StructDef {
             name: inst.mangled.clone(),
             is_component: true,
+            cl_trace: false,
             fields,
             rust_name,
             rust_path: sdef_rust_path,

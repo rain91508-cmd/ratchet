@@ -7,6 +7,7 @@ mod parse_cache;
 mod resident;
 mod schedule;
 mod stub;
+mod trace_table;
 mod wasm;
 mod types;
 

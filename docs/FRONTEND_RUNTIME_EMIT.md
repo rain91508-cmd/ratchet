@@ -1956,6 +1956,80 @@ substitution. Remaining typed tick closures: trace
 field/interface sampling, external testbench
 closures.
 
+### 10c: trace describe/sample tables + host FST I/O contract (implemented)
+
+Batch 10 step (3). First the pre-existing Nova FST
+leaf failure, root-caused: the stub canonicalizes
+field types to `ClOpt`/`ClTupleN`, but trace dispatch
+had no impls for the canonical types, while derive
+describe tokens name the written `Option<T>`/tuple —
+describe flattened, sample fell back to one opaque
+leaf per canonical value (sampled 175,253 leaves for
+198,044 described signals; plain rustc 202,654).
+`&ClOpt<T>` / `&ClTuple1..8` dispatch impls in
+`trace.rs` close it: driver FST is now byte-identical
+to plain rustc except the 5 header timestamp bytes
+(202,654 signals, 9,005,240 bytes).
+
+Trace tables proper: the frontend generates, per
+component, `RawTraceField` sections (1,230 sections /
+47,774 leaf rows over Nova's 51 descriptors, all
+non-empty) and per method arg/ret/resp
+`RawTraceLeaf` tables (463 methods; empty only where
+the side is unit/no-arg or a type is uncovered),
+from model types + canonical layouts +
+`#[derive(ClTrace)]` presence (new model flag).
+A leaf is path template (`{0}` repeat placeholders),
+width, kind, enum names, offset/byte_len, sample
+mode (LE int, BE opaque image, enum tag via
+discriminant->index map, flag byte, x, conditional)
+and presence conditions (slot valid byte, option/
+enum tag, batch written count). Sections repeat
+over fixed arrays (multi-dim), vecs (count frozen
+at trace start; shrink x-fills, growth ignored —
+the typed closures changed leaf count instead), and
+pending-batch entries. Generation mirrors derive
+describe exactly, including the enum tag leaf at the
+enum's own path, family methods excluding the index
+argument, arrays of batches, and tuple flattening
+only at arity 2..=4 (describe is the contract).
+Non-migrated layouts and uncovered types yield an
+empty table (typed closures serve).
+
+At elaborate, `Sim` differentially checks every
+field section and bound method arg/ret/resp table
+against the typed describe (path/width/kind/enum
+names; mismatch is an elaboration error), then
+`trace_layout` describes and samples fields from
+the tables and the raw trace hook captures arg/ret
+leaves from the tables (`__cl_raw_trace_count`).
+Resp describe comes from the table; resp sample
+still reads through the typed latency state (flip
+with bind_latency dispatch). Host FST I/O contract:
+describe = table expansion with vec counts frozen
+at trace start, sample = leaf interpretation over
+instance/arg/ret bytes, values ASCII bits MSB
+first — a JS/C host driver interprets the same
+tables against arena memory; FST container writing
+stays host-side (`trace_finish` import remains).
+
+Nova: imports unchanged at 437 (runtime 433, alloc
+1, host 3), 0 fallbacks, wasm defined 4,629 /
+27,464,244 bytes (tables are stub data; wasm emit
+~11.3 s), stdlib wasm 1 import / 0 fallbacks.
+Driver differential 4/4 byte-identical including
+FST (4 timestamp bytes differ). Gates green: bench
+`--verify`, oracle + `--split` (13 states each),
+wasm-differential 9/9, layout, summary (430+646),
+registration (95/61 comps), schedule 12/12;
+`crates/ratchet/tests/raw_trace.rs` pins the
+differential, frozen-vec sampling, and mismatch
+error. Caveat: an elaborate-time differential
+mismatch currently surfaces as a segfault in the
+Nova TB shim path (elaborate error not propagated
+there), not a clean error — the eprintln in
+`defs_eq` names the leaf before returning.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

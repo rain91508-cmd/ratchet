@@ -462,11 +462,34 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
         // both would double-capture; the flag decides.
         if inner.raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE != 0 {
             if let Some(meta) = inner.trace_meta.as_ref() {
+                // Descriptor leaf tables (batch 10c):
+                // capture arg/ret from the tables when
+                // the bound method carries them.
+                let (arg_leaves, ret_leaves): (
+                    &'static [crate::RawTraceLeaf],
+                    &'static [crate::RawTraceLeaf],
+                ) = if inner.raw.descriptor != 0 {
+                    let desc = unsafe {
+                        &*(inner.raw.descriptor as *const crate::RawCompDesc)
+                    };
+                    match inner
+                        .target
+                        .as_ref()
+                        .and_then(|t| desc.methods.iter().find(|m| m.name == t.method))
+                    {
+                        Some(md) => (md.arg_leaves, md.ret_leaves),
+                        None => (&[], &[]),
+                    }
+                } else {
+                    (&[], &[])
+                };
                 let ctx = std::rc::Rc::new(RawTraceCtx::<A, R> {
                     capture: capture.clone(),
                     gate: gate.clone(),
                     arg_sample: meta.arg_sample.clone(),
                     ret_sample: meta.ret_sample.clone(),
+                    arg_leaves,
+                    ret_leaves,
                 });
                 inner.raw.trace_ctx =
                     std::rc::Rc::as_ptr(&ctx) as *const RawTraceCtx<A, R> as u64;
@@ -526,6 +549,10 @@ struct RawTraceCtx<A, R> {
     gate: TraceGate,
     arg_sample: Rc<dyn Fn(&A, &mut Vec<TraceLeaf>)>,
     ret_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
+    /// Descriptor leaf tables (batch 10c); empty =
+    /// typed sample closures serve that side.
+    arg_leaves: &'static [crate::RawTraceLeaf],
+    ret_leaves: &'static [crate::RawTraceLeaf],
 }
 
 unsafe extern "C" fn raw_trace_pre<A, R>(ctx: u64, _entry: u64, args: u64) -> u64 {
@@ -533,9 +560,15 @@ unsafe extern "C" fn raw_trace_pre<A, R>(ctx: u64, _entry: u64, args: u64) -> u6
     // entry's trace_hook_ctx; args is the canonical A.
     let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
     if ctx.gate.get() {
-        let a = unsafe { &*(args as *const A) };
         let mut leaves: Vec<TraceLeaf> = Vec::new();
-        (ctx.arg_sample)(a, &mut leaves);
+        if ctx.arg_leaves.is_empty() {
+            let a = unsafe { &*(args as *const A) };
+            (ctx.arg_sample)(a, &mut leaves);
+        } else {
+            for leaf in ctx.arg_leaves {
+                crate::trace::raw_leaf_sample(leaf, args, &mut leaves);
+            }
+        }
         ctx.capture.borrow_mut().arg = leaves;
     }
     0
@@ -546,9 +579,15 @@ unsafe extern "C" fn raw_trace_post<A, R>(ctx: u64, _entry: u64, _state: u64, re
     // (dispatch passes a dummy pointer for unit).
     let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
     if ctx.gate.get() {
-        let r = unsafe { &*(ret as *const R) };
         let mut leaves: Vec<TraceLeaf> = Vec::new();
-        (ctx.ret_sample)(r, &mut leaves);
+        if ctx.ret_leaves.is_empty() {
+            let r = unsafe { &*(ret as *const R) };
+            (ctx.ret_sample)(r, &mut leaves);
+        } else {
+            for leaf in ctx.ret_leaves {
+                crate::trace::raw_leaf_sample(leaf, ret, &mut leaves);
+            }
+        }
         let mut c = ctx.capture.borrow_mut();
         c.ret = leaves;
         c.fired = true;
