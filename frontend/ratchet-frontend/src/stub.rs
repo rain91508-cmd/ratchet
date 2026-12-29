@@ -2325,7 +2325,7 @@ fn ty_has_param(ty: &Ty) -> bool {
     }
 }
 
-fn wrappers_source(layouts: &LayoutPlan, model: &Model, _cg: &codegen::CodegenOutput) -> String {
+fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut emitted_consts: FastSet<String> = FastSet::default();
     for (name, _c) in &model.const_items {
@@ -2337,11 +2337,18 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, _cg: &codegen::CodegenOu
         if cd.ty.is_scalar() && cd.value_known {
             continue;
         }
+        // Batch 6: a const whose initializer the frontend
+        // compiled needs no shim; only honest fallbacks
+        // keep the stub definition (same name, plain-call
+        // ABI `(0, out, desc) -> i32`).
+        if cg.const_compiled.contains(&name) {
+            continue;
+        }
         let rt = rust_type(&cd.ty, &model.structs);
         let path = model.const_paths.get(&name).cloned().unwrap_or_else(|| name.clone());
         let sym = crate::layouts::sanitize(&name);
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rt}, {path}); }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(_self: *mut u8, out: *mut u8, _desc: *const u8) -> i32 {{\n    unsafe {{ std::ptr::write(out as *mut {rt}, {path}); }}\n    0\n}}\n\n"
         ));
     }
     // Bits ops and i128/u128 div/rem are frontend-emitted
@@ -5939,7 +5946,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 28;
+const STUB_SIGNATURE_VERSION: u64 = 29;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6709,7 +6716,9 @@ fn runtime_abi_sidecar(
                 continue;
             }
             if let Some(cd) = model.consts.get(name) {
-                if !(cd.ty.is_scalar() && cd.value_known) {
+                if !(cd.ty.is_scalar() && cd.value_known)
+                    && !cg.const_compiled.contains(name)
+                {
                     const_shims.insert(format!(
                         "__cl_const_{}",
                         crate::layouts::sanitize(name)
@@ -6865,6 +6874,8 @@ fn runtime_abi_sidecar(
                 "value": cd.value.to_string(),
                 "value_known": cd.value_known,
                 "shim": if const_shims.contains(&shim) { Some(shim) } else { None },
+                "compiled": cg.const_compiled.contains(name),
+                "fallback": cg.const_fallbacks.get(name),
             })
         })
         .collect();
@@ -8375,7 +8386,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 51;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 52;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

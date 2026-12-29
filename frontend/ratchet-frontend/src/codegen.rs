@@ -587,6 +587,19 @@ pub struct CodegenOutput {
     /// caller dispatch until the arena batch).
     #[serde(default)]
     pub rdy_fallbacks: BTreeMap<String, String>,
+    /// `__cl_const_*` keys referenced by compiled entries
+    /// (batch 6): emit compiles one synthetic definition
+    /// per key from the const initializer.
+    #[serde(default)]
+    pub const_used: BTreeSet<String>,
+    /// Const keys whose synthetic definition compiled;
+    /// the stub emits no shim for these.
+    #[serde(default)]
+    pub const_compiled: BTreeSet<String>,
+    /// Const initializer lowering failures by key
+    /// (honest: the stub shim still serves these).
+    #[serde(default)]
+    pub const_fallbacks: BTreeMap<String, String>,
 }
 
 struct Shared<'a> {
@@ -624,6 +637,7 @@ struct Shared<'a> {
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
     pure_ops: BTreeSet<String>,
+    const_used: BTreeSet<String>,
     closure_counter: usize,
     str_lit_counter: usize,
     /// Wasm capture bookkeeping (also harmless natively):
@@ -4657,9 +4671,12 @@ fn subst_ty_simple(ty: &Ty, map: &FastMap<String, Ty>) -> Ty {
 /// frontend evaluator resolved are immediates; non-scalar
 /// consts and scalar consts whose initializer did not
 /// evaluate (e.g. `privileged_isa_version_ge(..)` const-fn
-/// calls, whose placeholder value is 0) are read through
-/// the `__cl_const_*` stub shim, which copies the real
-/// value out of the stub crate.
+/// calls, whose placeholder value is 0) are materialized
+/// by a frontend-emitted `__cl_const_*` definition that
+/// lowers the initializer (batch 6), on the plain-call ABI
+/// `(0, out, desc) -> i32`. A const whose initializer does
+/// not lower keeps the stub shim under the same name/ABI
+/// (recorded in `const_fallbacks`).
 fn lower_const_value(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -4676,15 +4693,17 @@ fn lower_const_value(
         });
     }
     let addr = alloc_local(builder, state, &ty, shared.model)?;
+    shared.const_used.insert(c.name.clone());
     let fname = format!("__cl_const_{}", crate::layouts::sanitize(&c.name));
+    let zero = builder.ins().iconst(types::I64, 0);
     let _ = call_extern(
         builder,
         module,
         shared,
         &fname,
-        &[types::I64],
-        &[],
-        &[addr],
+        &[types::I64, types::I64, types::I64],
+        &[types::I32],
+        &[zero, addr, state.desc],
     )?;
     if ty.is_scalar() {
         let v = load_scalar(
@@ -6142,6 +6161,21 @@ fn lower_struct_lit(
             if sd.rust_name.starts_with(&format!("{name}<")) {
                 name = n.clone();
             }
+        }
+        // Duplicate struct names are module-qualified in
+        // the model (`cl::types::TranslateReq`); the
+        // expected type names the exact definition.
+        if !shared.model.structs.contains_key(&name)
+            && n.rsplit("::").next() == Some(name.as_str())
+            && shared.model.structs.contains_key(n)
+        {
+            name = n.clone();
+        }
+    }
+    if !shared.model.structs.contains_key(&name) {
+        let resolved = crate::types::resolve_name(&name);
+        if shared.model.structs.contains_key(&resolved) {
+            name = resolved;
         }
     }
     // Enum struct-variant literal: PeekCursor::At { idx }
@@ -14747,7 +14781,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "45";
+pub(crate) const CACHE_VERSION: &str = "46";
 
 
 
@@ -16292,6 +16326,29 @@ fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
+
+fn const_cache_key(dep: &DepCtx, model: &Model, key: &str) -> String {
+    use std::fmt::Write as _;
+    let mut names = FastSet::default();
+    let mut ty_key = String::new();
+    if let Some(cd) = model.consts.get(key) {
+        ty_key = cd.ty.key();
+    }
+    if let Some((_, item)) = model.const_items.iter().find(|(k, _)| k == key) {
+        dep_expr_refs(&*item.expr, &mut names);
+    }
+    names.insert(key.to_string());
+    let path = model.const_modules.get(key).cloned().unwrap_or_default();
+    let ctx = dep.entry_hash(std::slice::from_ref(&path), names, &[]);
+    let mut s = String::new();
+    let _ = write!(s, "const|{}|{}|{}|{}", cache_version_tag(), ctx, key, ty_key);
+    if let Some((_, item)) = model.const_items.iter().find(|(k, _)| k == key) {
+        let expr = &*item.expr;
+        let _ = write!(s, "|{}", quote::quote!(#expr));
+    }
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
+}
+
 fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
@@ -16324,6 +16381,9 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.pure_ops.extend(part.pure_ops);
     global.rdy_compiled.extend(part.rdy_compiled);
     global.rdy_fallbacks.extend(part.rdy_fallbacks);
+    global.const_used.extend(part.const_used);
+    global.const_compiled.extend(part.const_compiled);
+    global.const_fallbacks.extend(part.const_fallbacks);
 }
 
 
@@ -16390,6 +16450,9 @@ pub fn capture_model(
         pure_ops: BTreeSet::new(),
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: BTreeSet::new(),
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
     };
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
@@ -16517,6 +16580,10 @@ pub fn capture_model(
         }
     }
     let mut processed = 0usize;
+    // Const materializations (batch 6) interleave with
+    // helper instances: a const initializer may call a
+    // helper instance or reference another const.
+    loop {
     while processed < global.helper_instances.len() {
         let snapshot: Vec<HelperInstance> = global.helper_instances[processed..].to_vec();
         processed = global.helper_instances.len();
@@ -16548,6 +16615,38 @@ pub fn capture_model(
                 global.compiled_helpers.insert(inst.wrapper_name.clone(), inst.args.len());
             }
         }
+    }
+    let pending_consts: Vec<String> = global
+        .const_used
+        .iter()
+        .filter(|k| {
+            !global.const_compiled.contains(*k) && !global.const_fallbacks.contains_key(*k)
+        })
+        .cloned()
+        .collect();
+    if pending_consts.is_empty() {
+        break;
+    }
+    for key in pending_consts {
+        let job = Job {
+            kind: JobKind::Const { key: key.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let mark = crate::wasm::capture_len();
+        crate::wasm::capture_job_begin();
+        match run_job(&isa, model, layouts, &job).0 {
+            Ok((_bytes, part)) => merge_output(&mut global, part),
+            Err(e) => {
+                crate::wasm::capture_truncate(mark);
+                global.const_fallbacks.insert(
+                    key.clone(),
+                    e.lines().next().unwrap_or("").to_string(),
+                );
+            }
+        }
+    }
     }
     // Synthetic pure definitions for every recorded use.
     // A failure here is a frontend bug, not an honest
@@ -17264,6 +17363,7 @@ fn compile_one_pure(
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
         pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -17323,6 +17423,9 @@ fn compile_one_pure(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -17846,6 +17949,7 @@ fn compile_one_action(
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
         pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -17885,6 +17989,9 @@ fn compile_one_action(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18234,6 +18341,7 @@ fn compile_one_helper(
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
         pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -18283,6 +18391,160 @@ fn compile_one_helper(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+
+/// Frontend-emitted `__cl_const_<key>` definition
+/// (batch 6): lowers the const initializer as a synthetic
+/// plain-ABI function `(0, out, desc) -> i32` in the
+/// const's defining module, so aggregate/enum/array
+/// consts and scalar const-fn calls materialize without
+/// the stub shim. Failure is an honest fallback: the
+/// caller records it and the stub shim (same name/ABI)
+/// still serves the const.
+fn compile_one_const(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    key: &str,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let cd = model
+        .consts
+        .get(key)
+        .ok_or_else(|| format!("worker model: unknown const {key}"))?;
+    let item = model
+        .const_items
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, c)| c)
+        .ok_or_else(|| format!("worker model: no const item for {key}"))?;
+    let module_path = model.const_modules.get(key).cloned().unwrap_or_default();
+    let ret = rewrite_ty_struct_insts(&cd.ty, &model.structs);
+    if matches!(ret, Ty::Unknown) || crate::model::ty_has_param(&ret) {
+        return Err(format!("const {key}: type {} is not concrete", ret.key()));
+    }
+    let comp = ComponentDef {
+        name: format!("__cl_const_{}", crate::layouts::sanitize(key)),
+        module_path: module_path.clone(),
+        rust_path: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        synth: true,
+        rust_name: String::new(),
+        is_generic: false,
+        generics: syn::Generics::default(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        const_param_types: Vec::new(),
+        const_args: Vec::new(),
+        type_args: Vec::new(),
+        method_kinds: Vec::new(),
+        registration: None,
+        registration_error: None,
+    };
+    let expr = (*item.expr).clone();
+    let action = ActionDef {
+        name: "const".to_string(),
+        kind: ActionKind::Callee,
+        self_kind: SelfKind::None,
+        args: Vec::new(),
+        ret: ret.clone(),
+        body: syn::Block {
+            brace_token: syn::token::Brace::default(),
+            stmts: vec![syn::Stmt::Expr(expr, None)],
+        },
+        body_info: None,
+        vis: syn::Visibility::Inherited,
+        sig: syn::parse_quote!(fn __cl_const()),
+        line: 0,
+        col: 0,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
+    };
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("const:{key}"),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let fname = format!("__cl_const_{}", crate::layouts::sanitize(key));
+    let mut fctx = FunctionBuilderContext::new();
+    compile_action_named(&mut module, &mut shared, &comp, &action, &mut fctx, &fname, true)
+        .map_err(|e| format!("const {key}: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18403,6 +18665,7 @@ fn compile_one_plain_method(
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
         pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
         closure_counter: 0,
         str_lit_counter: 0,
         extern_sigs: FastMap::default(),
@@ -18444,6 +18707,9 @@ fn compile_one_plain_method(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18541,6 +18807,9 @@ enum JobKind {
     /// Synthetic pure function (`__cl_bits_*`,
     /// `__cl_i128/u128_*`), frontend-emitted (batch 2).
     Pure { name: String },
+    /// Synthetic const materialization (`__cl_const_*`),
+    /// frontend-emitted from the initializer (batch 6).
+    Const { key: String },
 }
 
 #[derive(Clone)]
@@ -18676,6 +18945,11 @@ fn run_job_once(
             )
         }
         JobKind::Pure { name } => compile_one_pure(isa, model, layouts, name),
+        JobKind::Const { key } => {
+            let (bytes, mut part) = compile_one_const(isa, model, layouts, key)?;
+            part.const_compiled.insert(key.clone());
+            Ok((bytes, part))
+        }
         JobKind::Instance { inst, fname } => {
             let h = find_helper_def(model, inst)
                 .ok_or_else(|| format!("worker model: unknown helper instance {}", inst.name))?;
@@ -18733,6 +19007,7 @@ fn run_job(
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
             JobKind::Pure { name } => format!("pure {name}"),
+            JobKind::Const { key } => format!("const {key}"),
         };
         eprintln!(
             "job {:.4} {} stack={} ok={}",
@@ -18931,7 +19206,8 @@ struct Entry {
     /// duplicate-skip identity within/across sections.
     wrapper: Option<(String, usize)>,
     /// (kind, name) fallback-set insertion on failure:
-    /// 1 = action, 0 = plain method, 2 = derived rdy.
+    /// 1 = action, 0 = plain method, 2 = derived rdy,
+    /// 3 = const materialization.
     fallback: Option<(u8, String)>,
     warn_label: Option<String>,
     init: EntryInit,
@@ -19104,6 +19380,9 @@ impl EmitCtx<'_> {
                             2 => {
                                 self.global.rdy_fallbacks.insert(name, "forced fallback".to_string());
                             }
+                            3 => {
+                                self.global.const_fallbacks.insert(name, "forced fallback".to_string());
+                            }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
                             }
@@ -19128,6 +19407,9 @@ impl EmitCtx<'_> {
                             }
                             2 => {
                                 self.global.rdy_fallbacks.insert(name, e.clone());
+                            }
+                            3 => {
+                                self.global.const_fallbacks.insert(name, e.clone());
                             }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
@@ -19441,6 +19723,9 @@ pub fn emit_object(
             pure_ops: BTreeSet::new(),
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        const_used: BTreeSet::new(),
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
         },
         expected_objects: FastSet::default(),
         objects_changed: false,
@@ -19700,6 +19985,9 @@ pub fn emit_object(
 
     let t_sec = std::time::Instant::now();
     let mut processed = 0usize;
+    // Const materializations (batch 6) interleave with
+    // helper instances (see capture_model).
+    loop {
     while !skip_helpers && processed < ec.global.helper_instances.len() {
         let snapshot: Vec<HelperInstance> =
             ec.global.helper_instances[processed..].to_vec();
@@ -19756,7 +20044,52 @@ pub fn emit_object(
         }
         ec.process(entries, false)?;
     }
-    if timing { eprintln!("timing codegen helper-instances: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    let pending_consts: Vec<String> = ec
+        .global
+        .const_used
+        .iter()
+        .filter(|k| {
+            !ec.global.const_compiled.contains(*k)
+                && !ec.global.const_fallbacks.contains_key(*k)
+        })
+        .cloned()
+        .collect();
+    if pending_consts.is_empty() {
+        break;
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    for key in &pending_consts {
+        let obj_name = format!(
+            "model_const_{}.o",
+            safe_name(&crate::layouts::sanitize(key))
+        );
+        let ckey = const_cache_key(&dep, model, key);
+        let job = Job {
+            kind: JobKind::Const { key: key.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &ckey, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        };
+        entries.push(Entry {
+            fname: Some(obj_name),
+            key: Some(ckey),
+            job: Some(job),
+            fault_id: format!("const:{key}"),
+            wrapper: None,
+            fallback: Some((3, key.clone())),
+            warn_label: Some(format!("const fallback: {key}")),
+            init,
+        });
+    }
+    ec.process(entries, false)?;
+    }
+    if timing { eprintln!("timing codegen helper-instances+consts: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     // Synthetic pure definitions (batch 2): one object per
     // recorded `__cl_bits_*` / `__cl_i128/u128_*` use. A

@@ -1103,7 +1103,49 @@ Sim tick emission over the arena + pure schedule.
 Each step differential-verifiable against the typed
 runtime once construction is frontend-emitted.
 
-Next scope is construction emission (batch 6), then 5c (arena binding table
+### 6a: const materialization (implemented)
+
+Const shims are gone. Nova imports 767 -> 550
+(construction 269 -> 52, exactly the `cl_new` family;
+runtime 407, alloc 85, driver 6 unchanged), 0 fallbacks
+native + wasm, native objects 2,953 -> 3,180, wasm
+defined 2,956 -> 3,183 (22,001,706 bytes).
+
+1. **Frontend-emitted `__cl_const_<key>` definitions**:
+   every const a compiled entry references (recorded at
+   the call site, interleaved to fixpoint with helper
+   instances since an initializer may call a helper or
+   reference another const) is compiled by lowering its
+   initializer as a synthetic plain-ABI function
+   `(0, out, desc) -> i32` in the const's defining
+   module (`Model::const_modules`). Aggregate/enum/array
+   literals and scalar const-fn calls materialize
+   through the same lowering as action bodies; no
+   separate const evaluator. Nova: 226 const definitions
+   compiled (217 imported at base, the rest referenced
+   only from other consts), 0 const fallbacks.
+2. **Honest fallback kept**: an initializer that does
+   not lower is recorded in `const_fallbacks` (sidecar
+   per-const `compiled`/`fallback`) and the stub shim
+   serves it under the same name and the new ABI; the
+   stub emits no shim for compiled consts. Struct
+   literals now resolve duplicate struct names through
+   the expected type / module name map
+   (`cl::types::TranslateReq` was the one Nova case).
+   Cache versions bumped (codegen 46, stub signature
+   29, split render 52).
+
+Verification: bench `--verify`, oracle, oracle
+`--split`, wasm differential 9/9, layout differential
+divergence 0, summary differential (430 stdlib / 646
+Nova, 0 mismatches), registration differential (95/61
+components, 0 mismatches); Nova driver test
+(`o3_core_bare_metal_tb` against the emit) 3/4, the
+FST trace_finish leaf-count failure identical at the
+base commit (pre-existing, not a const regression;
+plain-rustc Nova passes 4/4).
+
+Next scope is the rest of construction emission (batch 6: `cl_new`/build/plaincall, arena instance storage, CompHandle 16/8), then 5c (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the

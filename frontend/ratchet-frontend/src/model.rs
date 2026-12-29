@@ -247,6 +247,9 @@ pub struct Model {
     /// the per-module definition, not the bare key.
     pub consts_by_module: BTreeMap<(Vec<String>, String), ConstDef>,
     pub const_paths: BTreeMap<String, String>,
+    /// Defining module per `consts` key (batch 6: const
+    /// initializer lowering resolves names in that module).
+    pub const_modules: BTreeMap<String, Vec<String>>,
     pub components: BTreeMap<String, ComponentDef>,
     pub instantiations: Vec<Instantiation>,
     pub payload_struct_items: Vec<syn::ItemStruct>,
@@ -5115,6 +5118,16 @@ fn parse_model_inner(
         consts,
         consts_by_module,
         const_paths,
+        const_modules: const_items
+            .iter()
+            .map(|(path, c)| {
+                let key = const_keys
+                    .get(&(path.clone(), c.ident.to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| c.ident.to_string());
+                (key, path.clone())
+            })
+            .collect(),
         components,
         instantiations,
         payload_struct_items: supported_struct_items,
