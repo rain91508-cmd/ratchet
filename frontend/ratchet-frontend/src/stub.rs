@@ -6266,6 +6266,18 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             "#[no_mangle]\npub extern \"C\" fn __cl_host_bind(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            ::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 {{ None }} else {{ Some(index as usize) }}, arg_size, ret_size).unwrap_or_else(|e| panic!(\"__cl_host_bind {{comp_name}}.{{method}}: {{e}}\"));\n            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"__cl_host_bind: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
         ));
     }
+    // Generic host elaborate/trace_finish (batch 11b):
+    // fixed Result shapes, canonical ClRes out.
+    if cg.host_sim_ops.contains("elaborate") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_elaborate(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string()); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::string::String>, v); }\n}\n\n",
+        );
+    }
+    if cg.host_sim_ops.contains("trace_finish") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_finish(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).trace_finish(); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::io::Error>, v); }\n}\n\n",
+        );
+    }
     // Generic host declare_external (batch 11a).
     if cg.host_sim_ops.contains("declare_external") {
         s.push_str(
@@ -6513,7 +6525,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 48;
+const STUB_SIGNATURE_VERSION: u64 = 49;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {

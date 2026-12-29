@@ -2195,6 +2195,26 @@ cache 61, stub signature 48. Remaining rustc:
 typed Sim elaborate/tick/trace behind the 14
 imports; format shim.
 
+### 11b: generic host elaborate/trace_finish (implemented)
+
+`Sim::elaborate` / `trace_finish` flip from
+per-result-type shims to fixed-shape generic host
+imports `__cl_host_elaborate(sim, out)` /
+`__cl_host_trace_finish(sim, out)` (canonical
+`ClRes<(), String>` / `ClRes<(), io::Error>` out).
+The external closure ABI is the existing
+`ratchet_sim_tick_with_ctx(sim, ctx, fn)`: compiled
+tick closures already cross as ctx + function
+pointer, no per-closure shim. Nova imports stay 14
+(host 7: alloc/realloc/free, add_named, bind is
+runtime-classed, declare_external, elaborate,
+trace_finish; runtime 6: bind, caller_unbound,
+sim_new, set_sched_seed, tick_reset,
+tick_with_ctx; alloc 1: format), 0 fallbacks,
+wasm 27,503,852 bytes / 4,629 defined, driver
+4/4 byte-identical incl. FST (timestamp bytes).
+Codegen cache 62, stub signature 49.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

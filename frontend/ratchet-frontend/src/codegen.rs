@@ -11046,17 +11046,15 @@ fn lower_method_call(
                 "elaborate" => {
                     let ty = Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String));
                     let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                    request_std_shim(shared, "sim_elaborate", &ty);
-                    let fname = format!("__cl_sim_elaborate_{}", ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                    shared.host_sim_ops.insert("elaborate".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_elaborate", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                 }
                 "trace_finish" => {
                     let ty = Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Opaque("::std::io::Error".to_string())));
                     let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                    request_std_shim(shared, "sim_trace_finish", &ty);
-                    let fname = format!("__cl_sim_trace_finish_{}", ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                    shared.host_sim_ops.insert("trace_finish".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_finish", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                 }
                 "tick_reset" => {
@@ -17621,7 +17619,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "61";
+pub(crate) const CACHE_VERSION: &str = "62";
 
 
 
