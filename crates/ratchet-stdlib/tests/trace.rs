@@ -696,3 +696,125 @@ fn batch_trace_len_and_entries() {
     assert_eq!(wave.uint_at("BatchCL.batch.entries.[1]", 2), 20);
     assert_eq!(wave.uint_at("BatchCL.applied", 2), 30);
 }
+
+/// Run TopCL for `cycles` ticks after reset (reset = cycle 0),
+/// configuring the sim via `setup` before trace start and `mid`
+/// (cycle, closure) hooks between ticks. Returns dumped times
+/// (leading 0 is the FST initial x frame when ROI starts later).
+fn run_top_times(
+    test: &str,
+    cycles: u64,
+    setup: impl FnOnce(&mut Sim),
+    mut mid: impl FnMut(&mut Sim, u64),
+) -> Vec<u64> {
+    let path = tmp_fst(test);
+    let mut sim = Sim::new();
+    let top = TopCL::construct(&mut sim, 0, 100);
+    let send = top.borrow().send.clone();
+    sim.declare_external(&send);
+    sim.elaborate().unwrap();
+    setup(&mut sim);
+    sim.trace_fst(&path).unwrap();
+    sim.tick_reset(); // cycle 0
+    for cycle in 1..=cycles {
+        mid(&mut sim, cycle);
+        sim.tick_with(|| {
+            let _ = send.try_call(());
+        });
+    }
+    sim.trace_finish().unwrap();
+    read_wave(&path).times
+}
+
+#[test]
+fn trace_range_roi_only() {
+    let times = run_top_times("range-roi", 8, |sim| sim.trace_range(2, 5), |_, _| {});
+    assert_eq!(times, vec![0, 2, 3, 4], "0 = initial x frame, samples ROI only");
+}
+
+#[test]
+fn trace_range_multiple_windows_merge() {
+    let mut sim = Sim::new();
+    sim.trace_set_ranges(&[(7, 9), (1, 3), (3, 4), (8, 10)]);
+    assert_eq!(sim.trace_ranges(), &[(1, 4), (7, 10)]);
+    let times = run_top_times(
+        "range-multi",
+        10,
+        |sim| sim.trace_set_ranges(&[(7, 9), (1, 3), (3, 4), (8, 10)]),
+        |_, _| {},
+    );
+    assert_eq!(times, vec![0, 1, 2, 3, 7, 8, 9]);
+}
+
+#[test]
+fn trace_range_and_enable_compose() {
+    let times = run_top_times(
+        "range-enable",
+        8,
+        |sim| sim.trace_range(1, 7),
+        |sim, cycle| {
+            if cycle == 3 {
+                sim.trace_enable(false);
+            }
+            if cycle == 5 {
+                sim.trace_enable(true);
+            }
+        },
+    );
+    assert_eq!(times, vec![0, 1, 2, 5, 6]);
+}
+
+#[test]
+fn trace_range_runtime_change_and_clear() {
+    let times = run_top_times(
+        "range-change",
+        8,
+        |sim| sim.trace_range(1, 3),
+        |sim, cycle| {
+            if cycle == 4 {
+                sim.trace_range(4, 6);
+            }
+            if cycle == 7 {
+                sim.trace_range_clear();
+            }
+        },
+    );
+    assert_eq!(times, vec![0, 1, 2, 4, 5, 7, 8]);
+}
+
+#[test]
+fn trace_range_spec_env_args() {
+    let times = run_top_times(
+        "range-spec",
+        10,
+        |sim| sim.trace_ranges_from_spec(" 2:4 , 8: ").unwrap(),
+        |_, _| {},
+    );
+    assert_eq!(times, vec![0, 2, 3, 8, 9, 10]);
+
+    let mut sim = Sim::new();
+    assert!(sim
+        .trace_range_from_env_or_args(["prog", "--trace-range=5:9"])
+        .unwrap());
+    assert_eq!(sim.trace_ranges(), &[(5, 9)]);
+    let mut sim = Sim::new();
+    assert!(sim
+        .trace_range_from_env_or_args(["prog", "--trace-range", ":3"])
+        .unwrap());
+    assert_eq!(sim.trace_ranges(), &[(0, 3)]);
+
+    std::env::set_var("RATCHET_TRACE_RANGE", "10:20,30:");
+    let mut sim = Sim::new();
+    let applied = sim.trace_range_from_env();
+    std::env::remove_var("RATCHET_TRACE_RANGE");
+    assert!(applied.unwrap());
+    assert_eq!(sim.trace_ranges(), &[(10, 20), (30, u64::MAX)]);
+
+    let mut sim = Sim::new();
+    sim.trace_range(1, 2);
+    for bad in ["5", "9:5", "5:5", "a:b", "1:2:3", "-1:4"] {
+        assert!(sim.trace_ranges_from_spec(bad).is_err(), "spec {bad:?}");
+        assert_eq!(sim.trace_ranges(), &[(1, 2)]);
+    }
+    assert!(ratchet::parse_trace_range_spec("").unwrap().is_empty());
+}

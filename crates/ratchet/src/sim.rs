@@ -614,6 +614,9 @@ pub struct Sim {
     /// Gate applied to a trace started later / mirrored into the
     /// active trace's call-capture gate.
     trace_gate: bool,
+    /// Declarative ROI windows `[start, stop)`; empty = unrestricted.
+    /// Normalized (sorted, overlapping/adjacent merged) on set.
+    trace_ranges: Vec<(u64, u64)>,
     /// Probe layer toggles (§1 probe layers, Q9 flat registry):
     /// layer name -> sampling enabled. Absent = enabled (default);
     /// `set_layer` validates against the declared registry.
@@ -777,6 +780,7 @@ impl Sim {
             cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
+            trace_ranges: Vec::new(),
             layers: HashMap::new(),
             ticking: Rc::new(Cell::new(false)),
         }
@@ -1819,6 +1823,7 @@ impl Sim {
         }
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // COMMIT
         for comp in &self.reg.comps {
             (comp.auto_commit)();
@@ -1915,6 +1920,7 @@ impl Sim {
         let _ticking = TickingGuard::new(&self.ticking);
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // Reset clears every held probe force (Q7): error
         // injection does not persist across reinitialization;
         // re-force after reset if wanted.
@@ -2432,7 +2438,7 @@ impl Sim {
         let TraceLayout { scope_component, defs, field_samples, cells, interfaces: iface_layouts, .. } =
             layout;
 
-        let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
+        let gate: TraceGate = Rc::new(Cell::new(self.trace_effective(self.cycle)));
         let mut interfaces: Vec<IfaceTrace> = Vec::new();
         let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
         for iface in &iface_layouts {
@@ -2575,8 +2581,136 @@ impl Sim {
     /// gated off.
     pub fn trace_enable(&mut self, on: bool) {
         self.trace_gate = on;
+        self.trace_refresh_gate();
+    }
+
+    /// Declarative ROI: dump only cycles in `[start_cycle, stop_cycle)`
+    /// (stop is the first cycle NOT dumped), composing with
+    /// [`Sim::trace_enable`] as AND. May be set before `trace_fst` or
+    /// changed mid-run (applies to cycles not yet ticked; timestamps
+    /// jump across excluded spans, signals hold across the gap).
+    /// Replaces any windows set earlier; [`Sim::trace_range_clear`]
+    /// restores unrestricted dumping. Outside the window no samples
+    /// are taken and no call strobes captured, so ROI dumping saves
+    /// both file size and per-cycle sampling cost. (FST artifact: an
+    /// initial all-x frame at the trace-start timestamp precedes the
+    /// first ROI sample; no sampled values appear outside the ROI.)
+    pub fn trace_range(&mut self, start_cycle: u64, stop_cycle: u64) {
+        self.trace_set_ranges(&[(start_cycle, stop_cycle)]);
+    }
+
+    /// Multiple ROI windows, each `[start, stop)`; overlapping or
+    /// adjacent windows merge. Empty slice = unrestricted.
+    pub fn trace_set_ranges(&mut self, ranges: &[(u64, u64)]) {
+        let mut rs: Vec<(u64, u64)> = ranges.to_vec();
+        for &(start, stop) in &rs {
+            assert!(
+                start < stop,
+                "trace_range: start_cycle {start} must be < stop_cycle {stop} \
+                 (window is [start, stop); use trace_range_clear() for unrestricted)"
+            );
+        }
+        rs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
+        for (start, stop) in rs {
+            match merged.last_mut() {
+                Some((_, last_stop)) if start <= *last_stop => {
+                    *last_stop = (*last_stop).max(stop);
+                }
+                _ => merged.push((start, stop)),
+            }
+        }
+        self.trace_ranges = merged;
+        self.trace_refresh_gate();
+    }
+
+    /// Remove all ROI windows: dump every cycle (subject to
+    /// [`Sim::trace_enable`]).
+    pub fn trace_range_clear(&mut self) {
+        self.trace_ranges.clear();
+        self.trace_refresh_gate();
+    }
+
+    /// Current normalized ROI windows; empty = unrestricted.
+    pub fn trace_ranges(&self) -> &[(u64, u64)] {
+        &self.trace_ranges
+    }
+
+    /// Apply an ROI spec string: `start:stop[,start:stop...]`, each
+    /// window `[start, stop)`; either bound may be omitted (`100:`
+    /// to end of run, `:200` from cycle 0). Whitespace tolerated;
+    /// overlapping windows merge. Empty spec clears the ROI.
+    /// Returns a named error on malformed input, leaving the
+    /// previous windows untouched.
+    pub fn trace_ranges_from_spec(&mut self, spec: &str) -> Result<(), String> {
+        let ranges = parse_trace_range_spec(spec)?;
+        self.trace_set_ranges(&ranges);
+        Ok(())
+    }
+
+    /// Apply `$RATCHET_TRACE_RANGE` (same syntax as
+    /// [`Sim::trace_ranges_from_spec`]) if set. `Ok(true)` = applied,
+    /// `Ok(false)` = variable unset. Call before or after `trace_fst`.
+    pub fn trace_range_from_env(&mut self) -> Result<bool, String> {
+        match std::env::var("RATCHET_TRACE_RANGE") {
+            Ok(spec) => {
+                self.trace_ranges_from_spec(&spec)
+                    .map_err(|e| format!("RATCHET_TRACE_RANGE: {e}"))?;
+                Ok(true)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(false),
+            Err(e) => Err(format!("RATCHET_TRACE_RANGE: {e}")),
+        }
+    }
+
+    /// CLI helper: apply `--trace-range=SPEC` or `--trace-range SPEC`
+    /// from `args` if present, else fall back to
+    /// `$RATCHET_TRACE_RANGE`. `Ok(true)` = a range was applied.
+    pub fn trace_range_from_env_or_args<I, S>(&mut self, args: I) -> Result<bool, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let arg = arg.as_ref();
+            if let Some(spec) = arg.strip_prefix("--trace-range=") {
+                self.trace_ranges_from_spec(spec)?;
+                return Ok(true);
+            }
+            if arg == "--trace-range" {
+                let spec = it
+                    .next()
+                    .ok_or_else(|| "--trace-range needs a SPEC argument".to_string())?;
+                self.trace_ranges_from_spec(spec.as_ref())?;
+                return Ok(true);
+            }
+        }
+        self.trace_range_from_env()
+    }
+
+    /// Is `cycle` inside the ROI (or unrestricted)?
+    fn trace_in_range(&self, cycle: u64) -> bool {
+        self.trace_ranges.is_empty()
+            || self
+                .trace_ranges
+                .iter()
+                .any(|&(start, stop)| start <= cycle && cycle < stop)
+    }
+
+    /// Effective capture/sample gate for `cycle`: enable AND ROI.
+    fn trace_effective(&self, cycle: u64) -> bool {
+        self.trace_gate && self.trace_in_range(cycle)
+    }
+
+    /// Mirror the effective gate for the upcoming cycle into the
+    /// active trace's call-capture gate. Refreshed at tick/reset
+    /// start and whenever enable/range changes between ticks, so
+    /// call strobes are captured exactly in dumped cycles.
+    fn trace_refresh_gate(&self) {
         if let Some(ts) = &self.trace {
-            ts.gate.set(on);
+            ts.gate
+                .set(ts.error.is_none() && self.trace_effective(self.cycle));
         }
     }
 
@@ -2621,10 +2755,11 @@ impl Sim {
     /// (call strobes are still cleared so they cannot leak into a
     /// later enabled sample).
     fn trace_sample(&mut self, cycle: u64) {
+        let effective = self.trace_effective(cycle);
         let Some(ts) = &mut self.trace else {
             return;
         };
-        if ts.error.is_some() || !ts.gate.get() {
+        if ts.error.is_some() || !effective {
             for iface in &ts.interfaces {
                 iface.capture.borrow_mut().fired = false;
             }
@@ -2718,6 +2853,40 @@ impl Sim {
             }
         }
     }
+}
+
+/// Parse an ROI spec: `start:stop[,start:stop...]`, windows
+/// `[start, stop)`, either bound omittable (`100:`, `:200`).
+/// Empty spec parses to no windows (unrestricted).
+pub fn parse_trace_range_spec(spec: &str) -> Result<Vec<(u64, u64)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (start_s, stop_s) = part
+            .split_once(':')
+            .ok_or_else(|| format!("trace range {part:?}: expected start:stop"))?;
+        let parse_bound = |s: &str, default: u64| -> Result<u64, String> {
+            let s = s.trim();
+            if s.is_empty() {
+                Ok(default)
+            } else {
+                s.parse::<u64>()
+                    .map_err(|_| format!("trace range {part:?}: bad cycle number {s:?}"))
+            }
+        };
+        let start = parse_bound(start_s, 0)?;
+        let stop = parse_bound(stop_s, u64::MAX)?;
+        if start >= stop {
+            return Err(format!(
+                "trace range {part:?}: start {start} must be < stop {stop} ([start, stop))"
+            ));
+        }
+        ranges.push((start, stop));
+    }
+    Ok(ranges)
 }
 
 impl Drop for Sim {
