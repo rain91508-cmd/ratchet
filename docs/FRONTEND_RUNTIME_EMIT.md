@@ -2336,6 +2336,84 @@ leaves; sidecar 26,837,575 bytes (1,765,464 gzip
 -9). The one format shim is
 `trace_finish failed: {:?}` over `io::Error`.
 
+### 12b: JS host driver — elaborate/tick from raw tables (implemented)
+
+`frontend/host/` is a JS host that runs frontend-emitted
+wasm with no rustc in the loop, implementing all 14 Nova
+imports (allocator, format shim, registration/bind,
+declare_external, elaborate, tick/tick_reset/tick_with,
+trace_finish, Sim/caller construction):
+
+- `elab.mjs`: line-for-line port of the elab core
+  (`crates/ratchet-derive/src/elab.rs`) over descriptor
+  tables + live binding entries: registration identity,
+  synth closure, declared/derived/contract checks,
+  commit discipline, schedule graph, cycle detection,
+  observable-pair ambiguity, deterministic + seeded
+  topological order, parallel plan (computed, not
+  executed). Error strings verbatim. HashMap iteration
+  order in the Rust core becomes JS insertion order;
+  this affects only which error fires first.
+- `ratchet-host.mjs`: `RatchetHost` — bump+free-list
+  allocator over exported memory (shadow stack relocated
+  to a 64 MiB region via `__cl_sp`), layout table built
+  from sidecar canonical values + host-computed canonical
+  layouts for uncovered types (`Sim` 64/8 with in-band
+  id+magic, `io::Error` 32/8; unspecialized generics stay
+  unknown/0), descriptor-only registration (instance copy
+  into arena, latency ring state, CompHandle entry raw
+  words), raw binding entries (call/rdy = internal
+  function indices: imports + sidecar `defined` order,
+  *not* the i32 export wrappers), bound-caller check,
+  serial tick phases over trampolines exactly as typed
+  `tick_inner` (commit/auto-commit/clear, probe forces,
+  once schedule with external closure at first external
+  node, latency advance, probe sample, trace sample;
+  parallel plan documented serial-only), tick_reset,
+  probe layers, and a Rust `format!` subset for the
+  remaining format shims. Incomplete descriptors are
+  rejected by name, except probes-only incompleteness
+  (host supports probe trampolines; the stub gate does
+  not). Declared/contract bind info is not in the bind
+  import, so such models cannot elaborate host-side yet
+  (Nova has none).
+- `nova-run.mjs`: Nova TB driver mirroring `nova_run`
+  standalone mode (config default + overrides, ELF load,
+  run_until_halt, cycles/insts/pc/regs).
+- `fst.mjs`: descriptor trace-leaf interpretation
+  (`raw_leaf_sample` semantics); the FST writer itself
+  is batch 12c and currently throws a named error.
+
+Wasm translator fix required to execute Nova build
+wiring: frame size is now the full sized-stack-slot
+size, not the used `stack_addr` extent + 256. A large
+struct/array local accessed through its base
+`stack_addr` extends past base+256, so the old frame let
+a callee spill into the caller's low locals (bridge/gsh
+names and early CompHandles corrupted). Known remaining
+translator issue: forced local reuse
+(`RATCHET_WASM_LOCAL_REUSE=1`) fails the wasm
+differential `arith` case (8/9 pass); reuse only
+triggers above 30,000 estimated locals, which no Nova
+function reaches, but the allocator needs fixing before
+a model with such a function executes host-side.
+
+Verified 2026-12-29: Nova emit 27,522,910 B wasm,
+4,629 defined, 14 imports, 0 fallbacks, 51/51 complete
+descriptors. JS host vs rustc `nova_run` (debug
+baseline) on 8 riscv-tests ELFs (rv64ui-p-add/addi/sub/
+lw/sw/beq/jal/sll): exit code, cycles, and committed
+insts identical on all 8 (e.g. add: exit 1, 1,243
+cycles, 470 insts). Host timing under Node liftoff
+(`--no-wasm-tier-up --no-wasm-dynamic-tiering`;
+dynamic tiering OOMs this VM compiling 4,629
+functions): instantiate ~0.17 s, TB build ~1.5 s, run
+~5–14 s per ELF (~5–11 ms/cycle, liftoff-bound).
+Remaining rustc: FST trace writing (12c), native C/ld
+host, stub descriptor statics + generic shims for the
+rustc-linked path, typed fallback arms for
+interfaces/declared binds/uncovered layouts.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

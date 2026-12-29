@@ -38,8 +38,13 @@
 //! - Stack: explicit frames in linear memory under the
 //!   exported mutable `__cl_sp` global (init
 //!   `STACK_TOP`; host may relocate before calling).
-//!   Frame size is the used stack-slot extent, not the
-//!   full 64 KiB native slot. `stack_addr` is
+//!   Frame size is the full stack-slot size: locals are
+//!   256-byte-stride slots, and a large struct/array
+//!   local accessed through its base `stack_addr` (field
+//!   / element offsets computed from it) extends past
+//!   base+256, so a used-extent frame lets a callee
+//!   spill into the caller's low locals (batch 12b:
+//!   Nova build wiring). `stack_addr` is
 //!   frame_base + offset.
 //! - `func_addr` yields the wasm function index; the
 //!   exported `__cl_table` holds every function (imports
@@ -1403,6 +1408,14 @@ fn translate_fn(
                 }
             }
         }
+    }
+    // The used-extent bound above under-counts a large
+    // local whose base is the highest used stack_addr:
+    // field/element accesses extend past base+256 into
+    // what would be the callee frame. The sized stack
+    // slot is the sound bound (one slot per function).
+    for slot in func.sized_stack_slots.values() {
+        frame_size = frame_size.max(slot.size);
     }
     frame_size = (frame_size + 15) & !15;
 
