@@ -67,17 +67,31 @@
 //!    `cfg_<field>()` accessor). A runtime value therefore cannot
 //!    be laundered into an elaboration constant.
 //! 8. **Probe layers** (spec §1, ruled Q6–Q9; force/release
-//!    Q7): `Probe<T>` /
+//!    Q7): `Probe<T>` / `ProbeState<T>` /
 //!    `ProbeHandle<T>` are wiring kinds for checked code — a place
 //!    projecting through a probe-containing field (alias-hidden
 //!    and plain-struct-nested included), a probe value in a place
-//!    or marked signature, and any `Probe`/`ProbeHandle` accessor
-//!    call in checked code reject, so observation can never feed
-//!    design logic. The generated probe evaluator is marked
+//!    or marked signature, and any `Probe`/`ProbeState`/
+//!    `ProbeHandle` accessor call in checked code reject, so
+//!    observation can never feed design logic. The one exempt
+//!    projection is the first field projection through a
+//!    stateful-probe field itself, which the `probe!(..)` update
+//!    expansion needs (`self.acc.__cl_probe_add(..)` plus the
+//!    layer gate and current-value read); the accessor ban still
+//!    rejects `get`/`sample`/cell reads there, and a whole-place
+//!    copy or helper signature carrying the accumulator still
+//!    rejects. The generated probe evaluator is marked
 //!    `action_probe` and checked as a root (synth subset applies
 //!    on synth components); it may read design fields but not
 //!    probes, including itself. Storage: `Probe<T>` lives only in
-//!    a `#[probe]` field.
+//!    a `#[probe]` field, `ProbeState<T>` only in a
+//!    `#[probe(state, ..)]` field (excluded from SV layout facts
+//!    like ghost state). Probe payload `ProbeVal<T>` is the
+//!    opposite storage shape: ordinary payload/state/next data
+//!    (not wiring), zero-width in SV layout facts, write/
+//!    transform-only in checked code — a `probe_value()` call
+//!    in checked code rejects by name, while construction,
+//!    propagation, and `wrapping_add`/`wrapping_sub` pass.
 //! 5. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
 //!    `*WithOverflow` checked forms) in checked code rejects, as do
@@ -374,7 +388,7 @@ impl<'tcx> Checker<'tcx> {
                             return;
                         }
                         "Caller" | "CallerInner" => push("Caller", out),
-                        "Probe" | "ProbeHandle" => push("Probe", out),
+                        "Probe" | "ProbeState" | "ProbeHandle" => push("Probe", out),
                         "Caller" | "CallerInner" | "ContractCaller" | "LatencyCaller" => push("Caller", out),
                         _ => {}
                     }
@@ -514,6 +528,9 @@ impl<'tcx> Checker<'tcx> {
                 {
                     return; // hierarchy link, not data
                 }
+                if krate == "ratchet" && name == "ProbeVal" {
+                    return; // probe payload: zero-width, inner excluded
+                }
                 if self.is_component_adt(def) {
                     return; // embedded: rejected by the storage walk
                 }
@@ -524,6 +541,7 @@ impl<'tcx> Checker<'tcx> {
                         name.as_str(),
                         "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
                             | "ContractCaller" | "LatencyCaller" | "Bits" | "Probe"
+                            | "ProbeState"
                     ))
                     || matches!(name.as_str(), "Option" | "Result" | "Vec")
                         && matches!(krate.as_str(), "core" | "alloc" | "std");
@@ -578,6 +596,11 @@ impl<'tcx> Checker<'tcx> {
                 let key = (def, format!("{:?}", args));
                 if stack.contains(&key) {
                     return false;
+                }
+                if self.crate_name(def) == "ratchet"
+                    && self.tcx.item_name(def).to_string() == "ProbeVal"
+                {
+                    return false; // probe payload inner is excluded
                 }
                 // Generic arguments first (Option<f64>, Pending<f64>),
                 // then ADT fields for user structs.
@@ -711,12 +734,20 @@ impl<'tcx> Checker<'tcx> {
                                 width,
                             );
                         }
-                        "Probe" => {
+                        "ProbeVal" => {
+                            let (edesc, _) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            return (format!("probe-val<0>({edesc})"), Some(0));
+                        }
+                        "Probe" | "ProbeState" => {
                             let (edesc, ew) = type_args
                                 .first()
                                 .map(|t| self.layout_of(*t, stack))
                                 .unwrap_or(("opaque<?>".into(), None));
-                            return (format!("probe<{}>({edesc})", ew.map(|w| w.to_string()).unwrap_or("?".into())), ew);
+                            let kind = if name == "Probe" { "probe" } else { "probe-state" };
+                            return (format!("{kind}<{}>({edesc})", ew.map(|w| w.to_string()).unwrap_or("?".into())), ew);
                         }
                         "Caller" => {
                             let a = type_args
@@ -890,8 +921,9 @@ impl<'tcx> Checker<'tcx> {
         self.cur_local = Some(def);
         self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
-        if !synth.is_empty() && class != "ghost" {
-            // Tier 2 ghost state is excluded from SV emission:
+        if !synth.is_empty() && class != "ghost" && class != "probe_state" {
+            // Tier 2 ghost state and stateful probe
+            // accumulators are excluded from SV emission:
             // no synth-subset walk, no layout fact.
             // SV P0: resolved-type subset walk + layout fact.
             self.check_synth_ty(ty, span, &mut Vec::new());
@@ -927,9 +959,10 @@ impl<'tcx> Checker<'tcx> {
             // ghost: formal-only history data; any wiring in a
             // ghost field is wiring-as-data (Tier 2 ghost state).
             "ghost" => wiring.iter().copied().collect(),
-            // probe: exactly the Probe<T> storage itself; any other
-            // wiring inside the probed type is wiring-as-data.
-            "probe" => wiring
+            // probe / probe_state: exactly the Probe<T> /
+            // ProbeState<T> storage itself; any other wiring
+            // inside the probed type is wiring-as-data.
+            "probe" | "probe_state" => wiring
                 .iter()
                 .copied()
                 .filter(|k| *k != "Probe")
@@ -1124,6 +1157,7 @@ impl<'tcx> Checker<'tcx> {
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"
+                            | "ProbeState"
                             | "ProbeHandle"
                     )
                 {
@@ -1390,6 +1424,7 @@ impl<'tcx> Checker<'tcx> {
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"
+                            | "ProbeState"
                             | "ProbeHandle"
                             | "Summary"
                             | "SlotRef"
@@ -1746,7 +1781,15 @@ impl<'tcx> Checker<'tcx> {
                         let caller_exempt = first_field
                             && field_class.as_deref() == Some("caller")
                             && wiring == ["Caller"];
-                        if !caller_exempt {
+                        // probe!(..) update expansion projects
+                        // through the stateful field itself
+                        // (hidden update/layer/current methods);
+                        // accessor reads there still reject in
+                        // check_call, whole-place copies below.
+                        let probe_state_exempt = first_field
+                            && field_class.as_deref() == Some("probe_state")
+                            && wiring == ["Probe"];
+                        if !caller_exempt && !probe_state_exempt {
                             let key = format!(
                                 "ifc|{}|{}",
                                 self.root,
@@ -1843,6 +1886,62 @@ impl<'tcx> Checker<'tcx> {
             && wiring == ["component"]
         {
             return;
+        }
+        // The probe!(..) receiver place itself: exactly one
+        // field projection, through a stateful-probe field.
+        // Reads from it still reject at the accessor call
+        // (get/sample/cell), and a value laundered into a
+        // local/return/signature rejects at that place.
+        if wiring == ["Probe"] {
+            let mut base_ty = body.local_decls[place.local].ty;
+            let mut field_count = 0usize;
+            let mut state_field = false;
+            for proj in place.projection.iter() {
+                match proj {
+                    ProjectionElem::Deref => {
+                        base_ty = match base_ty.kind() {
+                            ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                            _ => base_ty,
+                        };
+                    }
+                    ProjectionElem::Field(field_idx, field_ty) => {
+                        field_count += 1;
+                        if field_count == 1 {
+                            if let ty::Adt(adt, _) = base_ty.kind() {
+                                if !adt.is_enum() {
+                                    if let Some(f) =
+                                        adt.non_enum_variant().fields.get(field_idx)
+                                    {
+                                        state_field = f
+                                            .did
+                                            .as_local()
+                                            .and_then(|local| {
+                                                marker(self.tcx, local)
+                                            })
+                                            .is_some_and(|(kind, class)| {
+                                                kind == "field"
+                                                    && class == "probe_state"
+                                            });
+                                    }
+                                }
+                            }
+                        }
+                        base_ty = field_ty;
+                    }
+                    ProjectionElem::Index(_)
+                    | ProjectionElem::ConstantIndex { .. }
+                    | ProjectionElem::Subslice { .. } => {
+                        base_ty = match base_ty.kind() {
+                            ty::Array(elem, _) | ty::Slice(elem) => elem,
+                            _ => base_ty,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            if state_field && field_count == 1 {
+                return;
+            }
         }
         let key = format!("ifc|{}|{}", self.root, wiring.join("/"));
         if self.local_err_seen.insert(key) {
@@ -2686,8 +2785,13 @@ impl<'tcx> Checker<'tcx> {
             // not cover probe accessors. A Probe/ProbeHandle value
             // obtained without a field projection (helper return,
             // trait impl) still cannot be sampled in checked code.
-            if (def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
+            if (def_path.contains("::ProbeVal")
+                && def_path.ends_with("::probe_value"))
+                || ((def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
                 && (def_path.ends_with("::sample")
+                    || def_path.ends_with("::get")
+                    || def_path.ends_with("::__cl_layer_cell")
+                    || def_path.ends_with("::__cl_reset_to")
                     || def_path.ends_with("::force")
                     || def_path.ends_with("::release")
                     || def_path.ends_with("::forced")
@@ -2695,7 +2799,7 @@ impl<'tcx> Checker<'tcx> {
                     || def_path.ends_with("::__cl_store_opt")
                     || def_path.ends_with("::__cl_cell")
                     || def_path.ends_with("::__cl_forced_cell")
-                    || def_path.ends_with("::__cl_new"))
+                    || def_path.ends_with("::__cl_new")))
             {
                 self.err(
                     span,

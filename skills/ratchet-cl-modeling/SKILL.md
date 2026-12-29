@@ -826,15 +826,24 @@ sim.trace_finish().expect("trace finish");
 
 Probes (spec §1 probe layers): declare observation points in the component —
 `#[probe(layer = "debug", expr = self.pc + self.base)] pc_probe: Probe<u64>` (computed,
-sampled end-of-tick) or, for testbench error injection,
+sampled end-of-tick), for testbench error injection
 `#[probe(rw, layer = "debug", target = self.pc)] pc_force: Probe<u64>` (target one
-state/pending-slot/next field; a computed expr is not invertible). Read via
-`sim.probe::<u64>("fetch.pc_probe").sample()`; layers toggle with `sim.set_layer`.
+state/pending-slot/next field; a computed expr is not invertible), or, for
+perf/debug accumulators a computed probe cannot express,
+`#[probe(state, layer = "perf", default = 0)] cycles: ProbeState<u64>` — design
+code writes it only through `probe!(self.cycles += 1)` / `probe!(self.peak =
+self.peak.max(v))` in callee/once/commit (write-only; any read in checked code
+rejects), reset restores the default, and a disabled layer skips the update
+whole (RHS not evaluated). Read via
+`sim.probe::<u64>("fetch.pc_probe").sample()` (stateful: always `Some`, or
+`borrow().cycles.get()`); layers toggle with `sim.set_layer`.
 `handle.force(v)` between ticks writes the target and holds it (reapplied at tick
 boundaries; state/pending after COMMIT, next at end of ONCE), `handle.release()`
-retains the last forced value, reset clears forces. Checked code may never touch a
-probe field or handle. SV strip is default; ports/bind observe per layer, force emits
-no SV input.
+retains the last forced value, reset clears forces; force/release on a stateful
+probe refuse by name. Checked code may never read a probe field or handle. SV
+strip is default; ports/bind observe computed/rw per layer, force emits no SV
+input, and a stateful probe always strips. Probes are excluded from formal
+(stateful/rw get no derived leaf), FST, and KDB signals.
 
 ## 11. Synthesizable subset (`synth` marker, SV P0)
 

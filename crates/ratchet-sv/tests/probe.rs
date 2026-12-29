@@ -294,3 +294,265 @@ fn rw_config_target_is_named_error() {
         .expect_err("rw config target must error");
     assert!(err.to_string().contains("rw target"), "{err}");
 }
+
+// ---- Stateful probes: always strip ----
+//
+// A `#[probe(state, ..)]` accumulator has no SV storage to
+// observe: it strips under every layer policy (ports/bind
+// included), and `probe!(..)` updates strip with it, so the
+// emitted SV is byte-identical to the same component without
+// the accumulator.
+
+const SRC_STATE: &str = r#"
+use ratchet::{cl_component, cl_impl, probe, Next, Pending, Probe, ProbeState};
+
+#[cl_component(synth)]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "perf", expr = self.pc.wrapping_mul(2))]
+    pub pc_x2: Probe<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+}
+impl FetchCL {
+    pub fn construct(base: u64) -> Self { Self::cl_new(base) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        self.redir.set(v);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+const SRC_STATE_NO_ACC: &str = r#"
+use ratchet::{cl_component, cl_impl, Next, Pending, Probe};
+
+#[cl_component(synth)]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "perf", expr = self.pc.wrapping_mul(2))]
+    pub pc_x2: Probe<u64>,
+}
+impl FetchCL {
+    pub fn construct(base: u64) -> Self { Self::cl_new(base) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) { self.redir.set(v); }
+    #[once]
+    pub fn step(&mut self) {
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+#[test]
+fn stateful_probe_strips_byte_identical() {
+    let with = emit(&[SourceFile::new("fetch.rs", SRC_STATE)], &cfg()).expect("emit state");
+    let without =
+        emit(&[SourceFile::new("fetch.rs", SRC_STATE_NO_ACC)], &cfg()).expect("emit plain");
+    assert_eq!(with.sv, without.sv, "stateful strip = identical SV");
+    assert!(!with.sv.contains("cycles"), "{}", with.sv);
+    assert!(!with.sv.contains("peak"), "{}", with.sv);
+    assert!(with.probe_ports.is_empty());
+    assert!(with.shapes.contains("probe-state-strip"));
+}
+
+#[test]
+fn stateful_probe_strips_under_ports_and_bind() {
+    // Same layer as a computed probe: the computed probe
+    // ports/binds, the accumulator never does.
+    let ports = emit(
+        &[SourceFile::new("fetch.rs", SRC_STATE)],
+        &cfg().probe_layer("perf", ProbePolicy::Ports),
+    )
+    .expect("emit ports");
+    assert!(ports.sv.contains("output logic [63:0] probe_pc_x2"), "{}", ports.sv);
+    assert!(!ports.sv.contains("cycles"), "{}", ports.sv);
+    assert!(!ports.sv.contains("peak"), "{}", ports.sv);
+    assert_eq!(ports.probe_ports.len(), 1);
+    assert_eq!(ports.probe_ports[0].field, "pc_x2");
+
+    let bind = emit(
+        &[SourceFile::new("fetch.rs", SRC_STATE)],
+        &cfg().probe_layer("perf", ProbePolicy::Bind),
+    )
+    .expect("emit bind");
+    assert!(bind.sv.contains("module FetchCL_probe_perf"), "{}", bind.sv);
+    assert!(!bind.sv.contains("cycles"), "{}", bind.sv);
+    assert!(!bind.sv.contains("peak"), "{}", bind.sv);
+    assert_eq!(bind.probe_ports.len(), 1);
+}
+
+#[test]
+fn stateful_probe_read_in_body_is_named_error() {
+    let src = SRC_STATE.replace(
+        "self.pc_next.set(self.pc + 4);",
+        "self.pc_next.set(self.cycles.get());",
+    );
+    let err = emit(&[SourceFile::new("fetch.rs", &src)], &cfg())
+        .expect_err("accumulator read must error");
+    assert!(err.to_string().contains("probe"), "{err}");
+}
+
+// ---------- probe payload values (ProbeVal<T>) ----------
+//
+// Zero-width in SV/VPP: the tag packs no bits, state/array/
+// next probe payload declares no register, construction and
+// wrapping transforms drop, .probe_value() refuses by name.
+
+const SRC_TAGGED: &str = r#"
+use ratchet::{cl_component, cl_impl, Caller, Next, Pending, ProbeVal};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedDelta {
+    pub seqnum: ProbeVal<u64>,
+    pub value: u64,
+}
+
+#[cl_component(synth)]
+pub struct TagPipeCL {
+    #[state(default = ProbeVal::new(0))]
+    pub seq_ctr: ProbeVal<u64>,
+    #[next]
+    pub seq_ctr_next: Next<ProbeVal<u64>>,
+    #[state(default = [ProbeVal::new(0); 4])]
+    pub entry_seqnum: [ProbeVal<u64>; 4],
+    #[next]
+    pub entry_seqnum_next: Next<[ProbeVal<u64>; 4]>,
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<TaggedEntry>,
+    #[pending(vis = bypass)]
+    pub delta: Pending<TaggedDelta>,
+    #[caller]
+    pub send: Caller<TaggedEntry, ()>,
+}
+impl TagPipeCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl TagPipeCL {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, data: u64) {
+        let entry = TaggedEntry { data, tag: self.seq_ctr };
+        self.req.set(entry);
+    }
+    #[callee(vis = bypass)]
+    pub fn recv_delta(&mut self, d: TaggedDelta) {
+        self.delta.set(d);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            let entry = self.req.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[1] = entry.tag.wrapping_add(16);
+            seqs[2] = entry.tag.wrapping_sub(1);
+            self.entry_seqnum_next.set(seqs);
+            self.seq_ctr_next.set(entry.tag.wrapping_add(1));
+            self.acc_next.set(self.acc + entry.data);
+            let _ = self.send.try_call(entry);
+        }
+        if self.delta.valid() {
+            let d = self.delta.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[3] = d.seqnum;
+            self.entry_seqnum_next.set(seqs);
+            self.acc_next.set(self.acc + d.value);
+        }
+    }
+}
+"#;
+
+#[test]
+fn probe_val_zero_width_sv_and_vpp() {
+    let out = emit(
+        &[SourceFile::new("tag.rs", SRC_TAGGED)],
+        &EmitConfig::new("TagPipeCL"),
+    )
+    .expect("emit tagged");
+    assert!(out.shapes.contains("probe-val"), "shapes: {:?}", out.shapes);
+    // No tag/seqnum signal or register; payload packs data only.
+    // (Next valid bits remain: seq_ctr_next_valid etc. are
+    // control, not payload.)
+    for name in ["tag", "seq_ctr_q", "seq_ctr_d", "seq_ctr_next_value",
+                 "entry_seqnum_q", "entry_seqnum_d", "entry_seqnum_next_value"] {
+        assert!(!out.sv.contains(name), "{name} leaked into SV:\n{}", out.sv);
+    }
+    assert!(out.sv.contains("[63:0]"), "data payload width:\n{}", out.sv);
+    assert!(!out.sv.contains("[127:0]"), "tag widened payload:\n{}", out.sv);
+
+    let vpp = emit(
+        &[SourceFile::new("tag.rs", SRC_TAGGED)],
+        &EmitConfig::new("TagPipeCL").dialect(ratchet_sv::Dialect::Vpp),
+    )
+    .expect("emit tagged VPP");
+    for name in ["tag", "seq_ctr_q", "seq_ctr_next_value",
+                 "entry_seqnum_q", "entry_seqnum_next_value"] {
+        assert!(!vpp.sv.contains(name), "{name} leaked into VPP:\n{}", vpp.sv);
+    }
+}
+
+#[test]
+fn probe_val_read_in_body_is_named_error() {
+    let src = SRC_TAGGED.replace(
+        "self.acc_next.set(self.acc + entry.data);",
+        "self.acc_next.set(entry.tag.probe_value());",
+    );
+    let err = emit(&[SourceFile::new("tag.rs", &src)], &EmitConfig::new("TagPipeCL"))
+        .expect_err("probe_value read must error");
+    assert!(err.to_string().contains("probe payload"), "{err}");
+    assert!(err.to_string().contains("probe_value"), "{err}");
+}
+
+#[test]
+fn probe_val_arithmetic_is_named_error() {
+    let src = SRC_TAGGED.replace(
+        "self.acc_next.set(self.acc + entry.data);",
+        "self.acc_next.set(entry.tag + 1);",
+    );
+    let err = emit(&[SourceFile::new("tag.rs", &src)], &EmitConfig::new("TagPipeCL"))
+        .expect_err("probe arithmetic must error");
+    assert!(err.to_string().contains("probe payload"), "{err}");
+}

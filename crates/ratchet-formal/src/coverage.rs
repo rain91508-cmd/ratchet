@@ -1,10 +1,13 @@
 //! Functional coverage: the Ratchet-native equivalent of
 //! SystemVerilog covergroups — coverpoints over property
 //! leaves, bins (ranges/values), ignore_bins, illegal_bins,
-//! crosses (with ignore/illegal combinations), collection over
-//! campaign traces (runtime on/off, default on), reporting
-//! with per-bin counts, JSON export and UCIS 1.0 XML
-//! interchange export, and cover-directed generation
+//! crosses (with ignore/illegal combinations), temporal
+//! coverpoints (sequence/transition/latency bins over
+//! bounded SVA sequences, with temporal crosses against a
+//! value coverpoint classified at the attempt-start cycle),
+//! collection over campaign traces (runtime on/off, default
+//! on), reporting with per-bin counts, JSON export and UCIS
+//! 1.0 XML interchange export, and cover-directed generation
 //! targets. See docs/FORMAL_CRG.md for the feature ledger.
 //!
 //! Semantics choices (named, SV-aligned where the surface
@@ -16,9 +19,10 @@
 //! of regular bin counts minus ignore/illegal combinations.
 
 use crate::crg::CrgError;
+use crate::prop::{NamedProp, Prop, PropKind, StmtForm};
 use crate::smt::Expr;
 use crate::ts::TransitionSystem;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Res<T> = Result<T, CrgError>;
 
@@ -185,6 +189,300 @@ impl Cross {
     }
 }
 
+/// One temporal (sequence) bin: a bounded SVA sequence
+/// attempted every sampled cycle. A hit is counted once
+/// per attempt, at the cycle the sequence first matches
+/// (its deciding cycle); an attempt that has not matched
+/// by `attempt + window` expires uncounted. `description`
+/// is the bin's definition identity for report merge
+/// (the `Prop` itself is not serializable): two runs merge
+/// only when name, description, and window agree, so the
+/// description must spell the sequence (the transition /
+/// latency constructors generate it).
+#[derive(Clone, Debug)]
+pub struct SequenceBin {
+    pub name: String,
+    pub description: String,
+    pub prop: Prop,
+}
+
+impl SequenceBin {
+    pub fn new(name: &str, description: &str, prop: Prop) -> SequenceBin {
+        SequenceBin {
+            name: name.into(),
+            description: description.into(),
+            prop,
+        }
+    }
+    /// SV transition bin `bins t = (v0 => v1 => ...)`:
+    /// the leaf takes each value on consecutive cycles.
+    pub fn transition(name: &str, leaf: &str, values: &[u128]) -> SequenceBin {
+        SequenceBin::transition_delay(name, leaf, values, 1, 1)
+    }
+    /// Transition bin with a delay range between
+    /// successive values: `v0 ##[lo:hi] v1 ##[lo:hi] ...`.
+    pub fn transition_delay(
+        name: &str,
+        leaf: &str,
+        values: &[u128],
+        lo: u32,
+        hi: u32,
+    ) -> SequenceBin {
+        assert!(
+            values.len() >= 2,
+            "transition bin needs at least two values"
+        );
+        assert!(lo <= hi, "transition delay range is empty");
+        let cmp = |v: u128| {
+            assert!(v <= i128::MAX as u128, "transition value exceeds i128");
+            Prop::cmp(leaf, "==", v as i128)
+        };
+        let mut prop = cmp(*values.last().unwrap());
+        for v in values[..values.len() - 1].iter().rev() {
+            prop = Prop::Concat(Box::new(cmp(*v)), lo, Some(hi), Box::new(prop));
+        }
+        let spelled = values
+            .iter()
+            .map(|v| format!("{leaf}=={v}"))
+            .collect::<Vec<_>>()
+            .join(&format!(" ##[{lo}:{hi}] "));
+        SequenceBin::new(name, &spelled, prop)
+    }
+    /// Latency bin: `start ##[lo:hi] end` — the end leaf
+    /// rises/holds `lo..=hi` cycles after the start leaf.
+    /// Attempts are counted once even when `end` holds on
+    /// several cycles inside the range.
+    pub fn latency(name: &str, start: &str, end: &str, lo: u32, hi: u32) -> SequenceBin {
+        assert!(lo <= hi, "latency range is empty");
+        SequenceBin::new(
+            name,
+            &format!("{start} ##[{lo}:{hi}] {end}"),
+            Prop::Concat(
+                Box::new(Prop::leaf(start)),
+                lo,
+                Some(hi),
+                Box::new(Prop::leaf(end)),
+            ),
+        )
+    }
+    /// Decision window in cycles beyond the attempt cycle.
+    pub fn window(&self) -> Option<u32> {
+        self.prop.window()
+    }
+    fn validate(&self, point: &str) -> Res<()> {
+        if self.name.is_empty() || self.description.is_empty() {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` sequence bin needs a name and a description (the description is its merge identity; refused by name)"
+            )));
+        }
+        // Sequence form only: property forms (implication,
+        // disable iff, strong/weak, ...) refuse by name,
+        // exactly as `cover sequence` refuses them.
+        let named = NamedProp {
+            kind: PropKind::Cover,
+            form: StmtForm::Sequence,
+            name: Some(self.name.clone()),
+            prop: self.prop.clone(),
+            action: None,
+        };
+        if let Err(e) = named.validate_form() {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}`: {e}",
+                self.name
+            )));
+        }
+        if let Some(e) = self.prop.native_only_error() {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}`: {e} (refused by name; temporal bins collect on the cycle evaluator)",
+                self.name
+            )));
+        }
+        if let Some(e) = self.prop.breadth_error() {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}`: {e}",
+                self.name
+            )));
+        }
+        match self.prop.window() {
+            None => Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}` is liveness/unbounded (no finite decision window; refused by name -- bound the sequence, e.g. ##[lo:hi] or goto within a bound)",
+                self.name
+            ))),
+            Some(w) if w > 128 => Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}` window {w} exceeds 128 cycles (refused by name)",
+                self.name
+            ))),
+            Some(_) if self.prop.admits_empty() => Err(CrgError::Refused(format!(
+                "temporal coverpoint `{point}` bin `{}` admits the empty match (refused by name; it would hit every attempt)",
+                self.name
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// Temporal coverpoint: sequence bins (regular / ignore /
+/// illegal) attempted every cycle. Unlike value bins,
+/// several sequence bins may hit on the same cycle (they
+/// are not a classification); an illegal sequence hit is
+/// a named failure and takes precedence over regular
+/// hits deciding on the same cycle. Ignore sequence bins
+/// are outside the goal and never counted; they do not
+/// suppress regular bins.
+#[derive(Clone, Debug)]
+pub struct TemporalCoverpoint {
+    pub name: String,
+    pub bins: Vec<SequenceBin>,
+    pub ignore_bins: Vec<SequenceBin>,
+    pub illegal_bins: Vec<SequenceBin>,
+    pub weight: u64,
+}
+
+impl TemporalCoverpoint {
+    pub fn new(name: &str) -> TemporalCoverpoint {
+        TemporalCoverpoint {
+            name: name.into(),
+            bins: Vec::new(),
+            ignore_bins: Vec::new(),
+            illegal_bins: Vec::new(),
+            weight: 1,
+        }
+    }
+    pub fn bin(mut self, b: SequenceBin) -> TemporalCoverpoint {
+        self.bins.push(b);
+        self
+    }
+    pub fn ignore_bin(mut self, b: SequenceBin) -> TemporalCoverpoint {
+        self.ignore_bins.push(b);
+        self
+    }
+    pub fn illegal_bin(mut self, b: SequenceBin) -> TemporalCoverpoint {
+        self.illegal_bins.push(b);
+        self
+    }
+    pub fn weight(mut self, w: u64) -> TemporalCoverpoint {
+        self.weight = w;
+        self
+    }
+    fn validate(&self) -> Res<()> {
+        if self.bins.is_empty() {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{}` has no bins",
+                self.name
+            )));
+        }
+        if self.weight == 0 {
+            return Err(CrgError::Refused(format!(
+                "temporal coverpoint `{}` has zero weight",
+                self.name
+            )));
+        }
+        let mut names = BTreeSet::new();
+        for b in self
+            .bins
+            .iter()
+            .chain(self.ignore_bins.iter())
+            .chain(self.illegal_bins.iter())
+        {
+            if !names.insert(b.name.clone()) {
+                return Err(CrgError::Refused(format!(
+                    "temporal coverpoint `{}` declares sequence bin `{}` more than once across regular/ignore/illegal (refused by name; counts would alias)",
+                    self.name, b.name
+                )));
+            }
+            b.validate(&self.name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Cross of a temporal coverpoint with a value
+/// coverpoint. A combination `[sequence_bin, value_bin]`
+/// hits when a sequence attempt matches and the value
+/// coverpoint classified into `value_bin` on the
+/// attempt-start cycle (the context that initiated the
+/// sequence). Ignore/illegal combinations follow the
+/// value-cross rules.
+#[derive(Clone, Debug)]
+pub struct TemporalCross {
+    pub name: String,
+    pub temporal_point: String,
+    pub point: String,
+    pub ignore_combos: Vec<Vec<String>>,
+    pub illegal_combos: Vec<Vec<String>>,
+    pub weight: u64,
+}
+
+impl TemporalCross {
+    pub fn new(name: &str, temporal_point: &str, point: &str) -> TemporalCross {
+        TemporalCross {
+            name: name.into(),
+            temporal_point: temporal_point.into(),
+            point: point.into(),
+            ignore_combos: Vec::new(),
+            illegal_combos: Vec::new(),
+            weight: 1,
+        }
+    }
+    pub fn ignore_combo(mut self, combo: &[&str]) -> TemporalCross {
+        self.ignore_combos
+            .push(combo.iter().map(|s| s.to_string()).collect());
+        self
+    }
+    pub fn illegal_combo(mut self, combo: &[&str]) -> TemporalCross {
+        self.illegal_combos
+            .push(combo.iter().map(|s| s.to_string()).collect());
+        self
+    }
+    pub fn weight(mut self, w: u64) -> TemporalCross {
+        self.weight = w;
+        self
+    }
+}
+
+/// Per-sequence-bin hit count (attempts matched).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SequenceBinCount {
+    pub id: String,
+    /// Hierarchical path: [group, temporal coverpoint, bin].
+    pub path: Vec<String>,
+    pub name: String,
+    pub description: String,
+    pub window: u32,
+    pub count: u64,
+}
+
+/// Detailed per-temporal-coverpoint report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemporalCoverpointReport {
+    pub id: String,
+    pub path: Vec<String>,
+    pub name: String,
+    pub weight: u64,
+    pub hit: usize,
+    pub total: usize,
+    pub bins: Vec<SequenceBinCount>,
+    pub ignore_bins: Vec<SequenceBinCount>,
+    pub illegal_bins: Vec<SequenceBinCount>,
+}
+
+/// Detailed per-temporal-cross report; combinations are
+/// `[sequence_bin, value_bin]` in declaration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemporalCrossReport {
+    pub id: String,
+    pub path: Vec<String>,
+    pub name: String,
+    pub temporal_point: String,
+    pub point: String,
+    pub weight: u64,
+    pub hit: usize,
+    pub total: usize,
+    pub combos: Vec<CrossComboCount>,
+    pub ignore_combos: Vec<Vec<String>>,
+    pub illegal_combos: Vec<Vec<String>>,
+}
+
 /// Per-bin hit count for one regular/ignore/illegal bin.
 /// `count` is the number of samples classified into the bin
 /// (0 for a bin never hit; ignore/illegal bins are never
@@ -267,6 +565,11 @@ pub struct CoverReport {
     /// Per-bin counts, parallel to `points`/`crosses`.
     pub point_details: Vec<CoverpointReport>,
     pub cross_details: Vec<CrossReport>,
+    /// (name, hit, total) per temporal coverpoint/cross.
+    pub temporal_points: Vec<(String, usize, usize)>,
+    pub temporal_crosses: Vec<(String, usize, usize)>,
+    pub temporal_point_details: Vec<TemporalCoverpointReport>,
+    pub temporal_cross_details: Vec<TemporalCrossReport>,
     pub hit: usize,
     pub total: usize,
     /// Weight-averaged coverage percent (SV covergroup
@@ -385,6 +688,12 @@ impl CoverReport {
         for (name, hit, total) in &self.crosses {
             s.push_str(&format!("  cross {name}: {hit}/{total}\n"));
         }
+        for (name, hit, total) in &self.temporal_points {
+            s.push_str(&format!("  temporal coverpoint {name}: {hit}/{total}\n"));
+        }
+        for (name, hit, total) in &self.temporal_crosses {
+            s.push_str(&format!("  temporal cross {name}: {hit}/{total}\n"));
+        }
         if !self.enabled {
             s.push_str("  (collection disabled)\n");
         }
@@ -451,6 +760,82 @@ impl CoverReport {
             json_escape(&c.name, &mut out);
             out.push_str(",\"points\":");
             json_str_list(&c.points, &mut out);
+            out.push_str(&format!(
+                ",\"weight\":{},\"hit\":{},\"total\":{},\"combos\":[",
+                c.weight, c.hit, c.total
+            ));
+            for (j, combo) in c.combos.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"id\":");
+                json_escape(&combo.id, &mut out);
+                out.push_str(",\"path\":");
+                json_str_list(&combo.path, &mut out);
+                out.push_str(",\"bins\":");
+                json_str_list(&combo.bins, &mut out);
+                out.push_str(&format!(",\"count\":{}}}", combo.count));
+            }
+            out.push_str("],\"ignore_combos\":");
+            json_combo_list(&c.ignore_combos, &mut out);
+            out.push_str(",\"illegal_combos\":");
+            json_combo_list(&c.illegal_combos, &mut out);
+            out.push('}');
+        }
+        out.push_str("],\"temporal_coverpoints\":[");
+        for (i, p) in self.temporal_point_details.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            json_escape(&p.id, &mut out);
+            out.push_str(",\"path\":");
+            json_str_list(&p.path, &mut out);
+            out.push_str(",\"name\":");
+            json_escape(&p.name, &mut out);
+            out.push_str(&format!(
+                ",\"weight\":{},\"hit\":{},\"total\":{}",
+                p.weight, p.hit, p.total
+            ));
+            for (key, bins) in [
+                ("bins", &p.bins),
+                ("ignore_bins", &p.ignore_bins),
+                ("illegal_bins", &p.illegal_bins),
+            ] {
+                out.push_str(&format!(",\"{key}\":["));
+                for (j, b) in bins.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"id\":");
+                    json_escape(&b.id, &mut out);
+                    out.push_str(",\"path\":");
+                    json_str_list(&b.path, &mut out);
+                    out.push_str(",\"name\":");
+                    json_escape(&b.name, &mut out);
+                    out.push_str(",\"description\":");
+                    json_escape(&b.description, &mut out);
+                    out.push_str(&format!(",\"window\":{},\"count\":{}}}", b.window, b.count));
+                }
+                out.push(']');
+            }
+            out.push('}');
+        }
+        out.push_str("],\"temporal_crosses\":[");
+        for (i, c) in self.temporal_cross_details.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            json_escape(&c.id, &mut out);
+            out.push_str(",\"path\":");
+            json_str_list(&c.path, &mut out);
+            out.push_str(",\"name\":");
+            json_escape(&c.name, &mut out);
+            out.push_str(",\"temporal_point\":");
+            json_escape(&c.temporal_point, &mut out);
+            out.push_str(",\"point\":");
+            json_escape(&c.point, &mut out);
             out.push_str(&format!(
                 ",\"weight\":{},\"hit\":{},\"total\":{},\"combos\":[",
                 c.weight, c.hit, c.total
@@ -664,6 +1049,122 @@ impl CoverReport {
             }
             out.push_str("        </cross>\n");
         }
+        // Temporal coverpoints/crosses: UCIS has no
+        // sequence-bin element in the functional subset,
+        // so they ride coverpoint/cross shapes with the
+        // sequence definition in userAttr (range 0..0 is
+        // a placeholder, never a value range).
+        for (pi, point) in self.temporal_point_details.iter().enumerate() {
+            out.push_str(&format!(
+                "        <coverpoint name=\"{}\" key=\"t{pi}\">\n",
+                xml_attr(&point.name)
+            ));
+            out.push_str(&format!(
+                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
+                 auto_bin_max=\"0\" comment=\"temporal\"/>\n",
+                point.weight
+            ));
+            let mut key = 0usize;
+            for (bins, kind) in [
+                (&point.bins, "bins"),
+                (&point.ignore_bins, "ignore"),
+                (&point.illegal_bins, "illegal"),
+            ] {
+                for bin in bins {
+                    out.push_str(&format!(
+                        "          <coverpointBin name=\"{}\" key=\"{key}\" \
+                         type=\"{kind}\">\n",
+                        xml_attr(&bin.name)
+                    ));
+                    key += 1;
+                    out.push_str("            <range from=\"0\" to=\"0\">\n");
+                    out.push_str(&format!(
+                        "              <contents coverageCount=\"{}\"/>\n",
+                        bin.count
+                    ));
+                    out.push_str("            </range>\n");
+                    xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
+                    xml_user_attr(&mut out, "            ", "ratchet_temporal", "true");
+                    xml_user_attr(
+                        &mut out,
+                        "            ",
+                        "ratchet_sequence",
+                        &bin.description,
+                    );
+                    xml_user_attr(
+                        &mut out,
+                        "            ",
+                        "ratchet_window",
+                        &bin.window.to_string(),
+                    );
+                    out.push_str("          </coverpointBin>\n");
+                }
+            }
+            out.push_str("        </coverpoint>\n");
+        }
+        for (ci, cross) in self.temporal_cross_details.iter().enumerate() {
+            out.push_str(&format!(
+                "        <cross name=\"{}\" key=\"t{ci}\">\n",
+                xml_attr(&cross.name)
+            ));
+            out.push_str(&format!(
+                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
+                cross.weight
+            ));
+            for expr in [&cross.temporal_point, &cross.point] {
+                out.push_str(&format!(
+                    "          <crossExpr>{}</crossExpr>\n",
+                    xml_text(expr)
+                ));
+            }
+            let seq_index = |bin_name: &str| -> i64 {
+                self.temporal_point_details
+                    .iter()
+                    .find(|p| p.name == cross.temporal_point)
+                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            };
+            let val_index = |bin_name: &str| -> i64 {
+                self.point_details
+                    .iter()
+                    .find(|p| p.name == cross.point)
+                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1)
+            };
+            let mut key = 0usize;
+            let mut cross_bin =
+                |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
+                    out.push_str(&format!(
+                        "          <crossBin name=\"&lt;{}&gt;\" key=\"{key}\" \
+                     type=\"{kind}\">\n",
+                        xml_attr(&bins.join(","))
+                    ));
+                    key += 1;
+                    let (a, b) = if indices && bins.len() == 2 {
+                        (seq_index(&bins[0]), val_index(&bins[1]))
+                    } else {
+                        (-1, -1)
+                    };
+                    out.push_str(&format!("            <index>{a}</index>\n"));
+                    out.push_str(&format!("            <index>{b}</index>\n"));
+                    out.push_str(&format!(
+                        "            <contents coverageCount=\"{count}\"/>\n"
+                    ));
+                    out.push_str("          </crossBin>\n");
+                };
+            for combo in &cross.combos {
+                cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+            }
+            for combo in &cross.ignore_combos {
+                cross_bin(&mut out, combo, "ignore", 0, false);
+            }
+            for combo in &cross.illegal_combos {
+                cross_bin(&mut out, combo, "illegal", 0, false);
+            }
+            out.push_str("        </cross>\n");
+        }
         out.push_str("      </cgInstance>\n");
         xml_user_attr(&mut out, "      ", "ratchet_id", &self.id);
         xml_user_attr(
@@ -699,12 +1200,46 @@ pub struct CoverTarget {
     pub expr: Expr,
 }
 
+/// One uncovered temporal bin/combination as a directed
+/// target: the sequence property an attempt must match
+/// (for a temporal cross, with the value bin classified
+/// at the attempt-start cycle, named in the label).
+#[derive(Clone, Debug)]
+pub struct TemporalCoverTarget {
+    pub label: String,
+    pub description: String,
+    pub prop: Prop,
+}
+
+/// One in-flight sequence attempt.
+struct PendingAttempt {
+    attempt: usize,
+    point: String,
+    bin: String,
+    illegal: bool,
+    window: u32,
+    /// Value-bin classification at the attempt-start
+    /// cycle (temporal-cross context).
+    value_bins: BTreeMap<String, Option<String>>,
+}
+
 pub struct Covergroup {
     pub name: String,
     points: Vec<Coverpoint>,
     crosses: Vec<Cross>,
+    temporal_points: Vec<TemporalCoverpoint>,
+    temporal_crosses: Vec<TemporalCross>,
     point_hits: BTreeMap<String, BTreeMap<String, u64>>,
     cross_hits: BTreeMap<String, BTreeMap<Vec<String>, u64>>,
+    temporal_hits: BTreeMap<String, BTreeMap<String, u64>>,
+    temporal_cross_hits: BTreeMap<String, BTreeMap<Vec<String>, u64>>,
+    /// Sampled rows of the current run segment (bounded;
+    /// see `sample`), in-flight sequence attempts, and
+    /// the absolute cycle of the next sample.
+    history: Vec<BTreeMap<String, u128>>,
+    history_base: usize,
+    cycle: usize,
+    pending: Vec<PendingAttempt>,
     pub samples: u64,
     pub illegal_hits: u64,
     /// Runtime collection switch (default on, preserving
@@ -720,8 +1255,16 @@ impl Covergroup {
             name: name.into(),
             points: Vec::new(),
             crosses: Vec::new(),
+            temporal_points: Vec::new(),
+            temporal_crosses: Vec::new(),
             point_hits: BTreeMap::new(),
             cross_hits: BTreeMap::new(),
+            temporal_hits: BTreeMap::new(),
+            temporal_cross_hits: BTreeMap::new(),
+            history: Vec::new(),
+            history_base: 0,
+            cycle: 0,
+            pending: Vec::new(),
             samples: 0,
             illegal_hits: 0,
             enabled: true,
@@ -737,7 +1280,24 @@ impl Covergroup {
     /// not clear counts already collected; turning it back
     /// on resumes counting from them.
     pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled && self.enabled {
+            // Rows seen while off are never retro-counted,
+            // and a sequence must not span the gap.
+            self.begin_run();
+        }
         self.enabled = enabled;
+    }
+
+    /// Start a new run segment: temporal history and
+    /// in-flight sequence attempts are dropped (counts
+    /// already collected are preserved). Call between
+    /// independent traces so no sequence attempt spans
+    /// the boundary.
+    pub fn begin_run(&mut self) {
+        self.history.clear();
+        self.history_base = 0;
+        self.cycle = 0;
+        self.pending.clear();
     }
 
     /// Builder form of `set_enabled`.
@@ -757,10 +1317,24 @@ impl Covergroup {
     pub fn crosses(&self) -> &[Cross] {
         &self.crosses
     }
+    /// Declared temporal coverpoints, in declaration order.
+    pub fn temporal_points(&self) -> &[TemporalCoverpoint] {
+        &self.temporal_points
+    }
+    /// Declared temporal crosses, in declaration order.
+    pub fn temporal_crosses(&self) -> &[TemporalCross] {
+        &self.temporal_crosses
+    }
+    fn name_taken(&self, name: &str) -> bool {
+        self.points.iter().any(|p| p.name == name)
+            || self.crosses.iter().any(|c| c.name == name)
+            || self.temporal_points.iter().any(|p| p.name == name)
+            || self.temporal_crosses.iter().any(|c| c.name == name)
+    }
 
     pub fn add_point(&mut self, p: Coverpoint) -> Res<()> {
         p.validate()?;
-        if self.points.iter().any(|x| x.name == p.name) {
+        if self.name_taken(&p.name) {
             return Err(CrgError::Refused(format!(
                 "duplicate coverpoint `{}`",
                 p.name
@@ -771,6 +1345,9 @@ impl Covergroup {
         Ok(())
     }
     pub fn add_cross(&mut self, c: Cross) -> Res<()> {
+        if self.name_taken(&c.name) {
+            return Err(CrgError::Refused(format!("duplicate cross `{}`", c.name)));
+        }
         if c.points.len() < 2 {
             return Err(CrgError::Refused(format!(
                 "cross `{}` needs at least two coverpoints",
@@ -808,6 +1385,84 @@ impl Covergroup {
         Ok(())
     }
 
+    pub fn add_temporal_point(&mut self, p: TemporalCoverpoint) -> Res<()> {
+        p.validate()?;
+        if self.name_taken(&p.name) {
+            return Err(CrgError::Refused(format!(
+                "duplicate temporal coverpoint `{}`",
+                p.name
+            )));
+        }
+        self.temporal_hits.insert(p.name.clone(), BTreeMap::new());
+        self.temporal_points.push(p);
+        Ok(())
+    }
+    pub fn add_temporal_cross(&mut self, c: TemporalCross) -> Res<()> {
+        if self.name_taken(&c.name) {
+            return Err(CrgError::Refused(format!(
+                "duplicate temporal cross `{}`",
+                c.name
+            )));
+        }
+        if c.weight == 0 {
+            return Err(CrgError::Refused(format!(
+                "temporal cross `{}` has zero weight",
+                c.name
+            )));
+        }
+        let tpoint = self
+            .temporal_points
+            .iter()
+            .find(|p| p.name == c.temporal_point)
+            .ok_or_else(|| {
+                CrgError::Refused(format!(
+                    "temporal cross `{}` names unknown temporal coverpoint `{}`",
+                    c.name, c.temporal_point
+                ))
+            })?;
+        let point = self
+            .points
+            .iter()
+            .find(|p| p.name == c.point)
+            .ok_or_else(|| {
+                CrgError::Refused(format!(
+                    "temporal cross `{}` names unknown coverpoint `{}`",
+                    c.name, c.point
+                ))
+            })?;
+        let mut combos = BTreeSet::new();
+        for combo in c.ignore_combos.iter().chain(c.illegal_combos.iter()) {
+            if combo.len() != 2 {
+                return Err(CrgError::Refused(format!(
+                    "temporal cross `{}` combo {combo:?} arity != 2 ([sequence_bin, value_bin])",
+                    c.name
+                )));
+            }
+            if !combos.insert(combo.clone()) {
+                return Err(CrgError::Refused(format!(
+                    "temporal cross `{}` declares combination {combo:?} more than once across ignore/illegal (refused by name)",
+                    c.name
+                )));
+            }
+            if !tpoint.bins.iter().any(|b| b.name == combo[0]) {
+                return Err(CrgError::Refused(format!(
+                    "temporal cross `{}` combo names unknown sequence bin `{}.{}`",
+                    c.name, c.temporal_point, combo[0]
+                )));
+            }
+            if !point.bins.iter().any(|b| b.name == combo[1]) {
+                return Err(CrgError::Refused(format!(
+                    "temporal cross `{}` combo names unknown bin `{}.{}`",
+                    c.name, c.point, combo[1]
+                )));
+            }
+        }
+        self.temporal_cross_hits
+            .insert(c.name.clone(), BTreeMap::new());
+        self.temporal_crosses.push(c);
+        Ok(())
+    }
+
     /// Census validation against a transition system: every
     /// coverpoint leaf must exist (inputs/outputs are exposed
     /// as leaves by `Campaign`).
@@ -823,6 +1478,28 @@ impl Covergroup {
                 )));
             }
         }
+        for p in &self.temporal_points {
+            for b in p
+                .bins
+                .iter()
+                .chain(p.ignore_bins.iter())
+                .chain(p.illegal_bins.iter())
+            {
+                let mut leaves = BTreeSet::new();
+                b.prop.leaves(&mut leaves);
+                for leaf in leaves {
+                    if !ts.leaves.contains_key(&leaf) {
+                        return Err(CrgError::Refused(format!(
+                            "temporal coverpoint `{}` bin `{}` leaf `{leaf}` is not in the census of {} (leaves: {})",
+                            p.name,
+                            b.name,
+                            ts.name,
+                            ts.leaves.keys().cloned().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -835,6 +1512,23 @@ impl Covergroup {
             return Ok(());
         }
         self.samples += 1;
+        // Temporal leaves must be present: a missing leaf
+        // would silently never hit, so refuse by name
+        // before anything is counted this cycle.
+        for p in &self.temporal_points {
+            for b in p.bins.iter().chain(p.illegal_bins.iter()) {
+                let mut leaves = BTreeSet::new();
+                b.prop.leaves(&mut leaves);
+                for leaf in leaves {
+                    if !row.contains_key(&leaf) {
+                        return Err(CrgError::Refused(format!(
+                            "temporal coverpoint `{}` bin `{}` leaf `{leaf}` missing from sample row",
+                            p.name, b.name
+                        )));
+                    }
+                }
+            }
+        }
         let mut bin_of: BTreeMap<String, Option<String>> = BTreeMap::new();
         for p in &self.points {
             let v = row.get(&p.leaf).copied().ok_or_else(|| {
@@ -858,6 +1552,9 @@ impl Covergroup {
                 }
                 Err(e) => {
                     self.illegal_hits += 1;
+                    // The row never entered temporal
+                    // history; no sequence spans it.
+                    self.begin_run();
                     return Err(e);
                 }
             }
@@ -871,6 +1568,11 @@ impl Covergroup {
             let Some(combo) = combo else { continue };
             if c.illegal_combos.contains(&combo) {
                 self.illegal_hits += 1;
+                // begin_run, inlined for disjoint borrows.
+                self.history.clear();
+                self.history_base = 0;
+                self.cycle = 0;
+                self.pending.clear();
                 return Err(CrgError::Illegal(format!(
                     "illegal cross combination hit: cross `{}` combo {combo:?}",
                     c.name
@@ -886,9 +1588,130 @@ impl Covergroup {
                 .entry(combo)
                 .or_insert(0) += 1;
         }
+        if !self.temporal_points.is_empty() {
+            self.sample_temporal(row, &bin_of)?;
+        }
         Ok(())
     }
 
+    /// Temporal sampling for one cycle: record the row,
+    /// start an attempt for every regular/illegal
+    /// sequence bin, and resolve in-flight attempts.
+    /// A hit counts once per attempt at its deciding
+    /// (first-match) cycle; attempts expire after their
+    /// window. Illegal sequence/cross hits take
+    /// precedence over regular hits deciding this cycle
+    /// (regular hits are dropped, not counted).
+    fn sample_temporal(
+        &mut self,
+        row: &BTreeMap<String, u128>,
+        bin_of: &BTreeMap<String, Option<String>>,
+    ) -> Res<()> {
+        let cycle = self.cycle;
+        self.history.push(row.clone());
+        for p in &self.temporal_points {
+            for (bins, illegal) in [(&p.bins, false), (&p.illegal_bins, true)] {
+                for b in bins {
+                    self.pending.push(PendingAttempt {
+                        attempt: cycle,
+                        point: p.name.clone(),
+                        bin: b.name.clone(),
+                        illegal,
+                        window: b.window().expect("validated window"),
+                        value_bins: bin_of.clone(),
+                    });
+                }
+            }
+        }
+        let mut hits: Vec<PendingAttempt> = Vec::new();
+        let mut keep: Vec<PendingAttempt> = Vec::new();
+        for att in std::mem::take(&mut self.pending) {
+            let point = self
+                .temporal_points
+                .iter()
+                .find(|p| p.name == att.point)
+                .expect("pending point");
+            let bins = if att.illegal {
+                &point.illegal_bins
+            } else {
+                &point.bins
+            };
+            let bin = bins
+                .iter()
+                .find(|b| b.name == att.bin)
+                .expect("pending bin");
+            let rel = att.attempt - self.history_base;
+            if bin.prop.eval(&self.history, rel) == Some(true) {
+                hits.push(att);
+            } else if cycle - att.attempt >= att.window as usize {
+                // Expired unmatched: never counted.
+            } else {
+                keep.push(att);
+            }
+        }
+        self.pending = keep;
+        self.cycle += 1;
+        // Bound history: pending attempts are within 128
+        // cycles and $past depth is at most 128, so
+        // retaining >1024 rows keeps every evaluation
+        // exact.
+        if self.history.len() > 2048 {
+            self.history.drain(..1024);
+            self.history_base += 1024;
+        }
+        if let Some(att) = hits.iter().find(|a| a.illegal) {
+            self.illegal_hits += 1;
+            return Err(CrgError::Illegal(format!(
+                "illegal sequence bin hit: temporal coverpoint `{}` bin `{}` attempt cycle {} matched at cycle {cycle}",
+                att.point, att.bin, att.attempt
+            )));
+        }
+        // Temporal-cross combinations from regular hits.
+        let mut cross_hits: Vec<(String, Vec<String>)> = Vec::new();
+        for att in &hits {
+            for c in &self.temporal_crosses {
+                if c.temporal_point != att.point {
+                    continue;
+                }
+                let Some(Some(value_bin)) = att.value_bins.get(&c.point) else {
+                    continue;
+                };
+                let combo = vec![att.bin.clone(), value_bin.clone()];
+                if c.illegal_combos.contains(&combo) {
+                    self.illegal_hits += 1;
+                    return Err(CrgError::Illegal(format!(
+                        "illegal temporal cross combination hit: cross `{}` combo {combo:?} attempt cycle {} matched at cycle {cycle}",
+                        c.name, att.attempt
+                    )));
+                }
+                if !c.ignore_combos.contains(&combo) {
+                    cross_hits.push((c.name.clone(), combo));
+                }
+            }
+        }
+        for att in &hits {
+            *self
+                .temporal_hits
+                .get_mut(&att.point)
+                .unwrap()
+                .entry(att.bin.clone())
+                .or_insert(0) += 1;
+        }
+        for (name, combo) in cross_hits {
+            *self
+                .temporal_cross_hits
+                .get_mut(&name)
+                .unwrap()
+                .entry(combo)
+                .or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    /// Sample a trace as consecutive cycles of the
+    /// current run segment. Call `begin_run` first for
+    /// an independent trace so no sequence attempt spans
+    /// the boundary.
     pub fn sample_trace(&mut self, rows: &[BTreeMap<String, u128>]) -> Res<()> {
         for row in rows {
             self.sample(row)?;
@@ -1024,6 +1847,96 @@ impl Covergroup {
                 weight_total += c.weight as f64;
             }
         }
+        for p in &self.temporal_points {
+            let hit = self.temporal_hits[&p.name].len();
+            let total = p.bins.len();
+            report.temporal_points.push((p.name.clone(), hit, total));
+            let counts = &self.temporal_hits[&p.name];
+            let detail = |bins: &[SequenceBin]| -> Vec<SequenceBinCount> {
+                bins.iter()
+                    .map(|b| SequenceBinCount {
+                        id: stable_id(&[&self.name, &p.name, &b.name]),
+                        path: vec![self.name.clone(), p.name.clone(), b.name.clone()],
+                        name: b.name.clone(),
+                        description: b.description.clone(),
+                        window: b.window().expect("validated window"),
+                        count: counts.get(&b.name).copied().unwrap_or(0),
+                    })
+                    .collect()
+            };
+            report
+                .temporal_point_details
+                .push(TemporalCoverpointReport {
+                    id: stable_id(&[&self.name, &p.name]),
+                    path: vec![self.name.clone(), p.name.clone()],
+                    name: p.name.clone(),
+                    weight: p.weight,
+                    hit,
+                    total,
+                    bins: detail(&p.bins),
+                    ignore_bins: detail(&p.ignore_bins),
+                    illegal_bins: detail(&p.illegal_bins),
+                });
+            report.hit += hit;
+            report.total += total;
+            weighted_sum += p.weight as f64 * hit as f64 / total as f64;
+            weight_total += p.weight as f64;
+        }
+        for c in &self.temporal_crosses {
+            let tpoint = self
+                .temporal_points
+                .iter()
+                .find(|p| p.name == c.temporal_point)
+                .unwrap();
+            let point = self.points.iter().find(|p| p.name == c.point).unwrap();
+            let mut combos: Vec<Vec<String>> = Vec::new();
+            for sb in &tpoint.bins {
+                for vb in &point.bins {
+                    combos.push(vec![sb.name.clone(), vb.name.clone()]);
+                }
+            }
+            let combo_counts: Vec<CrossComboCount> = combos
+                .into_iter()
+                .filter(|names| {
+                    !c.ignore_combos.contains(names) && !c.illegal_combos.contains(names)
+                })
+                .map(|names| {
+                    let mut path = vec![self.name.clone(), c.name.clone()];
+                    path.extend(names.iter().cloned());
+                    CrossComboCount {
+                        id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
+                        path,
+                        count: self.temporal_cross_hits[&c.name]
+                            .get(&names)
+                            .copied()
+                            .unwrap_or(0),
+                        bins: names,
+                    }
+                })
+                .collect();
+            let hit = self.temporal_cross_hits[&c.name].len();
+            let total = combo_counts.len();
+            report.temporal_crosses.push((c.name.clone(), hit, total));
+            report.temporal_cross_details.push(TemporalCrossReport {
+                id: stable_id(&[&self.name, &c.name]),
+                path: vec![self.name.clone(), c.name.clone()],
+                name: c.name.clone(),
+                temporal_point: c.temporal_point.clone(),
+                point: c.point.clone(),
+                weight: c.weight,
+                hit,
+                total,
+                combos: combo_counts,
+                ignore_combos: c.ignore_combos.clone(),
+                illegal_combos: c.illegal_combos.clone(),
+            });
+            report.hit += hit;
+            report.total += total;
+            if total > 0 {
+                weighted_sum += c.weight as f64 * hit as f64 / total as f64;
+                weight_total += c.weight as f64;
+            }
+        }
         report.weighted_pct = if weight_total > 0.0 {
             weighted_sum / weight_total * 100.0
         } else {
@@ -1145,6 +2058,63 @@ impl Covergroup {
             }
         }
         Ok(out)
+    }
+
+    /// Uncovered temporal bins/combinations as directed
+    /// targets, in declaration order (temporal crosses
+    /// after temporal points). Cover-directed campaigns
+    /// sample temporal bins every cycle but do not yet
+    /// plan multi-cycle stimulus toward them (named
+    /// boundary); these targets feed transaction-mode
+    /// generation / closure discharge.
+    pub fn uncovered_temporal_targets(&self) -> Vec<TemporalCoverTarget> {
+        let mut out = Vec::new();
+        for p in &self.temporal_points {
+            for bin in &p.bins {
+                if !self.temporal_hits[&p.name].contains_key(&bin.name) {
+                    out.push(TemporalCoverTarget {
+                        label: format!("{}.{}", p.name, bin.name),
+                        description: bin.description.clone(),
+                        prop: bin.prop.clone(),
+                    });
+                }
+            }
+        }
+        for c in &self.temporal_crosses {
+            let tpoint = self
+                .temporal_points
+                .iter()
+                .find(|p| p.name == c.temporal_point)
+                .unwrap();
+            let point = self.points.iter().find(|p| p.name == c.point).unwrap();
+            for sb in &tpoint.bins {
+                for vb in &point.bins {
+                    let names = vec![sb.name.clone(), vb.name.clone()];
+                    if c.ignore_combos.contains(&names)
+                        || c.illegal_combos.contains(&names)
+                        || self.temporal_cross_hits[&c.name].contains_key(&names)
+                    {
+                        continue;
+                    }
+                    out.push(TemporalCoverTarget {
+                        label: format!("{}[{}]", c.name, names.join(",")),
+                        description: format!(
+                            "{} with {}.{} at attempt start",
+                            sb.description, c.point, vb.name
+                        ),
+                        prop: sb.prop.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether any temporal bin/combination is still
+    /// uncovered (cover-directed campaigns keep sampling
+    /// plain cycles toward them instead of stopping).
+    pub fn has_uncovered_temporal(&self) -> bool {
+        !self.uncovered_temporal_targets().is_empty()
     }
 }
 
@@ -1510,6 +2480,87 @@ fn report_from_json(text: &str) -> Res<CoverReport> {
             illegal_combos: combo_lists("illegal_combos")?,
         });
     }
+    // Temporal sections are additive in schema /1:
+    // exports from before temporal covergroups omit them
+    // and parse as empty (merging such a run with a
+    // temporal run then refuses on definition mismatch).
+    let jseq_bins = |obj: &Json, key: &str| -> Res<Vec<SequenceBinCount>> {
+        jarr(obj, key)?
+            .iter()
+            .map(|b| {
+                Ok(SequenceBinCount {
+                    id: jstr(b, "id")?,
+                    path: jstr_list(b, "path")?,
+                    name: jstr(b, "name")?,
+                    description: jstr(b, "description")?,
+                    window: ju64(b, "window")? as u32,
+                    count: ju64(b, "count")?,
+                })
+            })
+            .collect()
+    };
+    let has_field = |obj: &Json, key: &str| match obj {
+        Json::Obj(fields) => fields.iter().any(|(k, _)| k == key),
+        _ => false,
+    };
+    if has_field(&root, "temporal_coverpoints") {
+        for p in jarr(&root, "temporal_coverpoints")? {
+            report
+                .temporal_point_details
+                .push(TemporalCoverpointReport {
+                    id: jstr(p, "id")?,
+                    path: jstr_list(p, "path")?,
+                    name: jstr(p, "name")?,
+                    weight: ju64(p, "weight")?,
+                    hit: ju64(p, "hit")? as usize,
+                    total: ju64(p, "total")? as usize,
+                    bins: jseq_bins(p, "bins")?,
+                    ignore_bins: jseq_bins(p, "ignore_bins")?,
+                    illegal_bins: jseq_bins(p, "illegal_bins")?,
+                });
+        }
+    }
+    if has_field(&root, "temporal_crosses") {
+        for c in jarr(&root, "temporal_crosses")? {
+            let mut combos = Vec::new();
+            for combo in jarr(c, "combos")? {
+                combos.push(CrossComboCount {
+                    id: jstr(combo, "id")?,
+                    path: jstr_list(combo, "path")?,
+                    bins: jstr_list(combo, "bins")?,
+                    count: ju64(combo, "count")?,
+                });
+            }
+            let combo_lists = |key: &str| -> Res<Vec<Vec<String>>> {
+                jarr(c, key)?
+                    .iter()
+                    .map(|item| match item {
+                        Json::Arr(names) => names
+                            .iter()
+                            .map(|n| match n {
+                                Json::Str(s) => Ok(s.clone()),
+                                _ => Err(merge_refused(format!("`{key}` holds a non-string"))),
+                            })
+                            .collect(),
+                        _ => Err(merge_refused(format!("`{key}` holds a non-array"))),
+                    })
+                    .collect()
+            };
+            report.temporal_cross_details.push(TemporalCrossReport {
+                id: jstr(c, "id")?,
+                path: jstr_list(c, "path")?,
+                name: jstr(c, "name")?,
+                temporal_point: jstr(c, "temporal_point")?,
+                point: jstr(c, "point")?,
+                weight: ju64(c, "weight")?,
+                hit: ju64(c, "hit")? as usize,
+                total: ju64(c, "total")? as usize,
+                combos,
+                ignore_combos: combo_lists("ignore_combos")?,
+                illegal_combos: combo_lists("illegal_combos")?,
+            });
+        }
+    }
     recompute_totals(&mut report);
     Ok(report)
 }
@@ -1519,6 +2570,8 @@ fn report_from_json(text: &str) -> Res<CoverReport> {
 fn recompute_totals(report: &mut CoverReport) {
     report.points.clear();
     report.crosses.clear();
+    report.temporal_points.clear();
+    report.temporal_crosses.clear();
     report.hit = 0;
     report.total = 0;
     let mut weighted_sum = 0.0;
@@ -1545,11 +2598,48 @@ fn recompute_totals(report: &mut CoverReport) {
             weight_total += c.weight as f64;
         }
     }
+    for p in &mut report.temporal_point_details {
+        p.hit = p.bins.iter().filter(|b| b.count > 0).count();
+        p.total = p.bins.len();
+        report
+            .temporal_points
+            .push((p.name.clone(), p.hit, p.total));
+        report.hit += p.hit;
+        report.total += p.total;
+        if p.total > 0 {
+            weighted_sum += p.weight as f64 * p.hit as f64 / p.total as f64;
+            weight_total += p.weight as f64;
+        }
+    }
+    for c in &mut report.temporal_cross_details {
+        c.hit = c.combos.iter().filter(|b| b.count > 0).count();
+        c.total = c.combos.len();
+        report
+            .temporal_crosses
+            .push((c.name.clone(), c.hit, c.total));
+        report.hit += c.hit;
+        report.total += c.total;
+        if c.total > 0 {
+            weighted_sum += c.weight as f64 * c.hit as f64 / c.total as f64;
+            weight_total += c.weight as f64;
+        }
+    }
     report.weighted_pct = if weight_total > 0.0 {
         weighted_sum / weight_total * 100.0
     } else {
         100.0
     };
+}
+
+fn same_seq_bin_definition(a: &[SequenceBinCount], b: &[SequenceBinCount]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.path == y.path
+                && x.name == y.name
+                && x.description == y.description
+                && x.window == y.window
+        })
 }
 
 fn same_bin_definition(a: &[BinCount], b: &[BinCount]) -> bool {
@@ -1583,6 +2673,8 @@ pub fn merge_reports(reports: &[CoverReport]) -> Res<CoverReport> {
         merged.enabled |= other.enabled;
         if other.point_details.len() != merged.point_details.len()
             || other.cross_details.len() != merged.cross_details.len()
+            || other.temporal_point_details.len() != merged.temporal_point_details.len()
+            || other.temporal_cross_details.len() != merged.temporal_cross_details.len()
         {
             return Err(merge_refused(
                 "coverpoint/cross count differs between runs".into(),
@@ -1628,6 +2720,53 @@ pub fn merge_reports(reports: &[CoverReport]) -> Res<CoverReport> {
             {
                 return Err(merge_refused(format!(
                     "cross `{}` definition differs between runs",
+                    dst.id
+                )));
+            }
+            for (d, s) in dst.combos.iter_mut().zip(src.combos.iter()) {
+                d.count += s.count;
+            }
+        }
+        for (dst, src) in merged
+            .temporal_point_details
+            .iter_mut()
+            .zip(other.temporal_point_details.iter())
+        {
+            if dst.id != src.id
+                || dst.weight != src.weight
+                || !same_seq_bin_definition(&dst.bins, &src.bins)
+                || !same_seq_bin_definition(&dst.ignore_bins, &src.ignore_bins)
+                || !same_seq_bin_definition(&dst.illegal_bins, &src.illegal_bins)
+            {
+                return Err(merge_refused(format!(
+                    "temporal coverpoint `{}` definition differs between runs",
+                    dst.id
+                )));
+            }
+            for (d, s) in dst.bins.iter_mut().zip(src.bins.iter()) {
+                d.count += s.count;
+            }
+        }
+        for (dst, src) in merged
+            .temporal_cross_details
+            .iter_mut()
+            .zip(other.temporal_cross_details.iter())
+        {
+            if dst.id != src.id
+                || dst.temporal_point != src.temporal_point
+                || dst.point != src.point
+                || dst.weight != src.weight
+                || dst.ignore_combos != src.ignore_combos
+                || dst.illegal_combos != src.illegal_combos
+                || dst.combos.len() != src.combos.len()
+                || dst
+                    .combos
+                    .iter()
+                    .zip(src.combos.iter())
+                    .any(|(d, s)| d.id != s.id || d.path != s.path || d.bins != s.bins)
+            {
+                return Err(merge_refused(format!(
+                    "temporal cross `{}` definition differs between runs",
                     dst.id
                 )));
             }

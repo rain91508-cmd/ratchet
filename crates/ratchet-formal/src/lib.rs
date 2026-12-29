@@ -32,6 +32,7 @@ pub mod rank;
 pub mod refine;
 pub mod reg_equiv;
 pub mod schedule;
+pub mod signoff;
 pub mod smt;
 pub mod solver;
 pub mod spec;
@@ -104,6 +105,11 @@ pub use schedule::{
     check_miter, check_pair_commutativity, check_schedule_invariance, check_two_orders,
     incomparable_pairs, legal_extension, replay_divergence, ScheduleInvarianceReport,
     ScheduleMiterResult, ScheduleReplay, ScheduleVerdict,
+};
+pub use signoff::{
+    merge_signoff_bundles, SignoffBundle, SignoffCensus, SignoffLedgerEntry,
+    SignoffLedgerKind, SignoffLedgerStatus, SignoffObligation, SignoffObligationStatus,
+    SignoffStatus,
 };
 pub use smt::{
     solver_gate, solvers_available, DataTypeDef, Expr, FunDef, Query, Solver, SolverResult, Sort,

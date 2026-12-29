@@ -192,6 +192,32 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], nested_pat_out, env)
             print(f"verify nested-pat: check+objects+cargo test ok ({dt:.3f}s)")
 
+            # Deferred-let fixture: `let mut x = None;` /
+            # `let mut c = Caller::unbound();` typed from
+            # later-use evidence (Nova up_clear/bind_bank).
+            # Objects must exist (compiled, not fallback).
+            deferred_out = tmp / "deferred-let"
+            deferred_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/deferred_let.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(deferred_fixture), str(deferred_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_PairCL_up_clear.o",
+                "model_method_PairCL_bind_bank.o",
+                "model_method_PairCL_build.o",
+            ):
+                if not (deferred_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: deferred-let object {obj} missing "
+                        "(deferred let fell back to rustc body)"
+                    )
+            dt, _ = run(["cargo", "test", "-q"], deferred_out, env)
+            print(f"verify deferred-let: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over

@@ -819,6 +819,20 @@ impl<'m> Canon<'m> {
                     Ok(CanonicalLayout::plain(8, 8, true))
                 }
             }
+            // ContractCaller<M> is repr(C) over the inner
+            // Caller: 16/8 (batch 13d).
+            Ty::Opaque(n) if n.starts_with("ContractCaller") => {
+                Ok(CanonicalLayout {
+                    size: 16,
+                    align: 8,
+                    migrated: true,
+                    field_offsets: vec![
+                        ("id".to_string(), 0),
+                        ("epoch".to_string(), 8),
+                    ],
+                    variants: Vec::new(),
+                })
+            }
             Ty::Opaque(n) => Err(format!("opaque type `{n}`")),
             Ty::Param(n) => Err(format!("type parameter `{n}`")),
             Ty::Unknown => Err("unknown type".to_string()),
