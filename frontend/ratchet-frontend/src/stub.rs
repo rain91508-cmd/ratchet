@@ -6040,40 +6040,146 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             s.push_str(&text);
         }
     }
-    for cname in &cg.sim_add_named {
-        let Some(comp) = model.components.get(cname) else { continue };
-        if comp.is_generic {
-            continue;
+    // Batch 11a descriptor completeness: everything raw
+    // registration/bind needs is in the table (exec /
+    // hook / dispatch trampolines compiled, trace
+    // sections covered, summary refs charged, caller
+    // offsets known, no probes/latency/interfaces).
+    // Complete components register/bind descriptor-only
+    // through the generic host shims; incomplete ones
+    // keep a typed arm inside the generic shim (or
+    // their per-component shim when codegen's gate
+    // already excluded them).
+    let complete = |cname: &str| -> bool {
+        if !has_desc.contains(cname) || !cg.hook_compiled.contains(cname) {
+            return false;
         }
-        let cty = comp.rust_path.clone();
-        let register = if has_desc.contains(cname) {
+        let Some(comp) = model.components.get(cname) else {
+            return false;
+        };
+        let Some(reg) = &comp.registration else {
+            return false;
+        };
+        if !reg.probes.is_empty() || !reg.implements.is_empty() {
+            return false;
+        }
+        let Some(canon) = layouts.canonical.get(&format!("s_{cname}")) else {
+            return false;
+        };
+        if canon.size == 0
+            || !reg
+                .caller_fields
+                .iter()
+                .all(|n| canon.field_offsets.iter().any(|(f, _)| f == n))
+        {
+            return false;
+        }
+        for a in &comp.actions {
+            let key = format!("{cname}::{}", a.name);
+            let ok = match a.kind {
+                ActionKind::Once | ActionKind::Commit => {
+                    cg.exec_compiled.contains(&key)
+                }
+                ActionKind::Callee => cg.tramp_compiled.contains(&key),
+                ActionKind::Latency => false,
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+            if charged_summary_refs(model, comp, &a.summary)
+                .contains("helper_call")
+                || charged_summary_refs(model, comp, &a.guard_summary)
+                    .contains("helper_call")
+            {
+                return false;
+            }
+        }
+        let offset_of = |name: &str| -> u64 {
+            canon
+                .field_offsets
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, o)| *o)
+                .unwrap_or(u64::MAX)
+        };
+        crate::trace_table::comp_trace_sections(model, comp, &offset_of)
+            .is_ok()
+    };
+    let complete_comps: std::collections::BTreeSet<String> = desc_comps
+        .iter()
+        .filter(|c| complete(c))
+        .cloned()
+        .collect();
+    // Descriptor table (batch 11a): mangled name ->
+    // descriptor for every complete component; the
+    // generic host shims resolve names through it. This
+    // is the table a JS/C host driver resolves against
+    // the wasm sidecar descriptor list.
+    if !cg.generic_add_named.is_empty() || !cg.generic_binds.is_empty() {
+        let rows: Vec<String> = complete_comps
+            .iter()
+            .map(|c| format!("({c:?}, &__CL_RAW_DESC_{c})"))
+            .collect();
+        s.push_str(&format!(
+            "pub static __CL_DESC_TABLE: &[(&str, &::ratchet::RawCompDesc)] = &[{}];\n\n",
+            rows.join(", ")
+        ));
+    }
+    let register_raw = |cname: &str| -> String {
+        if has_desc.contains(cname) {
             format!(
                 "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
             )
         } else {
             String::new()
-        };
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
-        ));
-    }
-    for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
-        let Some(comp) = model.components.get(comp_name) else { continue };
+        }
+    };
+    for cname in &cg.sim_add_named {
+        if cg.generic_add_named.contains(cname) {
+            continue;
+        }
+        let Some(comp) = model.components.get(cname) else { continue };
         if comp.is_generic {
             continue;
         }
         let cty = comp.rust_path.clone();
-        let caller_rty = rust_type(caller_ty, &model.structs);
-        let dyn_params: String = (0..*ndyn)
-            .map(|i| format!(", __cl_arg{i}: usize"))
-            .collect();
-        // Batch 9b/9c: after the typed bind, install the
-        // frontend dispatch trampolines + registration
-        // descriptor into the raw binding entry. Adapter
-        // trampolines remain when the trampoline did not
-        // compile.
+        let register = register_raw(cname);
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
+        ));
+    }
+    // Generic host add_named (batch 11a).
+    if !cg.generic_add_named.is_empty() {
+        let mut arms = String::new();
+        for cname in &cg.generic_add_named {
+            if complete_comps.contains(cname) {
+                continue;
+            }
+            let Some(comp) = model.components.get(cname) else { continue };
+            if comp.is_generic {
+                continue;
+            }
+            let cty = comp.rust_path.clone();
+            let register = register_raw(cname);
+            arms.push_str(&format!(
+                "            {cname:?} => {{\n                let comp = std::ptr::read(comp as *const {cty});\n                let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}                std::ptr::write(out as *mut CompHandle<{cty}>, h);\n            }}\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_add_named(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8, mangled_ptr: *const u8, mangled_len: u64) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let mangled = std::str::from_utf8(std::slice::from_raw_parts(mangled_ptr, mangled_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == mangled) {{\n            (*(sim as *mut Sim)).__cl_add_raw_handle(&name, comp as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, out as u64).unwrap_or_else(|e| panic!(\"__cl_host_add_named {{mangled}}: {{e}}\"));\n            return;\n        }}\n        match mangled {{\n{arms}            other => panic!(\"__cl_host_add_named: unknown component {{other}}\"),\n        }}\n    }}\n}}\n\n"
+        ));
+    }
+    // Typed-bind trampoline install (batch 9b/9c),
+    // shared by per-bind shims and generic typed arms.
+    let bind_install = |caller_ty: &crate::types::Ty,
+                        comp_name: &str,
+                        action_name: &str,
+                        cty: &str,
+                        caller_rty: &str|
+     -> String {
         let tramp_key = format!("{comp_name}::{action_name}");
-        let install = if cg.tramp_compiled.contains(&tramp_key) {
+        if cg.tramp_compiled.contains(&tramp_key) {
             let (arg_rty, ret_rty) = match caller_ty {
                 crate::types::Ty::Caller(a, r) => (
                     rust_type(a, &model.structs),
@@ -6091,10 +6197,80 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             )
         } else {
             String::new()
-        };
+        }
+    };
+    for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
+        if cg.generic_binds.contains(name) {
+            continue;
+        }
+        let Some(comp) = model.components.get(comp_name) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let caller_rty = rust_type(caller_ty, &model.structs);
+        let dyn_params: String = (0..*ndyn)
+            .map(|i| format!(", __cl_arg{i}: usize"))
+            .collect();
+        let install =
+            bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty);
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n{install}    }}\n}}\n\n"
         ));
+    }
+    // Generic host bind (batch 11a): descriptor-table
+    // bind for complete components (identity from the
+    // handle arena entry), typed arms otherwise.
+    if !cg.generic_binds.is_empty() {
+        let mut arms = String::new();
+        for name in &cg.generic_binds {
+            let Some((caller_ty, comp_name, ref_expr, ndyn, action_name)) =
+                cg.bind_shims.get(name)
+            else {
+                continue;
+            };
+            if complete_comps.contains(comp_name) {
+                continue;
+            }
+            let Some(comp) = model.components.get(comp_name) else { continue };
+            if comp.is_generic {
+                continue;
+            }
+            let cty = comp.rust_path.clone();
+            let caller_rty = rust_type(caller_ty, &model.structs);
+            let install =
+                bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty);
+            // Family index baked in the ref expr: const,
+            // dyn placeholder, or none.
+            let inner = ref_expr
+                .rsplit_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .unwrap_or("")
+                .trim();
+            let (index_pat, ref_typed) = if *ndyn > 0 {
+                (
+                    "_".to_string(),
+                    ref_expr.replace("__cl_arg0", "(index as usize)"),
+                )
+            } else if inner.is_empty() {
+                ("-1".to_string(), ref_expr.clone())
+            } else {
+                (inner.to_string(), ref_expr.clone())
+            };
+            arms.push_str(&format!(
+                "            ({:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}            }}\n",
+                caller_ty.key()
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_bind(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            ::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 {{ None }} else {{ Some(index as usize) }}, arg_size, ret_size).unwrap_or_else(|e| panic!(\"__cl_host_bind {{comp_name}}.{{method}}: {{e}}\"));\n            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"__cl_host_bind: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+        ));
+    }
+    // Generic host declare_external (batch 11a).
+    if cg.host_sim_ops.contains("declare_external") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_declare_external(sim: *mut u8, caller: *const u8) {\n    unsafe { (*(sim as *mut Sim)).__cl_declare_external_raw(caller as u64); }\n}\n\n",
+        );
     }
     s
 }
@@ -6337,7 +6513,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 47;
+const STUB_SIGNATURE_VERSION: u64 = 48;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6961,8 +7137,11 @@ fn classify_import(name: &str) -> (&'static str, String) {
             suffix_op(rest, &["rdy", "call", "resp_valid", "resp"]),
         );
     }
-    if name.starts_with("__cl_bind_") {
+    if name.starts_with("__cl_bind_") || name == "__cl_host_bind" {
         return ("runtime", "bind".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_host_") {
+        return ("host", rest.to_string());
     }
     if let Some(rest) = name.strip_prefix("__cl_sim_") {
         return (
@@ -7603,6 +7782,59 @@ fn runtime_abi_sidecar(
         "hook_compiled": cg.hook_compiled.len(),
         "hook_fallbacks": cg.hook_fallbacks,
     });
+    // Batch 11a descriptor tables for host resolution:
+    // mangled name -> instance size + method/action
+    // trampoline symbols, for every component wired
+    // through the generic host imports. A JS/C host
+    // driver resolves __cl_host_add_named/__cl_host_bind
+    // names against this list (native: __CL_DESC_TABLE
+    // in the stub).
+    let descriptors: Vec<serde_json::Value> = model
+        .components
+        .values()
+        .filter(|c| !c.is_generic)
+        .filter(|c| {
+            cg.generic_add_named.contains(&c.name)
+                || cg.bind_shims.values().any(|v| v.1 == c.name)
+        })
+        .map(|comp| {
+            let canon = layouts.canonical.get(&format!("s_{}", comp.name));
+            serde_json::json!({
+                "mangled": comp.name,
+                "name": comp.registration.as_ref().map(|r| r.name.clone()),
+                "instance_size": canon.map(|c| c.size).unwrap_or(0),
+                "generic_add_named": cg.generic_add_named.contains(&comp.name),
+                "hook_compiled": cg.hook_compiled.contains(&comp.name),
+                "methods": comp.actions.iter()
+                    .filter(|a| matches!(a.kind, crate::model::ActionKind::Callee | crate::model::ActionKind::Latency))
+                    .map(|a| serde_json::json!({
+                        "name": a.name,
+                        "family": a.family,
+                        "latency": a.latency.as_ref().map(|(c, k)| serde_json::json!({"cycles": c, "kind": k})),
+                        "call_symbol": format!("__cl_tramp_{}_{}", comp.name, a.name),
+                        "rdy_symbol": format!("__cl_rdytramp_{}_{}", comp.name, a.name),
+                        "tramp_compiled": cg.tramp_compiled.contains(&format!("{}::{}", comp.name, a.name)),
+                    }))
+                    .collect::<Vec<_>>(),
+                "actions": comp.actions.iter()
+                    .filter(|a| matches!(a.kind, crate::model::ActionKind::Once | crate::model::ActionKind::Commit))
+                    .map(|a| serde_json::json!({
+                        "name": a.name,
+                        "kind": if a.kind == crate::model::ActionKind::Once { "once" } else { "commit" },
+                        "exec_symbol": format!("__cl_exectramp_{}_{}", comp.name, a.name),
+                        "exec_compiled": cg.exec_compiled.contains(&format!("{}::{}", comp.name, a.name)),
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let wiring_summary = serde_json::json!({
+        "generic_add_named": cg.generic_add_named.len(),
+        "generic_binds": cg.generic_binds.len(),
+        "per_bind_shims": cg.bind_shims.len() - cg.generic_binds.len(),
+        "host_sim_ops": cg.host_sim_ops,
+        "descriptors": descriptors.len(),
+    });
     serde_json::json!({
         "abi": {
             "desc_word_bits": 64,
@@ -7630,6 +7862,8 @@ fn runtime_abi_sidecar(
         "contracts": contracts,
         "registration_summary": registration_summary,
         "construction_summary": construction_summary,
+        "descriptors": descriptors,
+        "wiring_summary": wiring_summary,
     })
 }
 

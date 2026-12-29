@@ -2127,6 +2127,74 @@ remain the wiring path; everything they need
 summaries, raw registration/bind runtime, arena
 layout) is in place and differentially verified.
 
+### 11a: wiring flip — generic host add_named/bind/declare_external (implemented)
+
+Batch 11 step (1). Codegen emits two generic host
+imports gated on descriptor completeness predictors
+(registration metadata, no probes, no latency
+actions, no interface contracts, migrated instance
+layout, caller-field offsets known):
+`__cl_host_add_named(sim, name, comp, out,
+mangled_ptr, mangled_len)` and
+`__cl_host_bind(caller, handle, comp_ptr/len,
+method_ptr/len, index, arg_size, ret_size,
+caller_key_ptr/len)` (family index const or single
+dyn; canonical arg/ret sizes). `declare_external`
+flips to `__cl_host_declare_external(sim, caller)`.
+Per-component/per-bind shims remain only where the
+gate fails (probes/latency/interfaces/uncovered
+layout, multi-dyn family index).
+
+The stub emits the descriptor table
+(`__CL_DESC_TABLE`: mangled name ->
+`&'static RawCompDesc` for complete descriptors)
+plus the generic shims. Completeness the stub
+checks exactly: hook/exec/dispatch trampolines
+compiled, trace sections covered, summary refs
+charged (no `helper_call`), instance size and
+caller offsets known. Complete components register
+descriptor-only (`Sim::__cl_add_raw_handle`: copy
+the constructed canonical bytes into arena storage,
+`__cl_add_raw_named`, write the handle) and bind
+through `__cl_bind_raw_entry` (identity from the
+handle arena entry words; trace rdy sampling backed
+by the rdy trampoline, as typed bind's guard
+closure served it). An incomplete descriptor keeps
+a typed arm inside the generic shim, so synthesis
+fallbacks stay honest without per-bind imports.
+The wasm sidecar gains `runtime.descriptors`
+(mangled, instance size, method/action trampoline
+symbols) + `runtime.wiring_summary` for host
+name resolution.
+
+Sharp edge pinned: the arena instance sits behind
+a fake `Rc<RefCell<T>>` header (counters + borrow
+flag) with a pinned strong count, and the entry's
+typed tail points at it — typed
+`CompHandle<T>::borrow` returns the arena instance
+and typed drop decrements the pinned count instead
+of dropping a phantom `T` (a dummy
+`Rc<RefCell<()>>` tail segfaulted Nova TB drop).
+
+Nova: imports 437 -> 14 (51 generic add_named,
+370 generic binds, 0 per-bind/per-component shims,
+declare_external 5 -> 1 generic; remaining:
+elaborate 1, trace_finish 1, sim_new/seed/
+tick_reset/tick_with_ctx/caller_unbound 5,
+format 1, host alloc/realloc/free 3), 0 fallbacks,
+wasm defined 4,629 / 27,503,938 bytes, emit ~14 s
+release. Driver differential 4/4 byte-identical
+including FST (5 timestamp bytes). Gates green:
+bench `--verify`, oracle + `--split` (13 states
+each), wasm-differential 9/9, layout, summary
+(430+646), registration (95/61 comps), schedule
+12/12, full `cargo test -p ratchet`;
+`crates/ratchet/tests/raw_register.rs` pins generic
+handle/bind/declare + typed borrow/drop. Codegen
+cache 61, stub signature 48. Remaining rustc:
+typed Sim elaborate/tick/trace behind the 14
+imports; format shim.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

@@ -576,6 +576,18 @@ pub struct CodegenOutput {
     pub format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     #[serde(default)]
     pub sim_add_named: BTreeSet<String>,
+    /// Components wired through the generic host
+    /// `__cl_host_add_named` import (batch 11a).
+    #[serde(default)]
+    pub generic_add_named: BTreeSet<String>,
+    /// Bind shim names wired through the generic host
+    /// `__cl_host_bind` import (batch 11a).
+    #[serde(default)]
+    pub generic_binds: BTreeSet<String>,
+    /// Generic host Sim ops used (`declare_external`,
+    /// batch 11a).
+    #[serde(default)]
+    pub host_sim_ops: BTreeSet<String>,
     #[serde(default)]
     pub bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     #[serde(default)]
@@ -695,6 +707,9 @@ struct Shared<'a> {
     result_helpers: BTreeMap<String, Ty>,
     format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     sim_add_named: BTreeSet<String>,
+    generic_add_named: BTreeSet<String>,
+    generic_binds: BTreeSet<String>,
+    host_sim_ops: BTreeSet<String>,
     bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
@@ -8958,19 +8973,90 @@ fn lower_call(
                     format!("{shim_name}_{}", suffix.join("_"))
                 };
                 let ndyn = dyn_args.len();
+                let action_name = ref_name
+                    .strip_suffix("_ref")
+                    .unwrap_or(&ref_name)
+                    .to_string();
+                // Batch 11a: generic host bind where the
+                // descriptor gate holds and the family
+                // index is a single const/dyn value.
+                let generic_sizes = match &caller_ty {
+                    Ty::Caller(a, r) => match (
+                        canon_ty_size(shared, a),
+                        canon_ty_size(shared, r),
+                    ) {
+                        (Some(x), Some(y)) => Some((x, y)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let generic = ndyn <= 1
+                    && ref_args.len() <= 1
+                    && generic_sizes.is_some()
+                    && host_wiring_comp(shared, &comp_name);
                 shared
                     .bind_shims
                     .entry(shim_name.clone())
                     .or_insert((
-                        caller_ty,
-                        comp_name,
+                        caller_ty.clone(),
+                        comp_name.clone(),
                         ref_expr,
                         ndyn,
-                        ref_name
-                            .strip_suffix("_ref")
-                            .unwrap_or(&ref_name)
-                            .to_string(),
+                        action_name.clone(),
                     ));
+                if generic {
+                    shared.generic_binds.insert(shim_name.clone());
+                    let (arg_size, ret_size) = generic_sizes.unwrap();
+                    let index = if let Some(d) = dyn_args.first() {
+                        *d
+                    } else if let Some(a) = ref_args.first() {
+                        let v: i64 = a.parse().unwrap_or(-1);
+                        builder.ins().iconst(types::I64, v)
+                    } else {
+                        builder.ins().iconst(types::I64, -1)
+                    };
+                    let (comp_ptr, comp_len) = str_ptr_len(
+                        builder, module, shared, state, &comp_name,
+                    )?;
+                    let (meth_ptr, meth_len) = str_ptr_len(
+                        builder, module, shared, state, &action_name,
+                    )?;
+                    let (key_ptr, key_len) = str_ptr_len(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &caller_ty.key(),
+                    )?;
+                    let arg_size_v =
+                        builder.ins().iconst(types::I64, arg_size as i64);
+                    let ret_size_v =
+                        builder.ins().iconst(types::I64, ret_size as i64);
+                    let ptrs = vec![
+                        caller_addr,
+                        handle_addr,
+                        comp_ptr,
+                        comp_len,
+                        meth_ptr,
+                        meth_len,
+                        index,
+                        arg_size_v,
+                        ret_size_v,
+                        key_ptr,
+                        key_len,
+                    ];
+                    let params = vec![types::I64; ptrs.len()];
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        "__cl_host_bind",
+                        &params,
+                        &[],
+                        &ptrs,
+                    )?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
                 let mut ptrs = vec![caller_addr, handle_addr];
                 ptrs.extend(dyn_args);
                 let params = vec![types::I64; ptrs.len()];
@@ -10071,6 +10157,75 @@ fn lower_name_string(
     }
 }
 
+/// Batch 11a wiring-flip gate (codegen predictor):
+/// the component can register/bind through the two
+/// generic host imports over its descriptor table.
+/// Descriptor completeness that only the stub knows
+/// (trampoline/hook/trace synthesis results) is
+/// checked there; an incomplete descriptor keeps a
+/// typed arm inside the generic shim, so this gate
+/// only excludes content with no table form at all:
+/// probes, latency methods, interface contracts,
+/// missing registration metadata, and non-migrated
+/// instance layout.
+fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
+    let Some(comp) = shared.model.components.get(comp_name) else {
+        return false;
+    };
+    if comp.is_generic {
+        return false;
+    }
+    let Some(reg) = &comp.registration else {
+        return false;
+    };
+    if !reg.implements.is_empty() || !reg.probes.is_empty() {
+        return false;
+    }
+    if comp.actions.iter().any(|a| a.kind == ActionKind::Latency) {
+        return false;
+    }
+    if reg
+        .fields
+        .iter()
+        .any(|f| f.class == "probe" || f.class == "latency")
+    {
+        return false;
+    }
+    let Some(canon) = shared.layouts.canonical.get(&format!("s_{comp_name}"))
+    else {
+        return false;
+    };
+    if canon.size == 0 {
+        return false;
+    }
+    reg.caller_fields.iter().all(|name| {
+        canon.field_offsets.iter().any(|(n, _)| n == name)
+    })
+}
+
+/// Canonical byte size of a caller arg/ret type for
+/// the generic host bind (0 for unit); None when the
+/// layout is uncovered (bind keeps its shim).
+fn canon_ty_size(shared: &Shared, ty: &Ty) -> Option<u64> {
+    if matches!(ty, Ty::Unit) {
+        return Some(0);
+    }
+    shared.layouts.canonical.get(&ty.key()).map(|c| c.size)
+}
+
+/// Materialize a static string as (ptr, len) values
+/// for the generic host wiring imports.
+fn str_ptr_len(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    text: &str,
+) -> Result<(Value, Value), String> {
+    let fat = str_lit_fat(builder, module, shared, state, text)?;
+    Ok((load_word(builder, fat, 0), load_word(builder, fat, 8)))
+}
+
 fn resolve_comp_name(shared: &Shared, name: &str) -> Option<String> {
     if shared.model.components.get(name).map(|c| !c.is_generic).unwrap_or(false) {
         return Some(name.to_string());
@@ -10855,8 +11010,18 @@ fn lower_method_call(
                     let out_ty = Ty::CompHandle(comp_name.clone());
                     let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
                     shared.sim_add_named.insert(comp_name.clone());
-                    let fname = format!("__cl_sim_add_named_{comp_name}");
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64, types::I64, types::I64], &[], &[recv_addr, name_addr, comp_addr, out_addr])?;
+                    if host_wiring_comp(shared, &comp_name) {
+                        shared
+                            .generic_add_named
+                            .insert(comp_name.clone());
+                        let (m_ptr, m_len) = str_ptr_len(
+                            builder, module, shared, state, &comp_name,
+                        )?;
+                        let _ = call_extern(builder, module, shared, "__cl_host_add_named", &[types::I64; 6], &[], &[recv_addr, name_addr, comp_addr, out_addr, m_ptr, m_len])?;
+                    } else {
+                        let fname = format!("__cl_sim_add_named_{comp_name}");
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64, types::I64, types::I64], &[], &[recv_addr, name_addr, comp_addr, out_addr])?;
+                    }
                     return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
                 }
                 "declare_external" => {
@@ -10871,9 +11036,11 @@ fn lower_method_call(
                         Ty::Ref(i) | Ty::RefMut(i) => (**i).clone(),
                         t => t.clone(),
                     };
-                    request_std_shim(shared, "sim_declare_external", &caller_ty);
-                    let fname = format!("__cl_sim_declare_external_{}", caller_ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, caller_addr])?;
+                    let _ = &caller_ty;
+                    shared
+                        .host_sim_ops
+                        .insert("declare_external".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_declare_external", &[types::I64, types::I64], &[], &[recv_addr, caller_addr])?;
                     return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
                 }
                 "elaborate" => {
@@ -17454,7 +17621,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "60";
+pub(crate) const CACHE_VERSION: &str = "61";
 
 
 
@@ -19185,6 +19352,9 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.result_helpers.extend(part.result_helpers);
     global.format_shims.extend(part.format_shims);
     global.sim_add_named.extend(part.sim_add_named);
+    global.generic_add_named.extend(part.generic_add_named);
+    global.generic_binds.extend(part.generic_binds);
+    global.host_sim_ops.extend(part.host_sim_ops);
     global.bind_shims.extend(part.bind_shims);
     global.fallback_plain_methods.extend(part.fallback_plain_methods);
     global.fallback_actions.extend(part.fallback_actions);
@@ -19264,6 +19434,9 @@ pub fn capture_model(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -20340,6 +20513,9 @@ fn compile_one_pure(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20396,6 +20572,9 @@ fn compile_one_pure(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -20498,6 +20677,9 @@ fn compile_one_tramp(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20660,6 +20842,9 @@ fn compile_one_tramp(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -20738,6 +20923,9 @@ fn compile_one_exec_tramp(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20810,6 +20998,9 @@ fn compile_one_exec_tramp(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -21300,6 +21491,9 @@ fn compile_one_hooks(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -21422,6 +21616,9 @@ fn compile_one_hooks(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -21962,6 +22159,9 @@ fn compile_one_action(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -21998,6 +22198,9 @@ fn compile_one_action(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22365,6 +22568,9 @@ fn compile_one_helper(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22411,6 +22617,9 @@ fn compile_one_helper(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22535,6 +22744,9 @@ fn compile_one_const(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22572,6 +22784,9 @@ fn compile_one_const(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22773,6 +22988,9 @@ fn compile_one_cl_new(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22810,6 +23028,9 @@ fn compile_one_cl_new(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22978,6 +23199,9 @@ fn compile_one_plaincall(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -23014,6 +23238,9 @@ fn compile_one_plaincall(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -23151,6 +23378,9 @@ fn compile_one_plain_method(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -23189,6 +23419,9 @@ fn compile_one_plain_method(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -24316,6 +24549,9 @@ pub fn emit_object(
             result_helpers: BTreeMap::new(),
             format_shims: BTreeMap::new(),
             sim_add_named: BTreeSet::new(),
+            generic_add_named: BTreeSet::new(),
+            generic_binds: BTreeSet::new(),
+            host_sim_ops: BTreeSet::new(),
             bind_shims: BTreeMap::new(),
             fallback_plain_methods: BTreeSet::new(),
             fallback_actions: BTreeSet::new(),

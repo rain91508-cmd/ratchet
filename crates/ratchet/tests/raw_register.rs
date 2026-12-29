@@ -362,3 +362,148 @@ fn raw_registration_rejects_unresolved_helper_refs() {
         .unwrap_err();
     assert!(err.contains("helper_call"), "unexpected: {err}");
 }
+
+static SINK_DESC_SIZED: RawCompDesc = RawCompDesc {
+    instance_size: std::mem::size_of::<Sink>() as u64,
+    ..SINK_DESC
+};
+static SOURCE_DESC_SIZED: RawCompDesc = RawCompDesc {
+    instance_size: std::mem::size_of::<Source>() as u64,
+    ..SOURCE_DESC
+};
+
+/// Batch 11a generic host wiring: add_named copies
+/// the constructed value into arena storage and
+/// writes the handle; bind installs through the
+/// handle entry words; declare_external is table-form.
+#[test]
+fn generic_host_wiring_handle_bind_declare() {
+    let sink = Sink::cl_new();
+    let source = Source::cl_new();
+    let mut sim = Sim::new();
+    let mut sink_handle = [0u64; 2];
+    sim.__cl_add_raw_handle(
+        "sink",
+        &sink as *const Sink as u64,
+        0,
+        &SINK_DESC_SIZED,
+        sink_handle.as_mut_ptr() as u64,
+    )
+    .unwrap();
+    let mut source_handle = [0u64; 2];
+    sim.__cl_add_raw_handle(
+        "source",
+        &source as *const Source as u64,
+        0,
+        &SOURCE_DESC_SIZED,
+        source_handle.as_mut_ptr() as u64,
+    )
+    .unwrap();
+    // Handle entry words: instance/sim/id/descriptor.
+    let word = |handle: [u64; 2], off: u64| unsafe {
+        *((handle[0] + off) as *const u64)
+    };
+    let sink_instance = word(sink_handle, 16);
+    let source_instance = word(source_handle, 16);
+    assert_ne!(sink_instance, &sink as *const Sink as u64);
+    assert_eq!(word(sink_handle, 24), sim.__cl_id());
+    assert_eq!(word(sink_handle, 32), 0);
+    assert_eq!(
+        word(sink_handle, 40),
+        &SINK_DESC_SIZED as *const RawCompDesc as u64
+    );
+    let caller_ptr =
+        source_instance + std::mem::offset_of!(Source, out) as u64;
+    ratchet::__cl_bind_raw_entry(
+        caller_ptr,
+        sink_instance,
+        0,
+        &SINK_DESC_SIZED,
+        word(sink_handle, 24),
+        word(sink_handle, 32) as usize,
+        "recv",
+        None,
+        8,
+        0,
+    )
+    .unwrap();
+    sim.elaborate().unwrap();
+    sim.tick_reset();
+    sim.tick();
+    sim.tick();
+    let sink_arena = unsafe { &*(sink_instance as *const Sink) };
+    let source_arena = unsafe { &*(source_instance as *const Source) };
+    assert_eq!(sink_arena.val, 41);
+    assert_eq!(source_arena.count, 1);
+    // Typed handle reinterpretation: borrow returns
+    // the arena instance; drop must not drop a
+    // phantom Sink (pinned strong count).
+    let typed: ratchet::CompHandle<Sink> =
+        unsafe { std::ptr::read(sink_handle.as_ptr() as *const _) };
+    assert_eq!(typed.borrow().val, 41);
+    typed.borrow_mut().val = 42;
+    assert_eq!(sink_arena.val, 42);
+    drop(typed);
+    assert_eq!(sink_arena.val, 42);
+}
+
+/// Generic declare_external (batch 11a) on a
+/// table-bound external caller.
+#[test]
+fn generic_declare_external_raw() {
+    let sink = Sink::cl_new();
+    let mut sim = Sim::new();
+    let mut sink_handle = [0u64; 2];
+    sim.__cl_add_raw_handle(
+        "sink",
+        &sink as *const Sink as u64,
+        0,
+        &SINK_DESC_SIZED,
+        sink_handle.as_mut_ptr() as u64,
+    )
+    .unwrap();
+    let sink_instance = unsafe { *((sink_handle[0] + 16) as *const u64) };
+    let ext: Caller<u64, ()> = Caller::unbound();
+    ratchet::__cl_bind_raw_entry(
+        &ext as *const Caller<u64, ()> as u64,
+        sink_instance,
+        0,
+        &SINK_DESC_SIZED,
+        sim.__cl_id(),
+        0,
+        "recv",
+        None,
+        8,
+        0,
+    )
+    .unwrap();
+    sim.__cl_declare_external_raw(&ext as *const Caller<u64, ()> as u64);
+    // Idempotent second declare.
+    sim.__cl_declare_external_raw(&ext as *const Caller<u64, ()> as u64);
+    sim.elaborate().unwrap();
+    sim.tick_reset();
+    // Compiled-dispatch shape (typed call needs the
+    // typed rdy closure raw bind intentionally drops).
+    let cell = unsafe { *(&ext as *const Caller<u64, ()> as *const u64) };
+    let entry = cell + 24;
+    let call_word = unsafe { *((entry + 24) as *const u64) };
+    let call: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> i32 =
+        unsafe { std::mem::transmute(call_word as usize) };
+    let arg = 7u64;
+    let mut out = 0u64;
+    let fault = unsafe {
+        call(
+            sink_instance,
+            u64::MAX,
+            &arg as *const u64 as u64,
+            &mut out as *mut u64 as u64,
+            0,
+            entry,
+        )
+    };
+    assert_eq!(fault, 0);
+    sim.tick();
+    sim.tick();
+    let sink_arena = unsafe { &*(sink_instance as *const Sink) };
+    assert_eq!(sink_arena.val, 7);
+}

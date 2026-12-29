@@ -906,6 +906,140 @@ impl Default for FstTraceOptions {
     }
 }
 
+
+/// Generic host `bind` entry (batch 11a): install a
+/// descriptor method into the caller cell at `caller`
+/// without a `Sim` handle (compiled `bind` has none);
+/// identity comes from the target handle's arena entry
+/// (instance/sim/comp/descriptor words) plus the host
+/// layout descriptor. Same installation as
+/// `Sim::__cl_bind_raw`.
+#[doc(hidden)]
+pub fn __cl_bind_raw_entry(
+    caller: u64,
+    instance: u64,
+    layouts: u64,
+    desc: &'static crate::RawCompDesc,
+    sim_id: u64,
+    comp: usize,
+    method: &str,
+    index: Option<usize>,
+    arg_size: u64,
+    ret_size: u64,
+) -> Result<(), String> {
+    let md = desc
+        .methods
+        .iter()
+        .find(|m| m.name == method)
+        .ok_or_else(|| {
+            format!("bind_raw: {}.{method} not in descriptor", desc.mangled)
+        })?;
+    let (call, rdy) = match (md.call, md.rdy) {
+        (Some(c), Some(r)) => (c, r),
+        _ => {
+            return Err(format!(
+                "bind_raw: {}.{method} trampolines missing",
+                desc.mangled
+            ))
+        }
+    };
+    let cell_word = read_u64(caller);
+    if cell_word == 0 {
+        return Err("bind_raw: caller cell not constructed".to_string());
+    }
+    // SAFETY: see __cl_add_raw_named caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    register_bound_caller(&(cell.clone() as Rc<dyn CallerState>));
+    {
+        let mut inner = cell.borrow_mut();
+        assert!(
+            inner.taps.is_empty(),
+            "bind: rebinding a tapped caller interface; drop the TapReceiver first"
+        );
+        let epoch = inner.raw.epoch + 1;
+        inner.raw = crate::RawBinding {
+            bound: 1,
+            epoch,
+            instance,
+            call_trampoline: call as *const () as usize as u64,
+            rdy_trampoline: rdy as *const () as usize as u64,
+            desc: layouts,
+            sim: sim_id,
+            comp: comp as u64,
+            index: index.map(|i| i as i64).unwrap_or(-1),
+            arg_size,
+            ret_size,
+            descriptor: desc as *const crate::RawCompDesc as u64,
+            flags: crate::RAW_FLAG_FRONTEND_TRAMPOLINE,
+            ..crate::RawBinding::default()
+        };
+        inner.target = Some(Target {
+            sim: sim_id,
+            comp,
+            method: method.to_string(),
+            index,
+        });
+        // Trace rdy sampling reads rdy_fn (typed bind
+        // installed the guard closure); raw bind backs
+        // it with the rdy trampoline so interface rdy
+        // leaves sample identically.
+        let entry_addr = cell_word + 24;
+        let index_word = index.map(|i| i as u64).unwrap_or(u64::MAX);
+        inner.rdy_fn = Some(Rc::new(move || {
+            let code = unsafe { rdy(instance, index_word, layouts, entry_addr) };
+            if code < 0 {
+                panic!("CL fault {} in raw rdy trampoline", -code);
+            }
+            code == 1
+        }));
+        inner.call_fn = None;
+        inner.declared = None;
+        inner.contract = None;
+        // Trace metadata from the leaf tables
+        // (batch 10c/10d): describe expands, sample
+        // interprets over the value bytes.
+        let arg_leaves = md.arg_leaves;
+        let ret_leaves = md.ret_leaves;
+        inner.trace_meta = Some(MethodTraceMeta {
+            arg_describe: Rc::new(move |path, out| {
+                crate::trace::raw_leaves_describe(arg_leaves, path, &[], out)
+            }),
+            ret_describe: Rc::new(move |path, out| {
+                crate::trace::raw_leaves_describe(ret_leaves, path, &[], out)
+            }),
+            arg_sample: Rc::new(move |a: &(), out| {
+                for leaf in arg_leaves {
+                    crate::trace::raw_leaf_sample(
+                        leaf,
+                        a as *const () as u64,
+                        out,
+                    );
+                }
+            }),
+            ret_sample: Rc::new(move |r: &(), out| {
+                for leaf in ret_leaves {
+                    crate::trace::raw_leaf_sample(
+                        leaf,
+                        r as *const () as u64,
+                        out,
+                    );
+                }
+            }),
+        });
+        inner.trace_hook_ctx = None;
+        // Caller handle epoch word.
+        unsafe {
+            *((caller + 8) as *mut u64) = epoch;
+        }
+    }
+    Ok(())
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -1609,26 +1743,102 @@ impl Sim {
             .find(|r| r.comp == comp)
             .ok_or_else(|| format!("bind_raw: comp {comp} has no descriptor"))?;
         let (instance, layouts, desc) = (raw.instance, raw.layouts, raw.desc);
-        let md = desc
-            .methods
-            .iter()
-            .find(|m| m.name == method)
-            .ok_or_else(|| {
-                format!("bind_raw: {}.{method} not in descriptor", desc.mangled)
-            })?;
-        let (call, rdy) = match (md.call, md.rdy) {
-            (Some(c), Some(r)) => (c, r),
-            _ => {
-                return Err(format!(
-                    "bind_raw: {}.{method} trampolines missing",
-                    desc.mangled
-                ))
-            }
-        };
-        let cell_word = read_u64(caller);
-        if cell_word == 0 {
-            return Err("bind_raw: caller cell not constructed".to_string());
+        __cl_bind_raw_entry(
+            caller, instance, layouts, desc, self.id, comp, method, index,
+            arg_size, ret_size,
+        )
+    }
+
+    /// Generic host `add_named` (batch 11a): copy the
+    /// constructed canonical instance bytes at `comp`
+    /// into arena storage of `desc.instance_size`,
+    /// register descriptor-only, and write the 16-byte
+    /// `{entry, epoch}` handle at `out`. The arena
+    /// instance sits behind a fake `Rc<RefCell<T>>`
+    /// header with a pinned strong count, so typed
+    /// borrow returns the instance and typed drop
+    /// never drops it as `T`; compiled borrow/clone
+    /// touch only the raw prefix.
+    #[doc(hidden)]
+    pub fn __cl_add_raw_handle(
+        &mut self,
+        name: &str,
+        comp: u64,
+        layouts: u64,
+        desc: &'static crate::RawCompDesc,
+        out: u64,
+    ) -> Result<(), String> {
+        if desc.instance_size == 0 {
+            return Err(format!(
+                "{}: descriptor instance size uncovered",
+                desc.mangled
+            ));
         }
+        // Arena layout: a fake Rc<RefCell<T>> header
+        // (strong/weak counters + borrow flag) in front
+        // of the instance bytes, so the entry's typed
+        // tail `rc` can point at it: typed
+        // `CompHandle<T>::borrow` then returns the arena
+        // instance itself, and typed drop decrements a
+        // pinned strong count that never reaches zero
+        // (the instance is arena-owned, never dropped
+        // as T). A plain dummy Rc<RefCell<()>> tail
+        // segfaults on typed drop, which interprets it
+        // as Rc<RefCell<T>> and drops a phantom T.
+        let words = 3 + (desc.instance_size as usize).div_ceil(8);
+        let arena: &'static mut [u64] =
+            Box::leak(vec![0u64; words].into_boxed_slice());
+        arena[0] = (usize::MAX / 4) as u64; // pinned strong
+        arena[1] = 1; // weak
+        arena[2] = 0; // RefCell borrow flag
+        let instance = arena.as_mut_ptr() as u64 + 24;
+        // SAFETY: comp points at the constructed
+        // canonical instance value (compiled wiring);
+        // arena tail is instance_size bytes, 8-aligned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                comp as *const u8,
+                instance as *mut u8,
+                desc.instance_size as usize,
+            );
+        }
+        let id = self.__cl_add_raw_named(name, instance, layouts, desc)?;
+        // SAFETY: rc data pointer is arena+16 (the
+        // RefCell word); counters at arena+0/+8 per Rc
+        // layout. Strong count is pinned, so this Rc
+        // (and typed reinterpretations of it) never
+        // drops the instance.
+        let rc = unsafe {
+            Rc::from_raw((arena.as_mut_ptr() as u64 + 16) as *const RefCell<()>)
+        };
+        let handle = CompHandle::<()> {
+            entry: Rc::new(CompEntry {
+                instance,
+                sim: self.id,
+                id: id as u64,
+                descriptor: Cell::new(
+                    desc as *const crate::RawCompDesc as u64,
+                ),
+                epoch: 0,
+                rc,
+            }),
+            epoch: 0,
+        };
+        // SAFETY: out is the compiled handle slot.
+        unsafe {
+            std::ptr::write(out as *mut CompHandle<()>, handle);
+        }
+        Ok(())
+    }
+
+    /// Generic host `declare_external` (batch 11a):
+    /// table form over the caller handle address; the
+    /// binding entry's typed target is the authority,
+    /// exactly as typed `declare_external`.
+    #[doc(hidden)]
+    pub fn __cl_declare_external_raw(&mut self, caller: u64) {
+        let cell_word = read_u64(caller);
+        assert!(cell_word != 0, "declare_external: caller cell not constructed");
         // SAFETY: see __cl_add_raw_named caller cells.
         let cell = unsafe {
             Rc::increment_strong_count(
@@ -1636,78 +1846,25 @@ impl Sim {
             );
             Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
         };
-        register_bound_caller(&(cell.clone() as Rc<dyn CallerState>));
-        {
-            let mut inner = cell.borrow_mut();
-            assert!(
-                inner.taps.is_empty(),
-                "bind: rebinding a tapped caller interface; drop the TapReceiver first"
-            );
-            let epoch = inner.raw.epoch + 1;
-            inner.raw = crate::RawBinding {
-                bound: 1,
-                epoch,
-                instance,
-                call_trampoline: call as *const () as usize as u64,
-                rdy_trampoline: rdy as *const () as usize as u64,
-                desc: layouts,
-                sim: self.id,
-                comp: comp as u64,
-                index: index.map(|i| i as i64).unwrap_or(-1),
-                arg_size,
-                ret_size,
-                descriptor: desc as *const crate::RawCompDesc as u64,
-                flags: crate::RAW_FLAG_FRONTEND_TRAMPOLINE,
-                ..crate::RawBinding::default()
-            };
-            inner.target = Some(Target {
-                sim: self.id,
-                comp,
-                method: method.to_string(),
-                index,
-            });
-            inner.rdy_fn = None;
-            inner.call_fn = None;
-            inner.declared = None;
-            inner.contract = None;
-            // Trace metadata from the leaf tables
-            // (batch 10c/10d): describe expands, sample
-            // interprets over the value bytes.
-            let arg_leaves = md.arg_leaves;
-            let ret_leaves = md.ret_leaves;
-            inner.trace_meta = Some(MethodTraceMeta {
-                arg_describe: Rc::new(move |path, out| {
-                    crate::trace::raw_leaves_describe(arg_leaves, path, &[], out)
-                }),
-                ret_describe: Rc::new(move |path, out| {
-                    crate::trace::raw_leaves_describe(ret_leaves, path, &[], out)
-                }),
-                arg_sample: Rc::new(move |a: &(), out| {
-                    for leaf in arg_leaves {
-                        crate::trace::raw_leaf_sample(
-                            leaf,
-                            a as *const () as u64,
-                            out,
-                        );
-                    }
-                }),
-                ret_sample: Rc::new(move |r: &(), out| {
-                    for leaf in ret_leaves {
-                        crate::trace::raw_leaf_sample(
-                            leaf,
-                            r as *const () as u64,
-                            out,
-                        );
-                    }
-                }),
-            });
-            inner.trace_hook_ctx = None;
-            // Caller handle epoch word.
-            unsafe {
-                *((caller + 8) as *mut u64) = epoch;
-            }
+        let target = cell
+            .borrow()
+            .target
+            .clone()
+            .expect("declare_external on an unbound Caller; bind first");
+        assert!(
+            self.schedule.is_none(),
+            "declare_external after elaborate()"
+        );
+        assert!(
+            target.sim == self.id,
+            "declare_external: caller bound in a different Sim"
+        );
+        if self.externals.iter().any(|t| t == &target) {
+            return;
         }
-        Ok(())
+        self.externals.push(target);
+        self.external_states
+            .push(cell as Rc<dyn crate::CallerState>);
     }
 
     /// Once/commit actions executing through raw exec

@@ -47,6 +47,8 @@ pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
     parse_trace_range_spec, ExternalId, MethodRef, Sim,
 };
+#[doc(hidden)]
+pub use sim::__cl_bind_raw_entry;
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
 pub use tap::{TapQueue, TapRecorder};
@@ -1089,6 +1091,7 @@ pub const RAW_SIM_VERSION: u64 = 1;
 /// `name` is the base type name (typed registrar name);
 /// `mangled` is the frontend specialization name.
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub struct RawCompDesc {
     pub name: &'static str,
     pub mangled: &'static str,
