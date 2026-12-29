@@ -133,6 +133,77 @@ budget-wide for batches; it composes with the proof cache
 through `SolverConfig`; sby refinement legs and Lean run
 as before.
 
+### Proof certificates
+
+A discharge can carry independently checkable evidence
+instead of resting on the engine pair alone
+(`crate::cert`, schema `ratchet.proof-cert/1`):
+
+```rust
+let cfg = SolverConfig::from_env()?;
+let cert = certify_query(&cfg, "bool-unsat", &query)?;
+let report = check_certificate(&cert, Some(&query));
+assert!(report.checked(), "{}", report.summary());
+let json = cert.to_json();
+let back = ProofCertificate::from_json(&json)?;
+```
+
+The certificate binds by SHA-256 the exact SMT-LIB query
+text, the counted verdict, every engine leg (kind,
+program, argv, version, verdict, proof-cache provenance),
+and its evidence. Pair-required counting is unchanged: a
+certificate never upgrades a single definite leg under
+pair policy, definite disagreement is a hard failure at
+capture and at check, and an Unknown verdict refuses
+certification by name. Tampered query/proof/Lean text
+fails the hash binding at import; wrong schema and
+unknown fields refuse by name.
+
+Evidence routes, by verdict:
+
+- SAT: the model, checked by concrete replay against
+  the query's assertions. Replay needs the originating
+  `Query`; a certificate checked without it is
+  `Unchecked`, named — the model is hash-bound but not
+  replayed. Quantified/datatype asserts refuse replay
+  by name.
+- UNSAT: captured proof text (cvc5 Alethe, z3 native).
+  The in-tree Alethe checker verifies the
+  propositional/equality fragment step by step:
+  assumptions must be query asserts consumed once each,
+  resolution is chain-checked pivot by pivot,
+  reordering/contraction set-checked, `symm`/`trans`/
+  `refl` shape-checked, boolean tautology rules
+  brute-force checked over the clause's atoms, and the
+  final step must derive the empty clause. Any
+  `trust`/`undefined`/unknown/theory step makes the leg
+  `Unchecked`, named by rule and count — the pinned cvc5
+  emits `undefined` steps for BV theory lemmas, so a
+  general BV proof is recorded, not claimed checked.
+  Z3 native proofs have no in-tree checker and are
+  recorded-unchecked, named.
+- UNSAT over Int/Bool: a Lean export (theorem `False`
+  from the asserts, `omega` / Bool case split) attaches
+  at capture; `check_certificate_with_lean` kernel-checks
+  it and gates `#print axioms` to {propext,
+  Classical.choice, Quot.sound}. BV sorts refuse the
+  export by name (`bv_decide` rests on a native axiom
+  outside that gate), as do datatype/spec/quantifier/
+  div-mod forms. Absent Lean is a named unchecked
+  reason, never a pass.
+
+`Checked` only when an evidence route fully verifies;
+`Unchecked` when the verdict stands on the engine pair
+with the reason named; `Failed` on any binding,
+agreement, replay, or proof-step violation. Signoff
+folds certificates in via `add_certificate`: checked
+under pair policy is `Proven`, checked-single and
+unchecked-pair are `Bounded` with the unchecked reasons
+in the assumption ledger, failed is `Failed`. The
+`ratchet-cert-check [--lean[=PROGRAM]] CERT.json [...]`
+binary checks certificate files standalone (exit 0
+checked, 1 unchecked, 2 failed/refused).
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
@@ -2482,7 +2553,7 @@ entry conditions; and the Unknown / failed / refused
 census. Adapters fold existing reports in
 (`add_ic3`/`add_cegar`/`add_parametric`/`add_info_flow`/
 `add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
-`add_fault`/`add_coverage`/`add_contract`), ledgering the
+`add_fault`/`add_coverage`/`add_contract`/`add_certificate`), ledgering the
 assumptions those reports name automatically. Bounded-only
 verdicts (mutation kill, fault class, bounded
 noninterference) and axiom-assumed ensures stay distinct

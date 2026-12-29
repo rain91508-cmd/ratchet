@@ -1787,3 +1787,28 @@ fn guide_inv_synth_example() {
     .unwrap();
     assert!(synth.proven(), "{}", synth.summary());
 }
+
+#[test]
+fn guide_proof_certificate_example() {
+    // docs/FORMAL_GUIDE.md "Proof certificates": capture,
+    // independently check, JSON roundtrip.
+    use ratchet_formal::cert::{
+        certify_query, check_certificate, ProofCertificate,
+    };
+    if !solver_gate("guide_proof_certificate_example") {
+        return;
+    }
+    let a = Expr::bool_var("a");
+    let b = Expr::bool_var("b");
+    let mut query = Query::new();
+    query.assert(Expr::or(vec![a.clone(), b.clone()]));
+    query.assert(a.not());
+    query.assert(b.not());
+    let cfg = SolverConfig::from_env().expect("env config");
+    let cert = certify_query(&cfg, "bool-unsat", &query).expect("certify");
+    let report = check_certificate(&cert, Some(&query));
+    assert!(report.checked(), "{}", report.summary());
+    let json = cert.to_json();
+    let back = ProofCertificate::from_json(&json).expect("parse");
+    assert_eq!(back, cert);
+}

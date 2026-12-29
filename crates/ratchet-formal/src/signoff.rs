@@ -8,7 +8,7 @@
 //! A bundle is data. Callers add obligations directly or
 //! through adapters from the existing report types
 //! (IC3/CEGAR/parametric/info-flow/float/closure/vacuity/
-//! mutation/fault/coverage/contract); assumptions named by
+//! mutation/fault/coverage/contract/certificate); assumptions named by
 //! those reports enter the ledger automatically, owned by
 //! the obligation that depends on them. Nothing is
 //! silently dropped: an Unknown, a refusal, a bounded-only
@@ -33,6 +33,7 @@
 //! never a silent pick.
 
 use crate::cegar::{CegarReport, CegarVerdict};
+use crate::cert::{CertCheckReport, CertCheckStatus, ProofCertificate};
 use crate::closure::{ClosureReport, ClosureStatus};
 use crate::contract::ContractProof;
 use crate::coverage::CoverReport;
@@ -808,6 +809,50 @@ impl SignoffBundle {
                 name,
                 SignoffLedgerStatus::Assumed,
                 "caller-site requires residue the discharge is conditional on",
+                Some(name),
+            );
+        }
+        self
+    }
+
+    /// Fold a proof certificate + its independent check in.
+    /// Checked evidence under pair policy is Proven;
+    /// checked evidence under explicit single policy and
+    /// unchecked pair evidence are Bounded (signoff-ready,
+    /// never Clean, reason in the detail); a failed check
+    /// is Failed. Unchecked reasons also enter the ledger
+    /// as assumptions the verdict is modulo.
+    pub fn add_certificate(
+        &mut self,
+        name: &str,
+        cert: &ProofCertificate,
+        check: &CertCheckReport,
+    ) -> &mut Self {
+        let status = match check.status {
+            CertCheckStatus::Checked if cert.policy == "pair" => {
+                SignoffObligationStatus::Proven
+            }
+            CertCheckStatus::Checked | CertCheckStatus::Unchecked => {
+                SignoffObligationStatus::Bounded
+            }
+            CertCheckStatus::Failed => SignoffObligationStatus::Failed,
+        };
+        let mut obligation = SignoffObligation::new(
+            name,
+            "proof-cert",
+            status,
+            &format!("{}; {}", cert.summary(), check.summary()),
+        );
+        obligation.engines = cert.legs.iter().map(|l| l.engine.clone()).collect();
+        obligation.cached_legs = cert.legs.iter().filter(|l| l.cached).count();
+        self.add_obligation(obligation);
+        for reason in &check.unchecked_reasons {
+            self.ledger_entry(
+                SignoffLedgerKind::Assumption,
+                &format!("unchecked evidence: {reason}"),
+                name,
+                SignoffLedgerStatus::Assumed,
+                "certificate evidence not independently checked; verdict rests on the engine pair",
                 Some(name),
             );
         }

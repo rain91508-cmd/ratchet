@@ -6,6 +6,7 @@
 
 pub mod array;
 pub mod buchi;
+pub mod cert;
 pub mod cegar;
 pub mod code_coverage;
 pub mod cex;
@@ -48,6 +49,11 @@ pub use array::{
     check_arr_sat, check_arr_sat_with, prove_arr, prove_arr_with, ArrExpr, ArrPred,
     ArrReport, ArrSort, ArrValue, ArrVerdict, BindSort, ElemExpr, ElemSort, ScalarExpr,
     ScalarSort, Value,
+};
+pub use cert::{
+    certify_query, certify_smtlib, check_certificate, check_certificate_with_lean,
+    check_lean_text, lean_export_query, sha256_hex, CertCheckReport, CertCheckStatus,
+    CertLeg, CertVerdict, ProofCertificate,
 };
 pub use cegar::{
     cone_of_influence, prove_safety_cegar, prove_safety_cegar_with,
