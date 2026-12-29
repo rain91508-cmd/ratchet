@@ -1144,6 +1144,7 @@ static void sample_probes(ClSim *sim) {
 }
 
 typedef int32_t (*ClosureFn)(uint64_t ctx, uint64_t dummy);
+static void refresh_tap_cycles(ClSim *sim);
 static void tick_sim(ClSim *sim, int has_closure, uint64_t closure_ctx,
                      uint64_t closure_fn) {
   if (!sim->elaborated) cl_host_fatal("Sim::tick before elaborate()");
@@ -1154,6 +1155,7 @@ static void tick_sim(ClSim *sim, int has_closure, uint64_t closure_ctx,
         "interface");
   check_bindings_unchanged(sim);
   refresh_trace_gate(sim);
+  refresh_tap_cycles(sim);
   for (uint32_t ci = 0; ci < sim->n_comps; ci++)
     run_trampoline(sim->comps[ci].desc->auto_commit_fn, &sim->comps[ci],
                    "auto_commit");
@@ -1307,6 +1309,242 @@ void __cl_host_trace_finish(void *sim_addr, uint8_t *out) {
     memcpy(out, &tag, 4);
     write_string(out + 8, err);
   }
+}
+
+/* Host trace-range ops: compiled Sim::trace_range /
+ * trace_range_clear / trace_ranges_from_spec /
+ * trace_range_from_env (seeded TB entry methods). Result
+ * outs are canonical ClRes: tag u32 at 0, payload at 8
+ * (bool byte, or String header for the error). */
+void __cl_host_trace_range(void *sim_addr, uint64_t start, uint64_t stop) {
+  ClSim *sim = cl_sim_at(sim_addr);
+  uint64_t ranges[2] = {start, stop};
+  char err[512];
+  err[0] = 0;
+  if (cl_sim_trace_set_ranges(sim, ranges, 1, err, sizeof(err)))
+    cl_host_fatal("%s", err);
+}
+void __cl_host_trace_range_clear(void *sim_addr) {
+  ClSim *sim = cl_sim_at(sim_addr);
+  char err[64];
+  cl_sim_trace_set_ranges(sim, NULL, 0, err, sizeof(err));
+}
+/* Parse "start:stop,..." exactly as ratchet's
+ * parse_trace_range_spec; on error writes the message
+ * into err and returns nonzero. */
+static int parse_trace_spec(const char *spec, uint64_t **ranges_out,
+                            uint32_t *n_out, char *err, size_t err_len) {
+  uint64_t *ranges = NULL;
+  uint32_t n = 0, cap = 0;
+  const char *p = spec;
+  for (;;) {
+    const char *comma = strchr(p, ',');
+    size_t part_len = comma ? (size_t)(comma - p) : strlen(p);
+    char *part = xmalloc(part_len + 1);
+    memcpy(part, p, part_len);
+    part[part_len] = 0;
+    /* trim */
+    char *t = part;
+    while (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r') t++;
+    char *end = t + strlen(t);
+    while (end > t && (end[-1] == ' ' || end[-1] == '\t' ||
+                       end[-1] == '\n' || end[-1] == '\r'))
+      *--end = 0;
+    if (*t) {
+      char *colon = strchr(t, ':');
+      if (!colon) {
+        snprintf(err, err_len, "trace range \"%s\": expected start:stop", t);
+        free(part);
+        free(ranges);
+        return 1;
+      }
+      *colon = 0;
+      uint64_t bounds[2];
+      const char *sides[2] = {t, colon + 1};
+      for (int i = 0; i < 2; i++) {
+        const char *s = sides[i];
+        while (*s == ' ' || *s == '\t') s++;
+        char *e = (char *)s + strlen(s);
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (!*s) {
+          bounds[i] = i == 0 ? 0 : UINT64_MAX;
+        } else {
+          char *ep = NULL;
+          unsigned long long v = strtoull(s, &ep, 10);
+          if (!ep || *ep || s[0] == '-') {
+            snprintf(err, err_len,
+                     "trace range \"%s:%s\": bad cycle number \"%s\"", t,
+                     colon + 1, s);
+            free(part);
+            free(ranges);
+            return 1;
+          }
+          bounds[i] = v;
+        }
+      }
+      if (bounds[0] >= bounds[1]) {
+        snprintf(err, err_len,
+                 "trace range \"%s:%s\": start %llu must be < stop %llu "
+                 "([start, stop))",
+                 t, colon + 1, (unsigned long long)bounds[0],
+                 (unsigned long long)bounds[1]);
+        free(part);
+        free(ranges);
+        return 1;
+      }
+      if (n == cap) {
+        cap = cap ? cap * 2 : 4;
+        ranges = xrealloc(ranges, cap * 2 * sizeof(uint64_t));
+      }
+      ranges[2 * n] = bounds[0];
+      ranges[2 * n + 1] = bounds[1];
+      n++;
+    }
+    free(part);
+    if (!comma) break;
+    p = comma + 1;
+  }
+  *ranges_out = ranges;
+  *n_out = n;
+  return 0;
+}
+static void write_res_unit_string(uint8_t *out, const char *err) {
+  memset(out, 0, 40);
+  if (!err) return;
+  uint32_t tag = 1;
+  memcpy(out, &tag, 4);
+  write_string(out + 8, err);
+}
+void __cl_host_trace_ranges_from_spec(void *sim_addr, const uint8_t *ptr,
+                                      uint64_t len, uint8_t *out) {
+  ClSim *sim = cl_sim_at(sim_addr);
+  char *spec = xmalloc(len + 1);
+  memcpy(spec, ptr, len);
+  spec[len] = 0;
+  uint64_t *ranges = NULL;
+  uint32_t n = 0;
+  char err[1024];
+  err[0] = 0;
+  if (parse_trace_spec(spec, &ranges, &n, err, sizeof(err))) {
+    write_res_unit_string(out, err);
+  } else {
+    char serr[512];
+    serr[0] = 0;
+    if (cl_sim_trace_set_ranges(sim, ranges, n, serr, sizeof(serr)))
+      write_res_unit_string(out, serr);
+    else
+      write_res_unit_string(out, NULL);
+  }
+  free(ranges);
+  free(spec);
+}
+void __cl_host_trace_range_from_env(void *sim_addr, uint8_t *out) {
+  ClSim *sim = cl_sim_at(sim_addr);
+  memset(out, 0, 40);
+  const char *spec = getenv("RATCHET_TRACE_RANGE");
+  if (!spec) return; /* Ok(false) */
+  uint64_t *ranges = NULL;
+  uint32_t n = 0;
+  char err[1024];
+  err[0] = 0;
+  char full[1200];
+  if (parse_trace_spec(spec, &ranges, &n, err, sizeof(err))) {
+    snprintf(full, sizeof(full), "RATCHET_TRACE_RANGE: %s", err);
+    write_res_unit_string(out, full);
+  } else {
+    char serr[512];
+    serr[0] = 0;
+    if (cl_sim_trace_set_ranges(sim, ranges, n, serr, sizeof(serr))) {
+      snprintf(full, sizeof(full), "RATCHET_TRACE_RANGE: %s", serr);
+      write_res_unit_string(out, full);
+    } else {
+      out[8] = 1; /* Ok(true) */
+    }
+  }
+  free(ranges);
+}
+
+/* Host monitor taps: Sim::tap / TapReceiver::drain.
+ * Receiver blob (64 B): ctx pointer at 0, name String
+ * header at 16. Ctx words: {buf, len, cap, arg_size,
+ * ret_size, cycle, event_size}; the compiled
+ * __cl_tap_pre/__cl_tap_post hooks maintain the queue.
+ * Cycle words refresh at each tick. */
+extern uint64_t __cl_tap_pre(uint64_t ctx, uint64_t entry, uint64_t args);
+extern void __cl_tap_post(uint64_t ctx, uint64_t entry, uint64_t state,
+                          uint64_t ret);
+typedef struct {
+  ClSim *sim;
+  uint8_t *ctx;
+} TapReg;
+static TapReg *tap_regs;
+static uint32_t n_tap_regs, cap_tap_regs;
+static void refresh_tap_cycles(ClSim *sim) {
+  for (uint32_t i = 0; i < n_tap_regs; i++)
+    if (tap_regs[i].sim == sim) wr64(tap_regs[i].ctx + 40, sim->cycle);
+}
+void __cl_host_sim_tap(void *sim_addr, void *caller_addr,
+                       const uint8_t *name_ptr, uint64_t name_len,
+                       uint8_t *out, uint64_t arg_size, uint64_t ret_size) {
+  ClSim *sim = cl_sim_at(sim_addr);
+  uint8_t *cell = (uint8_t *)(uintptr_t)rd64(caller_addr);
+  if (!cell) cl_host_fatal("Sim::tap on an unbound Caller; bind first");
+  uint8_t *entry = cell + ENTRY_OFFSET;
+  if (!rd64(entry)) cl_host_fatal("Sim::tap on an unbound Caller; bind first");
+  if (rd64(entry + 48) != sim->id)
+    cl_host_fatal("Sim::tap: caller bound in a different Sim");
+  uint64_t event_size = 8 + ((arg_size + 7) & ~7ULL) +
+                        ((ret_size + 7) & ~7ULL);
+  uint8_t *ctx = cl_host_alloc(56, 8);
+  memset(ctx, 0, 56);
+  wr64(ctx + 24, arg_size);
+  wr64(ctx + 32, ret_size);
+  wr64(ctx + 40, sim->cycle);
+  wr64(ctx + 48, event_size);
+  if (rd64(entry + 120))
+    cl_host_fatal("Sim::tap: caller already has a tap installed");
+  wr64(entry + 112, (uint64_t)(uintptr_t)ctx);
+  wr64(entry + 120, (uint64_t)(uintptr_t)(void *)__cl_tap_pre);
+  wr64(entry + 128, (uint64_t)(uintptr_t)(void *)__cl_tap_post);
+  if (n_tap_regs == cap_tap_regs) {
+    cap_tap_regs = cap_tap_regs ? cap_tap_regs * 2 : 16;
+    tap_regs = xrealloc(tap_regs, cap_tap_regs * sizeof(TapReg));
+  }
+  tap_regs[n_tap_regs].sim = sim;
+  tap_regs[n_tap_regs].ctx = ctx;
+  n_tap_regs++;
+  memset(out, 0, 64);
+  wr64(out, (uint64_t)(uintptr_t)ctx);
+  char *name = xmalloc(name_len + 1);
+  memcpy(name, name_ptr, name_len);
+  name[name_len] = 0;
+  write_string(out + 16, name);
+  free(name);
+}
+void __cl_host_tap_drain(void *recv_addr, uint8_t *out,
+                         uint64_t event_size, uint64_t arg_size,
+                         uint64_t ret_size) {
+  (void)arg_size;
+  (void)ret_size;
+  uint8_t *ctx = (uint8_t *)(uintptr_t)rd64(recv_addr);
+  if (!ctx) cl_host_fatal("TapReceiver::drain on an empty receiver");
+  uint64_t buf = rd64(ctx);
+  uint64_t len = rd64(ctx + 8);
+  uint64_t cap = rd64(ctx + 16);
+  if (rd64(ctx + 48) != event_size)
+    cl_host_fatal("TapReceiver::drain event size mismatch");
+  /* Canonical Vec header {cap, ptr, len}; queue buffer
+   * ownership transfers to the Vec. */
+  wr64(out, cap);
+  wr64(out + 8, buf ? buf : 8);
+  wr64(out + 16, len);
+  wr64(ctx, 0);
+  wr64(ctx + 8, 0);
+  wr64(ctx + 16, 0);
+}
+uint64_t __cl_host_tap_len(void *recv_addr) {
+  uint8_t *ctx = (uint8_t *)(uintptr_t)rd64(recv_addr);
+  return ctx ? rd64(ctx + 8) : 0;
 }
 
 /* ---- Rust format! subset (port of formatRust) ---- */

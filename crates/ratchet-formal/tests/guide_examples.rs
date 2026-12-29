@@ -1622,3 +1622,26 @@ fn guide_temporal_coverage_example() {
     assert!(g.has_uncovered_temporal());
     assert_eq!(g.uncovered_temporal_targets()[0].label, "handshake_tp.grant_2_3");
 }
+
+#[test]
+fn guide_array_example() {
+    // docs/FORMAL_GUIDE.md "Arrays": read-over-write.
+    use ratchet_formal::array::{
+        prove_arr, ArrExpr, ArrPred, ArrSort, ScalarExpr, ScalarSort,
+    };
+    if !solver_gate("guide_array_example") {
+        return;
+    }
+    let mem = ArrSort::new(ScalarSort::Bv(8), ScalarSort::Bv(8));
+    let a = ArrExpr::var("a", mem);
+    let i = ScalarExpr::var("i", ScalarSort::Bv(8));
+    let goal = ArrPred::eq(
+        ScalarExpr::select(
+            ArrExpr::store(a, i.clone(), ScalarExpr::bv(7, 8)),
+            i,
+        ),
+        ScalarExpr::bv(7, 8),
+    );
+    let report = prove_arr(&[], &goal).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}

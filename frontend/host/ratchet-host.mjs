@@ -434,6 +434,23 @@ export class RatchetHost {
         host.hostElaborate(Number(sim), Number(out)),
       __cl_host_trace_finish: (sim, out) =>
         host.hostTraceFinish(Number(sim), Number(out)),
+      __cl_host_trace_range: (sim, start, stop) =>
+        host.traceSetRanges(host.simAt(Number(sim)),
+          [[Number(start), Number(stop)]]),
+      __cl_host_trace_range_clear: (sim) =>
+        host.traceSetRanges(host.simAt(Number(sim)), []),
+      __cl_host_trace_ranges_from_spec: (sim, ptr, len, out) =>
+        host.hostTraceRangesFromSpec(Number(sim), Number(ptr),
+          Number(len), Number(out)),
+      __cl_host_trace_range_from_env: (sim, out) =>
+        host.hostTraceRangeFromEnv(Number(sim), Number(out)),
+      __cl_host_sim_tap: (sim, caller, namePtr, nameLen, out, argSize, retSize) =>
+        host.hostSimTap(Number(sim), Number(caller), Number(namePtr),
+          Number(nameLen), Number(out), Number(argSize), Number(retSize)),
+      __cl_host_tap_drain: (recv, out, eventSize, argSize, retSize) =>
+        host.hostTapDrain(Number(recv), Number(out), Number(eventSize),
+          Number(argSize), Number(retSize)),
+      __cl_host_tap_len: (recv) => BigInt(host.hostTapLen(Number(recv))),
       __cl_host_tick: (sim) => host.tickSim(host.simAt(Number(sim)), null),
       // std::env::var: (name_ptr, name_len, out_string) ->
       // 0 Ok / 1 NotPresent / 2 NotUnicode. Node's
@@ -991,6 +1008,7 @@ export class RatchetHost {
     }
     this.checkBindingsUnchanged(sim);
     this.refreshTraceGate(sim);
+    for (const ctx of sim.taps ?? []) this.writeU64(ctx + 40, sim.cycle);
     // COMMIT
     for (const comp of sim.comps) {
       if (comp.desc.auto_commit_symbol) {
@@ -1401,6 +1419,124 @@ export class RatchetHost {
       this.dv().setUint32(out, 1, true);
       this.writeString(out + 8, e.message);
     }
+  }
+
+  // Parse "start:stop,..." as ratchet's
+  // parse_trace_range_spec; throws Error with its message.
+  parseTraceSpec(spec) {
+    const ranges = [];
+    for (const raw of spec.split(',')) {
+      const part = raw.trim();
+      if (!part) continue;
+      const colon = part.indexOf(':');
+      if (colon < 0) {
+        throw new Error(`trace range "${part}": expected start:stop`);
+      }
+      const bound = (s, dflt) => {
+        const t = s.trim();
+        if (!t) return dflt;
+        if (!/^\d+$/.test(t)) {
+          throw new Error(
+            `trace range "${part}": bad cycle number "${t}"`);
+        }
+        return Number(t);
+      };
+      const start = bound(part.slice(0, colon), 0);
+      const stop = bound(part.slice(colon + 1), Number.MAX_SAFE_INTEGER);
+      if (start >= stop) {
+        throw new Error(
+          `trace range "${part}": start ${start} must be < stop ${stop} ([start, stop))`);
+      }
+      ranges.push([start, stop]);
+    }
+    return ranges;
+  }
+
+  hostTraceRangesFromSpec(simAddr, ptr, len, out) {
+    const sim = this.simAt(simAddr);
+    this.u8().fill(0, out, out + 40);
+    try {
+      const spec = new TextDecoder().decode(this.readBytes(ptr, len));
+      this.traceSetRanges(sim, this.parseTraceSpec(spec));
+    } catch (e) {
+      this.dv().setUint32(out, 1, true);
+      this.writeString(out + 8, e.message);
+    }
+  }
+
+  hostTraceRangeFromEnv(simAddr, out) {
+    const sim = this.simAt(simAddr);
+    this.u8().fill(0, out, out + 40);
+    const envMap = this.envMap ??
+      (typeof process !== 'undefined' ? process.env : undefined);
+    const spec = envMap?.RATCHET_TRACE_RANGE;
+    if (spec === undefined) return; // Ok(false)
+    try {
+      this.traceSetRanges(sim, this.parseTraceSpec(String(spec)));
+      this.u8()[out + 8] = 1; // Ok(true)
+    } catch (e) {
+      this.dv().setUint32(out, 1, true);
+      this.writeString(out + 8, `RATCHET_TRACE_RANGE: ${e.message}`);
+    }
+  }
+
+  // Monitor taps: receiver blob ctx pointer at 0, name
+  // String header at 16. Ctx words {buf, len, cap,
+  // arg_size, ret_size, cycle, event_size}; compiled
+  // __cl_tap_pre/post hooks maintain the queue.
+  hostSimTap(simAddr, callerAddr, namePtr, nameLen, out, argSize, retSize) {
+    const sim = this.simAt(simAddr);
+    const cell = this.readU64(callerAddr);
+    if (!cell) throw new Error('Sim::tap on an unbound Caller; bind first');
+    const entry = cell + ENTRY_OFFSET;
+    if (!this.readU64(entry)) {
+      throw new Error('Sim::tap on an unbound Caller; bind first');
+    }
+    if (this.readU64(entry + 48) !== sim.id) {
+      throw new Error('Sim::tap: caller bound in a different Sim');
+    }
+    if (this.readU64(entry + 120)) {
+      throw new Error('Sim::tap: caller already has a tap installed');
+    }
+    const eventSize = 8 + ((argSize + 7) & ~7) + ((retSize + 7) & ~7);
+    const ctx = this.alloc(56, 8);
+    this.u8().fill(0, ctx, ctx + 56);
+    this.writeU64(ctx + 24, argSize);
+    this.writeU64(ctx + 32, retSize);
+    this.writeU64(ctx + 40, sim.cycle);
+    this.writeU64(ctx + 48, eventSize);
+    this.writeU64(entry + 112, ctx);
+    this.writeU64(entry + 120, this.fnIndex('__cl_tap_pre'));
+    this.writeU64(entry + 128, this.fnIndex('__cl_tap_post'));
+    (sim.taps ??= []).push(ctx);
+    this.u8().fill(0, out, out + 64);
+    this.writeU64(out, ctx);
+    const name = new TextDecoder().decode(this.readBytes(namePtr, nameLen));
+    this.writeString(out + 16, name);
+  }
+
+  hostTapDrain(recvAddr, out, eventSize, argSize, retSize) {
+    void argSize;
+    void retSize;
+    const ctx = this.readU64(recvAddr);
+    if (!ctx) throw new Error('TapReceiver::drain on an empty receiver');
+    if (this.readU64(ctx + 48) !== eventSize) {
+      throw new Error('TapReceiver::drain event size mismatch');
+    }
+    const buf = this.readU64(ctx);
+    const len = this.readU64(ctx + 8);
+    const cap = this.readU64(ctx + 16);
+    this.writeU64(out, cap);
+    this.writeU64(out + 8, buf || 8);
+    this.writeU64(out + 16, len);
+    this.writeU64(ctx, 0);
+    this.writeU64(ctx + 8, 0);
+    this.writeU64(ctx + 16, 0);
+  }
+
+  hostTapLen(recvAddr) {
+    const ctx = this.readU64(recvAddr);
+    return ctx ? this.readU64(ctx + 8) : 0;
   }
 }
 

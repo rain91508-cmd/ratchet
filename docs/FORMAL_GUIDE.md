@@ -1539,6 +1539,48 @@ comparison, and min/max over patterns. Other rounding
 modes and formats are solver-only; the evaluator refuses
 them by name rather than approximating.
 
+## Arrays (`crate::array`)
+
+Unbounded memory as a formal surface, via the SMT-LIB
+array theory (`QF_ABV` / `QF_ALIA` / `QF_AX`, mixed
+`QF_AUFBVLIA`, `ALL` when quantified). The encoder
+unrolls fixed-size arrays per element -- exact at a known
+capacity, silent about every other address -- so "this
+memory, at every address" is stated here: `ArrExpr` /
+`ArrPred` over scalar index/element sorts (Bool / Int /
+bitvector; elements may be nested arrays for banked
+memories), `select` / `store` / `constant`, extensional
+array equality, and quantified predicates over indices.
+`prove_arr(assumptions, goal)` discharges the negation
+pair-required under the usual solver configuration,
+capability gate (array theory probed per engine), and
+proof cache; assumptions are named in the report.
+
+```rust
+let mem = ArrSort::new(ScalarSort::Bv(8), ScalarSort::Bv(8));
+let a = ArrExpr::var("a", mem);
+let i = ScalarExpr::var("i", ScalarSort::Bv(8));
+let goal = ArrPred::eq(
+    ScalarExpr::select(
+        ArrExpr::store(a, i.clone(), ScalarExpr::bv(7, 8)), i),
+    ScalarExpr::bv(7, 8));
+let report = prove_arr(&[], &goal)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Boundaries, named: no `map`/`lambda` (engine extensions
+differ) -- elementwise transforms are quantified select
+equations; structural parameters (a family length that
+unrolls slots) remain encoder config specialization,
+proved per instantiation -- this surface quantifies over
+addresses, not shapes. Concrete evaluation is exact over
+a finite-map value (default plus stored entries) and is
+the differential oracle on finite domains; quantified
+predicates refuse in the evaluator rather than sampling.
+Counterexample models carry scalar assignments only
+(array values have no portable model spelling), so replay
+is `None` when a predicate needs an array value.
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):
@@ -1931,8 +1973,15 @@ branch = both arms of every
 `ite` in a design expression, counted only when reached
 (an `ite` in an untaken arm is not reached that tick);
 condition = true/false outcome of every `and`/`or`/
-`implies` operand under the same reachability rule
-(operand outcomes, not full MC/DC); toggle = per-bit
+`implies` operand under the same reachability rule;
+mcdc = unique-cause MC/DC independence of every such
+operand (hit when two sampled evaluations of the same
+decision differ only in that operand and the outcome
+flips; the count is distinct independence pattern pairs
+observed, `mcdc_witnesses()` names the first pair per
+point, and reports carry the pattern sets so merging
+runs recomputes pairs over the union exactly; masking MC/DC is not
+claimed, so a coupled condition may stay uncovered); toggle = per-bit
 0->1 / 1->0 of state/input/output signals between
 consecutive sampled ticks; FSM = visited values and taken
 transitions of Bool / narrow-bitvector state
@@ -1992,9 +2041,11 @@ missing or out-of-range values refuse by name. Runs over
 the identical census consolidate with
 `merge_code_coverage_reports` (mismatch refuses by name).
 UCIS export emits `statementCoverage` / `branchCoverage` /
-`conditionCoverage` / `toggleCoverage` / `fsmCoverage` /
-`assertionCoverage` with every point count including
-zeros; same not-XSD-validated boundary as above.
+`conditionCoverage` (operand outcomes and MC/DC
+independence, distinguished by `ratchet_id`) /
+`toggleCoverage` / `fsmCoverage` / `assertionCoverage`
+with every point count including zeros; same
+not-XSD-validated boundary as above.
 
 ## Register-mapped two-design equivalence (SV<->SV)
 
