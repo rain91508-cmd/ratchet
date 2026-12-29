@@ -2023,6 +2023,22 @@ fn eval_const_path(
                 return Ok(ConstVal::Int(v, const_type_lookup(types, &key)));
             }
         }
+        // Unique qualified key with this last segment
+        // (alias-expansion const args evaluated outside
+        // their defining module's name map).
+        let suffix = format!("::{name}");
+        let mut found: Option<(String, i128)> = None;
+        for (k, v) in consts {
+            if k.ends_with(&suffix) {
+                if found.is_some() {
+                    return Err(format!("ambiguous const `{name}`"));
+                }
+                found = Some((k.clone(), *v));
+            }
+        }
+        if let Some((k, v)) = found {
+            return Ok(ConstVal::Int(v, const_type_lookup(types, &k)));
+        }
         return Err(format!("unknown const `{name}`"));
     }
     // Associated const of an integer type: u32::MAX etc.
@@ -2066,7 +2082,23 @@ fn eval_const_path(
             found = Some((k.clone(), *v));
         }
     }
-    match found {
+    if let Some((k, v)) = found {
+        return Ok(ConstVal::Int(v, const_type_lookup(types, &k)));
+    }
+    // Bare-name keys: a unique const with this last segment
+    // (qualified path into a module whose consts are keyed
+    // bare because they are unique).
+    let last = segs[segs.len() - 1].clone();
+    let mut bare: Option<(String, i128)> = None;
+    for (k, v) in consts {
+        if k == &last || k.ends_with(&format!("::{last}")) {
+            if bare.is_some() {
+                return Err(format!("ambiguous const path `{key}`"));
+            }
+            bare = Some((k.clone(), *v));
+        }
+    }
+    match bare {
         Some((k, v)) => Ok(ConstVal::Int(v, const_type_lookup(types, &k))),
         None => Err(format!("unknown const path `{key}`")),
     }

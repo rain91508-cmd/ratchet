@@ -110,7 +110,10 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "51";
+// 53: canonical tuple destructure rewriting in retained
+// bodies (tuple args, pure-ret tuples, container-of-tuple
+// for loops; stub text changes under the same hashes).
+const STUB_MODULE_CACHE_VERSION: &str = "56";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2809,6 +2812,10 @@ struct CanonBodyRewrite<'m> {
     suppress_pure_ret: bool,
     tuple_literals: bool,
     model: Option<&'m Model>,
+    /// Argument names whose canonical sig type is ClTupleN:
+    /// `let (a, b) = key;` destructures a canonical tuple,
+    /// so the pattern must be ClTupleN, not a std tuple.
+    canon_tuple_args: FastSet<String>,
 }
 
 impl CanonBodyRewrite<'_> {
@@ -2887,6 +2894,36 @@ impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
                 syn::visit_mut::VisitMut::visit_expr_mut(&mut inner, expr);
             }
             syn::Expr::Macro(m) => rewrite_canon_macro(&mut m.mac),
+            syn::Expr::ForLoop(fl)
+                if matches!(&*fl.pat, syn::Pat::Tuple(_))
+                    && matches!(
+                        &*fl.expr,
+                        syn::Expr::MethodCall(mc)
+                            if matches!(
+                                mc.method.to_string().as_str(),
+                                "drain" | "iter" | "iter_mut" | "into_iter"
+                            )
+                    ) =>
+            {
+                // Canonical container of tuples iterated
+                // directly (PendingBatch<(usize, R)>.drain()):
+                // items are ClTupleN. Chained adapters
+                // (enumerate etc.) yield std tuples and are
+                // not matched here.
+                if let syn::Pat::Tuple(t) = &*fl.pat {
+                    if !t.elems.is_empty() && t.elems.len() <= 8 {
+                        let name = syn::Ident::new(
+                            &format!("ClTuple{}", t.elems.len()),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let elems: Vec<syn::Pat> =
+                            t.elems.iter().cloned().collect();
+                        fl.pat =
+                            Box::new(syn::parse_quote!(::ratchet::#name(#(#elems),*)));
+                    }
+                }
+                syn::visit_mut::visit_expr_mut(self, expr);
+            }
             syn::Expr::Let(l) if matches!(&*l.pat, syn::Pat::Tuple(_)) => {
                 self.visit_pat_mut(&mut l.pat);
                 self.visit_suppressed_tuple(&mut l.expr);
@@ -2921,7 +2958,7 @@ impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
                     let mut call = c.clone();
                     for (arg, ty) in call.args.iter_mut().zip(&arg_tys) {
                         syn::visit_mut::VisitMut::visit_expr_mut(self, arg);
-                        if ty_needs_conv(ty) && !matches!(ty, Ty::Ref(_) | Ty::RefMut(_)) {
+                        if ty_needs_conv(ty) {
                             let src = arg.to_token_stream().to_string();
                             *arg = syn::parse_str(&conv_expr(
                                 &format!("({src})"),
@@ -3019,14 +3056,47 @@ impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
                 syn::visit_mut::visit_stmt_mut(self, stmt);
                 return;
             }
-            if matches!(local.pat, syn::Pat::Tuple(_))
-                && matches!(
-                    local.init.as_ref().map(|i| &*i.expr),
-                    Some(syn::Expr::MethodCall(_))
-                )
-            {
-                // Method returning a canonical tuple
-                // destructured directly.
+            // Canonical tuple destructured directly: method
+            // return, canonical tuple argument, or a pure
+            // helper whose tuple return needs conversion
+            // (nested Option/Result elements must convert
+            // too, so suppression would leave std elements
+            // under canonical patterns).
+            let canon_tuple_init = match local.init.as_ref().map(|i| &*i.expr) {
+                Some(syn::Expr::MethodCall(_)) => true,
+                Some(syn::Expr::Path(p))
+                    if p.qself.is_none() && p.path.segments.len() == 1 =>
+                {
+                    self.canon_tuple_args
+                        .contains(&p.path.segments[0].ident.to_string())
+                }
+                Some(syn::Expr::Call(c)) => {
+                    let pure_ret_needs_conv = (|| -> Option<bool> {
+                        let syn::Expr::Path(p) = &*c.func else {
+                            return None;
+                        };
+                        let segs: Vec<String> = p
+                            .path
+                            .segments
+                            .iter()
+                            .map(|s| s.ident.to_string())
+                            .collect();
+                        if segs.len() < 2
+                            || !segs[..segs.len() - 1].iter().any(|x| x == "pure")
+                        {
+                            return None;
+                        }
+                        let (_, ret_ty) =
+                            find_helper_any(self.model?, segs.last()?, c.args.len())?;
+                        Some(
+                            matches!(ret_ty, Ty::Tuple(_)) && ty_needs_conv(&ret_ty),
+                        )
+                    })();
+                    pure_ret_needs_conv.unwrap_or(false)
+                }
+                _ => false,
+            };
+            if matches!(local.pat, syn::Pat::Tuple(_)) && canon_tuple_init {
                 if let syn::Pat::Tuple(t) = &local.pat {
                     if !t.elems.is_empty() && t.elems.len() <= 8 {
                         let name = syn::Ident::new(
@@ -3225,6 +3295,35 @@ fn rewrite_canon_body_sig(
         Some(syn::ReturnType::Type(_, ty)) => !ty_has_tuple(ty),
         _ => true,
     };
+    let canon_tuple_args: FastSet<String> = sig
+        .map(|s| {
+            s.inputs
+                .iter()
+                .filter_map(|input| {
+                    let syn::FnArg::Typed(pt) = input else {
+                        return None;
+                    };
+                    let is_tuple = match &*pt.ty {
+                        syn::Type::Tuple(t) => !t.elems.is_empty() && t.elems.len() <= 8,
+                        syn::Type::Path(p) => p
+                            .path
+                            .segments
+                            .last()
+                            .map(|seg| seg.ident.to_string().starts_with("ClTuple"))
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if !is_tuple {
+                        return None;
+                    }
+                    match &*pt.pat {
+                        syn::Pat::Ident(id) => Some(id.ident.to_string()),
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     syn::visit_mut::VisitMut::visit_block_mut(
         &mut CanonBodyRewrite {
             residual,
@@ -3232,6 +3331,7 @@ fn rewrite_canon_body_sig(
             suppress_pure_ret: false,
             tuple_literals,
             model,
+            canon_tuple_args,
         },
         block,
     );
@@ -3361,6 +3461,31 @@ fn conv_expr(expr: &str, ty: &Ty, to_canon: bool, model: &Model) -> String {
             let kk = conv_expr("k", k, to_canon, model);
             let vv = conv_expr("v", v, to_canon, model);
             format!("{expr}.into_iter().map(|(k, v)| ({kk}, {vv})).collect()")
+        }
+        Ty::Ref(e) | Ty::RefMut(e)
+            if matches!(&**e, Ty::Slice(_) | Ty::Array(_, _)) =>
+        {
+            // Slice/array of canonical tuples viewed as the
+            // std form (or reverse): ClTupleN is repr(C)
+            // declaration order, and the element types here
+            // are plain structs/scalars whose std tuple
+            // layout matches in practice; there is no
+            // by-value conversion for a borrowed slice
+            // without allocating (and leaking) per call.
+            // Same layout-equivalence assumption as the
+            // Caller pointer-read conversion below.
+            let target = if to_canon {
+                rust_type(ty, &model.structs)
+            } else {
+                crate::layouts::rust_type_std(ty, &model.structs)
+            };
+            if matches!(ty, Ty::RefMut(_)) {
+                format!(
+                    "unsafe {{ &mut *({expr} as *mut _ as *mut {target}) }}"
+                )
+            } else {
+                format!("unsafe {{ &*({expr} as *const _ as *const {target}) }}")
+            }
         }
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => {
             // Phantom arg/ret types only; layout identical.
@@ -3981,7 +4106,11 @@ fn find_helper_any(
             }
         }
     }
-    if found.len() == 1 {
+    // Duplicate helper names in different modules (Nova
+    // int_iq/mem_iq both define pure::entry_is_wrong_path)
+    // are unambiguous for conversion when every candidate
+    // has the identical signature.
+    if !found.is_empty() && found.iter().all(|f| f == &found[0]) {
         found.into_iter().next()
     } else {
         None
@@ -6497,6 +6626,89 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_finish(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).trace_finish(); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::io::Error>, v); }\n}\n\n",
         );
     }
+    // Host trace-range ops (seeded TB entry methods call
+    // Sim::trace_range / trace_range_clear /
+    // trace_ranges_from_spec / trace_range_from_env).
+    if cg.host_sim_ops.contains("trace_range") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_range(sim: *mut u8, start: u64, stop: u64) {\n    unsafe { (*(sim as *mut Sim)).trace_range(start, stop); }\n}\n\n",
+        );
+    }
+    if cg.host_sim_ops.contains("trace_range_clear") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_range_clear(sim: *mut u8) {\n    unsafe { (*(sim as *mut Sim)).trace_range_clear(); }\n}\n\n",
+        );
+    }
+    if cg.host_sim_ops.contains("trace_ranges_from_spec") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_ranges_from_spec(sim: *mut u8, ptr: *const u8, len: u64, out: *mut u8) {\n    unsafe { let spec = std::str::from_utf8(std::slice::from_raw_parts(ptr, len as usize)).unwrap_or(\"\"); let v = (*(sim as *mut Sim)).trace_ranges_from_spec(spec); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::string::String>, v); }\n}\n\n",
+        );
+    }
+    if cg.host_sim_ops.contains("trace_range_from_env") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_range_from_env(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).trace_range_from_env(); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<bool, ::std::string::String>, v); }\n}\n\n",
+        );
+    }
+    // Host monitor taps: typed Sim::tap / drain. The
+    // receiver blob holds the typed TapReceiver (<= 64 B);
+    // drain converts typed events to the canonical
+    // {cycle, args, ret} layout. Dispatch by sizes when
+    // several tap types are in use.
+    {
+        let tap_types: Vec<(&str, &str)> = cg
+            .host_sim_ops
+            .iter()
+            .filter_map(|op| {
+                let mut it = op.split('\t');
+                match (it.next(), it.next(), it.next()) {
+                    (Some("tap"), Some(a), Some(r)) => Some((a, r)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if !tap_types.is_empty() {
+            let mut arms = String::new();
+            for (a, r) in &tap_types {
+                arms.push_str(&format!(
+                    "        (a, r) if a == std::mem::size_of::<{a}>() as u64 && r == std::mem::size_of::<{r}>() as u64 => {{\n            let recv = (*(sim as *mut Sim)).tap(&*(caller as *const ::ratchet::Caller<{a}, {r}>), name);\n            assert!(std::mem::size_of::<::ratchet::TapReceiver<{a}, {r}>>() <= 64);\n            std::ptr::write_bytes(out, 0, 64);\n            std::ptr::write(out as *mut ::ratchet::TapReceiver<{a}, {r}>, recv);\n        }}\n"
+                ));
+            }
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_host_sim_tap(sim: *mut u8, caller: *const u8, name_ptr: *const u8, name_len: u64, out: *mut u8, arg_size: u64, ret_size: u64) {{\n    unsafe {{\n        let name = std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len as usize)).unwrap_or(\"\");\n        match (arg_size, ret_size) {{\n{arms}            other => panic!(\"__cl_host_sim_tap: unknown tap sizes {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+            ));
+        }
+        let drain_types: Vec<(&str, &str)> = cg
+            .host_sim_ops
+            .iter()
+            .filter_map(|op| {
+                let mut it = op.split('\t');
+                match (it.next(), it.next(), it.next()) {
+                    (Some("tap_drain"), Some(a), Some(r)) => Some((a, r)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if !drain_types.is_empty() {
+            let mut arms = String::new();
+            for (a, r) in &drain_types {
+                arms.push_str(&format!(
+                    "        (e, a, r) if e == event_size && a == std::mem::size_of::<{a}>() as u64 && r == std::mem::size_of::<{r}>() as u64 => {{\n            let events = (*(recv as *const ::ratchet::TapReceiver<{a}, {r}>)).drain();\n            let mut buf: Vec<u8> = Vec::with_capacity(events.len() * event_size as usize);\n            buf.resize(events.len() * event_size as usize, 0);\n            for (i, ev) in events.iter().enumerate() {{\n                let base = buf.as_mut_ptr().add(i * event_size as usize);\n                std::ptr::write(base as *mut u64, ev.cycle);\n                std::ptr::copy_nonoverlapping(&ev.args as *const {a} as *const u8, base.add(8), std::mem::size_of::<{a}>());\n                std::ptr::copy_nonoverlapping(&ev.ret as *const {r} as *const u8, base.add(8 + ((std::mem::size_of::<{a}>() + 7) & !7)), std::mem::size_of::<{r}>());\n            }}\n            let len = events.len() as u64;\n            let cap = if event_size == 0 {{ 0 }} else {{ (buf.capacity() / event_size as usize) as u64 }};\n            let ptr = if buf.is_empty() {{ 8u64 }} else {{ buf.as_mut_ptr() as u64 }};\n            std::mem::forget(buf);\n            std::ptr::write(out as *mut u64, cap);\n            std::ptr::write(out.add(8) as *mut u64, ptr);\n            std::ptr::write(out.add(16) as *mut u64, len);\n        }}\n"
+                ));
+            }
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_host_tap_drain(recv: *const u8, out: *mut u8, event_size: u64, arg_size: u64, ret_size: u64) {{\n    unsafe {{\n        match (event_size, arg_size, ret_size) {{\n{arms}            other => panic!(\"__cl_host_tap_drain: unknown tap sizes {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+            ));
+            // tap_len shares the drain type dispatch by
+            // receiver identity: first type wins (len is
+            // layout-independent queue length at a fixed
+            // offset in TapReceiver's Rc queue is not
+            // accessible; use the typed len()).
+            let (a, r) = drain_types[0];
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_host_tap_len(recv: *const u8) -> u64 {{\n    unsafe {{ (*(recv as *const ::ratchet::TapReceiver<{a}, {r}>)).len() as u64 }}\n}}\n\n"
+            ));
+        }
+    }
     // Generic host tick (batch 11c): plain tick with no
     // testbench closure; tick_with keeps the ctx ABI.
     if cg.host_sim_ops.contains("tick") {
@@ -8292,7 +8504,7 @@ fn runtime_abi_sidecar(
             })
         })
         .collect();
-    let plain_methods: Vec<serde_json::Value> = model
+    let mut plain_methods: Vec<serde_json::Value> = model
         .plain_methods
         .iter()
         .filter(|((cname, mname), pm)| {
@@ -8324,6 +8536,44 @@ fn runtime_abi_sidecar(
             })
         })
         .collect();
+    // Seeded default-instantiation TB entry methods
+    // (codegen::seed_tb_entry_plaincalls): compiled
+    // plaincall instances of generic-with-defaults TB
+    // structs, listed so the C/JS host drivers can call
+    // them by comp/name. Fallbacks are not listed (the
+    // symbol would be missing in NO_STUB / wasm).
+    for (fname, shim) in &cg.plain_call_shims {
+        if shim.generic_method
+            || fname != &format!("__cl_plaincall_{}_{}", shim.mangled, shim.method)
+            || !cg.plaincall_compiled.contains(fname)
+        {
+            continue;
+        }
+        let Some(pm) = model
+            .generic_plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+        else {
+            continue;
+        };
+        // Only the seeded TB entry instances, not every
+        // exact-instantiation plaincall a compiled caller
+        // happened to name.
+        match model.structs.get(&shim.base) {
+            Some(sd) if sd.rust_path.contains("::tb::") => {}
+            _ => continue,
+        }
+        plain_methods.push(serde_json::json!({
+            "comp": shim.base, "name": shim.method,
+            "self_kind": format!("{:?}", pm.self_kind),
+            "args": shim.args.iter().enumerate().map(|(i, t)| serde_json::json!({
+                "name": pm.args.get(i).map(|(n, _)| n.clone())
+                    .unwrap_or_else(|| format!("arg{i}")),
+                "ty_key": t.key(),
+            })).collect::<Vec<_>>(),
+            "ret_key": shim.ret.key(),
+            "symbol": fname,
+        }));
+    }
     let wiring_summary = serde_json::json!({
         "generic_add_named": cg.generic_add_named.len(),
         "generic_binds": cg.generic_binds.len(),
@@ -8373,6 +8623,7 @@ fn runtime_abi_sidecar(
 /// (non-CL) methods are compiled too, mirroring
 /// emit-tree-tb's M3 testbench tier.
 pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Result<(), String> {
+    crate::model::set_seed_tb_host(true);
     let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
     let model = crate::model::parse_model_cached(model_paths, tree, tb, &cache_dir)?;
@@ -9546,7 +9797,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 63;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 65;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

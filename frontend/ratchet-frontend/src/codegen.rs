@@ -848,6 +848,8 @@ struct State {
     impl_type: Option<String>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
     inner_fns: Vec<FastMap<String, InnerFn>>,
+    let_closures: Vec<FastMap<String, syn::ExprClosure>>,
+    closure_returns: Vec<(Block, Option<(Ty, Value)>)>,
     loops: Vec<LoopCtx>,
     temp_guards: Vec<Value>,
     scope_guards: Vec<Vec<Value>>,
@@ -869,12 +871,14 @@ impl State {
         self.scopes.push(FastMap::default());
         self.drain_iters.push(FastMap::default());
         self.inner_fns.push(FastMap::default());
+        self.let_closures.push(FastMap::default());
         self.scope_guards.push(Vec::new());
     }
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.drain_iters.pop();
         self.inner_fns.pop();
+        self.let_closures.pop();
         self.scope_guards.pop();
     }
     fn lookup_drain_iter(&self, name: &str) -> Option<DrainIter> {
@@ -4244,6 +4248,26 @@ fn scan_vec_pushes(
     }
     let mut pushes: FastMap<String, Option<Ty>> = FastMap::default();
     walk_block(shared, state, block, &mut pushes);
+    // Second pass: candidate Vec lets whose element type
+    // is now known bind as Vec<elem>, so pushes into a
+    // second Vec from iterating the first
+    // (`for r in &due { deferred.push(*r) }`) infer too.
+    let known: Vec<(String, Ty)> = pushes
+        .iter()
+        .filter_map(|(k, v)| v.clone().map(|t| (k.clone(), t)))
+        .collect();
+    if !known.is_empty() {
+        for (name, elem) in known {
+            state.bind(
+                name,
+                Local {
+                    ty: Ty::Vec(Box::new(elem)),
+                    addr: state.self_ptr,
+                },
+            );
+        }
+        walk_block(shared, state, block, &mut pushes);
+    }
     pushes.into_iter().filter_map(|(k, v)| v.map(|t| (k, t))).collect()
 }
 
@@ -4433,6 +4457,8 @@ fn register_inner_items(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DeferredKind {
     NoneInit,
+    /// `let mut x = [None; N];` typed by element writes.
+    NoneArrayInit(usize),
     UnboundCaller,
     UnboundLatencyCaller,
     UnboundContractCaller,
@@ -4455,6 +4481,15 @@ fn deferred_let_kind(local: &syn::Local) -> Option<DeferredKind> {
             if p.path.segments.len() == 1 && p.path.segments[0].ident == "None" =>
         {
             Some(DeferredKind::NoneInit)
+        }
+        // `[None; N]`: count resolved by the caller with
+        // const values in scope (0 placeholder here).
+        syn::Expr::Repeat(r)
+            if matches!(&*r.expr, syn::Expr::Path(p)
+                if p.path.segments.len() == 1
+                    && p.path.segments[0].ident == "None") =>
+        {
+            Some(DeferredKind::NoneArrayInit(0))
         }
         syn::Expr::Call(c) => {
             let syn::Expr::Path(p) = &*c.func else {
@@ -4511,6 +4546,10 @@ fn deferred_evidence_ok(kind: DeferredKind, ty: &Ty) -> bool {
     }
     match kind {
         DeferredKind::NoneInit => matches!(ty, Ty::Option(_)),
+        DeferredKind::NoneArrayInit(n) => {
+            matches!(ty, Ty::Array(e, ArrayLen::Const(m))
+                if *m == n && matches!(&**e, Ty::Option(_)))
+        }
         DeferredKind::UnboundCaller => matches!(ty, Ty::Caller(_, _)),
         DeferredKind::UnboundLatencyCaller => matches!(ty, Ty::LatencyCaller(_, _)),
         // ContractCaller<M> is an opaque marker type in the
@@ -5002,6 +5041,22 @@ fn scan_deferred_expr(
                     }
                 }
             }
+            // `candidate[i] = rhs` for `[None; N]` lets.
+            if let syn::Expr::Index(ix) = &*a.left {
+                if let Some(name) = deferred_path_name(&ix.expr) {
+                    if let Some(DeferredKind::NoneArrayInit(n)) =
+                        ev.kinds.get(&name).copied()
+                    {
+                        if let Some(elem) = infer_expr_ty(shared, state, &a.right) {
+                            ev.record(
+                                active,
+                                &name,
+                                Ty::Array(Box::new(elem), ArrayLen::Const(n)),
+                            );
+                        }
+                    }
+                }
+            }
             scan_deferred_expr(shared, state, &a.left, active, ev);
             scan_deferred_expr(shared, state, &a.right, active, ev);
         }
@@ -5387,6 +5442,27 @@ fn scan_inferred_lets(
                 if let (syn::Pat::Ident(pi), Some(kind)) =
                     (&local.pat, deferred_let_kind(local))
                 {
+                    let kind = match kind {
+                        DeferredKind::NoneArrayInit(_) => {
+                            let count = local
+                                .init
+                                .as_ref()
+                                .and_then(|init| match &*init.expr {
+                                    syn::Expr::Repeat(r) => {
+                                        let consts = state_const_vals(shared, state);
+                                        eval_const_int(&r.len, &consts).ok()
+                                    }
+                                    _ => None,
+                                })
+                                .filter(|n| *n >= 0)
+                                .map(|n| n as usize);
+                            match count {
+                                Some(n) => DeferredKind::NoneArrayInit(n),
+                                None => continue,
+                            }
+                        }
+                        k => k,
+                    };
                     kinds.insert(pi.ident.to_string(), kind);
                 }
             }
@@ -5562,7 +5638,7 @@ fn lower_block(
             }
             syn::Stmt::Macro(m) => {
                 let checkpoint = state.next_local_idx;
-                let _ = lower_macro(builder, module, shared, state, &m.mac)?;
+                let _ = lower_macro(builder, module, shared, state, &m.mac, None)?;
                 free_temp_guards(builder, module, shared, state)?;
                 state.next_local_idx = checkpoint;
             }
@@ -5685,6 +5761,23 @@ fn lower_let(
         }
     }
     if let syn::Pat::Ident(pi) = pat {
+        if let syn::Expr::Closure(closure) = &*init.expr {
+            // Let-bound closure: inlined at call sites
+            // (captures resolve in the call-site scope,
+            // which is the definition scope for the
+            // straight-line uses this supports).
+            state
+                .let_closures
+                .last_mut()
+                .unwrap()
+                .insert(pi.ident.to_string(), closure.clone());
+            let addr = alloc_local(builder, state, &Ty::Unit, shared.model)?;
+            state.bind(
+                pi.ident.to_string(),
+                Local { ty: Ty::Unit, addr },
+            );
+            return Ok(());
+        }
         if let syn::Expr::MethodCall(mc) = &*init.expr {
             if mc.method == "drain" && mc.args.is_empty() {
                 let di = lower_drain_iter_expr(builder, module, shared, state, &mc.receiver)?;
@@ -5962,6 +6055,23 @@ fn lower_base_place(
     }
 }
 
+/// Type of `self` in the current body: an enum for enum
+/// inherent methods, else the component/struct name.
+fn self_ty(shared: &Shared, state: &State) -> Ty {
+    if shared.model.enums.contains_key(&state.comp_name)
+        && !shared.model.structs.contains_key(&state.comp_name)
+        && !shared.model.components.contains_key(&state.comp_name)
+    {
+        if shared.model.enums[&state.comp_name].is_generic {
+            Ty::EnumInst(state.comp_name.clone(), Vec::new())
+        } else {
+            Ty::Enum(state.comp_name.clone())
+        }
+    } else {
+        Ty::Struct(state.comp_name.clone())
+    }
+}
+
 fn lower_place(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -5977,18 +6087,27 @@ fn lower_place(
                 // Iterator over `&[T]`/`as_slice()` binds the element
                 // place directly (ty T, addr = element), so `*b`
                 // where b: &T is already the dereferenced place.
-                t if matches!(v.kind, ValKind::Addr(_)) && !t.is_scalar() => t.clone(),
-                _ => return Err(format!("deref of non-reference {}", v.ty.key())),
+                // Scalar pattern bindings likewise already hold
+                // the dereferenced value (`for (slot, ..) in
+                // batch.iter() { *slot }`).
+                t => t.clone(),
             };
             match v.kind {
                 ValKind::Addr(a) => Ok((a, inner)),
+                ValKind::Scalar(s) => {
+                    let addr = alloc_local(builder, state, &inner, shared.model)?;
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), s, addr, 0);
+                    Ok((addr, inner))
+                }
                 _ => Err(format!("deref of non-address {}", v.ty.key())),
             }
         }
         syn::Expr::Path(p) if p.path.segments.len() == 1 => {
             let name = p.path.segments[0].ident.to_string();
             if name == "self" {
-                return Ok((state.self_ptr, Ty::Struct(state.comp_name.clone())));
+                return Ok((state.self_ptr, self_ty(shared, state)));
             }
             let l = state
                 .lookup(&name)
@@ -6051,20 +6170,73 @@ fn lower_place(
                 }
                 _ => return Err(format!("field access on non-struct {}", base_ty.key())),
             };
-            let sd = shared
-                .model
-                .structs
-                .get(&sname)
-                .ok_or_else(|| format!("unknown struct {sname}"))?;
-            let fd = sd
-                .fields
-                .iter()
-                .find(|x| x.name == fname)
-                .ok_or_else(|| format!("unknown field {sname}.{fname}"))?;
-            let key = format!("ty.{}.f.{fname}.off", Ty::Struct(sname.clone()).key());
+            // A StructInst whose specialized def was never
+            // collected (synthetic TapEvent from tap drain)
+            // resolves through the generic definition with
+            // type/const arguments substituted, mirroring
+            // layouts::Canon; the layout key stays the
+            // StructInst key so descriptor offsets match.
+            let (field_ty, layout_ty) =
+                if let Ty::StructInst(gname, ts, cs) = &base_ty {
+                    if shared.model.structs.contains_key(&sname) {
+                        let sd = &shared.model.structs[&sname];
+                        let fd = sd
+                            .fields
+                            .iter()
+                            .find(|x| x.name == fname)
+                            .ok_or_else(|| {
+                                format!("unknown field {sname}.{fname}")
+                            })?;
+                        (fd.ty.clone(), Ty::Struct(sname.clone()))
+                    } else {
+                        let sd = shared
+                            .model
+                            .structs
+                            .get(gname)
+                            .ok_or_else(|| format!("unknown struct {sname}"))?;
+                        let fd = sd
+                            .fields
+                            .iter()
+                            .find(|x| x.name == fname)
+                            .ok_or_else(|| {
+                                format!("unknown field {sname}.{fname}")
+                            })?;
+                        let mut type_map: FastMap<String, Ty> =
+                            FastMap::default();
+                        for (p, t) in sd.type_params.iter().zip(ts.iter()) {
+                            type_map.insert(p.clone(), t.clone());
+                        }
+                        let mut const_map: FastMap<String, i128> =
+                            FastMap::default();
+                        for (p, c) in sd.const_params.iter().zip(cs.iter()) {
+                            if let ArrayLen::Const(v) = c {
+                                const_map.insert(p.clone(), *v as i128);
+                            }
+                        }
+                        (
+                            subst_ty(&fd.ty, &type_map, &const_map),
+                            base_ty.clone(),
+                        )
+                    }
+                } else {
+                    let sd = shared
+                        .model
+                        .structs
+                        .get(&sname)
+                        .ok_or_else(|| format!("unknown struct {sname}"))?;
+                    let fd = sd
+                        .fields
+                        .iter()
+                        .find(|x| x.name == fname)
+                        .ok_or_else(|| {
+                            format!("unknown field {sname}.{fname}")
+                        })?;
+                    (fd.ty.clone(), Ty::Struct(sname.clone()))
+                };
+            let key = format!("ty.{}.f.{fname}.off", layout_ty.key());
             let off = load_layout(builder, shared, state, &key)?;
             let addr = builder.ins().iadd(base_addr, off);
-            Ok((addr, fd.ty.clone()))
+            Ok((addr, field_ty))
         }
         syn::Expr::Index(ix) => {
             if let syn::Expr::MethodCall(mc) = &*ix.expr {
@@ -6206,6 +6378,110 @@ fn get_oob_code(shared: &mut Shared, ty: &Ty) -> i32 {
     code
 }
 
+/// `const { assert!(..); if COND { assert!(..) } }`:
+/// Ok(true) when every statement is a const-evaluable
+/// assert that holds, Err when one is violated, Ok(false)
+/// when the block is not of this form.
+fn eval_const_assert_block(
+    shared: &Shared,
+    state: &State,
+    block: &syn::Block,
+) -> Result<bool, String> {
+    fn eval_bool(
+        shared: &Shared,
+        state: &State,
+        expr: &syn::Expr,
+    ) -> Option<bool> {
+        let consts = state_const_vals(shared, state);
+        eval_const_expr(expr, &consts, &state.const_types, Some(&Ty::Bool))
+            .ok()
+            .map(|(v, _)| v != 0)
+    }
+    fn check_block(
+        shared: &Shared,
+        state: &State,
+        block: &syn::Block,
+    ) -> Result<bool, String> {
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Macro(m) => {
+                    let name = m
+                        .mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default();
+                    if name != "assert" {
+                        return Ok(false);
+                    }
+                    let args: syn::punctuated::Punctuated<
+                        syn::Expr,
+                        syn::Token![,],
+                    > = syn::parse::Parser::parse2(
+                        syn::punctuated::Punctuated::<
+                            syn::Expr,
+                            syn::Token![,],
+                        >::parse_terminated,
+                        m.mac.tokens.clone(),
+                    )
+                    .map_err(|e| format!("parse assert!: {e}"))?;
+                    let Some(cond) = args.first() else {
+                        return Ok(false);
+                    };
+                    match eval_bool(shared, state, cond) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err(format!(
+                                "const assert failed: {}",
+                                quote::quote!(#cond)
+                            ))
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                syn::Stmt::Expr(syn::Expr::If(i), _) => {
+                    match eval_bool(shared, state, &i.cond) {
+                        Some(true) => {
+                            if !check_block(shared, state, &i.then_branch)? {
+                                return Ok(false);
+                            }
+                        }
+                        Some(false) => {
+                            if let Some((_, else_e)) = &i.else_branch {
+                                match &**else_e {
+                                    syn::Expr::Block(b) => {
+                                        if !check_block(shared, state, &b.block)? {
+                                            return Ok(false);
+                                        }
+                                    }
+                                    syn::Expr::If(inner) => {
+                                        let wrap = syn::Block {
+                                            brace_token: Default::default(),
+                                            stmts: vec![syn::Stmt::Expr(
+                                                syn::Expr::If(inner.clone()),
+                                                None,
+                                            )],
+                                        };
+                                        if !check_block(shared, state, &wrap)? {
+                                            return Ok(false);
+                                        }
+                                    }
+                                    _ => return Ok(false),
+                                }
+                            }
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+    check_block(shared, state, block)
+}
+
 fn lower_expr(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -6258,7 +6534,20 @@ fn lower_expr(
         syn::Expr::Repeat(r) => lower_repeat_lit(builder, module, shared, state, r, expected),
         syn::Expr::Call(c) => lower_call(builder, module, shared, state, c, expected),
         syn::Expr::MethodCall(m) => lower_method_call(builder, module, shared, state, m, expected),
-        syn::Expr::Macro(m) => lower_macro(builder, module, shared, state, &m.mac),
+        syn::Expr::Macro(m) => lower_macro(builder, module, shared, state, &m.mac, expected),
+        // `const { assert!(...) }`: evaluate asserts at
+        // compile time against the exact instantiation's
+        // const params; non-assert const blocks lower as
+        // runtime code.
+        syn::Expr::Const(c) => {
+            match eval_const_assert_block(shared, state, &c.block) {
+                Ok(true) => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
+                Ok(false) => {
+                    lower_block(builder, module, shared, state, &c.block, expected)
+                }
+                Err(e) => Err(e),
+            }
+        }
         syn::Expr::If(i) => lower_if(builder, module, shared, state, i, expected),
         syn::Expr::Match(m) => lower_match(builder, module, shared, state, m, expected),
         syn::Expr::While(w) => lower_while(builder, module, shared, state, w),
@@ -6522,6 +6811,19 @@ fn lower_expr(
             }
         }
         syn::Expr::Return(r) => {
+            if let Some((merge_block, out_slot)) = state.closure_returns.last().cloned() {
+                if let (Some(e), Some((ty, slot))) = (&r.expr, &out_slot) {
+                    let v = lower_expr(builder, module, shared, state, e, Some(ty))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, ty)?;
+                    store_value_state(builder, module, shared, state, &v, *slot)?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                return Ok(Val {
+                    ty: Ty::Unit,
+                    kind: ValKind::Unit,
+                });
+            }
             let val = match &r.expr {
                 Some(e) => {
                     // out_ptr is external storage, never a
@@ -6703,9 +7005,10 @@ fn resolve_enum_variant(
     for i in 0..segs.len().saturating_sub(1) {
         let mut ename = segs[i].clone();
         if ename == "Self" {
-            if let Some(t) = &state.impl_type {
-                ename = t.clone();
-            }
+            ename = state
+                .impl_type
+                .clone()
+                .unwrap_or_else(|| state.comp_name.clone());
         }
         if let Some(target) = shared.model.type_aliases.get(&ename) {
             ename = target.clone();
@@ -6719,9 +7022,16 @@ fn resolve_enum_variant(
         }
         let raw_fields = ed.variant_fields.get(&vname).cloned().unwrap_or_default();
         if ed.is_generic {
+            // Const-generic enums (L1CPredHandle<C,G,H>)
+            // carry no type args in Ty::EnumInst; the
+            // payload layout (CompHandle) does not depend
+            // on them, so an unannotated construction
+            // resolves with empty args.
             let args = match expected {
                 Some(Ty::EnumInst(n, ts)) if n == &ename => ts.clone(),
-                _ => return None,
+                Some(_) => return None,
+                None if ed.type_params.is_empty() => Vec::new(),
+                None => return None,
             };
             let mut map = FastMap::default();
             for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
@@ -6868,7 +7178,7 @@ fn lower_path(
         let name = p.path.segments[0].ident.to_string();
         if name == "self" {
             return Ok(Val {
-                ty: Ty::Struct(state.comp_name.clone()),
+                ty: self_ty(shared, state),
                 kind: ValKind::Addr(state.self_ptr),
             });
         }
@@ -6969,13 +7279,32 @@ fn lower_path(
                 return Ok(Val { ty: out_ty, kind: ValKind::Scalar(val) });
             }
         }
-        if let Some((ty, expr)) = shared
+        let assoc_tname = if tname == "Self" {
+            state
+                .impl_type
+                .clone()
+                .unwrap_or_else(|| state.comp_name.clone())
+        } else {
+            tname.clone()
+        };
+        let assoc = shared
             .model
             .assoc_consts
-            .get(&(tname, cname))
+            .get(&(assoc_tname.clone(), cname.clone()))
             .cloned()
-        {
-            return lower_expr(builder, module, shared, state, &expr, Some(&ty));
+            .or_else(|| {
+                // Specialized comp name -> base impl name.
+                let base = assoc_tname.split("__").next()?.to_string();
+                shared.model.assoc_consts.get(&(base, cname.clone())).cloned()
+            });
+        if let Some((ty, expr)) = assoc {
+            // The const initializer's `Self` is the assoc
+            // owner (BACMultiState::EMPTY), not the
+            // enclosing component.
+            let saved_impl = state.impl_type.replace(assoc_tname.clone());
+            let r = lower_expr(builder, module, shared, state, &expr, Some(&ty));
+            state.impl_type = saved_impl;
+            return r;
         }
     }
     if let Some((ety, vname, fields)) = resolve_enum_variant(shared, state, p, expected) {
@@ -8800,6 +9129,39 @@ fn parse_int_ty(int_ty: &Ty) -> Ty {
     )
 }
 
+/// Parse `TapReceiver < A , R >` opaque name into (A, R).
+fn parse_tap_receiver_args(
+    shared: &Shared,
+    state: &State,
+    name: &str,
+) -> Option<(Ty, Ty)> {
+    let inner = name
+        .strip_prefix("TapReceiver")?
+        .trim()
+        .strip_prefix('<')?
+        .strip_suffix('>')?;
+    let ty: syn::Type = syn::parse_str(&format!("({inner})")).ok()?;
+    let syn::Type::Tuple(t) = ty else { return None };
+    if t.elems.len() != 2 {
+        return None;
+    }
+    let consts = state_const_vals(shared, state);
+    let resolve = |t: &syn::Type| {
+        resolve_type_with_generics(
+            t,
+            &consts,
+            &shared.model.struct_names(),
+            &shared.model.enum_names(),
+            Some(&state.comp_name),
+            &FastSet::default(),
+            &FastSet::default(),
+            &shared.model.generic_structs,
+        )
+        .ok()
+    };
+    Some((resolve(&t.elems[0])?, resolve(&t.elems[1])?))
+}
+
 fn infer_expr_ty(
     shared: &Shared,
     state: &State,
@@ -8817,7 +9179,7 @@ fn infer_expr_ty(
             if p.path.segments.len() == 1 {
                 let name = p.path.segments[0].ident.to_string();
                 if name == "self" {
-                    return Some(Ty::Struct(state.comp_name.clone()));
+                    return Some(self_ty(shared, state));
                 }
                 if let Some(l) = state.lookup(&name) {
                     return Some(l.ty.clone());
@@ -9020,6 +9382,26 @@ fn infer_expr_ty(
                     parse_target_ty(m, None).map(|t| parse_int_ty(&t))
                 }
                 t if method == "clone" => Some(t.clone()),
+                Ty::Opaque(name) if name.starts_with("TapReceiver") => {
+                    match method.as_str() {
+                        "drain" => parse_tap_receiver_args(shared, state, &name)
+                            .map(|(a, r)| {
+                                Ty::Vec(Box::new(Ty::StructInst(
+                                    "TapEvent".to_string(),
+                                    vec![a, r],
+                                    Vec::new(),
+                                )))
+                            }),
+                        "len" => Some(Ty::Int(IntTy::usize())),
+                        "is_empty" => Some(Ty::Bool),
+                        _ => None,
+                    }
+                }
+                Ty::Struct(sname) => shared
+                    .model
+                    .plain_methods
+                    .get(&(sname.clone(), method.clone()))
+                    .map(|pm| pm.ret.clone()),
                 _ => None,
             }
         }
@@ -9263,9 +9645,29 @@ fn eval_assoc_generic_args(
                         if tp.qself.is_none() && tp.path.segments.len() == 1 =>
                     {
                         let name = tp.path.segments[0].ident.to_string();
-                        *consts
-                            .get(&name)
-                            .ok_or_else(|| format!("unknown const `{name}`"))?
+                        match consts
+                            .get(&crate::types::resolve_name(&name))
+                            .or_else(|| consts.get(&name))
+                        {
+                            Some(v) => *v,
+                            None => {
+                                let suffix = format!("::{name}");
+                                let mut found = None;
+                                for (k, v) in consts.iter() {
+                                    if k.ends_with(&suffix) {
+                                        if found.is_some() {
+                                            return Err(format!(
+                                                "ambiguous const `{name}`"
+                                            ));
+                                        }
+                                        found = Some(*v);
+                                    }
+                                }
+                                found.ok_or_else(|| {
+                                    format!("unknown const `{name}`")
+                                })?
+                            }
+                        }
                     }
                     Some(_) => return Err("generic argument kind mismatch".to_string()),
                     None => match &cp.default {
@@ -10272,6 +10674,177 @@ fn lower_generic_plain_method_call(
     })
 }
 
+/// Call a generic composite struct's plain method at one
+/// exact (collected) instantiation as a plaincall
+/// instance: `self.load_segment(..)` / `Self::norm_addr(..)`
+/// inside a seeded TB entry method, where the receiver
+/// type is the specialized TB struct. Registers the
+/// plaincall shim so the emit loop compiles that instance
+/// (private helpers included); failure there is an honest
+/// plaincall fallback with the stub shim serving it.
+/// Returns None when the receiver does not resolve to a
+/// generic-struct plain method at a collected
+/// instantiation.
+#[allow(clippy::too_many_arguments)]
+fn lower_generic_struct_plaincall(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    recv_name: &str,
+    method: &str,
+    self_addr: Option<Value>,
+    args: &[syn::Expr],
+) -> Result<Option<Val>, String> {
+    let Some(inst) = shared
+        .model
+        .struct_instantiations
+        .iter()
+        .find(|si| si.mangled == recv_name)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let Some(pm) = shared
+        .model
+        .generic_plain_methods
+        .get(&(inst.base.clone(), method.to_string()))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if pm_is_generic(&pm) || args.len() != pm.args.len() {
+        return Ok(None);
+    }
+    let Some(sd) = shared.model.structs.get(&inst.base).cloned() else {
+        return Ok(None);
+    };
+    let type_map: FastMap<String, Ty> = sd
+        .type_params
+        .iter()
+        .cloned()
+        .zip(inst.type_args.iter().cloned())
+        .collect();
+    let const_map: FastMap<String, i128> = sd
+        .const_params
+        .iter()
+        .cloned()
+        .zip(inst.const_args.iter().copied())
+        .collect();
+    let subst = |ty: &Ty| -> Ty {
+        let t = subst_ty(ty, &type_map, &const_map);
+        let t = match &t {
+            Ty::Struct(n) if n == "Self" || n == &inst.base => {
+                Ty::Struct(inst.mangled.clone())
+            }
+            other => other.clone(),
+        };
+        rewrite_ty_struct_insts(&t, &shared.model.structs)
+    };
+    let arg_tys: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();
+    let ret_ty = subst(&pm.ret);
+    if arg_tys.iter().any(crate::model::ty_has_param)
+        || crate::model::ty_has_param(&ret_ty)
+    {
+        return Ok(None);
+    }
+    let mut generic_strs: Vec<String> = Vec::new();
+    let mut ti = 0;
+    let mut ci = 0;
+    for param in &sd.generics.params {
+        match param {
+            syn::GenericParam::Type(_) => {
+                generic_strs.push(rust_type(&inst.type_args[ti], &shared.model.structs));
+                ti += 1;
+            }
+            syn::GenericParam::Const(cp) => {
+                let is_bool = matches!(
+                    &cp.ty,
+                    syn::Type::Path(tp) if tp.path.is_ident("bool")
+                );
+                generic_strs.push(if is_bool {
+                    if inst.const_args[ci] != 0 {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                } else {
+                    inst.const_args[ci].to_string()
+                });
+                ci += 1;
+            }
+            _ => return Ok(None),
+        }
+    }
+    let fname = format!("__cl_plaincall_{}_{method}", inst.mangled);
+    shared
+        .plain_call_shims
+        .entry(fname.clone())
+        .or_insert(PlainCallShim {
+            call_expr: format!(
+                "{}::<{}>::{method}",
+                sd.rust_path,
+                generic_strs.join(", ")
+            ),
+            args: arg_tys.clone(),
+            ret: ret_ty.clone(),
+            base: inst.base.clone(),
+            method: method.to_string(),
+            mangled: inst.mangled.clone(),
+            type_args: inst.type_args.clone(),
+            const_args: inst.const_args.clone(),
+            generic_method: false,
+        });
+    let mut ptrs = vec![self_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0))];
+    for (i, aty) in arg_tys.iter().enumerate() {
+        let av = lower_expr(builder, module, shared, state, &args[i], Some(aty))?;
+        let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
+        ptrs.push(arg_ptr(builder, module, shared, state, &av)?);
+    }
+    let is_unit = matches!(ret_ty, Ty::Unit);
+    let out_addr = if is_unit {
+        None
+    } else {
+        Some(alloc_local(builder, state, &ret_ty, shared.model)?)
+    };
+    if let Some(o) = out_addr {
+        ptrs.push(o);
+    }
+    ptrs.push(state.desc);
+    let params = vec![types::I64; ptrs.len()];
+    let res = call_extern(builder, module, shared, &fname, &params, &[types::I32], &ptrs)?;
+    emit_dynamic_fault(builder, state, res[0]);
+    if is_unit {
+        return Ok(Some(Val {
+            ty: Ty::Unit,
+            kind: ValKind::Unit,
+        }));
+    }
+    let out = out_addr.unwrap();
+    if ret_ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(&ret_ty)?, MemFlagsData::trusted(), out, 0);
+        return Ok(Some(Val {
+            ty: ret_ty,
+            kind: ValKind::Scalar(v),
+        }));
+    }
+    if matches!(ret_ty, Ty::Ref(_) | Ty::RefMut(_)) && !is_fat_ref(&ret_ty) {
+        let ptr = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), out, 0);
+        return Ok(Some(Val {
+            ty: ret_ty,
+            kind: ValKind::Addr(ptr),
+        }));
+    }
+    Ok(Some(Val {
+        ty: ret_ty,
+        kind: ValKind::Addr(out),
+    }))
+}
+
 /// Resolve an associated call `T::<args>::m(...)` where T is a
 /// type alias, a generic component, or a generic composite
 /// struct. Returns Some(val) on exact resolution, None when the
@@ -10801,6 +11374,20 @@ fn lower_call(
     c: &syn::ExprCall,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    // Let-bound closure call: inline the body.
+    if let syn::Expr::Path(p) = &*c.func {
+        if p.path.segments.len() == 1 && p.path.segments[0].arguments.is_none() {
+            let name = p.path.segments[0].ident.to_string();
+            let closure = state
+                .let_closures
+                .iter()
+                .rev()
+                .find_map(|s| s.get(&name).cloned());
+            if let Some(closure) = closure {
+                return lower_let_closure_call(builder, module, shared, state, &closure, c, expected);
+            }
+        }
+    }
     // Inner `fn` item call: compiled like a capture-free closure
     // (ctx carries only the layout descriptor).
     if let syn::Expr::Path(p) = &*c.func {
@@ -10949,22 +11536,185 @@ fn lower_call(
                     e => e,
                 };
                 let (handle_addr, handle_ty) = lower_place(builder, module, shared, state, handle_expr)?;
-                let comp_name = match &handle_ty {
-                    Ty::CompHandle(n) => resolve_comp_name(shared, n)
-                        .ok_or_else(|| format!("bind handle {n} not uniquely specialized"))?,
-                    Ty::Ref(i) | Ty::RefMut(i) => match &**i {
-                        Ty::CompHandle(n) => resolve_comp_name(shared, n)
-                            .ok_or_else(|| format!("bind handle {n} not uniquely specialized"))?,
-                        t => return Err(format!("bind handle type {} unsupported", t.key())),
-                    },
-                    t => return Err(format!("bind handle type {} unsupported", t.key())),
-                };
                 // Method ref expression: Comp::action_ref(const..)
                 let syn::Expr::Call(ref_call) = &c.args[2] else {
                     return Err("bind third arg must be a method ref call".to_string());
                 };
                 let syn::Expr::Path(ref_path) = &*ref_call.func else {
                     return Err("bind method ref must be a path".to_string());
+                };
+                // The ref path's turbofish names the exact
+                // instantiation (`BACV2::<1>::set_pc_ref()`);
+                // prefer it over the handle type, which may
+                // carry only the unspecialized base name.
+                let ref_comp = ref_path.path.segments.first().and_then(|seg0| {
+                    // Expand block-local / module aliases:
+                    // G1::<..> = GshL1T<..> = GshareV2CL<..>.
+                    let mut seg = seg0.clone();
+                    for _ in 0..8 {
+                        let name = seg.ident.to_string();
+                        if shared.model.components.contains_key(&name) {
+                            break;
+                        }
+                        let ty = syn::Type::Path(syn::TypePath {
+                            qself: None,
+                            path: syn::Path {
+                                leading_colon: None,
+                                segments: std::iter::once(seg.clone()).collect(),
+                            },
+                        });
+                        let expanded = if let Some(alias) =
+                            state.local_aliases.get(&name)
+                        {
+                            let e = crate::types::expand_alias_item(alias, &seg, 0);
+                            crate::types::expand_alias_type(&e, 0).unwrap_or(e)
+                        } else if let Some(e) =
+                            crate::types::expand_alias_type(&ty, 0)
+                        {
+                            e
+                        } else if let Some(alias) = shared
+                            .model
+                            .type_items
+                            .iter()
+                            .find(|t| t.ident == name)
+                        {
+                            crate::types::expand_alias_item(alias, &seg, 0)
+                        } else {
+                            break;
+                        };
+                        let syn::Type::Path(tp) = expanded else {
+                            break;
+                        };
+                        let Some(last) = tp.path.segments.last().cloned() else {
+                            break;
+                        };
+                        if last.ident == seg.ident {
+                            break;
+                        }
+                        seg = last;
+                    }
+                    let seg = &seg;
+                    let base = seg.ident.to_string();
+                    if shared
+                        .model
+                        .components
+                        .get(&base)
+                        .map(|c| !c.is_generic)
+                        .unwrap_or(false)
+                    {
+                        return Some(base);
+                    }
+                    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                    else {
+                        return None;
+                    };
+                    let consts = state_const_vals(shared, state);
+                    let mut parts: Vec<String> = Vec::new();
+                    for a in &ab.args {
+                        match a {
+                            syn::GenericArgument::Const(e) => {
+                                parts.push(eval_const_int(e, &consts).ok()?.to_string())
+                            }
+                            syn::GenericArgument::Type(t) => {
+                                // Bare const names parse as type
+                                // arguments (CPRED_L1_BANKS).
+                                let const_part = match t {
+                                    syn::Type::Path(tp)
+                                        if tp.path.segments.len() == 1 =>
+                                    {
+                                        let e = syn::Expr::Path(syn::ExprPath {
+                                            attrs: Vec::new(),
+                                            qself: None,
+                                            path: tp.path.clone(),
+                                        });
+                                        eval_const_int(&e, &consts).ok()
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(v) = const_part {
+                                    parts.push(v.to_string());
+                                } else {
+                                    let ty = resolve_type_with_generics(
+                                        t,
+                                        &consts,
+                                        &shared.model.struct_names(),
+                                        &shared.model.enum_names(),
+                                        Some(&state.comp_name),
+                                        &FastSet::default(),
+                                        &FastSet::default(),
+                                        &shared.model.generic_structs,
+                                    )
+                                    .ok()?;
+                                    parts.push(ty.key());
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    // Pad omitted trailing generic arguments
+                    // with their defaults: collected
+                    // instantiations carry every parameter.
+                    if let Some(comp) = shared.model.components.get(&base) {
+                        let consts = state_const_vals(shared, state);
+                        let mut idx = 0usize;
+                        for param in &comp.generics.params {
+                            if idx < parts.len() {
+                                idx += 1;
+                                continue;
+                            }
+                            match param {
+                                syn::GenericParam::Const(cp) => {
+                                    let d = cp.default.as_ref()?;
+                                    let v = match d {
+                                        syn::Expr::Lit(l) => match &l.lit {
+                                            syn::Lit::Bool(b) => {
+                                                i128::from(b.value)
+                                            }
+                                            _ => eval_const_int(d, &consts).ok()?,
+                                        },
+                                        _ => eval_const_int(d, &consts).ok()?,
+                                    };
+                                    parts.push(v.to_string());
+                                }
+                                syn::GenericParam::Type(tp) => {
+                                    let d = tp.default.as_ref()?;
+                                    let ty = resolve_type_with_generics(
+                                        d,
+                                        &consts,
+                                        &shared.model.struct_names(),
+                                        &shared.model.enum_names(),
+                                        Some(&state.comp_name),
+                                        &FastSet::default(),
+                                        &FastSet::default(),
+                                        &shared.model.generic_structs,
+                                    )
+                                    .ok()?;
+                                    parts.push(ty.key());
+                                }
+                                _ => return None,
+                            }
+                            idx += 1;
+                        }
+                    }
+                    let mangled = format!("{base}__{}", parts.join("__"));
+                    shared
+                        .model
+                        .components
+                        .contains_key(&mangled)
+                        .then_some(mangled)
+                });
+                let comp_name = match ref_comp {
+                    Some(n) => n,
+                    None => match &handle_ty {
+                        Ty::CompHandle(n) => resolve_comp_name(shared, n)
+                            .ok_or_else(|| format!("bind handle {n} not uniquely specialized (ref {})", quote::quote!(#ref_path)))?,
+                        Ty::Ref(i) | Ty::RefMut(i) => match &**i {
+                            Ty::CompHandle(n) => resolve_comp_name(shared, n)
+                                .ok_or_else(|| format!("bind handle {n} not uniquely specialized (ref {})", quote::quote!(#ref_path)))?,
+                            t => return Err(format!("bind handle type {} unsupported", t.key())),
+                        },
+                        t => return Err(format!("bind handle type {} unsupported", t.key())),
+                    },
                 };
                 let ref_name = ref_path.path.segments.last().map(|seg| seg.ident.to_string()).unwrap_or_default();
                 // Family-index arguments: constants bake into
@@ -11540,6 +12290,23 @@ fn lower_call(
                         return Ok(Val { ty: pm.ret, kind: ValKind::Addr(ptr) });
                     }
                     return Ok(Val { ty: pm.ret, kind: ValKind::Addr(out) });
+                }
+            }
+            // Self::assoc(..) inside a seeded TB entry
+            // method: tname is the specialized TB struct.
+            {
+                let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
+                if let Some(v) = lower_generic_struct_plaincall(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    &tname,
+                    &mname,
+                    None,
+                    &call_args,
+                )? {
+                    return Ok(v);
                 }
             }
             // Alias / generic associated call, e.g.
@@ -13065,6 +13832,45 @@ fn lower_method_call(
             _ => {}
         }
     }
+    if method == "copy_from_slice" && m.args.len() == 1 {
+        // dst[range].copy_from_slice(&src): both sides are
+        // fat slice references; copy dst_len * elem_size.
+        let dst_ref = syn::Expr::Reference(syn::ExprReference {
+            attrs: Vec::new(),
+            and_token: Default::default(),
+            mutability: Some(Default::default()),
+            expr: m.receiver.clone(),
+        });
+        let dst = lower_expr(builder, module, shared, state, &dst_ref, None)?;
+        let dst_fat = val_ptr(builder, module, shared, state, &dst)?;
+        let dst_ptr = load_word(builder, dst_fat, 0);
+        let dst_len = load_word(builder, dst_fat, 8);
+        let src = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+        let src_ptr = match &src.ty {
+            Ty::Ref(inner) | Ty::RefMut(inner)
+                if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _)) =>
+            {
+                let fat = val_ptr(builder, module, shared, state, &src)?;
+                if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    load_word(builder, fat, 0)
+                } else {
+                    fat
+                }
+            }
+            _ => val_ptr(builder, module, shared, state, &src)?,
+        };
+        let elem_ty = match &dst.ty {
+            Ty::Ref(inner) | Ty::RefMut(inner) => match &**inner {
+                Ty::Slice(e) => (**e).clone(),
+                t => return Err(format!("copy_from_slice on {}", t.key())),
+            },
+            t => return Err(format!("copy_from_slice on {}", t.key())),
+        };
+        let esize = size_of_ty(builder, shared, state, &elem_ty)?;
+        let bytes = builder.ins().imul(dst_len, esize);
+        emit_copy(builder, state, dst_ptr, src_ptr, bytes)?;
+        return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+    }
     if method == "or_insert_with" && m.args.len() == 1 {
         if let syn::Expr::MethodCall(entry_call) = &*m.receiver {
             if entry_call.method == "entry" && entry_call.args.len() == 1 {
@@ -13594,7 +14400,17 @@ fn lower_method_call(
                 let data = builder
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), entry_alloc, 16);
-                let inner = Ty::Struct(cname.clone());
+                // CompHandle<T> keeps only the base name;
+                // when exactly one specialization of T was
+                // collected, borrow yields that specialized
+                // struct so field types are concrete (Nova
+                // O3Cpu.l1d: L1DCacheCL<16,4,3,4,16>, whose
+                // state_sbuf length is a const parameter of
+                // the generic definition).
+                let inner = Ty::Struct(
+                    resolve_comp_name(shared, cname)
+                        .unwrap_or_else(|| cname.clone()),
+                );
                 let ty = if method == "borrow" {
                     Ty::Ref(Box::new(inner))
                 } else {
@@ -13679,6 +14495,104 @@ fn lower_method_call(
                     let _ = call_extern(builder, module, shared, "__cl_host_trace_finish", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                 }
+                "trace_range" => {
+                    if m.args.len() != 2 {
+                        return Err("Sim::trace_range expects two args".to_string());
+                    }
+                    let u64_ty = Ty::Int(IntTy::new(false, 64));
+                    let a = lower_expr(builder, module, shared, state, &m.args[0], Some(&u64_ty))?;
+                    let a = load_scalar(builder, &a)?;
+                    let b = lower_expr(builder, module, shared, state, &m.args[1], Some(&u64_ty))?;
+                    let b = load_scalar(builder, &b)?;
+                    shared.host_sim_ops.insert("trace_range".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_range", &[types::I64, types::I64, types::I64], &[], &[recv_addr, a, b])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                "trace_range_clear" => {
+                    shared.host_sim_ops.insert("trace_range_clear".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_range_clear", &[types::I64], &[], &[recv_addr])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                "trace_ranges_from_spec" => {
+                    if m.args.len() != 1 {
+                        return Err("Sim::trace_ranges_from_spec expects one arg".to_string());
+                    }
+                    let spec = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+                    let (ptr, len) = str_ptr_len_of_val(builder, module, shared, state, &spec)?;
+                    let ty = Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String));
+                    let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                    shared.host_sim_ops.insert("trace_ranges_from_spec".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_ranges_from_spec", &[types::I64, types::I64, types::I64, types::I64], &[], &[recv_addr, ptr, len, out_addr])?;
+                    return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                }
+                "trace_range_from_env" => {
+                    let ty = Ty::Result(Box::new(Ty::Bool), Box::new(Ty::String));
+                    let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                    shared.host_sim_ops.insert("trace_range_from_env".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_range_from_env", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                    return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                }
+                "tap" => {
+                    if m.args.len() != 2 {
+                        return Err("Sim::tap expects caller and name".to_string());
+                    }
+                    let (caller_addr, caller_ty) = lower_place(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        match &m.args[0] {
+                            syn::Expr::Reference(r) => &r.expr,
+                            e => e,
+                        },
+                    )?;
+                    let caller_ty = match &caller_ty {
+                        Ty::Ref(i) | Ty::RefMut(i) => (**i).clone(),
+                        t => t.clone(),
+                    };
+                    let (arg_ty, ret_ty) = match &caller_ty {
+                        Ty::Caller(a, r) => ((**a).clone(), (**r).clone()),
+                        t => {
+                            return Err(format!(
+                                "Sim::tap on non-Caller {}",
+                                t.key()
+                            ))
+                        }
+                    };
+                    let name_val =
+                        lower_expr(builder, module, shared, state, &m.args[1], None)?;
+                    let (name_ptr, name_len) = str_ptr_len_of_val(
+                        builder, module, shared, state, &name_val,
+                    )?;
+                    let ty = Ty::Opaque(format!(
+                        "TapReceiver < {} , {} >",
+                        rust_type(&arg_ty, &shared.model.structs),
+                        rust_type(&ret_ty, &shared.model.structs)
+                    ));
+                    let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                    let arg_size = size_of_ty(builder, shared, state, &arg_ty)?;
+                    let ret_size = size_of_ty(builder, shared, state, &ret_ty)?;
+                    shared.host_sim_ops.insert(format!(
+                        "tap\t{}\t{}",
+                        rust_type(&arg_ty, &shared.model.structs),
+                        rust_type(&ret_ty, &shared.model.structs)
+                    ));
+                    shared.pure_ops.insert("__cl_tap_pre".to_string());
+                    shared.pure_ops.insert("__cl_tap_post".to_string());
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        "__cl_host_sim_tap",
+                        &[types::I64; 7],
+                        &[],
+                        &[
+                            recv_addr, caller_addr, name_ptr, name_len, out_addr,
+                            arg_size, ret_size,
+                        ],
+                    )?;
+                    return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                }
                 "tick" => {
                     shared.host_sim_ops.insert("tick".to_string());
                     let _ = call_extern(builder, module, shared, "__cl_host_tick", &[types::I64], &[], &[recv_addr])?;
@@ -13720,9 +14634,92 @@ fn lower_method_call(
                 _ => {}
             }
         }
+        if name.starts_with("TapReceiver") {
+            match method.as_str() {
+                "drain" => {
+                    let (arg_ty, ret_ty) = parse_tap_receiver_args(shared, state, name)
+                        .ok_or_else(|| format!("TapReceiver drain: cannot parse {name}"))?;
+                    let event_ty = Ty::StructInst(
+                        "TapEvent".to_string(),
+                        vec![arg_ty.clone(), ret_ty.clone()],
+                        Vec::new(),
+                    );
+                    let ty = Ty::Vec(Box::new(event_ty.clone()));
+                    let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                    let event_size = size_of_ty(builder, shared, state, &event_ty)?;
+                    let arg_size = size_of_ty(builder, shared, state, &arg_ty)?;
+                    let ret_size = size_of_ty(builder, shared, state, &ret_ty)?;
+                    shared.host_sim_ops.insert(format!(
+                        "tap_drain\t{}\t{}",
+                        rust_type(&arg_ty, &shared.model.structs),
+                        rust_type(&ret_ty, &shared.model.structs)
+                    ));
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        "__cl_host_tap_drain",
+                        &[types::I64; 5],
+                        &[],
+                        &[recv_addr, out_addr, event_size, arg_size, ret_size],
+                    )?;
+                    return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                }
+                "len" | "is_empty" => {
+                    shared.host_sim_ops.insert("tap_len".to_string());
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        "__cl_host_tap_len",
+                        &[types::I64],
+                        &[types::I64],
+                        &[recv_addr],
+                    )?;
+                    if method == "len" {
+                        return Ok(Val {
+                            ty: Ty::Int(IntTy::usize()),
+                            kind: ValKind::Scalar(res[0]),
+                        });
+                    }
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                    return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) });
+                }
+                _ => {}
+            }
+        }
     }
     if let Ty::Struct(cname) = &recv_ty {
-        if let Some(pm) = shared.model.plain_methods.get(&(cname.clone(), method.clone())).cloned() {
+        // Receiver may carry the unspecialized generic
+        // component name (CompHandle<L1DCacheCL<..>> field
+        // type loses its args); resolve to the unique
+        // specialized instantiation's plain method.
+        let eff_cname = if shared
+            .model
+            .components
+            .get(cname)
+            .map(|c| c.is_generic)
+            .unwrap_or(false)
+        {
+            resolve_comp_name(shared, cname).unwrap_or_else(|| cname.clone())
+        } else {
+            cname.clone()
+        };
+        if let Some(pm) = shared
+            .model
+            .plain_methods
+            .get(&(eff_cname.clone(), method.clone()))
+            .cloned()
+            .or_else(|| {
+                shared
+                    .model
+                    .plain_methods
+                    .get(&(cname.clone(), method.clone()))
+                    .cloned()
+            })
+        {
+            let cname = &eff_cname;
             if pm_is_generic(&pm) {
                 let call_args: Vec<syn::Expr> = m.args.iter().cloned().collect();
                 return lower_generic_plain_method_call(
@@ -13779,6 +14776,24 @@ fn lower_method_call(
                 return Ok(Val { ty: pm.ret, kind: ValKind::Addr(ptr) });
             }
             return Ok(Val { ty: pm.ret, kind: ValKind::Addr(out) });
+        }
+        // Generic composite struct plain method at a
+        // collected instantiation (seeded TB entry methods
+        // calling self.load_segment / self.sim_tick / ..).
+        {
+            let call_args: Vec<syn::Expr> = m.args.iter().cloned().collect();
+            if let Some(v) = lower_generic_struct_plaincall(
+                builder,
+                module,
+                shared,
+                state,
+                cname,
+                &method,
+                Some(recv_addr),
+                &call_args,
+            )? {
+                return Ok(v);
+            }
         }
         // Direct action call on a borrowed component, e.g.
         // `self.core.iew.prf.borrow().read_reg(0, phys)` where
@@ -15296,6 +16311,29 @@ fn lower_method_call(
                 let payload = Val { ty: inner.clone(), kind: ValKind::Addr(pointee) };
                 emit_option_from_cond(builder, module, shared, state, &inner, is_some, &payload)
             }
+            "as_ref" | "as_mut" => {
+                // Option<T> -> Option<&T>: payload points
+                // into the original option's payload slot.
+                let is_some = opt_is_some(builder, recv_addr);
+                let off = tagged_payload_off(builder, shared, state, &recv_ty)?;
+                let payload_addr = builder.ins().iadd(recv_addr, off);
+                let ref_ty = if method == "as_mut" {
+                    Ty::RefMut(elem.clone())
+                } else {
+                    Ty::Ref(elem.clone())
+                };
+                let slot = alloc_local(builder, state, &ref_ty, shared.model)?;
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), payload_addr, slot, 0);
+                let payload = Val {
+                    ty: ref_ty.clone(),
+                    kind: ValKind::Addr(slot),
+                };
+                emit_option_from_cond(
+                    builder, module, shared, state, &ref_ty, is_some, &payload,
+                )
+            }
             "or" | "and" => {
                 if m.args.len() != 1 {
                     return Err(format!("Option::{method} expects one arg"));
@@ -15627,6 +16665,28 @@ fn lower_int_method(
         };
         Ok(rv)
     };
+    if method == "to_le_bytes" || method == "to_be_bytes" {
+        if !m.args.is_empty() {
+            return Err(format!("integer method `{method}` expects no args"));
+        }
+        let n = (it.bits / 8) as usize;
+        let arr_ty = Ty::Array(
+            Box::new(Ty::Int(IntTy::new(false, 8))),
+            ArrayLen::Const(n),
+        );
+        let addr = alloc_local(builder, state, &arr_ty, shared.model)?;
+        // Canonical layout is little-endian byte order in
+        // memory on every host (wasm/C/stub agree).
+        let v = if method == "to_be_bytes" && it.bits > 8 {
+            builder.ins().bswap(lv)
+        } else {
+            lv
+        };
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), v, addr, 0);
+        return Ok(Val { ty: arr_ty, kind: ValKind::Addr(addr) });
+    }
     if method == "checked_ilog2" {
         if !m.args.is_empty() {
             return Err("checked_ilog2 expects no args".to_string());
@@ -17147,6 +18207,7 @@ fn lower_macro(
     shared: &mut Shared,
     state: &mut State,
     mac: &syn::Macro,
+    expected: Option<&Ty>,
 ) -> Result<Val, String> {
     let name = mac
         .path
@@ -17325,10 +18386,10 @@ fn lower_macro(
             emit_cond_fault(builder, state, is_false, code);
             Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
         }
-        "panic" => {
+        "panic" | "unreachable" | "todo" | "unimplemented" => {
             let msg = match syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
                 Ok(s) => s.value(),
-                Err(_) => "explicit panic".to_string(),
+                Err(_) => format!("explicit {name}"),
             };
             let code = alloc_fault(shared, "assert", msg);
             let fault_block = new_block(builder, state);
@@ -17349,6 +18410,57 @@ fn lower_macro(
             let cty = cl_type(&ty)?;
             let val = builder.ins().iconst(cty, v as i64);
             Ok(Val { ty, kind: ValKind::Scalar(val) })
+        }
+        "vec" => {
+            // vec![a, b, ..] / vec![e; n] with an expected
+            // Vec type (assignment to a Vec field is the
+            // construction idiom: vec![Caller::unbound()]).
+            let Some(Ty::Vec(elem)) = expected else {
+                return Err("vec! needs an expected Vec type".to_string());
+            };
+            let elem = (**elem).clone();
+            let ty = Ty::Vec(Box::new(elem.clone()));
+            let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+            vec_new_inline(builder, shared, state, &elem, out_addr)?;
+            // Repeat form first: `e; n`.
+            let repeat: Result<(syn::Expr, syn::Token![;], syn::Expr), _> =
+                syn::parse::Parser::parse2(
+                    |input: syn::parse::ParseStream| {
+                        let e: syn::Expr = input.parse()?;
+                        let semi: syn::Token![;] = input.parse()?;
+                        let n: syn::Expr = input.parse()?;
+                        Ok((e, semi, n))
+                    },
+                    mac.tokens.clone(),
+                );
+            if let Ok((e, _, n)) = repeat {
+                let consts = state_const_vals(shared, state);
+                let count = eval_const_int(&n, &consts)
+                    .map_err(|_| "vec! repeat count must be const".to_string())?;
+                if count < 0 {
+                    return Err("vec! repeat count negative".to_string());
+                }
+                for _ in 0..count {
+                    let v = lower_expr(builder, module, shared, state, &e, Some(&elem))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, &elem)?;
+                    let ap = arg_ptr(builder, module, shared, state, &v)?;
+                    vec_push_inline(builder, module, shared, state, &elem, out_addr, ap)?;
+                }
+            } else {
+                let args: syn::punctuated::Punctuated<syn::Expr, syn::Token![,]> =
+                    syn::parse::Parser::parse2(
+                        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                        mac.tokens.clone(),
+                    )
+                    .map_err(|e| format!("parse vec!: {e}"))?;
+                for e in &args {
+                    let v = lower_expr(builder, module, shared, state, e, Some(&elem))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, &elem)?;
+                    let ap = arg_ptr(builder, module, shared, state, &v)?;
+                    vec_push_inline(builder, module, shared, state, &elem, out_addr, ap)?;
+                }
+            }
+            Ok(Val { ty, kind: ValKind::Addr(out_addr) })
         }
         "ghost" => {
             // ghost!(self.hist += 1): compile the inner statement/expression.
@@ -17536,6 +18648,8 @@ fn compile_closure_fn_predeclared(
         impl_type: outer.impl_type.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: outer.inner_fns.clone(),
+        let_closures: outer.let_closures.clone(),
+        closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
@@ -17631,6 +18745,116 @@ fn compile_closure_with_captures(
         &cap_meta,
     )?;
     Ok((fid, ctx_addr))
+}
+
+/// Inline a let-bound closure call. Parameters bind by
+/// annotation when present (reference params alias the
+/// argument place, so `&mut` writes land in the caller);
+/// `return` inside the body jumps to the merge block via
+/// the closure_returns stack.
+fn lower_let_closure_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    closure: &syn::ExprClosure,
+    c: &syn::ExprCall,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if closure.inputs.len() != c.args.len() {
+        return Err("let closure arity mismatch".to_string());
+    }
+    let ret_ty = match &closure.output {
+        syn::ReturnType::Type(_, t) => resolve_state_ty(t, shared, state)?,
+        syn::ReturnType::Default => expected.cloned().unwrap_or(Ty::Unit),
+    };
+    state.push_scope();
+    let mut bind_result: Result<(), String> = Ok(());
+    for (pat, arg) in closure.inputs.iter().zip(c.args.iter()) {
+        let (inner_pat, ann_ty) = match pat {
+            syn::Pat::Type(pt) => (
+                &*pt.pat,
+                resolve_state_ty(&pt.ty, shared, state).ok(),
+            ),
+            p => (p, None),
+        };
+        let r = (|| -> Result<(), String> {
+            match &ann_ty {
+                Some(Ty::Ref(inner)) | Some(Ty::RefMut(inner)) => {
+                    let place = match arg {
+                        syn::Expr::Reference(r) => &*r.expr,
+                        e => e,
+                    };
+                    let (addr, _ty) = lower_place(builder, module, shared, state, place)?;
+                    let _ = inner;
+                    bind_closure_pattern(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        inner_pat,
+                        ann_ty.as_ref().unwrap(),
+                        addr,
+                    )
+                }
+                _ => {
+                    let v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        arg,
+                        ann_ty.as_ref(),
+                    )?;
+                    let ty = ann_ty.clone().unwrap_or_else(|| v.ty.clone());
+                    let v = coerce_val_state(builder, module, shared, state, &v, &ty)?;
+                    let addr = alloc_local(builder, state, &ty, shared.model)?;
+                    store_value_state(builder, module, shared, state, &v, addr)?;
+                    bind_closure_pattern(builder, module, shared, state, inner_pat, &ty, addr)
+                }
+            }
+        })();
+        if let Err(e) = r {
+            bind_result = Err(e);
+            break;
+        }
+    }
+    if let Err(e) = bind_result {
+        state.pop_scope();
+        return Err(e);
+    }
+    let merge_block = new_block(builder, state);
+    let out_slot = if ret_ty.is_unit() {
+        None
+    } else {
+        Some((ret_ty.clone(), alloc_local(builder, state, &ret_ty, shared.model)?))
+    };
+    state
+        .closure_returns
+        .push((merge_block, out_slot.clone()));
+    let body_result = lower_expr(builder, module, shared, state, &closure.body, Some(&ret_ty));
+    state.closure_returns.pop();
+    let body_val = match body_result {
+        Ok(v) => v,
+        Err(e) => {
+            state.pop_scope();
+            return Err(e);
+        }
+    };
+    if !state.terminated {
+        if let Some((ty, slot)) = &out_slot {
+            let v = coerce_val_state(builder, module, shared, state, &body_val, ty)?;
+            store_value_state(builder, module, shared, state, &v, *slot)?;
+        }
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, merge_block);
+    state.pop_scope();
+    match out_slot {
+        None => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
+        Some((ty, slot)) => load_from_addr(builder, &ty, slot),
+    }
 }
 
 fn apply_closure(
@@ -19203,6 +20427,20 @@ fn pat_cond(
     // Payload temps are dead once the condition scalar is
     // computed; nested calls preserve outer temps (their
     // mark is above them).
+    // `match &enum { Variant(..) => }`: addr is the
+    // pointee (thin-ref convention), so test the inner
+    // enum/option/result type.
+    let stripped;
+    let ty = match ty {
+        Ty::Ref(inner) | Ty::RefMut(inner)
+            if inner.is_enum()
+                || matches!(inner.as_ref(), Ty::Option(_) | Ty::Result(_, _)) =>
+        {
+            stripped = (**inner).clone();
+            &stripped
+        }
+        t => t,
+    };
     let mark = state.next_local_idx;
     let out = pat_cond_inner(builder, module, shared, state, pat, ty, addr);
     state.next_local_idx = mark;
@@ -19707,6 +20945,71 @@ fn pat_cond_inner(
             Ok(acc)
         }
         syn::Pat::Lit(pl) => {
+            // String / byte-string literal patterns on a
+            // fat reference (&str / &[u8]): length check
+            // short-circuits the byte compares so a shorter
+            // scrutinee is never read past its end.
+            let lit_bytes: Option<Vec<u8>> = match &pl.lit {
+                syn::Lit::Str(ls) => Some(ls.value().into_bytes()),
+                syn::Lit::ByteStr(bs) => Some(bs.value()),
+                _ => None,
+            };
+            if let Some(bytes) = lit_bytes {
+                if !is_fat_ref(ty) {
+                    return Err(format!(
+                        "string literal pattern on non-fat {}",
+                        ty.key()
+                    ));
+                }
+                let len = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    addr,
+                    8,
+                );
+                let want =
+                    builder.ins().iconst(types::I64, bytes.len() as i64);
+                let len_cond =
+                    builder.ins().icmp(IntCC::Equal, len, want);
+                if bytes.is_empty() {
+                    return Ok(Some(len_cond));
+                }
+                let cond = pat_cond_and(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    len_cond,
+                    |builder, _module, _shared, _state| {
+                        let ptr = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            addr,
+                            0,
+                        );
+                        let mut acc: Option<Value> = None;
+                        for (i, b) in bytes.iter().enumerate() {
+                            let byte = builder.ins().load(
+                                types::I8,
+                                MemFlagsData::trusted(),
+                                ptr,
+                                i as i32,
+                            );
+                            let want =
+                                builder.ins().iconst(types::I8, *b as i64);
+                            let c = builder
+                                .ins()
+                                .icmp(IntCC::Equal, byte, want);
+                            acc = Some(match acc {
+                                Some(prev) => builder.ins().band(prev, c),
+                                None => c,
+                            });
+                        }
+                        Ok(acc)
+                    },
+                )?;
+                return Ok(Some(cond));
+            }
             if !ty.is_scalar() {
                 return Err(format!("literal pattern on non-scalar {}", ty.key()));
             }
@@ -20099,17 +21402,30 @@ fn lower_match(
             }
             syn::Pat::Lit(pl) => {
                 if !scrut_ty.is_scalar() {
-                    return Err(format!(
-                        "literal match pattern on non-scalar {}",
-                        scrut_ty.key()
-                    ));
-                }
+                    // String / byte-string literal: pat_cond
+                    // compares the fat reference contents.
+                    cond = pat_cond(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &arm.pat,
+                        &scrut_ty,
+                        scrut_addr,
+                    )?;
+                    // pat_cond handled it; skip scalar path
+                    // via a marker arm body below.
+                    if cond.is_some() {
+                        // fallthrough to arm dispatch
+                    }
+                } else {
                 let lit_val = lower_lit(builder, module, shared, state, pl, Some(&scrut_ty))?;
                 let lv = load_scalar(builder, &lit_val)?;
                 let sv = builder
                     .ins()
                     .load(cl_type(&scrut_ty)?, MemFlagsData::trusted(), scrut_addr, 0);
                 cond = Some(builder.ins().icmp(IntCC::Equal, sv, lv));
+                }
             }
             syn::Pat::Or(po) => {
                 // Complex subpatterns (ranges, nested
@@ -20462,6 +21778,21 @@ fn bind_pat_at(
     ty: &Ty,
     addr: Value,
 ) -> Result<(), String> {
+    // `match &enum { Variant(x) => }`: addr is the pointee.
+    let stripped;
+    let ty = match ty {
+        Ty::Ref(inner) | Ty::RefMut(inner)
+            if matches!(
+                pat,
+                syn::Pat::TupleStruct(_) | syn::Pat::Struct(_) | syn::Pat::Path(_)
+            ) && (inner.is_enum()
+                || matches!(inner.as_ref(), Ty::Option(_) | Ty::Result(_, _))) =>
+        {
+            stripped = (**inner).clone();
+            &stripped
+        }
+        t => t,
+    };
     match pat {
         syn::Pat::Ident(pi) => {
             // `None` as a pattern is a variant, not a binding
@@ -20657,6 +21988,19 @@ fn bind_match_pat(
     scrut_ty: &Ty,
     scrut_addr: Value,
 ) -> Result<(), String> {
+    // `match &enum { Variant(x) => }`: scrut_addr is the
+    // pointee; bind against the inner type.
+    let stripped;
+    let scrut_ty = match scrut_ty {
+        Ty::Ref(inner) | Ty::RefMut(inner)
+            if inner.is_enum()
+                || matches!(inner.as_ref(), Ty::Option(_) | Ty::Result(_, _)) =>
+        {
+            stripped = (**inner).clone();
+            &stripped
+        }
+        t => t,
+    };
     match &arm.pat {
         syn::Pat::Reference(pr)
             if matches!(scrut_ty, Ty::Ref(inner) | Ty::RefMut(inner) if !matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str)) =>
@@ -20867,7 +22211,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "65";
+pub(crate) const CACHE_VERSION: &str = "87";
 
 
 
@@ -22722,6 +24066,11 @@ pub fn capture_model(
         plaincall_compiled: BTreeSet::new(),
         plaincall_fallbacks: BTreeMap::new(),
     };
+    // TB entry methods for the JS host driver (see
+    // seed_tb_entry_plaincalls); generic_plain_methods is
+    // only collected in TB mode, so this is a no-op for
+    // core wasm.
+    seed_tb_entry_plaincalls(model, &mut global.plain_call_shims);
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
     let run = |job: &Job, label: String, global: &mut CodegenOutput, fallbacks: &mut Vec<(String, String)>| {
@@ -23141,8 +24490,8 @@ fn pure_sig(name: &str) -> Result<(Vec<Type>, Vec<Type>), String> {
         // Trace capture hooks (batch 12c): dispatch hook
         // ABI pre(ctx, entry, arg) -> state,
         // post(ctx, entry, state, ret).
-        "__cl_trace_pre" => return Ok((i64s(3), i64s(1))),
-        "__cl_trace_post" => return Ok((i64s(4), Vec::new())),
+        "__cl_trace_pre" | "__cl_tap_pre" => return Ok((i64s(3), i64s(1))),
+        "__cl_trace_post" | "__cl_tap_post" => return Ok((i64s(4), Vec::new())),
         _ => {}
     }
     let (_, op) = parse_bits_name(name).ok_or_else(|| format!("unknown pure function {name}"))?;
@@ -23516,14 +24865,168 @@ fn emit_trace_hook_body(
     Ok(())
 }
 
+/// Monitor-tap dispatch hooks. Ctx words (host-owned):
+/// {buf, len, cap, arg_size, ret_size, cycle, event_size}.
+/// Event layout: {cycle: u64, args, ret} with args at +8
+/// and ret at +8+align8(arg_size). Pre appends an event
+/// (growing the queue via __cl_realloc) and returns
+/// index+1 as the hook state; post copies the return
+/// value into that event.
+fn emit_tap_hook_body(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    pre: bool,
+    params: &[Value],
+) -> Result<(), String> {
+    let ctx = params[0];
+    let zero = iconst64(builder, 0);
+    let one = iconst64(builder, 1);
+    let eight = iconst64(builder, 8);
+    let load_ctx = |builder: &mut FunctionBuilder, off: i32| {
+        builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ctx, off)
+    };
+    if pre {
+        let src = params[2];
+        let len = load_ctx(builder, 8);
+        let cap = load_ctx(builder, 16);
+        let event_size = load_ctx(builder, 48);
+        let full = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+        let grow_block = builder.create_block();
+        let ready_block = builder.create_block();
+        builder.ins().brif(full, grow_block, &[], ready_block, &[]);
+        builder.switch_to_block(grow_block);
+        let doubled = builder.ins().iadd(cap, cap);
+        let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+        let new_cap = builder.ins().select(cap_zero, eight, doubled);
+        let old_bytes = builder.ins().imul(cap, event_size);
+        let new_bytes = builder.ins().imul(new_cap, event_size);
+        let buf = load_ctx(builder, 0);
+        let new_buf = call_extern(
+            builder,
+            module,
+            shared,
+            "__cl_realloc",
+            &[types::I64; 4],
+            &[types::I64],
+            &[buf, old_bytes, new_bytes, eight],
+        )?[0];
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), new_buf, ctx, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), new_cap, ctx, 16);
+        builder.ins().jump(ready_block, &[]);
+        builder.switch_to_block(ready_block);
+        let buf = load_ctx(builder, 0);
+        let off = builder.ins().imul(len, event_size);
+        let slot = builder.ins().iadd(buf, off);
+        // Zero the event slot.
+        let head = builder.create_block();
+        builder.append_block_param(head, types::I64);
+        let body = builder.create_block();
+        let done = builder.create_block();
+        builder.ins().jump(head, &[BlockArg::Value(zero)]);
+        builder.switch_to_block(head);
+        let pos = builder.block_params(head)[0];
+        let more = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, pos, event_size);
+        builder.ins().brif(more, body, &[], done, &[]);
+        builder.switch_to_block(body);
+        let addr = builder.ins().iadd(slot, pos);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), zero, addr, 0);
+        let next = builder.ins().iadd(pos, eight);
+        builder.ins().jump(head, &[BlockArg::Value(next)]);
+        builder.switch_to_block(done);
+        let cycle = load_ctx(builder, 40);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), cycle, slot, 0);
+        // Copy args at slot+8.
+        let arg_size = load_ctx(builder, 24);
+        let dst = builder.ins().iadd(slot, eight);
+        emit_byte_copy(builder, dst, src, arg_size);
+        let new_len = builder.ins().iadd(len, one);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), new_len, ctx, 8);
+        builder.ins().return_(&[new_len]);
+        return Ok(());
+    }
+    // post(ctx, entry, state, ret)
+    let state = params[2];
+    let src = params[3];
+    let done = builder.create_block();
+    let work = builder.create_block();
+    let nonzero = builder.ins().icmp(IntCC::NotEqual, state, zero);
+    builder.ins().brif(nonzero, work, &[], done, &[]);
+    builder.switch_to_block(work);
+    let buf = load_ctx(builder, 0);
+    let event_size = load_ctx(builder, 48);
+    let arg_size = load_ctx(builder, 24);
+    let ret_size = load_ctx(builder, 32);
+    let idx = builder.ins().isub(state, one);
+    let off = builder.ins().imul(idx, event_size);
+    let slot = builder.ins().iadd(buf, off);
+    let seven = iconst64(builder, 7);
+    let neg8 = iconst64(builder, -8);
+    let arg_aligned = builder.ins().iadd(arg_size, seven);
+    let arg_aligned = builder.ins().band(arg_aligned, neg8);
+    let ret_off = builder.ins().iadd(eight, arg_aligned);
+    let dst = builder.ins().iadd(slot, ret_off);
+    emit_byte_copy(builder, dst, src, ret_size);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.ins().return_(&[]);
+    Ok(())
+}
+
+/// Byte copy loop dst[0..size] = src[0..size]; ends in a
+/// fresh block ready for more code.
+fn emit_byte_copy(builder: &mut FunctionBuilder, dst: Value, src: Value, size: Value) {
+    let zero = iconst64(builder, 0);
+    let head = builder.create_block();
+    builder.append_block_param(head, types::I64);
+    let body = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().jump(head, &[BlockArg::Value(zero)]);
+    builder.switch_to_block(head);
+    let pos = builder.block_params(head)[0];
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, pos, size);
+    builder.ins().brif(more, body, &[], done, &[]);
+    builder.switch_to_block(body);
+    let saddr = builder.ins().iadd(src, pos);
+    let daddr = builder.ins().iadd(dst, pos);
+    let b = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), saddr, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), b, daddr, 0);
+    let next = builder.ins().iadd_imm_s(pos, 1);
+    builder.ins().jump(head, &[BlockArg::Value(next)]);
+    builder.switch_to_block(done);
+}
+
 fn emit_pure_body(
     builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
     name: &str,
     params: &[Value],
 ) -> Result<(), String> {
     let zero = iconst64(builder, 0);
     if name == "__cl_trace_pre" || name == "__cl_trace_post" {
         return emit_trace_hook_body(builder, name == "__cl_trace_pre", params);
+    }
+    if name == "__cl_tap_pre" || name == "__cl_tap_post" {
+        return emit_tap_hook_body(builder, module, shared, name == "__cl_tap_pre", params);
     }
     // i128/u128 div/rem: (a_lo, a_hi, b_lo, b_hi, out).
     if let Some(rest) = name
@@ -23904,7 +25407,7 @@ fn compile_one_pure(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let entry_params = builder.block_params(entry).to_vec();
-    emit_pure_body(&mut builder, name, &entry_params)?;
+    emit_pure_body(&mut builder, &mut module, &mut shared, name, &entry_params)?;
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
     if !capture_fn(name, &ctx.func, &shared) {
@@ -26046,6 +27549,8 @@ fn compile_helper_fn(
         impl_type,
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
+        let_closures: vec![FastMap::default()],
+        closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
@@ -26843,7 +28348,34 @@ fn compile_one_plaincall(
                 .iter()
                 .cloned()
                 .zip(shim.const_args.iter().copied())
-                .map(|(n, v)| (n, Ty::Int(crate::types::IntTy::new(false, 64)), v))
+                .map(|(n, v)| {
+                    let ty = sd
+                        .generics
+                        .params
+                        .iter()
+                        .find_map(|p| match p {
+                            syn::GenericParam::Const(cp) if cp.ident == n => {
+                                match &cp.ty {
+                                    syn::Type::Path(tp) => tp
+                                        .path
+                                        .segments
+                                        .last()
+                                        .map(|seg| seg.ident.to_string()),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })
+                        .and_then(|id| {
+                            if id == "bool" {
+                                Some(Ty::Bool)
+                            } else {
+                                int_ty_from_suffix(&id)
+                            }
+                        })
+                        .unwrap_or(Ty::Int(crate::types::IntTy::new(false, 64)));
+                    (n, ty, v)
+                })
                 .collect(),
             type_args: sd
                 .type_params
@@ -26991,6 +28523,42 @@ fn compile_one_plain_method(
         let mut c = c.clone();
         c.actions.clear();
         c
+    } else if model.structs.get(&pm.comp).is_none()
+        && model.enums.contains_key(&pm.comp)
+    {
+        // Enum inherent method (CPredEngine::from_u8):
+        // synthetic owner with no fields; self is the enum
+        // value at self_ptr.
+        let ed = &model.enums[&pm.comp];
+        ComponentDef {
+            name: ed.name.clone(),
+            module_path: {
+                let segs: Vec<String> =
+                    ed.rust_path.split("::").map(|x| x.to_string()).collect();
+                if segs.len() >= 2 && segs[0] == "crate" {
+                    segs[1..segs.len() - 1].to_vec()
+                } else if !segs.is_empty() {
+                    segs[..segs.len() - 1].to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            rust_path: ed.rust_path.clone(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            synth: false,
+            rust_name: ed.name.clone(),
+            is_generic: false,
+            generics: syn::Generics::default(),
+            type_params: Vec::new(),
+            const_params: Vec::new(),
+            const_param_types: Vec::new(),
+            const_args: Vec::new(),
+            type_args: Vec::new(),
+            method_kinds: Vec::new(),
+            registration: None,
+            registration_error: None,
+        }
     } else {
         let sd = model
             .structs
@@ -28217,6 +29785,158 @@ impl EmitCtx<'_> {
     }
 }
 
+/// Seed default-instantiation plaincall instances for the
+/// public methods of generic-with-defaults testbench
+/// structs (`crate::tb::O3CoreBareMetalTb<false, 2, ..>`).
+/// Those methods live in `generic_plain_methods`, so they
+/// only compile when a compiled caller names an exact
+/// instantiation; the NO_STUB / wasm host driver calls
+/// them directly and otherwise finds no plain method at
+/// all (Nova's TB gained const generics after the host
+/// drivers were verified against the non-generic TB).
+/// Seeded instances compile (or fall back honestly) in
+/// the plaincall phase and are listed in the runtime
+/// sidecar's plain_methods when compiled.
+fn seed_tb_entry_plaincalls(
+    model: &Model,
+    shims: &mut BTreeMap<String, PlainCallShim>,
+) {
+    let consts: FastMap<String, i128> = model
+        .consts
+        .iter()
+        .filter(|(_, c)| c.value_known)
+        .map(|(n, c)| (n.clone(), c.value))
+        .collect();
+    let struct_names: FastSet<String> = model.structs.keys().cloned().collect();
+    let enum_names: FastSet<String> = model.enums.keys().cloned().collect();
+    for ((cname, mname), pm) in &model.generic_plain_methods {
+        if pm_is_generic(pm) || !matches!(pm.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        let Some(sd) = model.structs.get(cname) else {
+            continue;
+        };
+        if !sd.is_generic || !sd.rust_path.contains("::tb::") {
+            continue;
+        }
+        // Every generic parameter must have an evaluable
+        // default: the host driver instantiates the TB at
+        // its defaults.
+        let mut type_args: Vec<Ty> = Vec::new();
+        let mut const_args: Vec<i128> = Vec::new();
+        let mut type_map: FastMap<String, Ty> = FastMap::default();
+        let mut const_map: FastMap<String, i128> = FastMap::default();
+        let mut generic_strs: Vec<String> = Vec::new();
+        let mut ok = true;
+        for param in &sd.generics.params {
+            match param {
+                syn::GenericParam::Type(tp) => {
+                    let Some(d) = &tp.default else {
+                        ok = false;
+                        break;
+                    };
+                    let empty: FastSet<String> = FastSet::default();
+                    match resolve_type_with_generics(
+                        d,
+                        &consts,
+                        &struct_names,
+                        &enum_names,
+                        None,
+                        &empty,
+                        &empty,
+                        &model.generic_structs,
+                    ) {
+                        Ok(ty) if !crate::model::ty_has_param(&ty) => {
+                            generic_strs.push(rust_type(&ty, &model.structs));
+                            type_map.insert(tp.ident.to_string(), ty.clone());
+                            type_args.push(ty);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                syn::GenericParam::Const(cp) => {
+                    let Some(d) = &cp.default else {
+                        ok = false;
+                        break;
+                    };
+                    match eval_const_int(d, &consts) {
+                        Ok(v) => {
+                            let is_bool = matches!(
+                                &cp.ty,
+                                syn::Type::Path(tp) if tp.path.is_ident("bool")
+                            );
+                            generic_strs.push(if is_bool {
+                                if v != 0 { "true" } else { "false" }.to_string()
+                            } else {
+                                v.to_string()
+                            });
+                            const_map.insert(cp.ident.to_string(), v);
+                            const_args.push(v);
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        // Specialized StructDef name (model seeds the
+        // default instantiation of TB structs); compiling
+        // against it gives substituted field types.
+        let mut key_parts: Vec<String> =
+            type_args.iter().map(|t| t.key()).collect();
+        key_parts.extend(const_args.iter().map(|v| v.to_string()));
+        let mangled = format!("{cname}__{}", key_parts.join("__"));
+        if !model.structs.contains_key(&mangled) {
+            continue;
+        }
+        let subst = |ty: &Ty| -> Ty {
+            let t = subst_ty(ty, &type_map, &const_map);
+            let t = match &t {
+                Ty::Struct(n) if n == "Self" || n == cname => {
+                    Ty::Struct(mangled.clone())
+                }
+                other => other.clone(),
+            };
+            rewrite_ty_struct_insts(&t, &model.structs)
+        };
+        let arg_tys: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();
+        let ret_ty = subst(&pm.ret);
+        if arg_tys.iter().any(crate::model::ty_has_param)
+            || crate::model::ty_has_param(&ret_ty)
+        {
+            continue;
+        }
+        let fname = format!("__cl_plaincall_{mangled}_{mname}");
+        shims.entry(fname).or_insert(PlainCallShim {
+            call_expr: format!(
+                "{}::<{}>::{mname}",
+                sd.rust_path,
+                generic_strs.join(", ")
+            ),
+            args: arg_tys,
+            ret: ret_ty,
+            base: cname.clone(),
+            method: mname.clone(),
+            mangled,
+            type_args,
+            const_args,
+            generic_method: false,
+        });
+    }
+}
+
 /// Returns the codegen output and whether any object file
 /// in out_dir was written or removed (for relink touching).
 pub fn emit_object(
@@ -28295,6 +30015,11 @@ pub fn emit_object(
         objects_changed: false,
         successes: Vec::new(),
     };
+    if source.map(|s| s.tb).unwrap_or(false)
+        && crate::model::seed_tb_enabled(true)
+    {
+        seed_tb_entry_plaincalls(model, &mut ec.global.plain_call_shims);
+    }
     let skip_component_actions = std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some();
     // Debug/bisect knob: comma-separated `Comp::name` entries
     // forced to the rustc fallback body.
@@ -28672,9 +30397,9 @@ pub fn emit_object(
             key: Some(key),
             job: Some(job),
             fault_id: format!("helper:{fname}"),
-            wrapper: Some((wrapper, h.args.len())),
+            wrapper: Some((wrapper.clone(), h.args.len())),
             fallback: None,
-            warn_label: None,
+            warn_label: Some(format!("helper fallback: {wrapper}")),
             init,
         });
     }
@@ -28743,7 +30468,10 @@ pub fn emit_object(
                 fault_id: format!("helper:{fname}"),
                 wrapper: Some((inst.wrapper_name.clone(), inst.args.len())),
                 fallback: None,
-                warn_label: None,
+                warn_label: Some(format!(
+                    "helper fallback: {}",
+                    inst.wrapper_name
+                )),
                 init,
             });
         }
@@ -29053,6 +30781,8 @@ fn compile_action_named(
         impl_type: None,
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
+        let_closures: vec![FastMap::default()],
+        closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],

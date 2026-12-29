@@ -61,9 +61,20 @@ export async function runNova(wasmPath, opts) {
   await host.instantiate(bytes);
   const tInst = performance.now();
 
+  // Plain-method symbols come from the sidecar table:
+  // TB entry methods of a generic-with-defaults TB are
+  // seeded plaincall instances, not __cl_method_*.
+  const plainSymbol = (comp, name) => {
+    const row = (sidecar.runtime?.plain_methods ?? [])
+      .find((m) => m.comp === comp && m.name === name);
+    if (!row) throw new Error(`plain method ${comp}.${name} missing`);
+    return row.symbol;
+  };
+  const tbMethod = (name) => plainSymbol('O3CoreBareMetalTb', name);
+
   const cfgLayout = host.typeLayout('s_BareMetalConfig');
   const cfg = host.callMethod(
-    '__cl_method_BareMetalConfig_default', 0, [], cfgLayout.size);
+    plainSymbol('BareMetalConfig', 'default'), 0, [], cfgLayout.size);
   const setCfg = (field, value) => {
     host.writeU64(cfg + cfgLayout.field_offsets.get(field), value);
   };
@@ -83,7 +94,7 @@ export async function runNova(wasmPath, opts) {
 
   const tbLayout = host.typeLayout('s_O3CoreBareMetalTb');
   const tb = host.callMethod(
-    '__cl_method_O3CoreBareMetalTb_new', 0, [cfg], tbLayout.size);
+    tbMethod('new'), 0, [cfg], tbLayout.size);
   const tBuild = performance.now();
 
   // load_elf_bytes(&[u8]) -> Result<u64, String>
@@ -94,7 +105,7 @@ export async function runNova(wasmPath, opts) {
   host.writeU64(slice + 8, elf.length);
   const resLayout = host.typeLayout('res_u64_string');
   const loadRes = host.callMethod(
-    '__cl_method_O3CoreBareMetalTb_load_elf_bytes', tb, [slice], resLayout.size);
+    tbMethod('load_elf_bytes'), tb, [slice], resLayout.size);
   if (host.dv().getUint32(loadRes, true) !== 0) {
     throw new Error(`failed to load ELF: ${host.readString(loadRes + 8)}`);
   }
@@ -106,18 +117,18 @@ export async function runNova(wasmPath, opts) {
     traceLayout = host.startTrace(sim, opts.fst);
   }
   const runRes = host.callMethod(
-    '__cl_method_O3CoreBareMetalTb_run_until_halt', tb, [], resLayout.size);
+    tbMethod('run_until_halt'), tb, [], resLayout.size);
   const tRun = performance.now();
   if (opts.fst) {
-    host.callMethod('__cl_method_O3CoreBareMetalTb_trace_finish', tb, [],
+    host.callMethod(tbMethod('trace_finish'), tb, [],
       host.typeLayout('res_unit_string').size);
   }
   const cycles = host.readU64(tb + tbLayout.field_offsets.get('cycles'));
   const instsOut = host.callMethod(
-    '__cl_method_O3CoreBareMetalTb_committed_inst_count', tb, [], 8);
+    tbMethod('committed_inst_count'), tb, [], 8);
   const insts = host.readU64(instsOut);
   const pcOut = host.callMethod(
-    '__cl_method_O3CoreBareMetalTb_commit_pc', tb, [], 8);
+    tbMethod('commit_pc'), tb, [], 8);
   const pc = host.readU64(pcOut);
   const regs = [];
   if (opts.regs) {
@@ -125,7 +136,7 @@ export async function runNova(wasmPath, opts) {
       const arg = host.alloc(8, 8);
       host.writeU64(arg, r);
       const out = host.callMethod(
-        '__cl_method_O3CoreBareMetalTb_read_xreg', tb, [arg], 8);
+        tbMethod('read_xreg'), tb, [arg], 8);
       regs.push(host.readU64(out));
     }
   }

@@ -833,6 +833,23 @@ impl<'m> Canon<'m> {
                     variants: Vec::new(),
                 })
             }
+            // Host Sim blob: ratchet_sim_new_into writes a
+            // 64-byte arena handle (id at offset 0) in both
+            // hosts (SIM_SIZE). Typed Sim is larger, so this
+            // does not migrate: stub descriptors keep the
+            // typed size_of/offset_of values, while NO_STUB /
+            // wasm hosts get canonical values and the TB
+            // struct containing a Sim becomes covered.
+            Ty::Opaque(n) if n == "Sim" => {
+                Ok(CanonicalLayout::plain(64, 8, false))
+            }
+            // Host TapReceiver blob: queue ctx pointer at
+            // offset 0 in both hosts; typed TapReceiver is
+            // stored in the same 64-byte slot by the stub
+            // facade. Not migrated (typed size differs).
+            Ty::Opaque(n) if n.starts_with("TapReceiver") => {
+                Ok(CanonicalLayout::plain(64, 8, false))
+            }
             Ty::Opaque(n) => Err(format!("opaque type `{n}`")),
             Ty::Param(n) => Err(format!("type parameter `{n}`")),
             Ty::Unknown => Err("unknown type".to_string()),
@@ -1029,6 +1046,49 @@ impl LayoutPlan {
                     _ => false,
                 }
             }
+            // CompHandle<Alias<..>> keeps only the alias
+            // name (Nova CompHandle<GshL1T<C, G, H>>): no
+            // concrete rust type exists for descriptor
+            // exprs, and size_of_ty falls back to the
+            // approx size when the key is absent.
+            fn has_unknown_handle(model: &Model, ty: &Ty) -> bool {
+                match ty {
+                    Ty::CompHandle(n) => {
+                        !model.structs.contains_key(n)
+                            && !model.components.contains_key(n)
+                    }
+                    Ty::Array(e, _)
+                    | Ty::Vec(e)
+                    | Ty::VecDeque(e)
+                    | Ty::Box(e)
+                    | Ty::PendingBatch(e, _)
+                    | Ty::Option(e)
+                    | Ty::Pending(e)
+                    | Ty::Next(e)
+                    | Ty::Poison(e)
+                    | Ty::Probe(e)
+                    | Ty::Ref(e)
+                    | Ty::RefMut(e)
+                    | Ty::Slice(e) => has_unknown_handle(model, e),
+                    Ty::HashMap(k, v)
+                    | Ty::Result(k, v)
+                    | Ty::Caller(k, v)
+                    | Ty::LatencyCaller(k, v) => {
+                        has_unknown_handle(model, k)
+                            || has_unknown_handle(model, v)
+                    }
+                    Ty::Tuple(es) => {
+                        es.iter().any(|e| has_unknown_handle(model, e))
+                    }
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                        ts.iter().any(|t| has_unknown_handle(model, t))
+                    }
+                    _ => false,
+                }
+            }
+            if has_unknown_handle(model, ty) {
+                return;
+            }
             if has_unspecialized_generic(model, ty) {
                 return;
             }
@@ -1120,6 +1180,166 @@ impl LayoutPlan {
             }
             add_ty(model, &pm.ret, &mut types, &mut order);
         }
+        // Generic plain methods: seeded TB entry plaincalls
+        // expose these signatures to the host driver, so
+        // their concrete arg/ret types need layout entries
+        // (Nova trace_finish -> Result<(), String> was
+        // missing from the type-layout table and the C
+        // host aborted at trace_finish). Parameterized
+        // types are filtered by add_ty.
+        for pm in model.generic_plain_methods.values() {
+            // Ret only: the host plain-call ABI needs the
+            // ret layout; arg structs are already plan
+            // types via their definitions. Skip rets
+            // naming a CompHandle/opaque (generic alias
+            // handles like CompHandle<GshL1T<C, G, H>> have
+            // no concrete rust type for descriptor exprs).
+            fn has_handle_or_opaque(ty: &Ty) -> bool {
+                match ty {
+                    Ty::CompHandle(_) | Ty::Opaque(_) => true,
+                    Ty::Array(e, _)
+                    | Ty::Vec(e)
+                    | Ty::VecDeque(e)
+                    | Ty::Box(e)
+                    | Ty::PendingBatch(e, _)
+                    | Ty::Option(e)
+                    | Ty::Pending(e)
+                    | Ty::Next(e)
+                    | Ty::Poison(e)
+                    | Ty::Probe(e)
+                    | Ty::Ref(e)
+                    | Ty::RefMut(e)
+                    | Ty::Slice(e) => has_handle_or_opaque(e),
+                    Ty::HashMap(k, v)
+                    | Ty::Result(k, v)
+                    | Ty::Caller(k, v)
+                    | Ty::LatencyCaller(k, v) => {
+                        has_handle_or_opaque(k) || has_handle_or_opaque(v)
+                    }
+                    Ty::Tuple(es) => es.iter().any(has_handle_or_opaque),
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                        ts.iter().any(has_handle_or_opaque)
+                    }
+                    _ => false,
+                }
+            }
+            if !has_handle_or_opaque(&pm.ret) {
+                add_ty(model, &pm.ret, &mut types, &mut order);
+            }
+        }
+        // Tap drain results: Vec<TapEvent<A, R>> for every
+        // TapReceiver<A, R> field / signature type. The
+        // event type appears in no model signature (drain
+        // is a host op), so register it explicitly or
+        // field access on drained events has no layout key.
+        {
+            fn collect_opaque(ty: &Ty, out: &mut Vec<String>) {
+                match ty {
+                    Ty::Opaque(n) if n.starts_with("TapReceiver") => {
+                        out.push(n.clone())
+                    }
+                    Ty::Array(e, _)
+                    | Ty::Vec(e)
+                    | Ty::VecDeque(e)
+                    | Ty::Box(e)
+                    | Ty::PendingBatch(e, _)
+                    | Ty::Option(e)
+                    | Ty::Pending(e)
+                    | Ty::Next(e)
+                    | Ty::Poison(e)
+                    | Ty::Probe(e)
+                    | Ty::Ref(e)
+                    | Ty::RefMut(e)
+                    | Ty::Slice(e) => collect_opaque(e, out),
+                    Ty::HashMap(k, v)
+                    | Ty::Result(k, v)
+                    | Ty::Caller(k, v)
+                    | Ty::LatencyCaller(k, v) => {
+                        collect_opaque(k, out);
+                        collect_opaque(v, out);
+                    }
+                    Ty::Tuple(es) => {
+                        for e in es {
+                            collect_opaque(e, out);
+                        }
+                    }
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                        for t in ts {
+                            collect_opaque(t, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut opaques: Vec<String> = Vec::new();
+            for sd in model.structs.values() {
+                for f in &sd.fields {
+                    collect_opaque(&f.ty, &mut opaques);
+                }
+            }
+            for pm in model.plain_methods.values() {
+                for (_, t) in &pm.args {
+                    collect_opaque(t, &mut opaques);
+                }
+                collect_opaque(&pm.ret, &mut opaques);
+            }
+            if !opaques.is_empty() {
+                let mut consts: FastMap<String, i128> = FastMap::default();
+                for (name, cd) in &model.consts {
+                    if cd.value_known {
+                        consts.insert(name.clone(), cd.value);
+                    }
+                }
+                let struct_names = model.struct_names();
+                let enum_names = model.enum_names();
+                for name in opaques {
+                    let Some(inner) = name
+                        .strip_prefix("TapReceiver")
+                        .map(|x| x.trim())
+                        .and_then(|x| x.strip_prefix('<'))
+                        .and_then(|x| x.strip_suffix('>'))
+                    else {
+                        continue;
+                    };
+                    let Ok(syn::Type::Tuple(t)) =
+                        syn::parse_str::<syn::Type>(&format!("({inner})"))
+                    else {
+                        continue;
+                    };
+                    if t.elems.len() != 2 {
+                        continue;
+                    }
+                    let resolve = |t: &syn::Type| {
+                        resolve_type_with_generics(
+                            t,
+                            &consts,
+                            &struct_names,
+                            &enum_names,
+                            None,
+                            &FastSet::default(),
+                            &FastSet::default(),
+                            &model.generic_structs,
+                        )
+                        .ok()
+                    };
+                    if let (Some(a), Some(r)) =
+                        (resolve(&t.elems[0]), resolve(&t.elems[1]))
+                    {
+                        let event = Ty::StructInst(
+                            "TapEvent".to_string(),
+                            vec![a, r],
+                            Vec::new(),
+                        );
+                        add_ty(
+                            model,
+                            &Ty::Vec(Box::new(event)),
+                            &mut types,
+                            &mut order,
+                        );
+                    }
+                }
+            }
+        }
         // Option<T> is used for Caller::try_call results and local
         // variables; include it for every type in the model plus ().
         let snapshot: Vec<Ty> = types.values().cloned().collect();
@@ -1191,10 +1411,22 @@ impl LayoutPlan {
                     push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
                     push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
                 }
-                Ty::StructInst(_, _, _) => {
+                Ty::StructInst(gname, _, _) => {
                     let mangled = key.strip_prefix("s_").unwrap_or(key);
-                    if let Some(sd) = model.structs.get(mangled) {
-                        let rname = sd.rust_path.clone();
+                    // Specialized def if collected; else the
+                    // generic def's fields with the
+                    // instantiated rust type (synthetic
+                    // TapEvent from tap drain).
+                    let sd_opt = model
+                        .structs
+                        .get(mangled)
+                        .or_else(|| model.structs.get(gname));
+                    if let Some(sd) = sd_opt {
+                        let rname = if model.structs.contains_key(mangled) {
+                            sd.rust_path.clone()
+                        } else {
+                            rty.clone()
+                        };
                         push(
                             format!("{prefix}.size"),
                             format!("std::mem::size_of::<{rname}>()"),
@@ -1587,6 +1819,57 @@ pub fn rust_type_std(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
     rust_type_inner(ty, structs, false)
 }
 
+/// Opaque types keep their raw syn text, which is only
+/// valid in the defining module: a bare
+/// `TapReceiver<StoreToDCacheReq, ()>` field (Nova's
+/// cachehier TB) rendered into a split-stub layout chunk
+/// names neither type in scope there and the stub does
+/// not compile. Qualify the ratchet container and any
+/// bare model-struct arguments; other opaque text is
+/// returned unchanged.
+fn opaque_rust_type(n: &str, structs: &BTreeMap<String, StructDef>) -> String {
+    let compact: String = n.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(rest) = compact
+        .strip_prefix("::ratchet::TapReceiver")
+        .or_else(|| compact.strip_prefix("ratchet::TapReceiver"))
+        .or_else(|| compact.strip_prefix("TapReceiver"))
+    else {
+        return n.to_string();
+    };
+    let Some(inner) = rest.strip_prefix('<').and_then(|r| r.strip_suffix('>')) else {
+        return n.to_string();
+    };
+    // Split top-level comma arguments.
+    let mut args: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in inner.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    let qualified: Vec<String> = args
+        .iter()
+        .map(|a| {
+            structs
+                .get(a.as_str())
+                .map(|sd| sd.rust_path.clone())
+                .unwrap_or_else(|| a.clone())
+        })
+        .collect();
+    format!("::ratchet::TapReceiver<{}>", qualified.join(", "))
+}
+
 fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bool) -> String {
     match ty {
         Ty::Unit => "()".to_string(),
@@ -1691,7 +1974,7 @@ fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bo
                 format!("::std::result::Result<{}, {}>", rust_type_inner(o, structs, canonical), rust_type_inner(e, structs, canonical))
             }
         }
-        Ty::Opaque(n) => n.clone(),
+        Ty::Opaque(n) => opaque_rust_type(n, structs),
         Ty::Ref(e) => format!("&{}", rust_type_inner(e, structs, canonical)),
         Ty::RefMut(e) => format!("&mut {}", rust_type_inner(e, structs, canonical)),
         Ty::Unknown => "()".to_string(),
@@ -1700,7 +1983,9 @@ fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bo
 
 #[cfg(test)]
 mod tests {
-    use super::{decl_layout, subst_canonical, tagged_layout};
+    use super::{decl_layout, opaque_rust_type, subst_canonical, tagged_layout};
+    use crate::model::StructDef;
+    use std::collections::BTreeMap;
     use crate::hash::FastMap;
     use crate::types::{ArrayLen, IntTy, Ty};
 
@@ -1761,5 +2046,35 @@ mod tests {
             subst_canonical(&ty, &type_map, &const_map).key(),
             "bits_W"
         );
+    }
+
+    #[test]
+    fn opaque_tap_receiver_qualified() {
+        let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
+        structs.insert(
+            "StoreToDCacheReq".to_string(),
+            StructDef {
+                name: "StoreToDCacheReq".to_string(),
+                is_component: false,
+                cl_trace: false,
+                fields: Vec::new(),
+                rust_name: "StoreToDCacheReq".to_string(),
+                rust_path: "crate::cl::types::StoreToDCacheReq".to_string(),
+                is_generic: false,
+                generics: syn::Generics::default(),
+                type_params: Vec::new(),
+                const_params: Vec::new(),
+            },
+        );
+        assert_eq!(
+            opaque_rust_type("TapReceiver < StoreToDCacheReq , () >", &structs),
+            "::ratchet::TapReceiver<crate::cl::types::StoreToDCacheReq, ()>"
+        );
+        assert_eq!(
+            opaque_rust_type("ratchet :: TapReceiver < u64 , () >", &structs),
+            "::ratchet::TapReceiver<u64, ()>"
+        );
+        // Other opaque text is unchanged.
+        assert_eq!(opaque_rust_type("Foo < Bar >", &structs), "Foo < Bar >");
     }
 }

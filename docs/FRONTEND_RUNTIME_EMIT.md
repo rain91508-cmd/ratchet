@@ -2654,6 +2654,76 @@ compilation of previously-fallback bodies under the
 same cache keys.
 
 
+### 13g: seeded generic TB entry methods + host trace-range/taps (implemented)
+
+Nova `56d27ed` TBs are generic-with-defaults structs
+(`O3CoreBareMetalTb<false, 2, CPRED_GSHARE, CPRED_GSHARE>`,
+`O3CoreCachehierTb<..>`): at 13f no concrete use named
+those instantiations, so the TB entry methods were not
+compiled at all and the C/JS host drivers had nothing to
+call (the 13f "0 fallbacks" count excluded them). Now,
+for the no-rustc hosts only (`RATCHET_FRONTEND_NO_STUB` /
+`RATCHET_FRONTEND_C_HOST` native, wasm always):
+
+- Instantiation collection and generic-struct
+  specialization seed the default instantiation of
+  generic `tb`-module structs, and codegen seeds their
+  entry methods as plaincall instances, listed in the
+  sidecar/descriptor plain-method table by comp/name
+  (the JS driver resolves symbols from that table).
+  The rustc stub path does not seed (typed methods serve
+  it; seeding creates a split-crate dependency cycle),
+  and core emit does not seed (it would pull the whole
+  cache hierarchy into the model).
+- Host trace-range ops (`Sim::trace_range{,_clear}`,
+  `trace_ranges_from_spec`, `trace_range_from_env`) and
+  monitor taps (`Sim::tap`, `TapReceiver::drain/len`)
+  lower to `__cl_host_*` imports provided by the stub
+  shim, the C host, and the JS host, with compiled
+  `__cl_tap_pre/post` queue hooks. `Sim`/`TapReceiver`
+  get canonical 64-byte host-blob layouts and a
+  synthetic `TapEvent<A, R>` definition; tap-drain event
+  types are registered in the layout plan from
+  `TapReceiver` fields.
+- Supporting lowerings found by the seeded bodies:
+  module-scoped const resolution in instantiation
+  collection (Nova `RESPONSE_BUFFER_DEPTH` is
+  `params::=4` vs `lsq_v2::config::=16`), field access
+  on uncollected `StructInst` via the generic def,
+  `CompHandle` borrow resolving a unique specialization,
+  string/byte-string literal match patterns, generic
+  plain-method ret layouts in the plan (host plain-call
+  ABI), and plan exclusion of alias `CompHandle<..>`
+  types with no concrete rust type.
+
+Verified 2026-12-29 on Nova `56d27ed` (this VM,
+~1.5-CPU quota): core `emit-tree` 1,992 objects,
+0 fallbacks, clean 22.6 s / warm 0.03 s; TB stub
+`emit-tree-tb` 2,104 objects, 2 fallbacks (below),
+clean 15.8 s / warm 0.25 s; TB NO_STUB 4,617 objects,
+same 2 fallbacks, clean ~33 s, `cc` link ~32 s,
+38.7 MB binary, no rustc. riscv-tests sample 12/12
+PASS vs typed `nova_run --bpu-mode 1c-gshare` (the
+seeded default instantiation): exit/insts identical on
+all 12, cycles identical on the 9 `-p-` tests; the
+3 `-v-` tests run exactly +1,487 cycles vs typed
+(insts/exit identical; boot-sequence delta, root cause
+not yet isolated). FST on `rv64ui-p-jal`: NO_STUB
+9,888,473 B vs typed 9,883,083 B, same hierarchy;
+byte identity vs typed not claimed. Wasm TB:
+35,932,714 B, 5,586 defined, 21 imports, same
+2 fallbacks; JS-host execution OOMs in this VM
+(35 MB sidecar + module), unverified here.
+
+Remaining fallbacks (both unreferenced by TB entry
+methods; generic-enum inherent methods compiled
+unspecialized, `CompHandle<GshL1T<C, G, H>>` borrow
+field access): `L1CPredHandle::perf` and
+`L1CPredHandle::counter_count`. The Nova TB stub
+crate still does not compile under rustc (layout/
+lsq errors), as at 13f; NO_STUB/wasm are the verified
+execution paths for this Nova.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

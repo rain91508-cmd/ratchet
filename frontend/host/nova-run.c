@@ -82,6 +82,12 @@ static int find_elf_symbol(const uint8_t *data, size_t len,
 #undef RD64
 }
 
+static const ClTypeLayout *layout_or_die(const char *key) {
+  const ClTypeLayout *lay = cl_find_type_layout(key);
+  if (!lay) cl_host_fatal("type layout %s missing", key);
+  return lay;
+}
+
 static void *call_method(const char *comp, const char *name, void *self,
                          void **args, uint64_t out_size) {
   const ClPlainMethod *m = cl_find_plain_method(comp, name);
@@ -142,7 +148,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   double t0 = now_ms();
-  const ClTypeLayout *cfg_layout = cl_find_type_layout("s_BareMetalConfig");
+  const ClTypeLayout *cfg_layout = layout_or_die("s_BareMetalConfig");
   uint8_t *cfg = call_method("BareMetalConfig", "default", NULL, NULL,
                              cfg_layout->size);
   FILE *fp = fopen(elf_path, "rb");
@@ -172,7 +178,7 @@ int main(int argc, char **argv) {
   if (has_ic_seed) SET_CFG("ic_rand_seed", ic_seed);
 #undef SET_CFG
 
-  const ClTypeLayout *tb_layout = cl_find_type_layout("s_O3CoreBareMetalTb");
+  const ClTypeLayout *tb_layout = layout_or_die("s_O3CoreBareMetalTb");
   void *tb_args[] = {cfg};
   uint8_t *tb = call_method("O3CoreBareMetalTb", "new", NULL, tb_args,
                             tb_layout->size);
@@ -183,7 +189,7 @@ int main(int argc, char **argv) {
   uint8_t *slice = cl_host_alloc(16, 8);
   wr64(slice, (uint64_t)(uintptr_t)elf_ptr);
   wr64(slice + 8, (uint64_t)elf_len);
-  const ClTypeLayout *res_layout = cl_find_type_layout("res_u64_string");
+  const ClTypeLayout *res_layout = layout_or_die("res_u64_string");
   void *load_args[] = {slice};
   uint8_t *load_res = call_method("O3CoreBareMetalTb", "load_elf_bytes",
                                   tb, load_args, res_layout->size);
@@ -208,7 +214,7 @@ int main(int argc, char **argv) {
   double t_run = now_ms();
   if (fst_path) {
     const ClTypeLayout *unit_res =
-        cl_find_type_layout("res_unit_string");
+        layout_or_die("res_unit_string");
     call_method("O3CoreBareMetalTb", "trace_finish", tb, NULL,
                 unit_res->size);
   }
