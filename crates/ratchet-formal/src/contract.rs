@@ -1674,6 +1674,12 @@ pub struct ContractCensus {
     /// action, never a derived leaf; reading one in a
     /// contract refuses by name.
     pub rw_probes: std::collections::BTreeSet<String>,
+    /// Stateful probe field names: the accumulator is
+    /// CL-sim observation history, excluded from the formal
+    /// encoding (no derived leaf — there is no expression to
+    /// derive one from); reading one in a contract refuses
+    /// by name. Use a `#[ghost]` field for formal history.
+    pub state_probes: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -2727,6 +2733,11 @@ fn state_leaf(
     if census.rw_probes.contains(leaf) {
         return Err(format!(
             "{ctx}: `self.{leaf}` is an rw probe (force/release): it has no derived leaf and cannot be read in a contract/assertion (named refusal; read probes only)"
+        ));
+    }
+    if census.state_probes.contains(leaf) {
+        return Err(format!(
+            "{ctx}: `self.{leaf}` is a stateful probe accumulator: it is excluded from the formal encoding and cannot be read in a contract/assertion (named refusal; use a #[ghost] field for formal history)"
         ));
     }
     // Family placeholder leaves (req[idx].valid) validate

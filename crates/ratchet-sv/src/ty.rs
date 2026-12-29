@@ -62,6 +62,15 @@ pub enum Ty {
     /// `state_payload_ty` in lower.rs converts at that boundary.
     Poison(Box<Ty>),
     Caller(Box<Ty>, Box<Ty>),
+    /// Probe payload `ProbeVal<T>` (spec §1): zero width,
+    /// excluded from every packed layout / port / register.
+    /// The inner type is recorded for describe cross-checks
+    /// and transform typing only; it contributes no bits, so
+    /// a struct carrying a tag packs as if the tag were
+    /// absent. Reading it back (`.probe_value()`) is a named
+    /// error in lowering; wrapping transforms lower to the
+    /// zero-width value.
+    ProbeVal(Box<Ty>),
 }
 
 pub fn tag_width(variants: usize) -> u32 {
@@ -96,6 +105,7 @@ impl Ty {
             Ty::Next(e) => 1 + e.width(),
             Ty::Poison(e) => 1 + e.width(),
             Ty::Caller(..) => 0,
+            Ty::ProbeVal(..) => 0,
         }
     }
 
@@ -213,6 +223,34 @@ impl Ty {
         }
     }
 
+    /// Contains a `ProbeVal<T>` anywhere (probe payload,
+    /// spec §1): arithmetic/comparison/branch over such a
+    /// value would read the tag back into logic (or silently
+    /// drop it), so lowering refuses by name.
+    pub fn contains_probe_val(&self) -> bool {
+        match self {
+            Ty::ProbeVal(_) => true,
+            Ty::Struct { fields, .. } => {
+                fields.iter().any(|(_, t)| t.contains_probe_val())
+            }
+            Ty::Enum { variants, .. } => variants
+                .iter()
+                .any(|(_, ps)| ps.iter().any(|t| t.contains_probe_val())),
+            Ty::Option(e)
+            | Ty::Array(e, _)
+            | Ty::Pending(e)
+            | Ty::Batch(e, _)
+            | Ty::Drain(e, _)
+            | Ty::Slice(e, _)
+            | Ty::Iter(e, _)
+            | Ty::Next(e)
+            | Ty::Poison(e) => e.contains_probe_val(),
+            Ty::Tuple(es) => es.iter().any(|t| t.contains_probe_val()),
+            Ty::Caller(a, r) => a.contains_probe_val() || r.contains_probe_val(),
+            _ => false,
+        }
+    }
+
     /// Convert to the P0 layout API type, for cross-checking
     /// against `Sim::sv_layouts` / driver layout facts.
     pub fn layout(&self) -> TypeLayout {
@@ -260,6 +298,7 @@ impl Ty {
             Ty::Next(e) => TypeLayout::next_of(e.layout()),
             Ty::Poison(e) => TypeLayout::poison_of(e.layout()),
             Ty::Caller(..) => TypeLayout::opaque("caller"),
+            Ty::ProbeVal(e) => TypeLayout::probe_val_of(e.layout()),
         }
     }
 
@@ -315,6 +354,7 @@ impl Ty {
                 format!("enum {name}<{tag}+{payload}>{{{}}}", inner.join(","))
             }
             Ty::Caller(a, r) => format!("caller<{},{}>", a.describe(), r.describe()),
+            Ty::ProbeVal(e) => format!("probe-val<0>({})", e.describe()),
             Ty::Drain(e, n) | Ty::Slice(e, n) | Ty::Iter(e, n) => {
                 format!("snapshot<{}>({},{n})", self.width(), e.describe())
             }

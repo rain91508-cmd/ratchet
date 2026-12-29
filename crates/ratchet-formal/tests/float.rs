@@ -264,6 +264,7 @@ fn solver_proofs_pair_required() {
         timeout: std::time::Duration::from_secs(120),
         policy: AgreementPolicy::PairRequired,
         proof_cache: None,
+        portfolio_workers: 1,
     };
     let report = prove_fp_with(&custom_cfg, &[], &goal).unwrap();
     assert!(report.proven(), "{}", report.summary());

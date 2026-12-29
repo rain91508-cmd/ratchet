@@ -102,6 +102,37 @@ prune_to_bytes/clear` administer it. Scope is SMT-LIB
 discharge through `SolverConfig`; sby refinement legs
 and Lean are not cached.
 
+### Portfolio parallelism
+
+Engine legs and batch queries can discharge concurrently
+under a bounded subprocess budget. Opt-in, default
+sequential:
+
+```rust
+let cfg = SolverConfig::from_env()?
+    .with_portfolio_workers(4);
+let rs = cfg.check(&query)?;          // legs concurrent
+let batch = cfg.check_many(&queries)?; // queries concurrent
+```
+
+`RATCHET_FORMAL_PORTFOLIO_WORKERS=<n>` (1..=64) enables it
+for every `from_env` config. The budget is total solver
+subprocesses in flight: a batch splits it across
+concurrent queries, so nested leg parallelism never
+exceeds it. Portfolio is scheduling only, never verdict
+policy: every configured leg is awaited — no early cancel
+when an agreeing pair lands first, because an unseen leg
+could still disagree and definite disagreement is a hard
+failure — result order is configuration/input order, a
+batch error is the lowest-index one, and pair-required
+counting, capability gate, proof cache, and absent-solver
+skip discipline are unchanged. Speedup is therefore
+slowest-leg instead of sum-of-legs for one discharge, and
+budget-wide for batches; it composes with the proof cache
+(cached legs spawn nothing). Scope is SMT-LIB discharge
+through `SolverConfig`; sby refinement legs and Lean run
+as before.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
@@ -1705,6 +1736,61 @@ Illegal bins are checked before ignore bins; overlapping
 regular bins and duplicate labels/values refuse by name.
 Cover-directed campaigns close bins by construction.
 
+Temporal coverpoints add sequence bins — bounded SVA
+sequences attempted every sampled cycle, counted once
+per attempt at the deciding (first-match) cycle:
+
+```rust
+let mut g = Covergroup::new("handshake_cg");
+g.add_point(Coverpoint::new("state_cp", "state")
+    .bin(Bin::value("idle", 0))
+    .bin(Bin::value("busy", 1)))?;
+g.add_temporal_point(TemporalCoverpoint::new("handshake_tp")
+    .bin(SequenceBin::latency("grant_1", "req", "grant", 1, 1))
+    .bin(SequenceBin::latency("grant_2_3", "req", "grant", 2, 3))
+    .bin(SequenceBin::transition("state_walk", "state", &[0, 1]))
+    .illegal_bin(SequenceBin::transition("state_skip", "state", &[1, 0, 1])))?;
+g.add_temporal_cross(TemporalCross::new(
+    "grant_x_state", "handshake_tp", "state_cp"))?;
+g.sample_trace(&rows)?;
+g.begin_run(); // next independent trace: no attempt spans
+```
+
+`SequenceBin::transition` is the SV transition bin
+(`0 => 1 => 2`, optionally with a delay range between
+values), `latency` is `start ##[lo:hi] end`, and
+`SequenceBin::new(name, description, prop)` takes any
+bounded sequence `Prop` (e.g. from `sva!` `cover
+sequence`); the description spells the sequence and is
+its merge identity. Property forms (implication,
+disable iff, strong/weak), liveness/unbounded sequences,
+empty-match sequences, and windows over 128 cycles
+refuse by name. Several sequence bins may hit on one
+cycle; an illegal sequence hit is a named failure and
+takes precedence over regular hits deciding that cycle;
+ignore sequence bins are outside the goal and never
+counted. A temporal cross combination
+`[sequence_bin, value_bin]` hits when the sequence
+matches and the value coverpoint classified into
+`value_bin` on the attempt-start cycle. Sampling is
+streaming (`sample` per cycle retains bounded history
+and in-flight attempts); `begin_run()` drops history
+between independent traces, and disabling collection
+breaks continuity so no sequence spans the gap.
+Temporal bins join report totals/weights, the
+`ratchet.coverage/1` JSON (`temporal_coverpoints` /
+`temporal_crosses`, additive; older exports without
+them merge only with temporal-free runs), UCIS export
+(sequence definition in `userAttr`), run merge, and
+coverage closure (bounded discharge: reachable with a
+replay-verified witness, or unreachable-within-bound —
+no unbounded temporal proof route yet, so a bounded
+verdict never closes). Cover-directed campaigns sample
+temporal bins every cycle but do not yet plan
+multi-cycle stimulus toward them;
+`uncovered_temporal_targets()` exposes them for
+transaction-mode generation.
+
 Collection is a runtime option, on by default
 (`g.set_enabled(false)` / `Covergroup::new(..).with_enabled(false)`,
 `g.enabled()` reads it). While off, `sample`/`sample_trace`
@@ -2151,14 +2237,23 @@ observation only for design code: formal encoding strips
 every probe layer from the transition system (no
 state/input/output/obligation; strip-asserted
 differentially; the shape ledger records
-`probe-field`/`probe-rw` plus `probe-layer:<layer>`). The
+`probe-field`/`probe-rw`/`probe-state` plus
+`probe-layer:<layer>`). The
 stripped fields are listed, not silently dropped:
 
 ```rust
 for p in &encoded.probe_layers {
-    // p.field, p.layer, p.rw
+    // p.field, p.layer, p.rw, p.state
 }
 ```
+
+A stateful probe (`#[probe(state, layer, default)]`
+`ProbeState<T>` accumulator, written through `probe!(..)`)
+strips the same way — updates included, shape
+`probe-state-update` — but gets no derived leaf: there is
+no expression to derive one from, and reading it in a
+contract/assertion refuses by name. Formal history is
+`#[ghost]`, whose updates are encoded.
 
 A **read probe can be read in assertions** (probe-in-
 assertion): its `expr = ...` becomes a derived property
@@ -2193,6 +2288,51 @@ name at encode time, matching the derive layer. SV emission
 policy is per layer (`ProbePolicy::Strip` default,
 byte-identical SV; `Ports`/`Bind` observe), keyed on the
 same layer name this ledger records.
+
+## Signoff bundle (`crate::signoff`)
+
+One consolidated artifact instead of verdicts scattered
+across reports and prose: every obligation with class,
+verdict, engine legs and proof-cache provenance; the
+assumption / axiom / fairness / declassification /
+exclusion ledger with owners and the obligations each
+entry conditions; and the Unknown / failed / refused
+census. Adapters fold existing reports in
+(`add_ic3`/`add_cegar`/`add_parametric`/`add_info_flow`/
+`add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
+`add_fault`/`add_coverage`/`add_contract`), ledgering the
+assumptions those reports name automatically. Bounded-only
+verdicts (mutation kill, fault class, bounded
+noninterference) and axiom-assumed ensures stay distinct
+from `Proven`, never folded in.
+
+Status rollup: `Blocked` (any failed/Unknown/refused
+obligation, refused ledger entry, invalid or empty
+bundle), `Conditional` (signoff-ready modulo named ledger
+entries, exclusions, or bounded verdicts), `Clean` (all
+proven, ledger empty or fully discharged).
+`merge_signoff_bundles` consolidates runs: identical
+entries merge, a conflicting verdict for one obligation
+refuses by name. Duplicate obligations, ownerless ledger
+entries, and reasonless exclusions refuse by name at
+insertion; dangling ledger references fail `validate()`.
+
+```rust
+let mut bundle = SignoffBundle::new("release");
+bundle.add_ic3("count-safety", &ic3_report);
+bundle.add_exclusion("legacy-pair", "owner",
+    "no original-form SV authored yet");
+assert!(bundle.signoff_ready(), "{}", bundle.summary());
+let json = bundle.to_json(); // schema ratchet.signoff/1
+let render = bundle.render();
+```
+
+`render()` is the human artifact (status, census,
+obligation and ledger tables, proof-cache stats when
+`set_proof_cache` was called); `to_json()` /
+`export_json_to` is the machine artifact. The bundle is
+data: it records verdicts other routes discharged, it
+does not discharge anything itself.
 
 ## Refusals
 

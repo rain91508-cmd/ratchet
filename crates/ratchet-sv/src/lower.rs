@@ -662,6 +662,24 @@ impl<'w> Resolver<'w> {
                     let (arg, ret) = self.contract_arg_ret(&marker, subst)?;
                     return Ok(Ty::Caller(Box::new(arg), Box::new(ret)));
                 }
+                // ProbeVal<f32/f64>: the tag is excluded, so
+                // the float inner needs no latency sim model.
+                if name == "ProbeVal" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        if let Some(syn::GenericArgument::Type(syn::Type::Path(tp))) =
+                            ab.args.first()
+                        {
+                            if let Some(last) = tp.path.segments.last() {
+                                let inner = last.ident.to_string();
+                                if inner == "f32" || inner == "f64" {
+                                    return Ok(Ty::ProbeVal(Box::new(Ty::Float {
+                                        w: if inner == "f32" { 32 } else { 64 },
+                                    })));
+                                }
+                            }
+                        }
+                    }
+                }
                 let (args, consts) = self.generic_args(seg, subst)?;
                 match name.as_str() {
                     "Bits" => {
@@ -678,6 +696,14 @@ impl<'w> Resolver<'w> {
                     // wherever config values fold.
                     "Const" => Ok(one_arg(&name, args)?),
                     "Pending" => Ok(Ty::Pending(Box::new(one_arg(&name, args)?))),
+                    // ProbeVal<T> (spec §1 probe payload):
+                    // zero-width, excluded from the packed
+                    // layout. generic_args above already
+                    // resolved the inner type (a usize/float
+                    // inner resolves to Usize/Float only under
+                    // the sim model; the common u64/usize tag
+                    // resolves fine and contributes no bits).
+                    "ProbeVal" => Ok(Ty::ProbeVal(Box::new(one_arg(&name, args)?))),
                     "Next" => Ok(Ty::Next(Box::new(one_arg(&name, args)?))),
                     "Poison" => Ok(Ty::Poison(Box::new(one_arg(&name, args)?))),
                     "Option" => Ok(Ty::Option(Box::new(one_arg(&name, args)?))),
@@ -944,10 +970,13 @@ pub enum Shape {
         value: String,
     },
     /// Declared probe (probe layers): computed expr over
-    /// settled field versions (read probe), or `rw` storage
+    /// settled field versions (read probe), `rw` storage
     /// target whose settled payload version is observed
-    /// (force/release Q7; force emits no SV input). Policy per
-    /// layer at emission.
+    /// (force/release Q7; force emits no SV input), or
+    /// stateful accumulator (`state`, written through
+    /// `probe!(..)` in CL sim only). Policy per layer at
+    /// emission; a stateful probe always strips — there is
+    /// no SV storage to observe.
     Probe {
         ty: Ty,
         layer: String,
@@ -955,6 +984,7 @@ pub enum Shape {
         rw: bool,
         /// (target field, literal index) for `rw`.
         target: Option<(String, Option<usize>)>,
+        state: bool,
     },
     /// Tier 2 ghost state: no SV storage, no ports, no
     /// emission of any kind; reads/writes in checked code
@@ -1434,21 +1464,28 @@ pub fn build_model<'w>(
                 }
             }
             FieldClass::Probe => {
-                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
-                if head != "Probe" || args.len() != 1 {
+                let pd = fd.probe.clone().ok_or_else(|| {
+                    EmitError(format!(
+                        "probe field {}: #[probe] requires layer + expr (or rw + target, or state + default)",
+                        fd.name
+                    ))
+                })?;
+                if pd.state && pd.default.is_none() {
                     return err(format!(
-                        "probe field {}: type must be Probe<T>",
+                        "probe field {}: #[probe(state, ...)] requires default = expr (stateful probe)",
+                        fd.name
+                    ));
+                }
+                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                let want = if pd.state { "ProbeState" } else { "Probe" };
+                if head != want || args.len() != 1 {
+                    return err(format!(
+                        "probe field {}: type must be {want}<T>",
                         fd.name
                     ));
                 }
                 let ty = resolver.resolve_type(&args[0], &subst)?;
                 check_no_usize(&ty, &format!("probe field {}", fd.name))?;
-                let pd = fd.probe.clone().ok_or_else(|| {
-                    EmitError(format!(
-                        "probe field {}: #[probe] requires layer + expr (or rw + target)",
-                        fd.name
-                    ))
-                })?;
                 let target = match (&pd.target, pd.rw) {
                     (Some(t), true) => {
                         let (tname, tidx) = probe_target_place(t).ok_or_else(|| {
@@ -1488,6 +1525,7 @@ pub fn build_model<'w>(
                     expr: pd.expr,
                     rw: pd.rw,
                     target,
+                    state: pd.state,
                 }
             }
             FieldClass::Ghost => {
@@ -1928,8 +1966,19 @@ impl<'w> Scanner<'w> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
-                    self.scan_expr(&e, aliases, family_param, false, sum);
+                // ghost!/probe! updates are sinks: no schedule
+                // touches, RHS reads charge nothing.
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
+                        self.scan_expr(&e, aliases, family_param, false, sum);
+                    }
                 }
             }
             Stmt::Item(_) => {}
@@ -3150,6 +3199,19 @@ impl<'w> Emitter<'w> {
         if &v.ty == expected {
             return Ok(v);
         }
+        // Probe payload (spec §1): a ProbeVal<T> value coerces
+        // only to the identical ProbeVal<T> (handled above).
+        // Coercing it to bool/int/unit (branch, arithmetic) or
+        // another ProbeVal<U> would read or launder the tag;
+        // name it instead of the generic mismatch / the
+        // zero-width-to-zero-width pass below.
+        if matches!(v.ty, Ty::ProbeVal(_)) || matches!(expected, Ty::ProbeVal(_)) {
+            return err(format!(
+                "probe payload (spec \u{a7}1): value of {} used where {} expected; ProbeVal<T> is write/transform-only in design code and zero-width in SV \u{2014} it cannot feed a branch, arithmetic, or another type, and .probe_value() is testbench-only",
+                v.ty.describe(),
+                expected.describe()
+            ));
+        }
         if v.width() == 0 && expected.width() == 0 {
             return Ok(Value::new("1'b0", expected.clone()));
         }
@@ -3544,6 +3606,14 @@ impl<'w> Emitter<'w> {
                 e.to_token_stream()
             ));
         }
+        // ProbeVal<T> constant (spec §1 probe payload): state
+        // defaults `ProbeVal::new(0)` / `::default()` /
+        // `[ProbeVal::new(0); N]` (the repeat arm recurses
+        // here) are zero-width; the stamped value is excluded.
+        if matches!(expected, Ty::ProbeVal(_)) {
+            self.shape("probe-val");
+            return Ok("1'b0".to_string());
+        }
         match e {
             Expr::Lit(l) => match &l.lit {
                 syn::Lit::Int(i) => {
@@ -3686,11 +3756,11 @@ impl<'w> Emitter<'w> {
                     }
                     if let Ty::Struct { fields, .. } = expected {
                         // Tuple struct construction.
-                        let mut parts = Vec::new();
+                        let mut parts: Vec<(String, u32)> = Vec::new();
                         for (a, (_, ft)) in c.args.iter().zip(fields.iter()) {
-                            parts.push(self.const_lower(a, ft, subst)?);
+                            parts.push((self.const_lower(a, ft, subst)?, ft.width()));
                         }
-                        return Ok(concat_parts(&parts));
+                        return Ok(concat_typed(&parts));
                     }
                 }
                 err(format!(
@@ -3700,7 +3770,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Struct(s) => {
                 if let Ty::Struct { fields, .. } = expected {
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for (fname, fty) in fields {
                         let fv = s
                             .fields
@@ -3712,9 +3782,9 @@ impl<'w> Emitter<'w> {
                             .ok_or_else(|| {
                                 EmitError(format!("struct constant missing field {fname}"))
                             })?;
-                        parts.push(self.const_lower(&fv.expr, fty, subst)?);
+                        parts.push((self.const_lower(&fv.expr, fty, subst)?, fty.width()));
                     }
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 if let Ty::Enum { variants, .. } = expected {
                     let vname = path_last(&s.path);
@@ -3739,26 +3809,26 @@ impl<'w> Emitter<'w> {
             }
             Expr::Tuple(t) => {
                 if let Ty::Tuple(es) = expected {
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for (a, et) in t.elems.iter().zip(es.iter()) {
-                        parts.push(self.const_lower(a, et, subst)?);
+                        parts.push((self.const_lower(a, et, subst)?, et.width()));
                     }
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 err("tuple constant with non-tuple expected type")
             }
             Expr::Array(a) => {
                 if let Ty::Array(elem, len) = expected {
                     // Element 0 at LSB: concat in reverse order.
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for e in &a.elems {
-                        parts.push(self.const_lower(e, elem, subst)?);
+                        parts.push((self.const_lower(e, elem, subst)?, elem.width()));
                     }
                     if parts.len() != *len {
                         return err("array constant length mismatch");
                     }
                     parts.reverse();
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 err("array constant with non-array expected type")
             }
@@ -3784,7 +3854,19 @@ impl<'w> Emitter<'w> {
 
     pub fn enum_const(&self, ty: &Ty, variant: usize, payload_parts: &[String]) -> String {
         let (tag_w, payload_w) = ty.enum_parts().unwrap_or((0, 0));
-        let payload_concat = concat_parts(payload_parts);
+        // Zero-width payload parts (unit, ProbeVal) pack no
+        // bits: drop them before concatenating.
+        let payload_parts: Vec<String> = match ty {
+            Ty::Enum { variants, .. } => variants[variant]
+                .1
+                .iter()
+                .zip(payload_parts.iter())
+                .filter(|(t, _)| t.width() > 0)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            _ => payload_parts.to_vec(),
+        };
+        let payload_concat = concat_parts(&payload_parts);
         let payload_used: u32 = match ty {
             Ty::Enum { variants, .. } => variants[variant].1.iter().map(|t| t.width()).sum(),
             _ => 0,
@@ -4143,35 +4225,36 @@ impl<'w> Emitter<'w> {
                     Some(Ty::Tuple(es)) => es.clone(),
                     _ => Vec::new(),
                 };
-                let mut parts = Vec::new();
+                let mut parts: Vec<(String, u32)> = Vec::new();
                 let mut tys = Vec::new();
                 for (i, e) in t.elems.iter().enumerate() {
                     let v = self.lower_expr(e, env, exp_elems.get(i))?;
-                    parts.push(v.expr.clone());
+                    parts.push((v.expr.clone(), v.width()));
                     tys.push(v.ty.clone());
                 }
                 self.shape("tuple-value");
-                Ok(Value::new(concat_parts(&parts), Ty::Tuple(tys)))
+                // Zero-width elements (unit, ProbeVal) pack no bits.
+                Ok(Value::new(concat_typed(&parts), Ty::Tuple(tys)))
             }
             Expr::Array(a) => {
                 let (elem_ty, len) = match expected {
                     Some(Ty::Array(e, n)) => (Some((**e).clone()), Some(*n)),
                     _ => (None, None),
                 };
-                let mut parts = Vec::new();
+                let mut parts: Vec<(String, u32)> = Vec::new();
                 let mut et = elem_ty.clone();
                 for e in &a.elems {
                     let v = self.lower_expr(e, env, et.as_ref())?;
                     if et.is_none() {
                         et = Some(v.ty.clone());
                     }
-                    parts.push(v.expr.clone());
+                    parts.push((v.expr.clone(), v.width()));
                 }
                 let et = et.unwrap_or(Ty::Unit);
                 let n = len.unwrap_or(parts.len());
                 parts.reverse();
                 self.shape("array-literal");
-                Ok(Value::new(concat_parts(&parts), Ty::Array(Box::new(et), n)))
+                Ok(Value::new(concat_typed(&parts), Ty::Array(Box::new(et), n)))
             }
             Expr::Repeat(r) => {
                 let len = self
@@ -4865,6 +4948,12 @@ impl<'w> Emitter<'w> {
         match u.op {
             UnOp::Not(_) => {
                 let v = self.lower_expr(&u.expr, env, expected)?;
+                if v.ty.contains_probe_val() {
+                    return err(format!(
+                        "probe payload (spec §1): operator ! over {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only and excluded from SV/VPP emission",
+                        v.ty.describe()
+                    ));
+                }
                 if v.ty.is_float() {
                     return err(
                         "float operator ! in the latency simulation model is a named refusal",
@@ -4972,6 +5061,13 @@ impl<'w> Emitter<'w> {
         let target = self.resolver.resolve_type(&c.ty, &env.subst)?;
         // Enum -> int discriminant.
         let src = self.lower_expr(&c.expr, env, None)?;
+        if src.ty.contains_probe_val() || target.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): cast from {} to {} would read or launder a ProbeVal<T> tag; probe payload is write/transform-only and excluded from SV/VPP emission",
+                src.ty.describe(),
+                target.describe()
+            ));
+        }
         if let Ty::Enum { .. } = &src.ty {
             let (tag_w, payload_w) = src.ty.enum_parts().unwrap();
             let src_m = self.materialize(src);
@@ -5205,6 +5301,17 @@ impl<'w> Emitter<'w> {
         } else {
             (lhs, rhs)
         };
+        // Probe payload (spec §1): no arithmetic, comparison,
+        // or bitwise op over a ProbeVal-carrying value — the
+        // tag is excluded from SV and must not feed logic
+        // (nor silently drop out of a struct comparison).
+        if lhs.ty.contains_probe_val() || rhs.ty.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): operator over {} / {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only (ProbeVal::new, propagation, wrapping_add/wrapping_sub) and excluded from SV/VPP emission",
+                lhs.ty.describe(),
+                rhs.ty.describe()
+            ));
+        }
         if lhs.ty.is_float() || rhs.ty.is_float() {
             return self.float_binary_values(lhs, rhs, b.op);
         }
@@ -5982,10 +6089,11 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let name = path_last(&m.mac.path);
         match name.as_str() {
-            // Tier 2 ghost update: stripped from SV emission
-            // (byte-identical output with/without ghost
-            // fields); no shape is recorded.
-            "ghost" => Ok(Value::new("1'b0", Ty::Unit)),
+            // Tier 2 ghost / stateful probe update: stripped
+            // from SV emission (byte-identical output
+            // with/without ghost/stateful-probe fields); no
+            // shape is recorded.
+            "ghost" | "probe" => Ok(Value::new("1'b0", Ty::Unit)),
             // const_lit!(expr) (§1 Const<T>): transparent; the
             // argument is a literal/const-generic expression and
             // folds like any elaboration constant.
@@ -7318,12 +7426,21 @@ impl SiteScan<'_> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(args) =
-                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
-                        .parse2(m.mac.tokens.clone())
-                {
-                    for a in &args {
-                        self.expr(a, action);
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(args) =
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                    {
+                        for a in &args {
+                            self.expr(a, action);
+                        }
                     }
                 }
             }
@@ -7678,6 +7795,14 @@ impl<'w> Emitter<'w> {
         expected: Option<&Ty>,
     ) -> Result<Value, EmitError> {
         let method = mc.method.to_string();
+        // Probe payload read ban (spec §1): .probe_value() is
+        // testbench-only; SV/VPP emission excludes ProbeVal<T>
+        // entirely, so there is no value to read back.
+        if method == "probe_value" {
+            return err(
+                "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code, excluded from SV/VPP emission, and read from testbench code only",
+            );
+        }
         let args: Vec<Expr> = mc.args.iter().cloned().collect();
         let turbo: Vec<u32> = mc
             .turbofish
@@ -10739,6 +10864,28 @@ impl<'w> Emitter<'w> {
                 }
                 _ => err(format!("bool method {method} is a named P1 hole")),
             },
+            Ty::ProbeVal(inner) => {
+                let inner = (**inner).clone();
+                match method {
+                    // Transform-without-read: lower the offset
+                    // for its own checks/assertions, discard
+                    // it; the result is still zero-width.
+                    "wrapping_add" | "wrapping_sub" => {
+                        let rhs = self.lower_expr(&args[0], env, Some(&inner))?;
+                        let _ = self.coerce(rhs, &inner)?;
+                        self.shape("probe-val");
+                        Ok(Value::new("1'b0", Ty::ProbeVal(Box::new(inner))))
+                    }
+                    "clone" => Ok(Value::new("1'b0", Ty::ProbeVal(Box::new(inner)))),
+                    "probe_value" => err(
+                        "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is excluded from SV/VPP emission and read from testbench code only",
+                    ),
+                    _ => err(format!(
+                        "probe payload (spec §1): method {method} on ProbeVal<{}> is not lowerable; design code may only stamp (ProbeVal::new), propagate, clone, and wrapping_add/wrapping_sub a probe payload value",
+                        inner.describe()
+                    )),
+                }
+            }
             Ty::Struct { name, .. } | Ty::Enum { name, .. } => {
                 // cl_pure impl method on a value type.
                 let name = name.clone();
@@ -10789,6 +10936,70 @@ impl<'w> Emitter<'w> {
                     return Ok(Value::new("1'b1", result_ty));
                 }
                 return Ok(Value::new(format!("{{1'b1, ({})}}", v.expr), result_ty));
+            }
+            // ProbeVal<T> construction (spec §1 probe
+            // payload): stamp a tag, zero-width in SV. The
+            // argument is lowered for its own checks and
+            // discarded; inner type from turbofish
+            // (`ProbeVal::<u64>::new(x)`), expected type, or
+            // the argument type.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "ProbeVal"
+                && matches!(last.as_str(), "new" | "default" | "from")
+            {
+                let seg = &p.path.segments[segs.len() - 2];
+                let seg_ty = {
+                    let mut path = syn::Path {
+                        leading_colon: None,
+                        segments: syn::punctuated::Punctuated::new(),
+                    };
+                    path.segments.push(seg.clone());
+                    self.resolver
+                        .resolve_type(&Type::Path(syn::TypePath { qself: None, path }), &env.subst)
+                        .ok()
+                        .filter(|t| matches!(t, Ty::ProbeVal(_)))
+                };
+                let inner_exp = match expected {
+                    Some(Ty::ProbeVal(e)) => Some((**e).clone()),
+                    _ => match &seg_ty {
+                        Some(Ty::ProbeVal(e)) => Some((**e).clone()),
+                        _ => None,
+                    },
+                };
+                let arg_ty = if last == "default" {
+                    None
+                } else {
+                    let a = args.first().ok_or_else(|| {
+                        EmitError("ProbeVal::new needs exactly one argument".into())
+                    })?;
+                    let v = self.lower_expr(a, env, inner_exp.as_ref())?;
+                    if let Some(e) = &inner_exp {
+                        let _ = self.coerce(v.clone(), e)?;
+                    }
+                    Some(v.ty.clone())
+                };
+                let ty = match (seg_ty, expected, inner_exp, arg_ty) {
+                    (Some(t), _, _, _) => t,
+                    (_, Some(t @ Ty::ProbeVal(_)), _, _) => t.clone(),
+                    (_, _, Some(e), _) => Ty::ProbeVal(Box::new(e)),
+                    (_, _, _, Some(a)) => Ty::ProbeVal(Box::new(a)),
+                    _ => {
+                        return err(
+                            "ProbeVal::default() needs a type annotation or turbofish (let x: ProbeVal<u64> = ProbeVal::default();)",
+                        )
+                    }
+                };
+                self.shape("probe-val");
+                return Ok(Value::new("1'b0", ty));
+            }
+            // `Default::default()` at a ProbeVal<T> expected type.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "Default"
+                && last == "default"
+                && matches!(expected, Some(Ty::ProbeVal(_)))
+            {
+                self.shape("probe-val");
+                return Ok(Value::new("1'b0", expected.unwrap().clone()));
             }
             // Local PendingBatch / Poison constructors:
             // `PendingBatch::new()` / `::default()` (empty,
@@ -10936,14 +11147,14 @@ impl<'w> Emitter<'w> {
                             }
                             _ => Vec::new(),
                         };
-                        let mut parts = Vec::new();
+                        let mut parts: Vec<(String, u32)> = Vec::new();
                         for (a, ft) in args.iter().zip(field_tys.iter()) {
                             let v = self.lower_expr(a, env, Some(ft))?;
                             let v = self.coerce(v, ft)?;
-                            parts.push(v.expr.clone());
+                            parts.push((v.expr.clone(), ft.width()));
                         }
                         self.shape("tuple-struct-value");
-                        return Ok(Value::new(concat_parts(&parts), ty));
+                        return Ok(Value::new(concat_typed(&parts), ty));
                     }
                 }
             }
@@ -17557,31 +17768,40 @@ impl<'w> Emitter<'w> {
                 // records no shape: emission is byte-identical
                 // with/without ghost fields.
                 Shape::Ghost { .. } => {}
-                Shape::Probe { ty, layer, rw, .. } => {
+                Shape::Probe { ty, layer, rw, state, .. } => {
                     if *rw {
                         self.shape("probe-rw");
                     }
-                    match self.probe_policy(layer) {
-                        crate::ProbePolicy::Strip => self.shape("probe-strip"),
-                        crate::ProbePolicy::Ports => {
-                            self.shape("probe-ports");
-                            if self.is_vpp() && ty.width() > 0 {
-                                // PPIO output is a wire: comb
-                                // probe value lands in a shadow
-                                // reg, continuous-assign to port.
-                                self.decl(
-                                    &format!("probe_{}_w", field.name),
-                                    ty.width(),
-                                );
+                    if *state {
+                        // Stateful accumulator: CL-sim only,
+                        // always stripped whatever the layer
+                        // policy (no SV storage to observe).
+                        self.shape("probe-state-strip");
+                    } else {
+                        match self.probe_policy(layer) {
+                            crate::ProbePolicy::Strip => {
+                                self.shape("probe-strip")
                             }
-                        }
-                        crate::ProbePolicy::Bind => {
-                            self.shape("probe-bind");
-                            if ty.width() > 0 {
-                                self.decl(
-                                    &format!("probe_{}_w", field.name),
-                                    ty.width(),
-                                );
+                            crate::ProbePolicy::Ports => {
+                                self.shape("probe-ports");
+                                if self.is_vpp() && ty.width() > 0 {
+                                    // PPIO output is a wire: comb
+                                    // probe value lands in a shadow
+                                    // reg, continuous-assign to port.
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
+                            }
+                            crate::ProbePolicy::Bind => {
+                                self.shape("probe-bind");
+                                if ty.width() > 0 {
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -17980,10 +18200,14 @@ impl<'w> Emitter<'w> {
                 expr,
                 rw,
                 target: rw_target,
+                state,
             } = &field.shape
             else {
                 continue;
             };
+            if *state {
+                continue;
+            }
             let policy = self.probe_policy(layer);
             if policy == crate::ProbePolicy::Strip {
                 continue;
@@ -19575,7 +19799,7 @@ fn ty_leaves(
 ) {
     let w = hi + 1 - lo;
     match ty {
-        Ty::Unit | Ty::Caller(..) => {}
+        Ty::Unit | Ty::Caller(..) | Ty::ProbeVal(..) => {}
         Ty::Bool | Ty::Int { .. } | Ty::Bits { .. } | Ty::Float { .. } | Ty::Usize | Ty::Isize => {
             if w > 0 {
                 out.push((String::new(), slice_expr(signal, hi, lo, total), w, hi, lo, 0));

@@ -2,7 +2,9 @@
 //! Every Rust snippet in the guide appears here (or is a
 //! corpus contract cited by file) so guide drift fails CI.
 
-use ratchet_formal::coverage::{Bin, Covergroup, Coverpoint, Cross};
+use ratchet_formal::coverage::{
+    Bin, Covergroup, Coverpoint, Cross, SequenceBin, TemporalCoverpoint, TemporalCross,
+};
 use ratchet_formal::crg::{RandVar, Randomizer};
 use ratchet_formal::smt::{Expr, Query, Sort};
 use ratchet_formal::ts::{TransitionSystem, Var};
@@ -334,6 +336,25 @@ fn guide_proof_cache_example() {
     assert!(rs.iter().all(|r| r.is_sat() && !r.cached), "{rs:?}");
     let rs = cfg.check(&query).expect("cached discharge");
     assert!(rs.iter().all(|r| r.is_sat() && r.cached), "{rs:?}");
+}
+
+#[test]
+fn guide_portfolio_example() {
+    if !solver_gate("guide_portfolio_example") {
+        return;
+    }
+    // Guide snippet: bounded concurrent legs + batch,
+    // verdicts identical to sequential discharge.
+    let cfg = SolverConfig::from_env()
+        .expect("config")
+        .with_portfolio_workers(4);
+    let mut query = Query::new();
+    query.assert(Expr::eq(Expr::bv_var("x", 8), Expr::bv(3, 8)));
+    let rs = cfg.check(&query).expect("portfolio discharge");
+    assert!(rs.iter().all(|r| r.is_sat()), "{rs:?}");
+    let batch = cfg.check_many(&[query]).expect("portfolio batch");
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].iter().all(|r| r.is_sat()), "{batch:?}");
 }
 
 #[test]
@@ -1484,4 +1505,68 @@ fn guide_float_example() {
         FpExpr::add(RoundingMode::Rne, FpExpr::var("y", FpFormat::F32), x));
     let report = prove_fp(&[], &goal).unwrap();
     assert!(report.proven(), "{}", report.summary());
+}
+
+#[test]
+fn guide_signoff_example() {
+    // docs/FORMAL_GUIDE.md "Signoff bundle": fold a proven
+    // obligation plus a named exclusion into one artifact.
+    use ratchet_formal::signoff::{
+        SignoffBundle, SignoffObligation, SignoffObligationStatus, SignoffStatus,
+    };
+    let mut bundle = SignoffBundle::new("release");
+    bundle.add_obligation(SignoffObligation::new(
+        "count-safety",
+        "ic3",
+        SignoffObligationStatus::Proven,
+        "ic3 proven",
+    ));
+    bundle.add_exclusion("legacy-pair", "owner", "no original-form SV authored yet");
+    assert!(bundle.signoff_ready(), "{}", bundle.summary());
+    assert_eq!(bundle.status(), SignoffStatus::Conditional);
+    let json = bundle.to_json();
+    assert!(json.contains("ratchet.signoff/1"), "{json}");
+    let render = bundle.render();
+    assert!(render.contains("legacy-pair"), "{render}");
+
+}
+
+#[test]
+fn guide_temporal_coverage_example() {
+    // docs/FORMAL_GUIDE.md temporal coverpoints snippet.
+    let row = |req: u128, grant: u128, state: u128| {
+        BTreeMap::from([
+            ("req".to_string(), req),
+            ("grant".to_string(), grant),
+            ("state".to_string(), state),
+        ])
+    };
+    let rows = vec![row(1, 0, 0), row(0, 1, 1), row(0, 0, 1)];
+    let mut g = Covergroup::new("handshake_cg");
+    g.add_point(
+        Coverpoint::new("state_cp", "state")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("busy", 1)),
+    )
+    .expect("state_cp");
+    g.add_temporal_point(
+        TemporalCoverpoint::new("handshake_tp")
+            .bin(SequenceBin::latency("grant_1", "req", "grant", 1, 1))
+            .bin(SequenceBin::latency("grant_2_3", "req", "grant", 2, 3))
+            .bin(SequenceBin::transition("state_walk", "state", &[0, 1]))
+            .illegal_bin(SequenceBin::transition("state_skip", "state", &[1, 0, 1])),
+    )
+    .expect("handshake_tp");
+    g.add_temporal_cross(TemporalCross::new(
+        "grant_x_state",
+        "handshake_tp",
+        "state_cp",
+    ))
+    .expect("grant_x_state");
+    g.sample_trace(&rows).expect("sample");
+    g.begin_run(); // next independent trace: no attempt spans
+    let report = g.report();
+    assert_eq!(report.temporal_points, vec![("handshake_tp".into(), 2, 3)]);
+    assert!(g.has_uncovered_temporal());
+    assert_eq!(g.uncovered_temporal_targets()[0].label, "handshake_tp.grant_2_3");
 }

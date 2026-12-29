@@ -175,6 +175,12 @@ pub struct ProbeSnapshot {
     /// under that target's own signal name. `None` for a
     /// read-only computed probe.
     pub target: Option<String>,
+    /// Stateful accumulator probe (`#[probe(state, ..)]`
+    /// `ProbeState<T>`): design-written through `probe!(..)`,
+    /// no computed expression and no force target; the leaves
+    /// name the accumulated value for layer grouping, never an
+    /// FST/KDB signal.
+    pub state: bool,
 }
 
 /// One settled composition edge (SPEC §14, ratchet-compose):

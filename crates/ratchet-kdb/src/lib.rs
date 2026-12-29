@@ -194,6 +194,11 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
                         f.info.name,
                         f.info.class.name()
                     ),
+                    None if f.info.probe_state => format!(
+                        "  field {} {} layer={layer} state",
+                        f.info.name,
+                        f.info.class.name()
+                    ),
                     None => format!(
                         "  field {} {} layer={layer}",
                         f.info.name,
@@ -229,6 +234,9 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
                     "  probe {} layer={} rw target={t}",
                     pr.path, pr.layer
                 )),
+                None if pr.state => {
+                    lines.push(format!("  probe {} layer={} state", pr.path, pr.layer))
+                }
                 None => {
                     lines.push(format!("  probe {} layer={}", pr.path, pr.layer))
                 }

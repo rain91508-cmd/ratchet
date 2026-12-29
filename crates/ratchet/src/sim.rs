@@ -1788,6 +1788,7 @@ impl Sim {
                     layout: None,
                     probe_layer: None,
                     probe_target: None,
+                    probe_state: false,
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -1918,6 +1919,7 @@ impl Sim {
                         layout: None,
                         probe_layer: None,
                         probe_target: None,
+                        probe_state: false,
                     });
                 }
                 // Raw ring state (batch 11c): header
@@ -2897,6 +2899,7 @@ impl Sim {
                     .collect(),
                 consume_before_set: slot(&s.consume_before_set),
                 ghost_updates: Vec::new(),
+                probe_updates: Vec::new(),
             }
         }
         fn contract(c: &ContractInfo) -> ratchet_derive::ContractRegistration {
@@ -3578,11 +3581,14 @@ impl Sim {
         out
     }
 
-    /// Enable/disable end-of-tick sampling for one probe layer
-    /// (§1). Layers are enabled by default; disabling stops the
-    /// computed-expr evaluation cost and leaves handle values
-    /// stale. An undeclared layer name is a named error listing
-    /// the registry — a typo must not silently disable nothing.
+    /// Enable/disable one probe layer (§1). Layers are enabled
+    /// by default; disabling stops end-of-tick sampling (the
+    /// computed-expr evaluation cost; handle values stay stale)
+    /// and skips stateful-probe `probe!(..)` updates whole
+    /// (right-hand side not evaluated; the accumulator keeps
+    /// its value). An undeclared layer name is a named error
+    /// listing the registry — a typo must not silently disable
+    /// nothing.
     pub fn set_layer(&mut self, layer: &str, on: bool) {
         let known = self.layers();
         assert!(
@@ -3667,6 +3673,7 @@ impl Sim {
                     rec.apply.clone(),
                     rec.layer_on.clone(),
                     self.ticking.clone(),
+                    rec.state,
                 );
             }
             declared.push(full);
@@ -3679,7 +3686,11 @@ impl Sim {
 
     fn sample_probes(&self) {
         for rec in &self.reg.probes {
-            if *self.layers.get(&rec.layer).unwrap_or(&true) {
+            // Stateful probes are not sampled: the accumulator
+            // value is maintained by `probe!(..)` updates at
+            // their program points (and reset to the default on
+            // a reset tick), never overwritten end-of-tick.
+            if !rec.state && *self.layers.get(&rec.layer).unwrap_or(&true) {
                 (rec.sample)();
             }
         }
@@ -3806,6 +3817,7 @@ impl Sim {
                                 t
                             )
                         }),
+                        state: rec.state,
                     }
                 })
                 .collect(),

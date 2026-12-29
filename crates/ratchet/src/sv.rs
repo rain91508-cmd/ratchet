@@ -105,6 +105,11 @@ pub enum LayoutKind {
     /// `Poison<T>`: payload register only; the init bit is
     /// simulation-only and the register has no reset (D5).
     Poison { elem: Box<TypeLayout> },
+    /// `ProbeVal<T>`: probe payload, zero width — excluded
+    /// from the packed layout whatever `T` is (spec §1 probe
+    /// payload). The elem layout is recorded for describe
+    /// cross-checks only; it contributes no bits.
+    ProbeVal { elem: Box<TypeLayout> },
     /// Layout not computable here (generic parameter, foreign type
     /// without a derive); width may still be known (0 = unknown).
     Opaque { type_name: String },
@@ -221,6 +226,11 @@ impl TypeLayout {
     pub fn poison_of(elem: TypeLayout) -> Self {
         TypeLayout { width: elem.width, kind: LayoutKind::Poison { elem: Box::new(elem) } }
     }
+    /// `ProbeVal<T>` layout: width 0 always (probe payload is
+    /// excluded from SV/formal/FST/KDB; spec §1).
+    pub fn probe_val_of(elem: TypeLayout) -> Self {
+        TypeLayout { width: 0, kind: LayoutKind::ProbeVal { elem: Box::new(elem) } }
+    }
 
     /// Stable one-line text form, also emitted by the driver layout
     /// pass: `u64`, `bits<37>`, `struct Pkt<72>{x:i64@0,addr:bits<37>@64}`,
@@ -271,6 +281,9 @@ impl TypeLayout {
             LayoutKind::Next { elem } => format!("next<{}>({})", self.width, elem.describe()),
             LayoutKind::Poison { elem } => {
                 format!("poison<{}>({})", self.width, elem.describe())
+            }
+            LayoutKind::ProbeVal { elem } => {
+                format!("probe-val<{}>({})", self.width, elem.describe())
             }
             LayoutKind::Opaque { type_name } => format!("opaque<{type_name}>"),
         }
@@ -351,6 +364,15 @@ impl<T: SvLayout + Copy> SvLayout for Next<T> {
 impl<T: SvLayout + Copy> SvLayout for Poison<T> {
     fn sv_layout() -> Option<TypeLayout> {
         T::sv_layout().map(TypeLayout::poison_of)
+    }
+}
+/// `ProbeVal<T>` is zero-width in the packed layout (probe
+/// payload exclusion, spec §1); the inner layout is recorded
+/// for describe cross-checks and contributes no bits, so a
+/// struct carrying a tag packs as if the tag were absent.
+impl<T: SvLayout + Copy> SvLayout for crate::ProbeVal<T> {
+    fn sv_layout() -> Option<TypeLayout> {
+        T::sv_layout().map(TypeLayout::probe_val_of)
     }
 }
 macro_rules! sv_tuple {

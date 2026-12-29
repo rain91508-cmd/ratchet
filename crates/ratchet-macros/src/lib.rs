@@ -193,6 +193,24 @@ pub fn ghost(input: TokenStream) -> TokenStream {
     input
 }
 
+/// Stateful probe update: `probe!(self.<probe-state-field>
+/// += <expr>)` (also `=`/`-=`/`*=`), the only design-code
+/// write to a `#[probe(state, layer = "...", default = ..)]`
+/// `ProbeState<T>` accumulator field. Expands to a
+/// layer-gated hidden update (a disabled layer skips the
+/// update without evaluating the RHS; a bare
+/// `self.<field>` in the RHS spells the current accumulated
+/// value). The derive expander validates the form inside
+/// `#[cl_impl]` (target class, pure RHS, read ban, no
+/// schedule touches); SV/formal emission strip it.
+#[proc_macro]
+pub fn probe(input: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_probe_macro(input.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
 /// Per-loop invariant: `loop_invariant!(<bool pred>);` as a
 /// leading statement of a loop body. Formal-only annotation:
 /// expands to nothing for simulator/SV; the formal encoder
