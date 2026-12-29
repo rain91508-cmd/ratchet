@@ -745,6 +745,19 @@ impl Covergroup {
         self.enabled = enabled;
         self
     }
+    /// Declared coverpoints, in declaration order.
+    /// Read-only access for formal closure discharge
+    /// (crate::closure), which must enumerate exactly
+    /// the bins sampling classifies.
+    pub fn points(&self) -> &[Coverpoint] {
+        &self.points
+    }
+
+    /// Declared crosses, in declaration order.
+    pub fn crosses(&self) -> &[Cross] {
+        &self.crosses
+    }
+
     pub fn add_point(&mut self, p: Coverpoint) -> Res<()> {
         p.validate()?;
         if self.points.iter().any(|x| x.name == p.name) {

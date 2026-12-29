@@ -1223,6 +1223,51 @@ assert!(report.proven(), "{}", report.summary());
 let invariant = report.invariant.expect("discovered invariant");
 ```
 
+## CEGAR slicing automation (`crate::cegar`)
+
+Cone slicing was hand-built per design; CEGAR
+automates it. `prove_safety_cegar(ts, &bad)` tracks
+only the state variables `bad` reads, cone-slices
+the step to their next expressions, havocs untracked
+state the slice reads as free inputs, and discharges
+the abstraction by IC3. An abstract counterexample
+is replayed concretely: bad on a legal prefix is a
+real counterexample; otherwise the first divergence
+guides refinement -- untracked variables whose
+havoc value disagrees with concrete state become
+tracked, and legality constraints the replay
+violates enter the abstraction with their state
+cone. Every refinement adds a tracked variable or a
+constraint, so the loop terminates; the refinement
+cap reports `Unknown` named. A proven abstract
+invariant is re-verified on the concrete system
+(init / safety / step, pair-required) before
+`Proven` -- the abstraction search is never its own
+proof. State outside the cone of influence
+(`cone_of_influence`: next-state dependency closure
+plus constraints guarding cone inputs) is never
+tracked, and the report records the cone, the final
+tracked set, and every iteration's slice and
+refinement reason. Seed material, predicates, and a
+used auto-invariant force-track their variables
+(noted, never silently dropped to fit the slice);
+`initial_tracked` widens the start set,
+`max_refinements` caps the loop, and
+`CegarOptions::ic3` carries predicates, seeds, IC3
+caps, and solver policy. `slice_transition_system`
+exposes the sliced abstraction directly. Boundaries
+match IC3 (Bool state `bad`; datatype state, spec
+applications, quantifiers refuse by name), plus:
+step targets must not shadow state/input names, and
+every state variable needs init and next-state
+entries for concrete replay.
+
+```rust
+let report = prove_safety_cegar(&ts, &bad)?;
+assert!(report.proven(), "{}", report.summary());
+assert!(!report.tracked.iter().any(|n| n == "noise"));
+```
+
 ## Protocol property packs (`crate::protocol`)
 
 Ready/valid, AXI channel, credit, APB, and req/ack
@@ -1503,9 +1548,9 @@ id, enabled, samples, illegal_hits) rides `userAttr`;
 `g.export_ucis_xml_to(path)` writes it to a file.
 Boundary: not validated against `ucis.xsd` (no schema or
 UCIS consumer on the build host); element/attribute
-shapes follow the UCIS 1.0 XML schema chapter, and no
-code-coverage (statement/branch/toggle/FSM/assertion)
-sections are emitted.
+shapes follow the UCIS 1.0 XML schema chapter.
+Code-coverage sections are emitted separately by the
+code-coverage collector below.
 
 Multiple runs of the same covergroup consolidate into one
 full test-run report: samples/illegal_hits and every
@@ -1542,6 +1587,98 @@ g.export_json_to("coverage.json")?;
 let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
 g.export_ucis_xml_to("coverage.xml")?;
 ```
+
+Coverage closure proof classifies every regular bin/cross
+combination and every illegal bin/combination against a
+transition system, for the bins cover-directed generation
+cannot close by construction:
+
+```rust
+let report = check_coverage_closure(&ts, &g, 8)?;
+println!("{}", report.summary());
+assert!(report.closable()); // reachable legs still to sample
+assert!(!report.closed());
+```
+
+Each leg is `Hit` (already sampled), `Reachable` (unhit,
+legal witness trace within the depth, pair-required SAT
+with the witness replayed concretely; `witness.rows` feeds
+`sample_trace` to actually close it), `ProvenUnreachable`
+(no legal trace at any length, discharged by a one-tick /
+user-invariant / auto-invariant / direct-induction proof
+or by IC3/PDR for state-only targets),
+`UnreachableWithinBound` (no witness within the depth and
+no unbounded proof -- explicitly not closure), `Unknown`,
+or `Refused` by name (datatype leaf, out-of-domain bin,
+unsupported leaf expression). `report.closed()` requires
+every regular leg hit or proven unreachable and every
+illegal leg proven unreachable, with no illegal hit ever
+sampled; reachable-but-unhit is `closable()`, not closed,
+and a reachable illegal leg is never closable. Ignore
+bins/combinations are outside the goal and counted as
+excluded, never discharged.
+
+Target expressions spell sampling classification exactly,
+including precedence: a regular bin counts only when no
+illegal bin (checked first) and no ignore bin (checked
+second) of the same coverpoint contains the value, and a
+cross combination only when every point classifies into
+its bin. `check_coverage_closure_with` takes
+`ClosureOptions`: depth (1..=128), one-tick assumptions
+asserted every tick on top of legality constraints (the
+verdict is modulo exactly those plus `ts.assumptions`; an
+assumption set with no legal trace of the depth refuses
+by name -- vacuous assumptions never close coverage), a
+candidate invariant (discharged, never assumed;
+auto-invariant likewise, rejected with a note when it
+does not discharge), IC3 caps/predicates, and the solver
+configuration governing every leg.
+
+Code coverage (`crate::code_coverage`) is the structural
+complement of covergroups: the census is derived from the
+transition system itself, never hand-listed. Statement =
+one point per SSA step / next-state / output assignment
+(the transition system carries no source spans, so there
+is no source-line mapping); branch = both arms of every
+`ite` in a design expression, counted only when reached
+(an `ite` in an untaken arm is not reached that tick);
+condition = true/false outcome of every `and`/`or`/
+`implies` operand under the same reachability rule
+(operand outcomes, not full MC/DC); toggle = per-bit
+0->1 / 1->0 of state/input/output signals between
+consecutive sampled ticks; FSM = visited values and taken
+transitions of Bool / narrow-bitvector state
+(`fsm_max_width`, default 4, explicit `fsm_vars`
+selection refuses Int/datatype/too-wide by name);
+assertion = pass/fail of every encoder obligation class
+per tick (SVA attempt coverage is the vacuity checker).
+Int/datatype signals have no finite toggle/FSM census and
+are listed in `excluded` with reasons, never silently
+dropped. Spec-application, datatype, and quantified
+design expressions refuse by name at census time.
+
+```rust
+let mut cc = CodeCoverage::new(ts)?;
+cc.sample_trace(&input_rows)?;
+let report = cc.report();
+report.category(CodeCoverageKind::Branch); // (hit, total)
+report.uncovered();                        // never-hit points
+let json = report.to_json();               // ratchet.code-coverage/1
+let ucis = report.to_ucis_xml();           // UCIS code-coverage sections
+```
+
+Collection is a runtime option like covergroups (default
+on; off counts nothing and clears toggle continuity so a
+gap never fabricates a transition; `begin_run` resets
+continuity between runs). `sample_tick(state, inputs)`
+returns next state/outputs exactly as `eval_tick`;
+missing or out-of-range values refuse by name. Runs over
+the identical census consolidate with
+`merge_code_coverage_reports` (mismatch refuses by name).
+UCIS export emits `statementCoverage` / `branchCoverage` /
+`conditionCoverage` / `toggleCoverage` / `fsmCoverage` /
+`assertionCoverage` with every point count including
+zeros; same not-XSD-validated boundary as above.
 
 ## Register-mapped two-design equivalence (SV<->SV)
 

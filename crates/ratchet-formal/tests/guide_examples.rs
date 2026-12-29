@@ -1054,6 +1054,76 @@ fn guide_ic3_example() {
 }
 
 #[test]
+fn guide_cegar_example() {
+    // docs/FORMAL_GUIDE.md "CEGAR slicing automation":
+    // phase/count machine plus junk noise state; the
+    // first abstraction tracks only count, refinement
+    // adds phase, noise is never tracked.
+    use ratchet_formal::cegar::prove_safety_cegar;
+    if !solver_gate("guide_cegar_example") {
+        return;
+    }
+    let phase = Expr::bool_var("phase");
+    let count = Expr::int_var("count");
+    let en = Expr::bool_var("en");
+    let ts = TransitionSystem {
+        name: "guide-cegar".into(),
+        state: vec![
+            Var { name: "phase".into(), sort: Sort::Bool },
+            Var { name: "count".into(), sort: Sort::Int },
+            Var { name: "noise".into(), sort: Sort::Int },
+        ],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![
+            ("phase".into(), Expr::Bool(false)),
+            ("count".into(), Expr::int(0)),
+            ("noise".into(), Expr::int(7)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "phase".into(),
+                Expr::ite(en.clone(), phase.clone().not(), phase.clone()),
+            ),
+            (
+                "count".into(),
+                Expr::ite(
+                    en,
+                    Expr::ite(
+                        phase.not(),
+                        Expr::add(count.clone(), Expr::int(1)),
+                        Expr::ite(
+                            Expr::uge(count.clone(), Expr::int(2)),
+                            Expr::int(0),
+                            count,
+                        ),
+                    ),
+                    Expr::int_var("count"),
+                ),
+            ),
+            (
+                "noise".into(),
+                Expr::add(Expr::int_var("noise"), Expr::int(3)),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let bad = Expr::ugt(Expr::int_var("count"), Expr::int(2));
+    let report = prove_safety_cegar(&ts, &bad).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert!(report.refinements >= 1, "{}", report.summary());
+    assert!(!report.tracked.iter().any(|n| n == "noise"));
+}
+
+#[test]
 fn guide_mutation_example() {
     // docs/FORMAL_GUIDE.md formal mutation score paragraph:
     // bounded kill discharge, adjusted score summary.
@@ -1117,4 +1187,123 @@ fn guide_protocol_example() {
     assert!(pack.names().contains(&"in.data_stable_until_ready".to_string()));
     assert_eq!(pack.covers().len(), 2);
     assert!(pack.assumptions().is_empty(), "liveness never silently assumed");
+}
+
+#[test]
+fn guide_code_coverage_example() {
+    // docs/FORMAL_GUIDE.md code coverage paragraph.
+    use ratchet_formal::code_coverage::{CodeCoverage, CodeCoverageKind};
+    let ts = TransitionSystem {
+        name: "guide-code-coverage".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Bv(3) }],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![("count".into(), Expr::bv(0, 3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![(
+            "count".into(),
+            Expr::ite(
+                Expr::bool_var("en"),
+                Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3)),
+                Expr::bv_var("count", 3),
+            ),
+        )],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let input_rows = vec![
+        BTreeMap::from([("en".to_string(), 1u128)]),
+        BTreeMap::from([("en".to_string(), 0u128)]),
+    ];
+    let mut cc = CodeCoverage::new(ts).unwrap();
+    cc.sample_trace(&input_rows).unwrap();
+    let report = cc.report();
+    assert_eq!(report.category(CodeCoverageKind::Branch), (2, 2));
+    assert!(report.to_json().contains("ratchet.code-coverage/1"));
+    assert!(report.to_ucis_xml().contains("branchCoverage"));
+}
+
+#[test]
+fn guide_coverage_closure_example() {
+    // docs/FORMAL_GUIDE.md coverage closure paragraph:
+    // phase/count machine, count 3 + illegal overflow
+    // proven unreachable, reachable legs closable.
+    use ratchet_formal::closure::check_coverage_closure;
+    if !solver_gate("guide_coverage_closure_example") {
+        return;
+    }
+    let phase = Expr::bool_var("phase");
+    let count = Expr::int_var("count");
+    let en = Expr::bool_var("en");
+    let mut leaves = BTreeMap::new();
+    leaves.insert("count".to_string(), Expr::int_var("count"));
+    leaves.insert("en".to_string(), Expr::bool_var("en"));
+    let ts = TransitionSystem {
+        name: "guide-closure".into(),
+        state: vec![
+            Var { name: "phase".into(), sort: Sort::Bool },
+            Var { name: "count".into(), sort: Sort::Int },
+        ],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![
+            ("phase".into(), Expr::Bool(false)),
+            ("count".into(), Expr::int(0)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "phase".into(),
+                Expr::ite(en.clone(), phase.clone().not(), phase.clone()),
+            ),
+            (
+                "count".into(),
+                Expr::ite(
+                    en,
+                    Expr::ite(
+                        phase.not(),
+                        Expr::add(count.clone(), Expr::int(1)),
+                        Expr::ite(
+                            Expr::uge(count.clone(), Expr::int(2)),
+                            Expr::int(0),
+                            count,
+                        ),
+                    ),
+                    Expr::int_var("count"),
+                ),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let mut g = Covergroup::new("cg");
+    g.add_point(
+        Coverpoint::new("count_cp", "count")
+            .bins_split("cnt", 0, 3, 4)
+            .illegal_bin(Bin::range("overflow", 4, 9)),
+    )
+    .expect("count_cp");
+    g.add_point(
+        Coverpoint::new("en_cp", "en")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("active", 1)),
+    )
+    .expect("en_cp");
+    let report = check_coverage_closure(&ts, &g, 8).unwrap();
+    println!("{}", report.summary());
+    assert!(report.closable());
+    assert!(!report.closed());
+    assert_eq!(report.proven_unreachable(), 2);
 }
