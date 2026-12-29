@@ -1588,6 +1588,56 @@ driver differential (3/4, FST failure identical) and
 the summary/registration/schedule differentials, all
 green at 8c.
 
+### 9a: repr(C) binding entry (implemented)
+
+Batch 9 step (1) (§8d unblock order (a)). Nova imports
+unchanged at 762 (runtime 758, alloc 1, host 3), 0
+fallbacks: this is the entry the trampoline/dispatch
+steps consume, not an import flip yet.
+
+`CallerInner` is now `BindingEntry<A, R>`, `#[repr(C)]`
+with a raw prefix (`RawBinding`, 176/8, all-u64 words:
+bound, epoch, instance, call/rdy trampoline, desc,
+sim, comp, family index, arg/ret sizes, trace/tap/
+latency hook ctx+pre+post triples, registration
+descriptor, flags) followed by the typed fields
+(target, declared, contract, trace meta, taps, latency
+state) elaboration/trace/tap still consume. `Caller`
+stays 16/8 `{cell, epoch}`; the entry sits at cell+24
+(RcInner counters + RefCell borrow cell), the same
+Rc/RefCell layout computation CompHandle borrow
+already relies on, unit-tested against the stored Rc
+word. `bind` (and the ratchet-abi raw bind) stamps
+bound/sim/comp/index, bumps the entry epoch (and the
+`Caller` epoch word), clears stale hook/descriptor
+words, and installs typed adapter trampolines
+(`RawCallTrampoline`/`RawRdyTrampoline` ABI:
+`(instance, index, args, out, desc, entry) -> i32`
+fault code; rdy `(instance, index, desc, entry) ->
+i32` 1/0/negative-fault) that invoke the typed
+`call_fn`/`rdy_fn`, so a caller bound only through
+the typed path already dispatches through the raw
+entry. `Caller::__cl_install_raw` replaces the
+adapters with frontend trampolines and sets
+`RAW_FLAG_FRONTEND_TRAMPOLINE` (step (2)).
+
+Hooks: `Sim::tap` installs the raw tap hook (pre
+clones args into per-tap finishers, post records the
+return; cleared when the last receiver drops), and
+trace installation installs the raw trace hook
+(pre/post arg/ret leaf capture) only when the
+trampoline is frontend-emitted — adapter dispatch
+goes through the `call_fn` trace wrapper, so exactly
+one capture path runs per call. Latency hook words
+are reserved; `bind_latency` still installs the
+typed adapter and resp state stays typed.
+
+Verification: `ratchet`/`ratchet-abi` unit tests
+(entry offsets, cell+24 address, adapter dispatch
+through raw words, install/rebind clearing), plus
+the standard gates below at each 9x checkpoint.
+
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

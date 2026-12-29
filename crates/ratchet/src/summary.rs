@@ -5,11 +5,15 @@
 //! table (field classes are known there, not in the impl macro).
 
 use crate::trace::{
-    FieldTrace, LatencyTraceMeta, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
+    FieldTrace, LatencyTraceMeta, SharedCapture, TraceGate, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
 use crate::interface::ContractInfo;
-use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
+use crate::trace::TraceLeaf;
+use crate::{
+    CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target,
+    RAW_FLAG_FRONTEND_TRAMPOLINE,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -450,6 +454,28 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
         if inner.trace_orig_call_fn.is_some() {
             return; // already installed (alias reached twice)
         }
+        // Raw trace hook (batch 9a): when dispatch goes
+        // through a frontend trampoline it bypasses the
+        // `call_fn` wrapper below, so capture through
+        // the entry hook instead. Adapter-trampoline
+        // dispatch invokes the wrapper, so installing
+        // both would double-capture; the flag decides.
+        if inner.raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE != 0 {
+            if let Some(meta) = inner.trace_meta.as_ref() {
+                let ctx = std::rc::Rc::new(RawTraceCtx::<A, R> {
+                    capture: capture.clone(),
+                    gate: gate.clone(),
+                    arg_sample: meta.arg_sample.clone(),
+                    ret_sample: meta.ret_sample.clone(),
+                });
+                inner.raw.trace_ctx =
+                    std::rc::Rc::as_ptr(&ctx) as *const RawTraceCtx<A, R> as u64;
+                inner.raw.trace_pre = raw_trace_pre::<A, R> as *const () as usize as u64;
+                inner.raw.trace_post = raw_trace_post::<A, R> as *const () as usize as u64;
+                inner.trace_hook_ctx =
+                    Some(ctx as std::rc::Rc<dyn std::any::Any>);
+            }
+        }
         let Some(orig) = inner.call_fn.clone() else {
             return;
         };
@@ -480,12 +506,52 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     }
     fn uninstall_trace(&self) {
         let mut inner = self.borrow_mut();
+        inner.raw.trace_ctx = 0;
+        inner.raw.trace_pre = 0;
+        inner.raw.trace_post = 0;
+        inner.trace_hook_ctx = None;
         if let Some(orig) = inner.trace_orig_call_fn.take() {
             inner.call_fn = Some(orig);
         }
     }
     fn cell_id(&self) -> usize {
         self as *const Self as usize
+    }
+}
+
+
+/// Boxed context for the raw trace hook (batch 9a).
+struct RawTraceCtx<A, R> {
+    capture: SharedCapture,
+    gate: TraceGate,
+    arg_sample: Rc<dyn Fn(&A, &mut Vec<TraceLeaf>)>,
+    ret_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
+}
+
+unsafe extern "C" fn raw_trace_pre<A, R>(ctx: u64, _entry: u64, args: u64) -> u64 {
+    // SAFETY: ctx is the RawTraceCtx kept alive by the
+    // entry's trace_hook_ctx; args is the canonical A.
+    let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
+    if ctx.gate.get() {
+        let a = unsafe { &*(args as *const A) };
+        let mut leaves: Vec<TraceLeaf> = Vec::new();
+        (ctx.arg_sample)(a, &mut leaves);
+        ctx.capture.borrow_mut().arg = leaves;
+    }
+    0
+}
+
+unsafe extern "C" fn raw_trace_post<A, R>(ctx: u64, _entry: u64, _state: u64, ret: u64) {
+    // SAFETY: see raw_trace_pre; ret is the canonical R
+    // (dispatch passes a dummy pointer for unit).
+    let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
+    if ctx.gate.get() {
+        let r = unsafe { &*(ret as *const R) };
+        let mut leaves: Vec<TraceLeaf> = Vec::new();
+        (ctx.ret_sample)(r, &mut leaves);
+        let mut c = ctx.capture.borrow_mut();
+        c.ret = leaves;
+        c.fired = true;
     }
 }
 

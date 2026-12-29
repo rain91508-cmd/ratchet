@@ -739,8 +739,128 @@ pub struct Target {
     pub index: Option<usize>,
 }
 
+/// Raw dispatch fields of a binding entry (batch 9a,
+/// docs/FRONTEND_RUNTIME_EMIT.md §8d step (a)): the
+/// frontend-compiled dispatch path reads these words at
+/// fixed offsets, so the layout is part of the ABI and
+/// must not change without a codegen cache-version bump.
+/// All words are u64 (pointers/function addresses are
+/// zero-extended on wasm32, where a trampoline word is a
+/// table index). Offsets: bound 0, epoch 8, instance 16,
+/// call_trampoline 24, rdy_trampoline 32, desc 40,
+/// sim 48, comp 56, index 64 (i64, -1 = none),
+/// arg_size 72, ret_size 80, trace ctx/pre/post 88/96/104,
+/// tap ctx/pre/post 112/120/128, latency ctx/pre/post
+/// 136/144/152, descriptor 160, flags 168. Size 176/8.
+///
+/// A compiled `Caller` value is `{cell, epoch}` (16/8):
+/// `cell` is the `Rc<RefCell<BindingEntry>>` allocation
+/// pointer (strong count at +0, as clone already bumps),
+/// and the entry itself sits at cell+24 (RcInner counters
+/// 16 bytes + the RefCell borrow cell 8 bytes, entry
+/// align 8) — the same Rc/RefCell layout computation the
+/// CompHandle borrow inline already relies on.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawBinding {
+    /// 1 once bound (typed `target` is the elaboration
+    /// authority; this is the compiled dispatch check).
+    pub bound: u64,
+    /// Binding generation, bumped on every (re)bind.
+    pub epoch: u64,
+    /// Target component instance pointer.
+    pub instance: u64,
+    /// `RawCallTrampoline` address / wasm table index.
+    pub call_trampoline: u64,
+    /// `RawRdyTrampoline` address / wasm table index.
+    pub rdy_trampoline: u64,
+    /// Layout descriptor pointer the trampoline passes
+    /// to the compiled action/rdy.
+    pub desc: u64,
+    /// Target `Sim` identity token (see `Target::sim`).
+    pub sim: u64,
+    /// Target component registration id.
+    pub comp: u64,
+    /// Family index, or -1 for a non-family callee.
+    pub index: i64,
+    /// Canonical argument-tuple size in bytes.
+    pub arg_size: u64,
+    /// Canonical return size in bytes (0 for unit).
+    pub ret_size: u64,
+    /// Trace hook (installed by `Sim::trace_fst` when the
+    /// trampoline is frontend-emitted; the typed trace
+    /// wrapper covers adapter trampolines). Pre samples
+    /// the argument leaves, post the return leaves and
+    /// the fired strobe. Null = no hook.
+    pub trace_ctx: u64,
+    pub trace_pre: u64,
+    pub trace_post: u64,
+    /// Monitor-tap hook (installed by `Sim::tap` while
+    /// any tap is subscribed). Pre clones the args into
+    /// per-tap finishers (returned as the hook state),
+    /// post records the return value.
+    pub tap_ctx: u64,
+    pub tap_pre: u64,
+    pub tap_post: u64,
+    /// Latency hook slot: reserved for the latency
+    /// accept/resp raw path (`bind_latency` currently
+    /// installs the typed adapter trampoline, so these
+    /// stay null and resp state stays typed).
+    pub latency_ctx: u64,
+    pub latency_pre: u64,
+    pub latency_post: u64,
+    /// Registration descriptor pointer for the target
+    /// component (table-driven registrar, §8d step (c));
+    /// null until a registrar table is installed.
+    pub descriptor: u64,
+    /// Bit 0 (`RAW_FLAG_FRONTEND_TRAMPOLINE`): the
+    /// trampolines are frontend-emitted synthetic jobs,
+    /// not the typed adapter closures. Trace capture
+    /// then goes through the raw trace hook instead of
+    /// the `call_fn` wrapper.
+    pub flags: u64,
+}
+
+pub const RAW_FLAG_FRONTEND_TRAMPOLINE: u64 = 1;
+/// Byte offset of the binding entry inside the caller
+/// cell allocation (see `RawBinding`).
+pub const BINDING_ENTRY_OFFSET: usize = 24;
+
+/// Call trampoline ABI: unpack the caller argument tuple
+/// at `args` into the callee action's split-argument
+/// ABI and call it on `instance` (family callees also
+/// receive `index`). `out` is null for a unit return.
+/// Returns the action's fault code (0 = ok). `entry` is
+/// the `BindingEntry` address (raw fields at +0).
+pub type RawCallTrampoline = unsafe extern "C" fn(
+    instance: u64,
+    index: u64,
+    args: u64,
+    out: u64,
+    desc: u64,
+    entry: u64,
+) -> i32;
+/// Rdy trampoline ABI: 1 = ready, 0 = not ready,
+/// negative = fault code negated.
+pub type RawRdyTrampoline =
+    unsafe extern "C" fn(instance: u64, index: u64, desc: u64, entry: u64) -> i32;
+/// Dispatch hook pre-call: returns an opaque state word
+/// handed to the matching post hook.
+pub type RawHookPre =
+    unsafe extern "C" fn(ctx: u64, entry: u64, args: u64) -> u64;
+/// Dispatch hook post-call.
+pub type RawHookPost =
+    unsafe extern "C" fn(ctx: u64, entry: u64, state: u64, ret: u64);
+
+/// One binding entry: raw dispatch fields first (fixed
+/// ABI offsets), then the typed fields elaboration,
+/// tracing, taps, and latency still consume. `repr(C)`
+/// pins the raw prefix; the typed tail layout is
+/// Rust-internal.
+#[repr(C)]
 #[doc(hidden)]
-pub struct CallerInner<A, R> {
+pub struct BindingEntry<A, R> {
+    pub raw: RawBinding,
     pub target: Option<Target>,
     pub rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     pub call_fn: Option<Rc<dyn Fn(A) -> R>>,
@@ -763,6 +883,10 @@ pub struct CallerInner<A, R> {
     /// restored by `trace_finish`, so the untraced call path is
     /// literally the pre-tracing one.
     pub trace_orig_call_fn: Option<Rc<dyn Fn(A) -> R>>,
+    /// Boxed raw trace-hook context (capture/gate/sample
+    /// closures) while the raw trace hook is installed;
+    /// keeps `raw.trace_ctx` alive.
+    pub trace_hook_ctx: Option<Rc<dyn std::any::Any>>,
     /// Monitor tap queues (ratchet-verify MVP §9); empty = untapped,
     /// call path unchanged. Installed by `Sim::tap`, removed when
     /// the `TapReceiver` drops.
@@ -777,16 +901,152 @@ pub struct CallerInner<A, R> {
     pub latency_info: Option<Rc<RefCell<Option<crate::latency::LatencyInfo>>>>,
 }
 
+/// Historical name for the binding entry.
+#[doc(hidden)]
+pub type CallerInner<A, R> = BindingEntry<A, R>;
+
+impl<A, R> BindingEntry<A, R> {
+    pub fn unbound() -> Self {
+        BindingEntry {
+            raw: RawBinding { index: -1, ..RawBinding::default() },
+            target: None,
+            rdy_fn: None,
+            call_fn: None,
+            raw_call_fn: None,
+            declared: None,
+            contract: None,
+            trace_meta: None,
+            latency_trace: None,
+            trace_orig_call_fn: None,
+            trace_hook_ctx: None,
+            taps: Vec::new(),
+            latency_resp_state: None,
+            latency_info: None,
+        }
+    }
+
+    /// Record a (re)bind in the raw fields: bound flag,
+    /// target ids, generation bump, and the typed
+    /// adapter trampolines (frontend trampolines replace
+    /// them via `Caller::__cl_install_raw`). Stale hook
+    /// and descriptor words from a previous binding are
+    /// cleared; taps are asserted empty by the caller.
+    pub fn __cl_raw_bind(&mut self, sim: u64, comp: usize, index: Option<usize>)
+    where
+        A: 'static,
+        R: 'static,
+    {
+        let epoch = self.raw.epoch + 1;
+        self.raw = RawBinding {
+            bound: 1,
+            epoch,
+            index: index.map(|i| i as i64).unwrap_or(-1),
+            sim,
+            comp: comp as u64,
+            arg_size: std::mem::size_of::<A>() as u64,
+            ret_size: std::mem::size_of::<R>() as u64,
+            call_trampoline: raw_call_adapter::<A, R> as *const () as usize as u64,
+            rdy_trampoline: raw_rdy_adapter::<A, R> as *const () as usize as u64,
+            ..RawBinding::default()
+        };
+        self.trace_hook_ctx = None;
+    }
+}
+
+/// Typed adapter call trampoline: a caller bound only
+/// through the typed path still dispatches through the
+/// raw entry, invoking the typed `call_fn` (which the
+/// trace wrapper may wrap — hence no raw trace hook on
+/// this path). Taps are recorded by the raw tap hook
+/// around it, exactly once.
+unsafe extern "C" fn raw_call_adapter<A, R>(
+    _instance: u64,
+    _index: u64,
+    args: u64,
+    out: u64,
+    _desc: u64,
+    entry: u64,
+) -> i32 {
+    // SAFETY: entry is the BindingEntry<A, R> address the
+    // dispatching caller read its raw fields from; no
+    // RefCell borrow of the cell is held across dispatch.
+    let e = unsafe { &*(entry as *const BindingEntry<A, R>) };
+    let f = e
+        .call_fn
+        .clone()
+        .expect("raw dispatch on a caller without a call_fn");
+    // SAFETY: args points at a canonical-layout A (the
+    // compiled dispatch contract); the temp is not
+    // dropped by compiled code, so the move is exact.
+    let a = unsafe { std::ptr::read(args as *const A) };
+    let r = f(a);
+    if out != 0 {
+        // SAFETY: out points at ret_size writable bytes.
+        unsafe { std::ptr::write(out as *mut R, r) };
+    }
+    0
+}
+
+unsafe extern "C" fn raw_rdy_adapter<A, R>(
+    _instance: u64,
+    _index: u64,
+    _desc: u64,
+    entry: u64,
+) -> i32 {
+    // SAFETY: see raw_call_adapter.
+    let e = unsafe { &*(entry as *const BindingEntry<A, R>) };
+    match &e.rdy_fn {
+        Some(f) => {
+            if f() {
+                1
+            } else {
+                0
+            }
+        }
+        None => -10,
+    }
+}
+
+/// Raw tap hook pre: clone args into every tap's
+/// finisher. State is a boxed `Vec` of finishers.
+#[doc(hidden)]
+pub unsafe extern "C" fn raw_tap_pre<A, R>(ctx: u64, entry: u64, args: u64) -> u64 {
+    let _ = ctx;
+    // SAFETY: entry/args per the dispatch contract.
+    let e = unsafe { &*(entry as *const BindingEntry<A, R>) };
+    let a = unsafe { &*(args as *const A) };
+    let finishers: Vec<Box<dyn FnOnce(&R)>> = e.taps.iter().map(|t| t(a)).collect();
+    Box::into_raw(Box::new(finishers)) as u64
+}
+
+#[doc(hidden)]
+pub unsafe extern "C" fn raw_tap_post<A, R>(ctx: u64, entry: u64, state: u64, ret: u64) {
+    let _ = (ctx, entry);
+    if state == 0 {
+        return;
+    }
+    // SAFETY: state came from raw_tap_pre; ret points at
+    // the canonical-layout return value (unit returns
+    // pass a valid dummy pointer from dispatch).
+    type Finishers<R> = Vec<Box<dyn FnOnce(&R)>>;
+    let finishers = unsafe { Box::from_raw(state as *mut Finishers<R>) };
+    let r = unsafe { &*(ret as *const R) };
+    for finish in *finishers {
+        finish(r);
+    }
+}
+
 /// A caller interface field (§3): holds the callee interface of another
 /// component, connected with `bind`. Cloneable: a clone is the same
 /// interface (forwarding / testbench exposure); clones share binding
 /// state. `A` is the argument type (`()` for none), `R` the return type.
 ///
 /// Layout is the frontend canonical ABI layout: the binding
-/// handle at offset 0 and an epoch word at offset 8 (16 bytes
-/// total). The epoch is reserved for the runtime-emit batches
-/// (binding generation); typed code carries it through clones
-/// unchanged.
+/// entry cell pointer at offset 0 and an epoch word at
+/// offset 8 (16 bytes total, batch 9a). `bind` stamps the
+/// epoch word with the entry generation; clones made before
+/// binding keep the older word and share the entry, so
+/// dispatch reads the generation from the entry, not here.
 #[repr(C)]
 pub struct Caller<A, R> {
     #[doc(hidden)]
@@ -804,26 +1064,57 @@ impl<A, R> Clone for Caller<A, R> {
 impl<A, R> Caller<A, R> {
     pub fn unbound() -> Self {
         Caller {
-            inner: Rc::new(RefCell::new(CallerInner {
-                target: None,
-                rdy_fn: None,
-                call_fn: None,
-                raw_call_fn: None,
-                declared: None,
-                contract: None,
-                trace_meta: None,
-                latency_trace: None,
-                trace_orig_call_fn: None,
-                taps: Vec::new(),
-                latency_resp_state: None,
-                latency_info: None,
-            })),
+            inner: Rc::new(RefCell::new(BindingEntry::unbound())),
             epoch: 0,
         }
     }
 
     pub fn is_bound(&self) -> bool {
         self.inner.borrow().target.is_some()
+    }
+
+    /// Address of this caller's binding entry (raw fields
+    /// at +0). Compiled dispatch computes the same
+    /// address as cell + `BINDING_ENTRY_OFFSET`.
+    #[doc(hidden)]
+    pub fn __cl_entry_ptr(&self) -> *mut u8 {
+        // SAFETY: Rc::as_ptr addresses the live cell.
+        unsafe { (*Rc::as_ptr(&self.inner)).as_ptr() as *mut u8 }
+    }
+
+    /// Snapshot of the raw dispatch fields.
+    #[doc(hidden)]
+    pub fn __cl_raw(&self) -> RawBinding {
+        self.inner.borrow().raw
+    }
+
+    /// Install frontend-emitted trampolines into the raw
+    /// entry (stub bind shim, batch 9b): instance
+    /// pointer, call/rdy trampoline addresses (wasm
+    /// table indices), layout descriptor, canonical
+    /// arg/ret sizes, and the target registration
+    /// descriptor (0 until the registrar table lands).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn __cl_install_raw(
+        &self,
+        instance: u64,
+        call_trampoline: u64,
+        rdy_trampoline: u64,
+        desc: u64,
+        arg_size: u64,
+        ret_size: u64,
+        descriptor: u64,
+    ) {
+        let mut inner = self.inner.borrow_mut();
+        inner.raw.instance = instance;
+        inner.raw.call_trampoline = call_trampoline;
+        inner.raw.rdy_trampoline = rdy_trampoline;
+        inner.raw.desc = desc;
+        inner.raw.arg_size = arg_size;
+        inner.raw.ret_size = ret_size;
+        inner.raw.descriptor = descriptor;
+        inner.raw.flags |= RAW_FLAG_FRONTEND_TRAMPOLINE;
     }
 
     /// Pure query: would a call now be accepted? No side effects.
@@ -1011,5 +1302,86 @@ mod canonical_layout_tests {
         assert_eq!(n.__cl_trace_payload(), Some(&3));
         n.__cl_invalidate();
         assert!(n.__cl_trace_payload().is_none());
+    }
+    #[test]
+    fn binding_entry_layout_and_adapter_dispatch() {
+        // RawBinding ABI offsets (batch 9a).
+        assert_eq!(size_of::<RawBinding>(), 176);
+        assert_eq!(align_of::<RawBinding>(), 8);
+        assert_eq!(offset_of!(RawBinding, bound), 0);
+        assert_eq!(offset_of!(RawBinding, epoch), 8);
+        assert_eq!(offset_of!(RawBinding, instance), 16);
+        assert_eq!(offset_of!(RawBinding, call_trampoline), 24);
+        assert_eq!(offset_of!(RawBinding, rdy_trampoline), 32);
+        assert_eq!(offset_of!(RawBinding, desc), 40);
+        assert_eq!(offset_of!(RawBinding, sim), 48);
+        assert_eq!(offset_of!(RawBinding, comp), 56);
+        assert_eq!(offset_of!(RawBinding, index), 64);
+        assert_eq!(offset_of!(RawBinding, arg_size), 72);
+        assert_eq!(offset_of!(RawBinding, ret_size), 80);
+        assert_eq!(offset_of!(RawBinding, trace_ctx), 88);
+        assert_eq!(offset_of!(RawBinding, tap_ctx), 112);
+        assert_eq!(offset_of!(RawBinding, latency_ctx), 136);
+        assert_eq!(offset_of!(RawBinding, descriptor), 160);
+        assert_eq!(offset_of!(RawBinding, flags), 168);
+        assert_eq!(offset_of!(BindingEntry<u64, u64>, raw), 0);
+
+        // Entry address = cell allocation + 24, the
+        // offset compiled dispatch computes.
+        let caller = Caller::<u64, u64>::unbound();
+        // The stored Rc word addresses the RcInner
+        // allocation base (counters first), not the
+        // RefCell value Rc::as_ptr returns.
+        let cell = unsafe { *(&caller as *const Caller<u64, u64> as *const usize) };
+        assert_eq!(caller.__cl_entry_ptr() as usize, cell + BINDING_ENTRY_OFFSET);
+        assert_eq!(caller.__cl_raw().bound, 0);
+        assert_eq!(caller.__cl_raw().index, -1);
+
+        // Typed bind installs raw fields + adapter
+        // trampolines; dispatch through the raw words
+        // alone reaches the typed call_fn.
+        {
+            let mut inner = caller.inner.borrow_mut();
+            inner.__cl_raw_bind(7, 3, Some(2));
+            inner.rdy_fn = Some(Rc::new(|| true));
+            inner.call_fn = Some(Rc::new(|a: u64| a + 1));
+        }
+        let raw = caller.__cl_raw();
+        assert_eq!((raw.bound, raw.epoch, raw.sim, raw.comp, raw.index), (1, 1, 7, 3, 2));
+        assert_eq!((raw.arg_size, raw.ret_size), (8, 8));
+        assert_eq!(raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE, 0);
+        let entry = caller.__cl_entry_ptr() as u64;
+        let rdy: RawRdyTrampoline =
+            unsafe { std::mem::transmute(raw.rdy_trampoline as usize) };
+        assert_eq!(unsafe { rdy(raw.instance, 2, raw.desc, entry) }, 1);
+        let call: RawCallTrampoline =
+            unsafe { std::mem::transmute(raw.call_trampoline as usize) };
+        let arg = 41u64;
+        let mut out = 0u64;
+        let code = unsafe {
+            call(
+                raw.instance,
+                2,
+                &arg as *const u64 as u64,
+                &mut out as *mut u64 as u64,
+                raw.desc,
+                entry,
+            )
+        };
+        assert_eq!((code, out), (0, 42));
+
+        // Frontend install replaces trampolines and sets
+        // the flag; a rebind clears both back to adapter.
+        caller.__cl_install_raw(0x1000, 0x2000, 0x3000, 0x4000, 8, 8, 0x5000);
+        let raw = caller.__cl_raw();
+        assert_eq!(raw.instance, 0x1000);
+        assert_eq!(raw.call_trampoline, 0x2000);
+        assert_eq!(raw.descriptor, 0x5000);
+        assert_ne!(raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE, 0);
+        caller.inner.borrow_mut().__cl_raw_bind(7, 4, None);
+        let raw = caller.__cl_raw();
+        assert_eq!((raw.epoch, raw.comp, raw.index), (2, 4, -1));
+        assert_eq!(raw.descriptor, 0);
+        assert_eq!(raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE, 0);
     }
 }

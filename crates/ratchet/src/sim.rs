@@ -269,6 +269,12 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
         "bind: rebinding a tapped caller interface; drop the TapReceiver first \
          (a tap's event stream must never be silently retargeted)"
     );
+    // Raw entry (batch 9a): bound flag, target ids,
+    // generation, typed adapter trampolines. The stub
+    // bind shim replaces the adapters with frontend
+    // trampolines via `__cl_install_raw`.
+    inner.__cl_raw_bind(comp.sim, comp.id, m.index);
+    inner.raw.instance = comp.__cl_raw_ptr() as u64;
     inner.target = Some(Target {
         sim: comp.sim,
         comp: comp.id,
@@ -280,6 +286,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.declared = declared;
     inner.contract = contract;
     inner.trace_meta = Some(m.trace_meta);
+    caller.epoch = inner.raw.epoch;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -927,7 +934,17 @@ impl Sim {
                 }) as Box<dyn FnOnce(&R)>
             })
         };
-        caller.inner.borrow_mut().taps.push(recorder.clone());
+        {
+            let mut inner = caller.inner.borrow_mut();
+            inner.taps.push(recorder.clone());
+            // Raw tap hook (batch 9a): compiled dispatch
+            // records taps through the entry hook; the
+            // typed path records through `begin_taps`.
+            // Exactly one of the two runs per call.
+            inner.raw.tap_pre = crate::raw_tap_pre::<A, R> as *const () as usize as u64;
+            inner.raw.tap_post = crate::raw_tap_post::<A, R> as *const () as usize as u64;
+            inner.raw.tap_ctx = 0;
+        }
         TapReceiver::new(
             name.to_string(),
             queue,
