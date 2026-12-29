@@ -721,6 +721,8 @@ impl SolverConfig {
                                  (fp.add RNE ((_ to_fp 8 24) probe_fb) probe_fx)))\n\
                 (check-sat)\n(get-model)\n";
             let unsat_text = "(set-logic QF_FP)\n\
+                (declare-const probe_fx (_ FloatingPoint 8 24))\n\
+                (assert (= probe_fx probe_fx))\n\
                 (assert (= (_ +zero 8 24) (_ -zero 8 24)))\n\
                 (check-sat)\n(get-model)\n";
             let mut ok = true;
