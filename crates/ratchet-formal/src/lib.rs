@@ -5,6 +5,7 @@
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
 pub mod buchi;
+pub mod cegar;
 pub mod cex;
 pub mod compose_gate;
 pub mod contract;
@@ -34,6 +35,10 @@ pub mod ts;
 pub mod vacuity;
 pub mod vcgen;
 
+pub use cegar::{
+    cone_of_influence, prove_safety_cegar, prove_safety_cegar_with,
+    slice_transition_system, CegarIteration, CegarOptions, CegarReport, CegarVerdict,
+};
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;
 pub use ic3::{

@@ -1223,6 +1223,51 @@ assert!(report.proven(), "{}", report.summary());
 let invariant = report.invariant.expect("discovered invariant");
 ```
 
+## CEGAR slicing automation (`crate::cegar`)
+
+Cone slicing was hand-built per design; CEGAR
+automates it. `prove_safety_cegar(ts, &bad)` tracks
+only the state variables `bad` reads, cone-slices
+the step to their next expressions, havocs untracked
+state the slice reads as free inputs, and discharges
+the abstraction by IC3. An abstract counterexample
+is replayed concretely: bad on a legal prefix is a
+real counterexample; otherwise the first divergence
+guides refinement -- untracked variables whose
+havoc value disagrees with concrete state become
+tracked, and legality constraints the replay
+violates enter the abstraction with their state
+cone. Every refinement adds a tracked variable or a
+constraint, so the loop terminates; the refinement
+cap reports `Unknown` named. A proven abstract
+invariant is re-verified on the concrete system
+(init / safety / step, pair-required) before
+`Proven` -- the abstraction search is never its own
+proof. State outside the cone of influence
+(`cone_of_influence`: next-state dependency closure
+plus constraints guarding cone inputs) is never
+tracked, and the report records the cone, the final
+tracked set, and every iteration's slice and
+refinement reason. Seed material, predicates, and a
+used auto-invariant force-track their variables
+(noted, never silently dropped to fit the slice);
+`initial_tracked` widens the start set,
+`max_refinements` caps the loop, and
+`CegarOptions::ic3` carries predicates, seeds, IC3
+caps, and solver policy. `slice_transition_system`
+exposes the sliced abstraction directly. Boundaries
+match IC3 (Bool state `bad`; datatype state, spec
+applications, quantifiers refuse by name), plus:
+step targets must not shadow state/input names, and
+every state variable needs init and next-state
+entries for concrete replay.
+
+```rust
+let report = prove_safety_cegar(&ts, &bad)?;
+assert!(report.proven(), "{}", report.summary());
+assert!(!report.tracked.iter().any(|n| n == "noise"));
+```
+
 ## Protocol property packs (`crate::protocol`)
 
 Ready/valid, AXI channel, credit, APB, and req/ack

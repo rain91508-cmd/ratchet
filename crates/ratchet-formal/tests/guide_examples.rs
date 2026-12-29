@@ -1054,6 +1054,76 @@ fn guide_ic3_example() {
 }
 
 #[test]
+fn guide_cegar_example() {
+    // docs/FORMAL_GUIDE.md "CEGAR slicing automation":
+    // phase/count machine plus junk noise state; the
+    // first abstraction tracks only count, refinement
+    // adds phase, noise is never tracked.
+    use ratchet_formal::cegar::prove_safety_cegar;
+    if !solver_gate("guide_cegar_example") {
+        return;
+    }
+    let phase = Expr::bool_var("phase");
+    let count = Expr::int_var("count");
+    let en = Expr::bool_var("en");
+    let ts = TransitionSystem {
+        name: "guide-cegar".into(),
+        state: vec![
+            Var { name: "phase".into(), sort: Sort::Bool },
+            Var { name: "count".into(), sort: Sort::Int },
+            Var { name: "noise".into(), sort: Sort::Int },
+        ],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![
+            ("phase".into(), Expr::Bool(false)),
+            ("count".into(), Expr::int(0)),
+            ("noise".into(), Expr::int(7)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "phase".into(),
+                Expr::ite(en.clone(), phase.clone().not(), phase.clone()),
+            ),
+            (
+                "count".into(),
+                Expr::ite(
+                    en,
+                    Expr::ite(
+                        phase.not(),
+                        Expr::add(count.clone(), Expr::int(1)),
+                        Expr::ite(
+                            Expr::uge(count.clone(), Expr::int(2)),
+                            Expr::int(0),
+                            count,
+                        ),
+                    ),
+                    Expr::int_var("count"),
+                ),
+            ),
+            (
+                "noise".into(),
+                Expr::add(Expr::int_var("noise"), Expr::int(3)),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let bad = Expr::ugt(Expr::int_var("count"), Expr::int(2));
+    let report = prove_safety_cegar(&ts, &bad).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert!(report.refinements >= 1, "{}", report.summary());
+    assert!(!report.tracked.iter().any(|n| n == "noise"));
+}
+
+#[test]
 fn guide_mutation_example() {
     // docs/FORMAL_GUIDE.md formal mutation score paragraph:
     // bounded kill discharge, adjusted score summary.
