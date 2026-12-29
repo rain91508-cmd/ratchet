@@ -1201,7 +1201,90 @@ imports 0), layout differential divergence 0, summary
 test against the emit 3/4 with the same pre-existing
 FST trace_finish failure as at base.
 
-Next scope is the rest of construction emission (batch 6: build/plaincall bodies, arena instance storage, CompHandle 16/8), then 5c (arena binding table
+### 6c: plaincall body compilation (implemented); arena/Sim blocker updated
+
+Nova imports 492 -> 489 (driver 6 -> 3: plaincall
+4 -> 1; runtime 401, alloc 85 unchanged), 0 fallbacks
+native + wasm, native objects 3,253 -> 3,256, wasm
+defined 3,256 -> 3,259 (24,310,779 bytes).
+
+Generic plain-method instantiations (`__cl_plaincall_*`)
+now compile from the generic body at exact generic
+arguments (const/type args bound in a synthetic
+component, signature substituted at the call site),
+interleaved to fixpoint with consts/cl_new/helper
+instances. Nova: 3/4 compiled
+(`FreeListState::<12|16|24>::initialized`); the one
+honest fallback is `O3Core::<1, 32, 16, 16>::build`,
+recorded in `plaincall_fallbacks` / sidecar
+`construction_summary`: *generic type item `FeT` is not
+supported in CL bodies* — the build/wiring bodies use
+local generic type aliases, `format!` instance names,
+`borrow_mut()` chains, and `bind(.., X::action_ref())`
+surface that construct-time wiring extraction must
+lower. The stub shim (same name, plain-call ABI now
+returning i32) still serves it. Cache versions bumped
+(codegen 48, stub signature 31, split render 54).
+
+Verification: bench `--verify`, oracle, oracle
+`--split`, wasm differential 9/9, layout differential
+divergence 0, summary (430/646) + registration (95/61)
+differentials 0 mismatches, schedule differential
+12/12; Nova driver test against the emit 3/4 with the
+same pre-existing FST trace_finish failure as at base.
+
+**Remaining batch-6/5c blocker, precise.** Construction
+emission proper is done (consts, cl_new, slot/caller
+constructors, plaincall bodies): construction imports
+are 0 and the only driver plaincall left is
+`O3Core::build`. Arena instance storage + CompHandle
+16/8 `{id, epoch}` + Caller/LatencyCaller arena
+dispatch + Sim tick emission remain coupled, now for
+three concrete reasons (the 5c list narrowed by 6a-6c):
+
+1. **Wiring bodies are not yet frontend-lowered.**
+   `build`/`construct` bodies (the `O3Core::build`
+   fallback above) are where `sim.add_named`, `bind`,
+   and handle borrows execute; until generic type
+   items, `format!` names, `borrow_mut` chains, and
+   `*_ref()` bind arguments lower, binding-table
+   population still happens in stub-compiled code
+   calling the typed runtime (`CallerInner`,
+   `BOUND_CALLERS`, sim.rs). An arena dispatch flip
+   before that needs dual registration kept in sync
+   through rebind/epoch invalidation.
+2. **Trace/tap/latency state lives on the typed call
+   path** (`CallerState::install_trace` wraps
+   `call_fn`; taps and latency response state in
+   `CallerInner`). Arena dispatch to compiled
+   actions/rdy must carry trace/tap entries in the
+   table, installed after binding by Sim through the
+   registry the flip removes; bypassing it silently
+   drops trace capture (the FST differential is the
+   gate, and it already fails pre-existing at base:
+   sampled 175,078 leaves for 198,044 signals).
+3. **CompHandle 24/8 -> 16/8 is a layout break** across
+   every component embedding a handle plus
+   borrow/guard codegen (currently Rc-allocation
+   pointer arithmetic); typed and arena handles cannot
+   mix in one design, so it flips with arena instance
+   storage and Sim tick (phases iterate instances,
+   reset/auto-commit/clear hooks, externals, probe
+   sample/apply, trace capture — schedule order itself
+   is already pure, batch 5b step 3).
+
+Unblock order: wiring-body lowering (generic type
+items + format!/borrow/bind-ref) -> arena instance
+storage + CompHandle 16/8 + bind writing the arena
+table -> Caller/LatencyCaller dispatch with trace/tap
+table entries -> Sim tick emission over the arena.
+Remaining imports after 6c: runtime 401 (caller
+call 129 / rdy 114 / try_call 82, bind 57, add_named 7,
+declare_external 5, elaborate 1, trace_finish 1,
+`ratchet_sim_*` 4, unbound facade 1), alloc 85,
+driver 3 (O3Core::build plaincall + 2 pure fallbacks).
+
+Next scope is wiring-body lowering + arena instance storage/CompHandle 16/8 (batch 6 remainder), then 5c (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the
