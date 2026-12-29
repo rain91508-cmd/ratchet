@@ -6,6 +6,7 @@
 
 pub mod buchi;
 pub mod cex;
+pub mod closure;
 pub mod compose_gate;
 pub mod contract;
 pub mod corpus;
@@ -35,6 +36,11 @@ pub mod vacuity;
 pub mod vcgen;
 
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
+pub use closure::{
+    check_coverage_closure, check_coverage_closure_with, ClosureKind, ClosureLeg,
+    ClosureObligation, ClosureOptions, ClosureProof, ClosureReport, ClosureStatus,
+    ClosureWitness,
+};
 pub use contract::Contract;
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,

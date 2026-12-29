@@ -1118,3 +1118,82 @@ fn guide_protocol_example() {
     assert_eq!(pack.covers().len(), 2);
     assert!(pack.assumptions().is_empty(), "liveness never silently assumed");
 }
+
+#[test]
+fn guide_coverage_closure_example() {
+    // docs/FORMAL_GUIDE.md coverage closure paragraph:
+    // phase/count machine, count 3 + illegal overflow
+    // proven unreachable, reachable legs closable.
+    use ratchet_formal::closure::check_coverage_closure;
+    if !solver_gate("guide_coverage_closure_example") {
+        return;
+    }
+    let phase = Expr::bool_var("phase");
+    let count = Expr::int_var("count");
+    let en = Expr::bool_var("en");
+    let mut leaves = BTreeMap::new();
+    leaves.insert("count".to_string(), Expr::int_var("count"));
+    leaves.insert("en".to_string(), Expr::bool_var("en"));
+    let ts = TransitionSystem {
+        name: "guide-closure".into(),
+        state: vec![
+            Var { name: "phase".into(), sort: Sort::Bool },
+            Var { name: "count".into(), sort: Sort::Int },
+        ],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![
+            ("phase".into(), Expr::Bool(false)),
+            ("count".into(), Expr::int(0)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "phase".into(),
+                Expr::ite(en.clone(), phase.clone().not(), phase.clone()),
+            ),
+            (
+                "count".into(),
+                Expr::ite(
+                    en,
+                    Expr::ite(
+                        phase.not(),
+                        Expr::add(count.clone(), Expr::int(1)),
+                        Expr::ite(
+                            Expr::uge(count.clone(), Expr::int(2)),
+                            Expr::int(0),
+                            count,
+                        ),
+                    ),
+                    Expr::int_var("count"),
+                ),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let mut g = Covergroup::new("cg");
+    g.add_point(
+        Coverpoint::new("count_cp", "count")
+            .bins_split("cnt", 0, 3, 4)
+            .illegal_bin(Bin::range("overflow", 4, 9)),
+    )
+    .expect("count_cp");
+    g.add_point(
+        Coverpoint::new("en_cp", "en")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("active", 1)),
+    )
+    .expect("en_cp");
+    let report = check_coverage_closure(&ts, &g, 8).unwrap();
+    println!("{}", report.summary());
+    assert!(report.closable());
+    assert!(!report.closed());
+    assert_eq!(report.proven_unreachable(), 2);
+}

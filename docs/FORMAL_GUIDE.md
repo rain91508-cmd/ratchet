@@ -1543,6 +1543,52 @@ let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
 g.export_ucis_xml_to("coverage.xml")?;
 ```
 
+Coverage closure proof classifies every regular bin/cross
+combination and every illegal bin/combination against a
+transition system, for the bins cover-directed generation
+cannot close by construction:
+
+```rust
+let report = check_coverage_closure(&ts, &g, 8)?;
+println!("{}", report.summary());
+assert!(report.closable()); // reachable legs still to sample
+assert!(!report.closed());
+```
+
+Each leg is `Hit` (already sampled), `Reachable` (unhit,
+legal witness trace within the depth, pair-required SAT
+with the witness replayed concretely; `witness.rows` feeds
+`sample_trace` to actually close it), `ProvenUnreachable`
+(no legal trace at any length, discharged by a one-tick /
+user-invariant / auto-invariant / direct-induction proof
+or by IC3/PDR for state-only targets),
+`UnreachableWithinBound` (no witness within the depth and
+no unbounded proof -- explicitly not closure), `Unknown`,
+or `Refused` by name (datatype leaf, out-of-domain bin,
+unsupported leaf expression). `report.closed()` requires
+every regular leg hit or proven unreachable and every
+illegal leg proven unreachable, with no illegal hit ever
+sampled; reachable-but-unhit is `closable()`, not closed,
+and a reachable illegal leg is never closable. Ignore
+bins/combinations are outside the goal and counted as
+excluded, never discharged.
+
+Target expressions spell sampling classification exactly,
+including precedence: a regular bin counts only when no
+illegal bin (checked first) and no ignore bin (checked
+second) of the same coverpoint contains the value, and a
+cross combination only when every point classifies into
+its bin. `check_coverage_closure_with` takes
+`ClosureOptions`: depth (1..=128), one-tick assumptions
+asserted every tick on top of legality constraints (the
+verdict is modulo exactly those plus `ts.assumptions`; an
+assumption set with no legal trace of the depth refuses
+by name -- vacuous assumptions never close coverage), a
+candidate invariant (discharged, never assumed;
+auto-invariant likewise, rejected with a note when it
+does not discharge), IC3 caps/predicates, and the solver
+configuration governing every leg.
+
 ## Register-mapped two-design equivalence (SV<->SV)
 
 C3 refinement proves generated SV against the formal
