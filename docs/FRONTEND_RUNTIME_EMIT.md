@@ -1145,7 +1145,63 @@ FST trace_finish leaf-count failure identical at the
 base commit (pre-existing, not a const regression;
 plain-rustc Nova passes 4/4).
 
-Next scope is the rest of construction emission (batch 6: `cl_new`/build/plaincall, arena instance storage, CompHandle 16/8), then 5c (arena binding table
+### 6b: cl_new emission + slot/caller constructors (implemented)
+
+Construction imports reach 0. Nova imports 550 -> 492
+(construction 52 -> 0, runtime 407 -> 401; alloc 85,
+driver 6 unchanged), 0 fallbacks native + wasm, native
+objects 3,180 -> 3,253, wasm defined 3,183 -> 3,256
+(24,298,020 bytes).
+
+1. **Frontend-emitted `__cl_cl_new_<Comp>` definitions**
+   for every component a compiled entry constructs,
+   synthesized from registration metadata (field
+   class/shape/default/uninit/caller-kind) as field
+   assignments through `self` = out on ABI
+   `(out, plain..., desc) -> i32` — no whole-component
+   local, so large components (FUPool) fit the frame
+   budget. Init expressions mirror derive's `init_expr`
+   exactly. Interleaved to fixpoint with consts/helper
+   instances (defaults reference consts; nested
+   construction references other cl_new). Nova: 52/52
+   compiled, 0 cl_new fallbacks; const definitions
+   compiled rise to 247 (cl_new defaults). Probe fields
+   are an honest fallback (typed probe cells are
+   runtime-owned); any synthesis/lowering failure keeps
+   the stub shim under the same name/ABI, recorded in
+   `cl_new_fallbacks` / sidecar `construction_summary`.
+2. **Slot constructors inline**: `Pending::new` /
+   `Next::new` (and `default`) lower to zeroed payload
+   + valid byte 2 via `slot_new_inline`, with turbofish
+   type extraction. The stdlib arbiters' `construct`
+   bodies now compile (wasm-differential arbiter
+   fallbacks 2 -> 0).
+3. **One caller-unbound facade**:
+   `ratchet_caller_unbound_into(out)` in ratchet-abi
+   replaces the per-type `__cl_caller_unbound_*` shims
+   (7 Nova imports -> 1) and serves
+   Caller/LatencyCaller/ContractCaller construction in
+   cl_new bodies without ~100 new per-type imports. All
+   caller handles are 16/8 and `CallerInner` size is
+   independent of A/R; this is transitional until the
+   arena binding table replaces `CallerInner`.
+   Cache versions bumped (codegen 47, stub signature
+   30, split render 53); bench `--verify` needle updated
+   (the stub no longer carries the cl_new turbofish
+   shim call); wasm-differential harness shims updated
+   for the cl_new ABI, the unbound facade, and invented
+   vec_new/vec_push (arbiter construct now compiles).
+
+Verification: bench `--verify`, oracle, oracle
+`--split`, wasm differential 9/9 (arbiter fallbacks
+2 -> 0; fifo/bits-fifo/param/elastic/crc/m-unit/arith
+imports 0), layout differential divergence 0, summary
+(430/646) + registration (95/61) differentials
+0 mismatches, schedule differential 12/12; Nova driver
+test against the emit 3/4 with the same pre-existing
+FST trace_finish failure as at base.
+
+Next scope is the rest of construction emission (batch 6: build/plaincall bodies, arena instance storage, CompHandle 16/8), then 5c (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the

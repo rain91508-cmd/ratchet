@@ -89,29 +89,52 @@ function makeShim(name) {
   if (ov?.kind === 'noop_count')
     return (...args) => { dv().setBigUint64(spec.counter, dv().getBigUint64(spec.counter, true) + 1n, true); return 0; };
   let m;
+  if (name === 'ratchet_caller_unbound_into') {
+    // Invented unbound caller: zeroed 16-byte handle.
+    return (out) => { mem().fill(0, Number(out), Number(out) + 16); };
+  }
   if ((m = name.match(/^__cl_cl_new_(.+)$/))) {
-    // cl_new(plain-field args..., out, desc): zero the
-    // instance, then copy each plain-field arg to its field
-    // offset (field classification from the sidecar struct
-    // export). Non-plain fields take their defaults, which
-    // the invented representation models as zero.
+    // cl_new(out, plain-field args..., desc) -> i32:
+    // zero the instance, then copy each plain-field arg to
+    // its field offset (field classification from the
+    // sidecar struct export). Non-plain fields take their
+    // defaults, which the invented representation models
+    // as zero.
     const comp = m[1];
     const size = tySize(`s_${comp}`) || 0;
     const sd = (sidecar.runtime?.structs || []).find(x => x.name === comp);
     const plain = sd ? sd.fields.filter(f => f.class === 'Plain') : [];
     return (...args) => {
-      const out = Number(args[plain.length]);
+      const out = Number(args[0]);
       mem().fill(0, out, out + size);
       plain.forEach((f, i) => {
         const off = L[`ty.s_${comp}.f.${f.name}.off`];
         const fsize = tySize(f.ty_key) || 0;
         if (off !== undefined && fsize)
-          mem().copyWithin(out + off, Number(args[i]), Number(args[i]) + fsize);
+          mem().copyWithin(out + off, Number(args[i + 1]), Number(args[i + 1]) + fsize);
       });
+      return 0;
     };
   }
   if ((m = matchKey(name, 'caller', ['try_call', 'call', 'rdy'])))
     return callerShim(m[0], m[1]);
+  if ((m = name.match(/^__cl_vec_(new|push)_(.+)$/))) {
+    // Invented Vec header {ptr, cap, len}: new zeroes it;
+    // push appends when a buffer exists (construct bodies
+    // that reach here are not exercised by the ops; the
+    // shim exists so the import links identically).
+    const op = m[1];
+    const elemSize = tySize(m[2].slice(2)) || 0;
+    return (ptr, val) => {
+      ptr = Number(ptr);
+      if (op === 'new') { mem().fill(0, ptr, ptr + 24); return; }
+      const buf = Number(dv().getBigUint64(ptr, true));
+      const len = Number(dv().getBigUint64(ptr + 16, true));
+      if (buf && elemSize)
+        mem().copyWithin(buf + len * elemSize, Number(val), Number(val) + elemSize);
+      dv().setBigUint64(ptr + 16, BigInt(len + 1), true);
+    };
+  }
   if ((m = matchKey(name, 'vec', ['len', 'data', 'clear']))) {
     const op = m[1];
     return (ptr) => {
