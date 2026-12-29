@@ -1053,7 +1053,57 @@ Frontend-built Nova graph input still needs construct-
 time wiring extraction (hierarchical generic `build()`
 code), which lands with construction emission.
 
-Next scope is 5c proper (arena binding table
+### 5c: arena dispatch flip — blocked on construction emission
+
+Not landed; imports stay 767 (runtime 407 = caller 332,
+bind 57, sim 14, `ratchet_*` 4). The prerequisites are
+in place (compiled actions, derived rdy 476/476,
+registration metadata, pure elaboration), but the flip
+itself is all-or-nothing coupled with construction
+emission (batch 6), for four concrete reasons:
+
+1. **Binding-table population lives in rustc code.**
+   Caller/LatencyCaller `{id, epoch}` dispatch needs an
+   arena table mapping id -> (target comp ptr, action
+   fn, rdy fn, epoch). Entries are created by
+   `bind`/`bind_latency`/`bind_declared`/`bind_contract`
+   during construction, which is still stub-compiled
+   user code (construction 269 imports) resolving to the
+   typed runtime (`CallerInner` + `BOUND_CALLERS`
+   registry, sim.rs). A dispatch-only flip would require
+   the stub's bind calls to write the frontend arena —
+   symbol interposition across stub and frontend objects
+   — or dual registration keeping both tables in sync
+   through rebind/epoch invalidation.
+2. **Trace/tap wrapping is on the typed call path.**
+   `CallerState::install_trace` wraps `call_fn`
+   (summary.rs), taps live in `CallerInner`
+   (sim.rs `Sim::tap`), latency response state/info in
+   `CallerInner` (latency.rs). Arena dispatch bypassing
+   `CallerInner` silently drops trace capture, taps, and
+   latency resp state unless the table entry carries the
+   wrapper — which is installed after binding, by Sim,
+   through the same registry the flip removes.
+3. **CompHandle 24/8 -> 16/8 is a layout break** across
+   every component embedding a handle plus borrow/guard
+   codegen (currently Rc-allocation pointer arithmetic);
+   stub-typed handles and arena handles cannot mix in
+   one design, so it must flip with construction.
+4. **Sim tick emission needs the arena**: schedule order
+   is pure now (5b step 3), but tick phases iterate
+   comp instances, reset/auto-commit/clear hooks, and
+   externals — instance storage and hook dispatch are
+   construction-side state.
+
+Unblock order: construction emission (comp arena
+allocation + bind writing the arena table + CompHandle
+16/8) -> Caller/LatencyCaller dispatch to compiled
+actions/rdy with trace/tap entries in the table ->
+Sim tick emission over the arena + pure schedule.
+Each step differential-verifiable against the typed
+runtime once construction is frontend-emitted.
+
+Next scope is construction emission (batch 6), then 5c (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the
