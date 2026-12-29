@@ -4,6 +4,7 @@
 //! SVA-style assertion surface with concrete evaluator and
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
+pub mod array;
 pub mod buchi;
 pub mod cegar;
 pub mod code_coverage;
@@ -42,6 +43,11 @@ pub mod ts;
 pub mod vacuity;
 pub mod vcgen;
 
+pub use array::{
+    check_arr_sat, check_arr_sat_with, prove_arr, prove_arr_with, ArrExpr, ArrPred,
+    ArrReport, ArrSort, ArrValue, ArrVerdict, BindSort, ElemExpr, ElemSort, ScalarExpr,
+    ScalarSort, Value,
+};
 pub use cegar::{
     cone_of_influence, prove_safety_cegar, prove_safety_cegar_with,
     slice_transition_system, CegarIteration, CegarOptions, CegarReport, CegarVerdict,

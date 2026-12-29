@@ -1496,6 +1496,7 @@ fn build_query(
             mutual_rec: false,
             datatypes: false,
             fp: true,
+            arrays: false,
         },
         logic,
     ))

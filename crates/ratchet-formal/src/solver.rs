@@ -217,6 +217,9 @@ pub struct QueryNeeds {
     /// `bv` also holds): probed separately; yices has no
     /// FP theory and refuses the logic by name.
     pub fp: bool,
+    /// Array theory (`QF_AX`/`QF_ABV`/`QF_ALIA`, mixed
+    /// `QF_AUFBVLIA`): probed separately.
+    pub arrays: bool,
 }
 
 impl QueryNeeds {
@@ -235,6 +238,7 @@ impl QueryNeeds {
             mutual_rec: q.has_mutual_recursion(),
             datatypes: !q.datatypes.is_empty(),
             fp: false,
+            arrays: false,
         }
     }
     /// Needs for an SMT-LIB logic name (translator queries
@@ -250,6 +254,7 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: false,
+                arrays: false,
             }),
             "QF_LIA" | "QF_NIA" => Ok(QueryNeeds {
                 lia: true,
@@ -258,6 +263,7 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: false,
+                arrays: false,
             }),
             "QF_AUFBVLIA" | "QF_AUFBVNIA" => Ok(QueryNeeds {
                 lia: true,
@@ -266,6 +272,34 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: false,
+                arrays: false,
+            }),
+            "QF_AX" => Ok(QueryNeeds {
+                lia: false,
+                bv: false,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+                fp: false,
+                arrays: true,
+            }),
+            "QF_ABV" => Ok(QueryNeeds {
+                lia: false,
+                bv: true,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+                fp: false,
+                arrays: true,
+            }),
+            "QF_ALIA" | "QF_AUFLIA" => Ok(QueryNeeds {
+                lia: true,
+                bv: false,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+                fp: false,
+                arrays: true,
             }),
             "ALL" => Ok(QueryNeeds {
                 lia: true,
@@ -274,6 +308,7 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: false,
+                arrays: false,
             }),
             "QF_FP" => Ok(QueryNeeds {
                 lia: false,
@@ -282,6 +317,7 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: true,
+                arrays: false,
             }),
             "QF_BVFP" => Ok(QueryNeeds {
                 lia: false,
@@ -290,6 +326,7 @@ impl QueryNeeds {
                 mutual_rec: false,
                 datatypes: false,
                 fp: true,
+                arrays: false,
             }),
             other => Err(format!("unknown SMT logic `{other}` (named refusal)")),
         }
@@ -301,6 +338,14 @@ impl QueryNeeds {
         }
         if self.datatypes || self.quantified {
             return "ALL";
+        }
+        if self.arrays {
+            return match (self.lia, self.bv) {
+                (true, true) => "QF_AUFBVLIA",
+                (true, false) => "QF_ALIA",
+                (false, true) => "QF_ABV",
+                (false, false) => "QF_AX",
+            };
         }
         match (self.lia, self.bv) {
             (true, true) => "QF_AUFBVLIA",
@@ -315,6 +360,9 @@ impl QueryNeeds {
             } else {
                 "floating-point (QF_FP)".into()
             };
+        }
+        if self.arrays && !self.quantified {
+            return format!("array theory ({})", self.logic_name());
         }
         if self.datatypes {
             return "inductive datatype (declare-datatypes, ALL)".into();
@@ -348,6 +396,7 @@ pub struct EngineCapabilities {
     pub mutual_rec: bool,
     pub datatypes: bool,
     pub fp: bool,
+    pub arrays: bool,
     pub detail: String,
 }
 
@@ -355,6 +404,9 @@ impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
         if needs.fp {
             return self.fp;
+        }
+        if needs.arrays && !needs.quantified {
+            return self.arrays;
         }
         if needs.datatypes {
             return self.datatypes;
@@ -672,6 +724,7 @@ impl SolverConfig {
                 mutual_rec: false,
                 datatypes: false,
                 fp: false,
+                arrays: false,
                 detail: format!(
                     "{} not found (set {} or PATH)",
                     e.kind.name(),
@@ -714,6 +767,7 @@ impl SolverConfig {
             mutual_rec: false,
             datatypes: false,
             fp: false,
+            arrays: false,
         });
         let qf_lia = run(QueryNeeds {
             lia: true,
@@ -722,6 +776,7 @@ impl SolverConfig {
             mutual_rec: false,
             datatypes: false,
             fp: false,
+            arrays: false,
         });
         let mixed = run(QueryNeeds {
             lia: true,
@@ -730,6 +785,7 @@ impl SolverConfig {
             mutual_rec: false,
             datatypes: false,
             fp: false,
+            arrays: false,
         });
         let quantified = run(QueryNeeds {
             lia: false,
@@ -738,6 +794,7 @@ impl SolverConfig {
             mutual_rec: false,
             datatypes: false,
             fp: false,
+            arrays: false,
         });
         let mutual_rec = run(QueryNeeds {
             lia: false,
@@ -746,6 +803,7 @@ impl SolverConfig {
             mutual_rec: true,
             datatypes: false,
             fp: false,
+            arrays: false,
         });
         let datatypes = run(QueryNeeds {
             lia: false,
@@ -754,6 +812,7 @@ impl SolverConfig {
             mutual_rec: false,
             datatypes: true,
             fp: false,
+            arrays: false,
         });
         // FP probe: raw SMT-LIB text (the Query AST has no
         // FP sort; crate::float emits its own text). The
@@ -802,6 +861,49 @@ impl SolverConfig {
             }
             ok
         };
+        // Array probe: raw SMT-LIB text (the Query AST has
+        // no array sort; crate::array emits its own text).
+        // QF_ABV pair: read-over-write at the stored index
+        // is SAT, asserting the read differs is UNSAT in a
+        // correct array theory.
+        let arrays = {
+            let sat_text = "(set-logic QF_ABV)\n\
+                (declare-const probe_a (Array (_ BitVec 8) (_ BitVec 8)))\n\
+                (declare-const probe_i (_ BitVec 8))\n\
+                (assert (= (select (store probe_a probe_i (_ bv7 8)) probe_i) (_ bv7 8)))\n\
+                (check-sat)\n(get-model)\n";
+            let unsat_text = "(set-logic QF_ABV)\n\
+                (declare-const probe_a (Array (_ BitVec 8) (_ BitVec 8)))\n\
+                (declare-const probe_i (_ BitVec 8))\n\
+                (assert (not (= (select (store probe_a probe_i (_ bv7 8)) probe_i) (_ bv7 8))))\n\
+                (check-sat)\n(get-model)\n";
+            let mut ok = true;
+            for (text, want_sat) in [(sat_text, true), (unsat_text, false)] {
+                match solver.check_smtlib(text) {
+                    Ok(r) if want_sat && r.is_sat() => {}
+                    Ok(r) if !want_sat && r.is_unsat() => {}
+                    Ok(r) => {
+                        detail = format!(
+                            "{} QF_ABV probe: expected {}, got {:?}",
+                            e.kind.name(),
+                            if want_sat { "sat" } else { "unsat" },
+                            r.verdict
+                        );
+                        ok = false;
+                        break;
+                    }
+                    Err(msg) => {
+                        detail = format!(
+                            "{} QF_ABV probe refused: {msg}",
+                            e.kind.name()
+                        );
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        };
         EngineCapabilities {
             kind: e.kind,
             program: e.program.clone(),
@@ -813,6 +915,7 @@ impl SolverConfig {
             mutual_rec,
             datatypes,
             fp,
+            arrays,
             detail,
         }
     }

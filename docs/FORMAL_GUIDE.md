@@ -1539,6 +1539,48 @@ comparison, and min/max over patterns. Other rounding
 modes and formats are solver-only; the evaluator refuses
 them by name rather than approximating.
 
+## Arrays (`crate::array`)
+
+Unbounded memory as a formal surface, via the SMT-LIB
+array theory (`QF_ABV` / `QF_ALIA` / `QF_AX`, mixed
+`QF_AUFBVLIA`, `ALL` when quantified). The encoder
+unrolls fixed-size arrays per element -- exact at a known
+capacity, silent about every other address -- so "this
+memory, at every address" is stated here: `ArrExpr` /
+`ArrPred` over scalar index/element sorts (Bool / Int /
+bitvector; elements may be nested arrays for banked
+memories), `select` / `store` / `constant`, extensional
+array equality, and quantified predicates over indices.
+`prove_arr(assumptions, goal)` discharges the negation
+pair-required under the usual solver configuration,
+capability gate (array theory probed per engine), and
+proof cache; assumptions are named in the report.
+
+```rust
+let mem = ArrSort::new(ScalarSort::Bv(8), ScalarSort::Bv(8));
+let a = ArrExpr::var("a", mem);
+let i = ScalarExpr::var("i", ScalarSort::Bv(8));
+let goal = ArrPred::eq(
+    ScalarExpr::select(
+        ArrExpr::store(a, i.clone(), ScalarExpr::bv(7, 8)), i),
+    ScalarExpr::bv(7, 8));
+let report = prove_arr(&[], &goal)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Boundaries, named: no `map`/`lambda` (engine extensions
+differ) -- elementwise transforms are quantified select
+equations; structural parameters (a family length that
+unrolls slots) remain encoder config specialization,
+proved per instantiation -- this surface quantifies over
+addresses, not shapes. Concrete evaluation is exact over
+a finite-map value (default plus stored entries) and is
+the differential oracle on finite domains; quantified
+predicates refuse in the evaluator rather than sampling.
+Counterexample models carry scalar assignments only
+(array values have no portable model spelling), so replay
+is `None` when a predicate needs an array value.
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):
