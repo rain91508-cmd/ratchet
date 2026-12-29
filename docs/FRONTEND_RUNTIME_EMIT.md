@@ -2300,6 +2300,42 @@ emission, JS/C host drivers, and stub deletion
 remain unimplemented (see final batch report for
 precise blockers).
 
+### 12a: full descriptor tables in the wasm sidecar (implemented)
+
+Batch 12 step (1) prerequisite: `runtime.descriptors`
+now carries the JSON form of the stub's
+`__CL_RAW_DESC_<Comp>` statics for every component
+wired through the generic host imports — fields
+(class/vis/shape/shape_len/offset/size/batch/
+paired_state/ty_key), once/commit actions and
+callee/latency methods with charged summary refs
+(the batch 10e encoding, helper calls folded in),
+caller fields (offset/elems/stride), reset/
+auto-commit/clear hook ops + trampoline symbols,
+probes (layer/rw/apply_at_end + sample/apply/
+clear-force symbols), trace leaf sections
+(repeat count `null` = vec dimension), latency
+geometry (resp size/align, entry stride, payload
+offset) and arg/ret/resp trace leaves, plus a
+`complete` flag mirroring the stub descriptor-table
+gate. `runtime.format_shims` exports each
+`__cl_format_*` definition (format string + arg type
+keys) and `runtime.plain_methods` the plain-method
+signatures (comp/name/self_kind/args/ret/symbol), so
+a JS/C host driver registers, binds, elaborates,
+ticks, formats and calls TB entry methods from the
+sidecar alone, with no rustc type knowledge.
+
+Nova `2a6896b`: imports stay 14, 0 fallbacks, wasm
+27,503,852 bytes / 4,629 defined (unchanged);
+descriptors 51/51 complete, 1,343 fields, 93
+actions, 463 methods, 317 caller fields, 3,317
+summary refs (0 `helper_call`), 1,230 trace
+sections / 30,763 field leaves, 17,011 method
+leaves; sidecar 26,837,575 bytes (1,765,464 gzip
+-9). The one format shim is
+`trace_finish failed: {:?}` over `io::Error`.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

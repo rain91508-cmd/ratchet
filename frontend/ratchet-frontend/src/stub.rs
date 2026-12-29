@@ -5654,7 +5654,7 @@ fn concrete_wrappers(
 /// `batch_check:field[@elem]:initial:segment_max`,
 /// `call:field[@elem]:Form`. Ghost updates are omitted
 /// (no typed-summary counterpart).
-fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
+fn summary_refs_vec(sm: &ratchet_derive::DerivedSummary) -> Vec<String> {
     fn elem(e: &ratchet_derive::SummaryElem) -> String {
         match e {
             ratchet_derive::SummaryElem::Whole => String::new(),
@@ -5713,7 +5713,12 @@ fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
     for c in &sm.calls {
         refs.push(format!("call:{}{}:{}", c.caller_field, elem(&c.elem), c.form));
     }
-    let items: Vec<String> = refs.iter().map(|r| format!("{r:?}")).collect();
+    refs
+}
+
+fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
+    let items: Vec<String> =
+        summary_refs_vec(sm).iter().map(|r| format!("{r:?}")).collect();
     format!("&[{}]", items.join(", "))
 }
 
@@ -5745,6 +5750,21 @@ fn charged_summary_refs(
     match crate::schedule::charged_summary(model, comp, sm) {
         Ok(charged) => summary_refs_source(&charged),
         Err(_) => summary_refs_source(sm),
+    }
+}
+
+/// Charged summary refs as data (batch 12a): the same
+/// encoding `charged_summary_refs` renders into the
+/// stub descriptor, exported in the wasm sidecar so a
+/// host driver elaborates from the identical tables.
+fn charged_summary_refs_vec(
+    model: &Model,
+    comp: &crate::model::ComponentDef,
+    sm: &ratchet_derive::DerivedSummary,
+) -> Vec<String> {
+    match crate::schedule::charged_summary(model, comp, sm) {
+        Ok(charged) => summary_refs_vec(&charged),
+        Err(_) => summary_refs_vec(sm),
     }
 }
 
@@ -7862,13 +7882,26 @@ fn runtime_abi_sidecar(
         "hook_compiled": cg.hook_compiled.len(),
         "hook_fallbacks": cg.hook_fallbacks,
     });
-    // Batch 11a descriptor tables for host resolution:
-    // mangled name -> instance size + method/action
-    // trampoline symbols, for every component wired
-    // through the generic host imports. A JS/C host
-    // driver resolves __cl_host_add_named/__cl_host_bind
-    // names against this list (native: __CL_DESC_TABLE
-    // in the stub).
+    // Batch 12a: full descriptor tables for the host
+    // driver — the JSON form of the stub's
+    // `__CL_RAW_DESC_<Comp>` statics (fields, actions
+    // and methods with charged summary refs, caller
+    // fields, hook ops + trampoline symbols, probes,
+    // trace leaf sections, latency geometry), for every
+    // component wired through the generic host imports.
+    // A JS/C host driver registers, binds, elaborates
+    // and ticks from these tables alone; `complete`
+    // mirrors the stub descriptor-table completeness
+    // gate (batch 11a/11c).
+    let leaf_json = |l: &crate::trace_table::TraceLeaf| {
+        serde_json::json!({
+            "path": l.path, "width": l.width, "kind": l.kind,
+            "enum_names": l.enum_names, "offset": l.offset,
+            "byte_len": l.byte_len, "mode": l.mode,
+            "conds": l.conds.iter().map(|(o, v, k)| serde_json::json!([o, v, k])).collect::<Vec<_>>(),
+            "tag_map": l.tag_map,
+        })
+    };
     let descriptors: Vec<serde_json::Value> = model
         .components
         .values()
@@ -7876,25 +7909,165 @@ fn runtime_abi_sidecar(
         .filter(|c| {
             cg.generic_add_named.contains(&c.name)
                 || cg.bind_shims.values().any(|v| v.1 == c.name)
+                || cg.sim_add_named.contains(&c.name)
         })
         .map(|comp| {
+            let reg = comp.registration.as_ref();
             let canon = layouts.canonical.get(&format!("s_{}", comp.name));
+            let offset_of = |name: &str| -> Option<u64> {
+                canon.and_then(|c| {
+                    c.field_offsets.iter().find(|(n, _)| n == name).map(|(_, o)| *o)
+                })
+            };
+            let hook_compiled = cg.hook_compiled.contains(&comp.name);
+            let trace_sections = crate::trace_table::comp_trace_sections(
+                model,
+                comp,
+                &|name: &str| offset_of(name).unwrap_or(u64::MAX),
+            );
+            let summary_clean = comp.actions.iter().all(|a| {
+                !charged_summary_refs_vec(model, comp, &a.summary)
+                    .iter()
+                    .any(|r| r.starts_with("helper_call:"))
+                    && !charged_summary_refs_vec(model, comp, &a.guard_summary)
+                        .iter()
+                        .any(|r| r.starts_with("helper_call:"))
+            });
+            let complete = reg.is_some()
+                && hook_compiled
+                && reg.map(|r| r.probes.is_empty() && r.implements.is_empty()).unwrap_or(false)
+                && canon.map(|c| c.size > 0).unwrap_or(false)
+                && reg
+                    .map(|r| r.caller_fields.iter().all(|n| offset_of(n).is_some()))
+                    .unwrap_or(false)
+                && summary_clean
+                && trace_sections.is_ok()
+                && comp.actions.iter().all(|a| {
+                    let key = format!("{}::{}", comp.name, a.name);
+                    match a.kind {
+                        crate::model::ActionKind::Once
+                        | crate::model::ActionKind::Commit => {
+                            cg.exec_compiled.contains(&key)
+                        }
+                        crate::model::ActionKind::Callee => {
+                            cg.tramp_compiled.contains(&key)
+                        }
+                        crate::model::ActionKind::Latency => {
+                            hook_compiled
+                                && layouts.canonical.contains_key(&a.ret.key())
+                        }
+                        _ => true,
+                    }
+                });
+            let hook_json = |v: &[ratchet_derive::HookOp]| -> Vec<serde_json::Value> {
+                v.iter()
+                    .map(|h| {
+                        serde_json::json!({
+                            "op": h.op, "field": h.field,
+                            "shape": h.shape, "paired": h.paired,
+                        })
+                    })
+                    .collect()
+            };
             serde_json::json!({
                 "mangled": comp.name,
-                "name": comp.registration.as_ref().map(|r| r.name.clone()),
+                "name": reg.map(|r| r.name.clone()),
+                "synth": reg.map(|r| r.synth.clone()),
                 "instance_size": canon.map(|c| c.size).unwrap_or(0),
+                "instance_align": canon.map(|c| c.align).unwrap_or(0),
                 "generic_add_named": cg.generic_add_named.contains(&comp.name),
-                "hook_compiled": cg.hook_compiled.contains(&comp.name),
+                "hook_compiled": hook_compiled,
+                "complete": complete,
+                "fields": comp.fields.iter().map(|f| {
+                    let rf = reg.and_then(|r| r.fields.iter().find(|x| x.name == f.name));
+                    let shape_len = match &f.ty {
+                        crate::types::Ty::Array(_, n) => n.const_val().unwrap_or(0) as u64,
+                        crate::types::Ty::Vec(_) => 0,
+                        _ => 1,
+                    };
+                    serde_json::json!({
+                        "name": f.name,
+                        "class": rf.map(|x| x.class.clone()).unwrap_or_else(|| "plain".to_string()),
+                        "vis": rf.and_then(|x| x.vis.clone()),
+                        "shape": rf.map(|x| x.shape.clone()).unwrap_or_else(|| "single".to_string()),
+                        "shape_len": shape_len,
+                        "offset": offset_of(&f.name),
+                        "size": layouts.canonical.get(&f.ty.key()).map(|c| c.size).unwrap_or(0),
+                        "batch": rf.map(|x| x.batch).unwrap_or(false),
+                        "paired_state": rf.and_then(|x| x.paired_state.clone()),
+                        "ty_key": f.ty.key(),
+                    })
+                }).collect::<Vec<_>>(),
+                "caller_fields": reg.map(|r| r.caller_fields.iter().map(|name| {
+                    let f = comp.fields.iter().find(|x| &x.name == name);
+                    let elems = match f.map(|x| &x.ty) {
+                        Some(crate::types::Ty::Array(_, n)) => n.const_val().unwrap_or(0) as u64,
+                        Some(crate::types::Ty::Vec(_)) => 0,
+                        _ => 1,
+                    };
+                    serde_json::json!({
+                        "name": name, "offset": offset_of(name),
+                        "elems": elems, "stride": 16,
+                    })
+                }).collect::<Vec<_>>()).unwrap_or_default(),
                 "methods": comp.actions.iter()
                     .filter(|a| matches!(a.kind, crate::model::ActionKind::Callee | crate::model::ActionKind::Latency))
-                    .map(|a| serde_json::json!({
-                        "name": a.name,
-                        "family": a.family,
-                        "latency": a.latency.as_ref().map(|(c, k)| serde_json::json!({"cycles": c, "kind": k})),
-                        "call_symbol": format!("__cl_tramp_{}_{}", comp.name, a.name),
-                        "rdy_symbol": format!("__cl_rdytramp_{}_{}", comp.name, a.name),
-                        "tramp_compiled": cg.tramp_compiled.contains(&format!("{}::{}", comp.name, a.name)),
-                    }))
+                    .map(|a| {
+                        let key = format!("{}::{}", comp.name, a.name);
+                        let latency = a.latency.is_some();
+                        let (resp_size, resp_align, entry_stride, payload_off) =
+                            if latency {
+                                match layouts.canonical.get(&a.ret.key()) {
+                                    Some(cl) => {
+                                        let align = (cl.align as usize).max(1);
+                                        let poff = (4 + align - 1) & !(align - 1);
+                                        let ea = align.max(4);
+                                        let stride = (poff + cl.size as usize + ea - 1) & !(ea - 1);
+                                        (cl.size, cl.align, stride as u64, poff as u64)
+                                    }
+                                    None => (0, 0, 0, 0),
+                                }
+                            } else {
+                                (0, 0, 0, 0)
+                            };
+                        serde_json::json!({
+                            "name": a.name,
+                            "family": a.family,
+                            "vis": a.callee_vis,
+                            "latency": a.latency.as_ref().map(|(c, k)| serde_json::json!({"cycles": c, "kind": k})),
+                            "call_symbol": if latency {
+                                format!("__cl_latencytramp_{}_{}_accept", comp.name, a.name)
+                            } else {
+                                format!("__cl_tramp_{}_{}", comp.name, a.name)
+                            },
+                            "rdy_symbol": if latency {
+                                format!("__cl_latencytramp_{}_{}_rdy", comp.name, a.name)
+                            } else {
+                                format!("__cl_rdytramp_{}_{}", comp.name, a.name)
+                            },
+                            "advance_symbol": latency.then(|| format!("__cl_latencytramp_{}_{}_advance", comp.name, a.name)),
+                            "clear_symbol": latency.then(|| format!("__cl_latencytramp_{}_{}_clear", comp.name, a.name)),
+                            "tramp_compiled": cg.tramp_compiled.contains(&key)
+                                || (latency && hook_compiled),
+                            "resp_size": resp_size, "resp_align": resp_align,
+                            "entry_stride": entry_stride, "payload_off": payload_off,
+                            "arg_leaves": crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+                                .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            "ret_leaves": crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+                                .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            "resp_leaves": if latency {
+                                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                                    .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            },
+                            "summary_refs": charged_summary_refs_vec(model, comp, &a.summary),
+                            "guard_summary_refs": charged_summary_refs_vec(model, comp, &a.guard_summary),
+                        })
+                    })
                     .collect::<Vec<_>>(),
                 "actions": comp.actions.iter()
                     .filter(|a| matches!(a.kind, crate::model::ActionKind::Once | crate::model::ActionKind::Commit))
@@ -7903,8 +8076,65 @@ fn runtime_abi_sidecar(
                         "kind": if a.kind == crate::model::ActionKind::Once { "once" } else { "commit" },
                         "exec_symbol": format!("__cl_exectramp_{}_{}", comp.name, a.name),
                         "exec_compiled": cg.exec_compiled.contains(&format!("{}::{}", comp.name, a.name)),
+                        "summary_refs": charged_summary_refs_vec(model, comp, &a.summary),
                     }))
                     .collect::<Vec<_>>(),
+                "reset": reg.map(|r| hook_json(&r.reset)).unwrap_or_default(),
+                "auto_commit": reg.map(|r| hook_json(&r.auto_commit)).unwrap_or_default(),
+                "clear": reg.map(|r| hook_json(&r.clear)).unwrap_or_default(),
+                "reset_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_reset", comp.name)),
+                "auto_commit_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_auto_commit", comp.name)),
+                "clear_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_clear", comp.name)),
+                "probes": reg.map(|r| r.probes.iter().map(|pr| serde_json::json!({
+                    "name": pr.name, "layer": pr.layer, "rw": pr.rw,
+                    "apply_at_end": pr.apply_at_end,
+                    "sample_symbol": hook_compiled.then(|| format!("__cl_probetramp_{}_{}_sample", comp.name, pr.name)),
+                    "apply_symbol": (hook_compiled && pr.rw).then(|| format!("__cl_probetramp_{}_{}_apply", comp.name, pr.name)),
+                    "clear_force_symbol": hook_compiled.then(|| format!("__cl_probetramp_{}_{}_clear_force", comp.name, pr.name)),
+                })).collect::<Vec<_>>()).unwrap_or_default(),
+                "trace_fields": trace_sections.as_ref().map(|secs| secs.iter().map(|sec| serde_json::json!({
+                    "name": sec.name, "class": sec.class,
+                    "repeat_kind": sec.repeat_kind,
+                    "base_offset": sec.base_offset,
+                    "aux_offset": sec.aux_offset,
+                    // count null = vec dimension (u64::MAX
+                    // in the stub table; frozen at trace start).
+                    "repeats": sec.repeats.iter().map(|(c, st)| serde_json::json!({
+                        "count": if *c == u64::MAX { serde_json::Value::Null } else { serde_json::json!(c) },
+                        "stride": st,
+                    })).collect::<Vec<_>>(),
+                    "leaves": sec.leaves.iter().map(&leaf_json).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>()).unwrap_or_default(),
+                "trace_covered": trace_sections.is_ok(),
+            })
+        })
+        .collect();
+    // Batch 12a: format shim definitions + plain-method
+    // signatures, so the host driver implements the
+    // `__cl_format_*` import and calls TB entry methods
+    // without rustc type knowledge.
+    let format_shims: Vec<serde_json::Value> = cg
+        .format_shims
+        .iter()
+        .map(|(name, (fmt, arg_tys))| {
+            serde_json::json!({
+                "name": name, "format": fmt,
+                "arg_ty_keys": arg_tys.iter().map(|t| t.key()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let plain_methods: Vec<serde_json::Value> = model
+        .plain_methods
+        .values()
+        .map(|pm| {
+            serde_json::json!({
+                "comp": pm.comp, "name": pm.name,
+                "self_kind": format!("{:?}", pm.self_kind),
+                "args": pm.args.iter().map(|(n, t)| serde_json::json!({
+                    "name": n, "ty_key": t.key(),
+                })).collect::<Vec<_>>(),
+                "ret_key": pm.ret.key(),
+                "symbol": format!("__cl_method_{}_{}", pm.comp, pm.name),
             })
         })
         .collect();
@@ -7943,6 +8173,8 @@ fn runtime_abi_sidecar(
         "registration_summary": registration_summary,
         "construction_summary": construction_summary,
         "descriptors": descriptors,
+        "format_shims": format_shims,
+        "plain_methods": plain_methods,
         "wiring_summary": wiring_summary,
     })
 }
