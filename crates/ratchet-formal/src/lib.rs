@@ -15,6 +15,7 @@ pub mod corpus;
 pub mod coverage;
 pub mod crg;
 pub mod encode;
+pub mod fault;
 pub mod ic3;
 pub mod info_flow;
 pub mod lean_corpus;
@@ -53,6 +54,11 @@ pub use closure::{
     ClosureWitness,
 };
 pub use contract::Contract;
+pub use fault::{
+    check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,
+    FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport, FaultSiteKind,
+    FaultStatus,
+};
 pub use info_flow::{
     check_info_flow, check_info_flow_with, prove_info_flow_step, prove_info_flow_step_with,
     taint_report, Declassification, InfoFlowCounterexample, InfoFlowLeg, InfoFlowOptions,

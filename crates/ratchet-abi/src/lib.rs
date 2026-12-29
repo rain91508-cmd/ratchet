@@ -948,6 +948,8 @@ pub unsafe extern "C" fn ratchet_caller_bind(
     if !inner.taps.is_empty() {
         return -4;
     }
+    inner.__cl_raw_bind(target.sim, target.comp, target.index);
+    inner.raw.instance = handle.__cl_raw_ptr() as u64;
     inner.target = Some(target);
     inner.rdy_fn = Some(Rc::new(move || {
         let comp = rc_rdy.borrow();

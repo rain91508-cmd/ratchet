@@ -577,7 +577,7 @@ pub struct CodegenOutput {
     #[serde(default)]
     pub sim_add_named: BTreeSet<String>,
     #[serde(default)]
-    pub bind_shims: BTreeMap<String, (Ty, String, String, usize)>,
+    pub bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     #[serde(default)]
     pub fallback_plain_methods: BTreeSet<String>,
     #[serde(default)]
@@ -602,6 +602,24 @@ pub struct CodegenOutput {
     /// caller dispatch until the arena batch).
     #[serde(default)]
     pub rdy_fallbacks: BTreeMap<String, String>,
+    /// Dispatch trampolines compiled (batch 9b),
+    /// `Comp::action` names: `__cl_tramp_<Comp>_<action>`
+    /// + `__cl_rdytramp_<Comp>_<action>`.
+    #[serde(default)]
+    pub tramp_compiled: BTreeSet<String>,
+    /// Trampoline synthesis failures by `Comp::action`
+    /// (honest: bind keeps the typed adapter trampolines).
+    #[serde(default)]
+    pub tramp_fallbacks: BTreeMap<String, String>,
+    /// Exec trampolines compiled (batch 9c),
+    /// `Comp::action` names for once/commit actions:
+    /// `__cl_exectramp_<Comp>_<action>`.
+    #[serde(default)]
+    pub exec_compiled: BTreeSet<String>,
+    /// Exec-trampoline failures by `Comp::action`
+    /// (honest: descriptor exec word stays null).
+    #[serde(default)]
+    pub exec_fallbacks: BTreeMap<String, String>,
     /// `__cl_const_*` keys referenced by compiled entries
     /// (batch 6): emit compiles one synthetic definition
     /// per key from the const initializer.
@@ -666,7 +684,7 @@ struct Shared<'a> {
     result_helpers: BTreeMap<String, Ty>,
     format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     sim_add_named: BTreeSet<String>,
-    bind_shims: BTreeMap<String, (Ty, String, String, usize)>,
+    bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
     pure_ops: BTreeSet<String>,
@@ -1227,7 +1245,9 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
             approx_size(a, model).max(approx_size(b, model)),
             approx_align(a, model).max(approx_align(b, model)),
         ),
-        Ty::Opaque(n) if n == "Sim" => 920,
+        // Opaque Sim storage in compiled wiring bodies;
+        // ratchet unit test pins size_of::<Sim>() <= 2048.
+        Ty::Opaque(n) if n == "Sim" => 2048,
         Ty::Str => 16,
         Ty::Ref(inner) | Ty::RefMut(inner)
             if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) =>
@@ -8930,7 +8950,16 @@ fn lower_call(
                 shared
                     .bind_shims
                     .entry(shim_name.clone())
-                    .or_insert((caller_ty, comp_name, ref_expr, ndyn));
+                    .or_insert((
+                        caller_ty,
+                        comp_name,
+                        ref_expr,
+                        ndyn,
+                        ref_name
+                            .strip_suffix("_ref")
+                            .unwrap_or(&ref_name)
+                            .to_string(),
+                    ));
                 let mut ptrs = vec![caller_addr, handle_addr];
                 ptrs.extend(dyn_args);
                 let params = vec![types::I64; ptrs.len()];
@@ -17105,7 +17134,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "53";
+pub(crate) const CACHE_VERSION: &str = "55";
 
 
 
@@ -18651,6 +18680,24 @@ fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String
 }
 
 
+fn tramp_cache_key(tag: &str, comp: &ComponentDef, action: &ActionDef) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "{tag}|{}|{}|{}|{}|{}|",
+        cache_version_tag(),
+        comp.name,
+        action.name,
+        action.family,
+        action.ret.key()
+    );
+    for (n, t) in &action.args {
+        let _ = write!(s, "{}:{},", n, t.key());
+    }
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
+}
+
 fn const_cache_key(dep: &DepCtx, model: &Model, key: &str) -> String {
     use std::fmt::Write as _;
     let mut names = FastSet::default();
@@ -18774,6 +18821,10 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.pure_ops.extend(part.pure_ops);
     global.rdy_compiled.extend(part.rdy_compiled);
     global.rdy_fallbacks.extend(part.rdy_fallbacks);
+    global.tramp_compiled.extend(part.tramp_compiled);
+    global.tramp_fallbacks.extend(part.tramp_fallbacks);
+    global.exec_compiled.extend(part.exec_compiled);
+    global.exec_fallbacks.extend(part.exec_fallbacks);
     global.const_used.extend(part.const_used);
     global.const_compiled.extend(part.const_compiled);
     global.const_fallbacks.extend(part.const_fallbacks);
@@ -18847,6 +18898,10 @@ pub fn capture_model(
         pure_ops: BTreeSet::new(),
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -18913,6 +18968,66 @@ pub fn capture_model(
                 Err(e) => {
                     crate::wasm::capture_truncate(mark);
                     global.rdy_fallbacks.insert(
+                        format!("{}::{}", comp.name, action.name),
+                        e.lines().next().unwrap_or("").to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // Dispatch trampolines (batch 9b): failures land in
+    // tramp_fallbacks, not the action fallback list.
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if action.kind != ActionKind::Callee {
+                continue;
+            }
+            let job = Job {
+                kind: JobKind::Tramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let mark = crate::wasm::capture_len();
+            crate::wasm::capture_job_begin();
+            match run_job(&isa, model, layouts, &job).0 {
+                Ok((_bytes, part)) => merge_output(&mut global, part),
+                Err(e) => {
+                    crate::wasm::capture_truncate(mark);
+                    global.tramp_fallbacks.insert(
+                        format!("{}::{}", comp.name, action.name),
+                        e.lines().next().unwrap_or("").to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // Exec trampolines (batch 9c): failures land in
+    // exec_fallbacks, not the action fallback list.
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if !matches!(action.kind, ActionKind::Once | ActionKind::Commit) {
+                continue;
+            }
+            let job = Job {
+                kind: JobKind::ExecTramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let mark = crate::wasm::capture_len();
+            crate::wasm::capture_job_begin();
+            match run_job(&isa, model, layouts, &job).0 {
+                Ok((_bytes, part)) => merge_output(&mut global, part),
+                Err(e) => {
+                    crate::wasm::capture_truncate(mark);
+                    global.exec_fallbacks.insert(
                         format!("{}::{}", comp.name, action.name),
                         e.lines().next().unwrap_or("").to_string(),
                     );
@@ -19888,6 +20003,420 @@ fn compile_one_pure(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+// ---- dispatch trampolines (batch 9b) ----
+//
+// One call + one rdy trampoline per callee action (the
+// family index arrives at runtime in the entry, so no
+// per-index objects): `__cl_tramp_<Comp>_<action>` /
+// `__cl_rdytramp_<Comp>_<action>`, ABI per
+// ratchet::RawBinding (docs §9a). The call trampoline
+// unpacks the caller argument (unit / single / canonical
+// ClTupleN declaration-order offsets) into the compiled
+// action's per-arg pointers; the rdy trampoline wraps
+// the derived-rdy function, mapping fault c to -c and
+// the bool out-param to 1/0. Bind installs these into
+// the binding entry; dispatch still goes through the
+// typed shims until the flip (9e), so a trampoline
+// failure only keeps the typed adapter trampolines.
+
+pub(crate) fn tramp_symbols(comp: &str, action: &str) -> (String, String) {
+    (
+        format!("__cl_tramp_{comp}_{action}"),
+        format!("__cl_rdytramp_{comp}_{action}"),
+    )
+}
+
+fn compile_one_tramp(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let call_args: &[(String, Ty)] = if action.family {
+        if action.args.is_empty() {
+            return Err("family callee without index argument".to_string());
+        }
+        &action.args[1..]
+    } else {
+        &action.args[..]
+    };
+    // Caller argument tuple field offsets (canonical
+    // declaration order); single/unit need none.
+    let offsets: Vec<u64> = if call_args.len() > 1 {
+        let tuple_ty = Ty::Tuple(call_args.iter().map(|(_, t)| t.clone()).collect());
+        let cl = crate::layouts::canonical_layout_of(model, &tuple_ty)
+            .map_err(|e| format!("trampoline arg tuple layout: {e}"))?;
+        if cl.field_offsets.len() != call_args.len() {
+            return Err("trampoline arg tuple offset count mismatch".to_string());
+        }
+        cl.field_offsets.iter().map(|(_, o)| *o).collect()
+    } else {
+        vec![0; call_args.len()]
+    };
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("tramp:{}::{}", comp.name, action.name),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let (call_sym, rdy_sym) = tramp_symbols(&comp.name, &action.name);
+    // --- call trampoline: (instance, index, args, out, desc, entry) -> i32
+    {
+        let sig = sysv_sig(&[types::I64; 6], &[types::I32]);
+        let fid = module
+            .declare_function(&call_sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {call_sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), call_sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let p = builder.block_params(entry).to_vec();
+        let mut call_ptrs: Vec<Value> = vec![p[0]];
+        if action.family {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            builder.ins().store(MemFlagsData::trusted(), p[1], addr, 0);
+            call_ptrs.push(addr);
+        }
+        for off in &offsets {
+            if *off == 0 {
+                call_ptrs.push(p[2]);
+            } else {
+                call_ptrs.push(builder.ins().iadd_imm_s(p[2], *off as i64));
+            }
+        }
+        call_ptrs.push(p[3]);
+        call_ptrs.push(p[4]);
+        let params = vec![types::I64; call_ptrs.len()];
+        let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+        let res = call_extern(
+            &mut builder,
+            &mut module,
+            &mut shared,
+            &action_sym,
+            &params,
+            &[types::I32],
+            &call_ptrs,
+        )?;
+        builder.ins().return_(&[res[0]]);
+        builder.seal_block(entry);
+        builder.finalize(module.target_config());
+        if !capture_fn(&call_sym, &ctx.func, &shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {call_sym}: {e:?}"))?;
+        }
+    }
+    // --- rdy trampoline: (instance, index, desc, entry) -> i32
+    {
+        let sig = sysv_sig(&[types::I64; 4], &[types::I32]);
+        let fid = module
+            .declare_function(&rdy_sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {rdy_sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), rdy_sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let p = builder.block_params(entry).to_vec();
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            16,
+            3,
+        ));
+        let idx_addr = builder.ins().stack_addr(types::I64, slot, 0);
+        let bool_addr = builder.ins().stack_addr(types::I64, slot, 8);
+        let zero64 = builder.ins().iconst(types::I64, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), zero64, bool_addr, 0);
+        let mut call_ptrs: Vec<Value> = vec![p[0]];
+        if action.family {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), p[1], idx_addr, 0);
+            call_ptrs.push(idx_addr);
+        }
+        call_ptrs.push(bool_addr);
+        call_ptrs.push(p[2]);
+        let params = vec![types::I64; call_ptrs.len()];
+        let rdy_fn_sym = format!("__cl_{}___cl_rdy_{}", comp.name, action.name);
+        let res = call_extern(
+            &mut builder,
+            &mut module,
+            &mut shared,
+            &rdy_fn_sym,
+            &params,
+            &[types::I32],
+            &call_ptrs,
+        )?;
+        let code = res[0];
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        let is_err = builder.ins().icmp(IntCC::NotEqual, code, zero32);
+        let err_block = builder.create_block();
+        let ok_block = builder.create_block();
+        builder.ins().brif(is_err, err_block, &[], ok_block, &[]);
+        builder.seal_block(entry);
+        builder.seal_block(err_block);
+        builder.seal_block(ok_block);
+        builder.switch_to_block(err_block);
+        let neg = builder.ins().ineg(code);
+        builder.ins().return_(&[neg]);
+        builder.switch_to_block(ok_block);
+        let b = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), bool_addr, 0);
+        let b32 = builder.ins().uextend(types::I32, b);
+        builder.ins().return_(&[b32]);
+        builder.finalize(module.target_config());
+        if !capture_fn(&rdy_sym, &ctx.func, &shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {rdy_sym}: {e:?}"))?;
+        }
+    }
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+// ---- exec trampolines (batch 9c) ----
+//
+// `__cl_exectramp_<Comp>_<action>(instance, desc) -> i32`
+// for once/commit actions: the uniform exec ABI the
+// table-driven registrar descriptor points at, so tick
+// over tables needs no per-action signature knowledge.
+// The action's return value (unit for valid once/commit
+// actions) lands in a dummy stack slot.
+
+pub(crate) fn exec_tramp_symbol(comp: &str, action: &str) -> String {
+    format!("__cl_exectramp_{comp}_{action}")
+}
+
+fn compile_one_exec_tramp(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    if !action.args.is_empty() {
+        return Err("once/commit action with arguments".to_string());
+    }
+    let ret_size = crate::layouts::canonical_layout_of(model, &action.ret)
+        .map(|cl| cl.size)
+        .unwrap_or(8);
+    let slot_size = ((ret_size.max(8) + 15) & !15) as u32;
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("exectramp:{}::{}", comp.name, action.name),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let sym = exec_tramp_symbol(&comp.name, &action.name);
+    let sig = sysv_sig(&[types::I64; 2], &[types::I32]);
+    let fid = module
+        .declare_function(&sym, Linkage::Export, &sig)
+        .map_err(|e| format!("declare {sym}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), sym.clone()));
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let p = builder.block_params(entry).to_vec();
+    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        slot_size,
+        4,
+    ));
+    let out_addr = builder.ins().stack_addr(types::I64, slot, 0);
+    let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+    let res = call_extern(
+        &mut builder,
+        &mut module,
+        &mut shared,
+        &action_sym,
+        &[types::I64; 3],
+        &[types::I32],
+        &[p[0], out_addr, p[1]],
+    )?;
+    builder.ins().return_(&[res[0]]);
+    builder.seal_block(entry);
+    builder.finalize(module.target_config());
+    if !capture_fn(&sym, &ctx.func, &shared) {
+        module
+            .define_function(fid, &mut ctx)
+            .map_err(|e| format!("define {sym}: {e:?}"))?;
+    }
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20458,6 +20987,10 @@ fn compile_one_action(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20865,6 +21398,10 @@ fn compile_one_helper(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21020,6 +21557,10 @@ fn compile_one_const(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21252,6 +21793,10 @@ fn compile_one_cl_new(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21450,6 +21995,10 @@ fn compile_one_plaincall(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21619,6 +22168,10 @@ fn compile_one_plain_method(
         pure_ops: shared.pure_ops,
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21709,6 +22262,12 @@ enum JobKind {
     Action { comp: String, idx: usize },
     /// Derived `rdy` for the callee action at idx (batch 5b).
     Rdy { comp: String, idx: usize },
+    /// Dispatch trampolines for the callee at idx
+    /// (batch 9b): call + rdy, index at runtime.
+    Tramp { comp: String, idx: usize },
+    /// Exec trampoline for the once/commit action at
+    /// idx (batch 9c).
+    ExecTramp { comp: String, idx: usize },
     Plain { cname: String, mname: String },
     Helper {
         module: Option<String>,
@@ -21830,6 +22389,35 @@ fn run_job_once(
                 .insert(format!("{}::{}", comp.name, action.name));
             Ok((bytes, part))
         }
+        JobKind::Tramp { comp, idx } => {
+            let comp = model
+                .components
+                .get(comp)
+                .ok_or_else(|| format!("worker model: unknown component {comp}"))?;
+            let action = comp
+                .actions
+                .get(*idx)
+                .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
+            let (bytes, mut part) = compile_one_tramp(isa, model, layouts, comp, action)?;
+            part.tramp_compiled
+                .insert(format!("{}::{}", comp.name, action.name));
+            Ok((bytes, part))
+        }
+        JobKind::ExecTramp { comp, idx } => {
+            let comp = model
+                .components
+                .get(comp)
+                .ok_or_else(|| format!("worker model: unknown component {comp}"))?;
+            let action = comp
+                .actions
+                .get(*idx)
+                .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
+            let (bytes, mut part) =
+                compile_one_exec_tramp(isa, model, layouts, comp, action)?;
+            part.exec_compiled
+                .insert(format!("{}::{}", comp.name, action.name));
+            Ok((bytes, part))
+        }
         JobKind::Plain { cname, mname } => {
             let pm = model
                 .plain_methods
@@ -21940,6 +22528,8 @@ fn run_job(
         let label = match &job.kind {
             JobKind::Action { comp, idx } => format!("action {comp}#{idx}"),
             JobKind::Rdy { comp, idx } => format!("rdy {comp}#{idx}"),
+            JobKind::Tramp { comp, idx } => format!("tramp {comp}#{idx}"),
+            JobKind::ExecTramp { comp, idx } => format!("exectramp {comp}#{idx}"),
             JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
@@ -22147,7 +22737,8 @@ struct Entry {
     /// (kind, name) fallback-set insertion on failure:
     /// 1 = action, 0 = plain method, 2 = derived rdy,
     /// 3 = const materialization, 4 = cl_new,
-    /// 5 = plaincall instantiation.
+    /// 5 = plaincall instantiation, 6 = dispatch trampoline,
+    /// 7 = exec trampoline.
     fallback: Option<(u8, String)>,
     warn_label: Option<String>,
     init: EntryInit,
@@ -22329,6 +22920,12 @@ impl EmitCtx<'_> {
                             5 => {
                                 self.global.plaincall_fallbacks.insert(name, "forced fallback".to_string());
                             }
+                            6 => {
+                                self.global.tramp_fallbacks.insert(name, "forced fallback".to_string());
+                            }
+                            7 => {
+                                self.global.exec_fallbacks.insert(name, "forced fallback".to_string());
+                            }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
                             }
@@ -22362,6 +22959,12 @@ impl EmitCtx<'_> {
                             }
                             5 => {
                                 self.global.plaincall_fallbacks.insert(name, e.clone());
+                            }
+                            6 => {
+                                self.global.tramp_fallbacks.insert(name, e.clone());
+                            }
+                            7 => {
+                                self.global.exec_fallbacks.insert(name, e.clone());
                             }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
@@ -22675,6 +23278,10 @@ pub fn emit_object(
             pure_ops: BTreeSet::new(),
         rdy_compiled: BTreeSet::new(),
         rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -22813,6 +23420,100 @@ pub fn emit_object(
     }
     ec.process(entries, true)?;
     if timing { eprintln!("timing codegen rdy: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Dispatch trampolines (batch 9b): one object per
+    // callee, `model_tramp_<Comp>_<action>.o` defining
+    // call + rdy trampolines. Failures land in
+    // tramp_fallbacks, never the action fallback set.
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic || skip_component_actions {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if action.kind != ActionKind::Callee {
+                continue;
+            }
+            let name = format!("{}::{}", comp.name, action.name);
+            let fname = format!(
+                "model_tramp_{}_{}.o",
+                safe_name(&comp.name),
+                safe_name(&action.name)
+            );
+            let job = Job {
+                kind: JobKind::Tramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let key = tramp_cache_key("tramp", comp, action);
+            let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
+            };
+            entries.push(Entry {
+                fname: Some(fname),
+                key: Some(key),
+                job: Some(job),
+                fault_id: format!("tramp:{}::{}", comp.name, action.name),
+                wrapper: None,
+                fallback: Some((6, name.clone())),
+                warn_label: Some(format!("tramp fallback: {name}")),
+                init,
+            });
+        }
+    }
+    ec.process(entries, true)?;
+    if timing { eprintln!("timing codegen tramp: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Exec trampolines (batch 9c): one object per
+    // once/commit action, `model_exectramp_<Comp>_<action>.o`.
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic || skip_component_actions {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if !matches!(action.kind, ActionKind::Once | ActionKind::Commit) {
+                continue;
+            }
+            let name = format!("{}::{}", comp.name, action.name);
+            let fname = format!(
+                "model_exectramp_{}_{}.o",
+                safe_name(&comp.name),
+                safe_name(&action.name)
+            );
+            let job = Job {
+                kind: JobKind::ExecTramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let key = tramp_cache_key("exectramp", comp, action);
+            let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
+            };
+            entries.push(Entry {
+                fname: Some(fname),
+                key: Some(key),
+                job: Some(job),
+                fault_id: format!("exectramp:{}::{}", comp.name, action.name),
+                wrapper: None,
+                fallback: Some((7, name.clone())),
+                warn_label: Some(format!("exectramp fallback: {name}")),
+                init,
+            });
+        }
+    }
+    ec.process(entries, true)?;
+    if timing { eprintln!("timing codegen exectramp: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     let t_sec = std::time::Instant::now();
     let mut entries: Vec<Entry> = Vec::new();
