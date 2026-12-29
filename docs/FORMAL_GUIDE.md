@@ -1227,7 +1227,8 @@ search is never its own proof.
 product potential (features gated per automaton
 state, so constant-before-commitment /
 countdown-after is inside the template); only the
-invariant remains user-supplied there.
+invariant remains user-supplied there (invariant
+synthesis below removes that too).
 `NoRankWithinTemplate` means the accumulated samples
 prove no coefficient vector inside the configured
 bounds works -- a statement about the template, not
@@ -1248,6 +1249,47 @@ let synth = synthesize_eventually_rank(
 assert!(synth.proven(), "{}", synth.summary());
 let synth = synthesize_buchi_rank(
     &ts, &prop, &fairness, &inv, &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+```
+
+Invariant synthesis (`crate::inv_synth`) removes the
+invariant itself for the two routes that still took
+one: Büchi product and parametric safety. Houdini
+predicate abstraction over an auto-derived candidate
+pool -- atoms of bad/domain/auto-invariant/seed, Bool
+variables, comparisons between numeric state/parameter
+variables and against the constants the system spells,
+and guarded implications `guard => comparison` (Bool
+guards, and `__buchi_state == s` per automaton state,
+for phase-conditional bounds) -- computes the greatest
+inductive subset, model-guided, one query per round.
+That subset is the strongest invariant the pool can
+spell, so a failed final discharge reports
+`NoInvariantWithinPool`: a statement about the pool,
+not the property. Widen it with user `predicates` or a
+`seed` invariant whose conjuncts join the pool (seed
+material is a candidate, never assumed; a
+non-inductive conjunct drops and the drop is counted).
+The search is never its own proof:
+`synthesize_parametric_invariant` discharges through
+the parametric domain/base/safety/step legs, and
+`synthesize_buchi_invariant` feeds the product
+invariant to rank synthesis and the Büchi discharge,
+so neither invariant nor rank is user-supplied there.
+Boundaries: the pool is comparisons and guarded
+comparisons -- a sum bound `x + y <= N` needs a user
+predicate or seed conjunct; datatype state,
+quantifiers, and spec applications in candidates
+refuse by name; pool/query caps are named.
+
+```rust
+let synth = synthesize_parametric_invariant(
+    &sys, &bad, &InvariantSynthOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_buchi_invariant(
+    &ts, &prop, &fairness, &InvariantSynthOptions::default(),
 )?;
 assert!(synth.proven(), "{}", synth.summary());
 ```
@@ -1546,19 +1588,58 @@ Two equalities, kept distinct: `FpPred::eq` is IEEE
 `fp.eq` (NaN unequal to everything, `+0 == -0`);
 `FpPred::smt_eq` is SMT `=` (NaN equal to NaN,
 `+0 != -0`) -- commutativity above needs the SMT form.
-Boundaries, named: SMT-LIB NaN is a single value, so NaN
-payload and signaling/quiet contracts are bit-level
-statements outside this surface; there is no FP-to-bits
-operator in SMT-LIB (`fp.to_ieee_bv` is a z3 extension),
-so patterns enter via `from_bits` and results are
-observed through predicates/classification/BV conversion;
-`fp.to_sbv`/`fp.to_ubv` of NaN/infinity/out-of-range is
-unspecified, so range assumptions are the caller's to
-state. Counterexamples carry bit-pattern assignments and
-replay concretely (`report.replay`) whenever the
-predicates are in the evaluator fragment: binary32/64
-RNE arithmetic plus format-generic classification,
-comparison, and min/max over patterns. Other rounding
+
+Bit-level contracts (payload, signaling/quiet, canonical
+NaN) live in the `bits_*` layer: BV expressions over the
+pattern a unit carries -- `bits_sign`/`bits_exponent`/
+`bits_fraction`/`bits_payload` fields,
+`bits_is_snan`/`bits_is_qnan`/`bits_is_canonical_nan`
+classification (quiet bit = top fraction bit, fixed and
+named), `bits_quiet_nan` (sNaN quieted, sign/payload
+preserved), `bits_abs`/`bits_neg`/`bits_copysign`,
+`bits_pack`/`bits_make_nan`, and `nan_result_bits` under
+an `FpNanPolicy` (`Canonical`, `PropagateFirst`,
+`PropagateSecond`). `FpPred::bv` embeds these predicates
+in an FP query; `FpPred::has_bits(value, pattern)`
+observes a value's pattern, spelled
+`(= ((_ to_fp eb sb) pattern) value)` -- exact and unique
+for non-NaN, set-valued for NaN, where every NaN pattern
+qualifies. That is the strongest observation SMT-LIB
+supports (one NaN value, no FP-to-bits operator;
+`fp.to_ieee_bv` is a z3 extension), so a deterministic
+payload contract on an arithmetic result is `has_bits`
+plus a `bits_*` equality on the carried pattern, assumed
+and named in the report -- never a theorem of the FP
+theory. Claiming exact canonical bits for `0/0` is
+refuted by a replay-verified counterexample in the test
+suite, on purpose.
+
+```rust
+let f = FpFormat::F32;
+let p = Expr::bv_var("p", 32);
+let quieted = bits_quiet_nan(f, p.clone())?;
+let goal = FpPred::implies(
+    FpPred::bv(bits_is_snan(f, p.clone())?),
+    FpPred::and(vec![
+        FpPred::bv(bits_is_qnan(f, quieted.clone())?),
+        FpPred::bv(Expr::eq(
+            bits_payload(f, quieted)?,
+            bits_payload(f, p)?,
+        )),
+    ]),
+);
+let report = prove_fp(&[], &goal)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Boundaries, named: `fp.to_sbv`/`fp.to_ubv` of
+NaN/infinity/out-of-range is unspecified, so range
+assumptions are the caller's to state. Counterexamples
+carry bit-pattern assignments and replay concretely
+(`report.replay`) whenever the predicates are in the
+evaluator fragment: binary32/64 RNE arithmetic plus
+format-generic classification, comparison, min/max, and
+the whole `bits_*` layer over patterns. Other rounding
 modes and formats are solver-only; the evaluator refuses
 them by name rather than approximating.
 

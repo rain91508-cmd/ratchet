@@ -949,7 +949,7 @@ pub(crate) fn wrap_expr(aut: &BuchiAutomaton, t: usize) -> Expr {
     )
 }
 
-fn initial_expr(ts: &TransitionSystem, aut: &BuchiAutomaton, depth: usize) -> Result<Expr, String> {
+pub(crate) fn initial_expr(ts: &TransitionSystem, aut: &BuchiAutomaton, depth: usize) -> Result<Expr, String> {
     let atoms = atom_exprs(ts, aut, 0, depth)?;
     Ok(Expr::or(
         aut.initial

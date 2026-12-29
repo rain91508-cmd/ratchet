@@ -78,7 +78,7 @@ pub enum Ty {
     Struct(String),
     StructInst(String, Vec<Ty>, Vec<ArrayLen>),
     Enum(String),
-    EnumInst(String, Vec<Ty>),
+    EnumInst(String, Vec<Ty>, Vec<ArrayLen>),
     Param(String),
     Array(Box<Ty>, ArrayLen),
     Slice(Box<Ty>),
@@ -126,7 +126,14 @@ impl Ty {
                 format!("s_{n}__{}", parts.join("__"))
             }
             Ty::Enum(n) => format!("e_{n}"),
-            Ty::EnumInst(n, ts) => {
+            // Const args are carried for rust_type
+            // rendering but excluded from the layout key:
+            // unspecialized enum methods lower with an
+            // empty-arg self type, and enum payload layout
+            // does not depend on const args in practice
+            // (CompHandle payloads); keying on them made
+            // the self layout lookup miss.
+            Ty::EnumInst(n, ts, _cs) => {
                 let parts: Vec<String> = ts.iter().map(|t| t.key()).collect();
                 format!("e_{n}__{}", parts.join("__"))
             }
@@ -192,7 +199,7 @@ impl Ty {
     }
 
     pub fn is_enum(&self) -> bool {
-        matches!(self, Ty::Enum(_) | Ty::EnumInst(_, _))
+        matches!(self, Ty::Enum(_) | Ty::EnumInst(_, _, _))
     }
 
     pub fn is_struct(&self) -> bool {
@@ -877,7 +884,7 @@ pub fn resolve_type_with_generics(
                             }
                         }
                         if info.is_enum {
-                            Ok(Ty::EnumInst(key_name, type_args))
+                            Ok(Ty::EnumInst(key_name, type_args, const_args2))
                         } else {
                             Ok(Ty::StructInst(key_name, type_args, const_args2))
                         }

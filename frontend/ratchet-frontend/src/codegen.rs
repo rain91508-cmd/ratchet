@@ -1197,7 +1197,7 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Bool => 1,
         Ty::Int(i) => (i.bits / 8) as usize,
         Ty::Float(b) => (*b / 8) as usize,
-        Ty::Enum(name) | Ty::EnumInst(name, _) => {
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => {
             // Tag + largest variant payload; a flat 8 underestimates
             // payload enums and lets locals overwrite neighbours.
             approx_memo(model, 0, name, || {
@@ -1311,7 +1311,7 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Unit | Ty::Bool => 1,
         Ty::Int(i) => ((i.bits / 8) as usize).max(1),
         Ty::Float(b) => ((*b / 8) as usize).max(1),
-        Ty::Enum(name) | Ty::EnumInst(name, _) => approx_memo(model, 2, name, || {
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => approx_memo(model, 2, name, || {
             model
                 .enums
                 .get(name)
@@ -1413,7 +1413,7 @@ fn ty_is_plain_data(ty: &Ty, model: &Model, depth: usize) -> bool {
         Ty::Result(a, b) => {
             ty_is_plain_data(a, model, depth + 1) && ty_is_plain_data(b, model, depth + 1)
         }
-        Ty::Enum(name) | Ty::EnumInst(name, _) => model
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => model
             .enums
             .get(name)
             .map(|ed| {
@@ -1474,7 +1474,7 @@ fn ty_temp_free(ty: &Ty, model: &Model, depth: usize) -> bool {
         Ty::Result(a, b) => {
             ty_temp_free(a, model, depth + 1) && ty_temp_free(b, model, depth + 1)
         }
-        Ty::Enum(name) | Ty::EnumInst(name, _) => model
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => model
             .enums
             .get(name)
             .map(|ed| {
@@ -2222,7 +2222,7 @@ fn tagged_payload_off_dynamic(
 fn enum_all_variant_fields(shared: &Shared, ety: &Ty) -> Vec<(String, Vec<Ty>)> {
     let (ename, args) = match ety {
         Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
         _ => return Vec::new(),
     };
     let Some(ed) = shared.model.enums.get(&ename) else {
@@ -4463,6 +4463,12 @@ enum DeferredKind {
     UnboundLatencyCaller,
     UnboundContractCaller,
     NoInit,
+    /// `let mut x = 0;` unsuffixed numeric literal: Rust
+    /// infers the width from later assignments/uses;
+    /// defaulting to i32 truncates then sign-extends
+    /// (Nova BPU `pred_target`: 0x8000_2920 became
+    /// 0xffff_ffff_8000_2920, +1487 cycles on -v- tests).
+    LiteralInit,
 }
 
 fn deferred_let_kind(local: &syn::Local) -> Option<DeferredKind> {
@@ -4505,6 +4511,12 @@ fn deferred_let_kind(local: &syn::Local) -> Option<DeferredKind> {
                 _ => None,
             }
         }
+        e if expr_ty_is_literal_defaulted(e)
+            && matches!(e, syn::Expr::Lit(_) | syn::Expr::Unary(_)
+                | syn::Expr::Paren(_) | syn::Expr::Group(_)) =>
+        {
+            Some(DeferredKind::LiteralInit)
+        }
         _ => None,
     }
 }
@@ -4535,7 +4547,7 @@ fn ty_is_concrete(ty: &Ty) -> bool {
             ts.iter().all(ty_is_concrete)
                 && cs.iter().all(|c| matches!(c, ArrayLen::Const(_)))
         }
-        Ty::EnumInst(_, ts) => ts.iter().all(ty_is_concrete),
+        Ty::EnumInst(_, ts, _) => ts.iter().all(ty_is_concrete),
         _ => true,
     }
 }
@@ -4557,6 +4569,7 @@ fn deferred_evidence_ok(kind: DeferredKind, ty: &Ty) -> bool {
         // to validate at lowering (unbound accepts it).
         DeferredKind::UnboundContractCaller => true,
         DeferredKind::NoInit => true,
+        DeferredKind::LiteralInit => matches!(ty, Ty::Int(_) | Ty::Float(_)),
     }
 }
 
@@ -4725,7 +4738,7 @@ fn bind_pat_ty_deferred(shared: &Shared, state: &mut State, pat: &syn::Pat, ty: 
                 (Ty::Option(e), "Some") => Some(vec![(**e).clone()]),
                 (Ty::Result(ok, _), "Ok") => Some(vec![(**ok).clone()]),
                 (Ty::Result(_, err), "Err") => Some(vec![(**err).clone()]),
-                (Ty::Enum(n), _) | (Ty::EnumInst(n, _), _) => shared
+                (Ty::Enum(n), _) | (Ty::EnumInst(n, _, _), _) => shared
                     .model
                     .enums
                     .get(n)
@@ -5434,7 +5447,8 @@ fn scan_inferred_lets(
         }
     }
     // Deferred lets: `let mut x = None;`, `let mut c =
-    // Caller::unbound();`, `let x;` typed by later uses.
+    // Caller::unbound();`, `let x;`, `let mut x = 0;`
+    // typed by later uses.
     {
         let mut kinds: FastMap<String, DeferredKind> = FastMap::default();
         for stmt in &block.stmts {
@@ -6063,7 +6077,7 @@ fn self_ty(shared: &Shared, state: &State) -> Ty {
         && !shared.model.components.contains_key(&state.comp_name)
     {
         if shared.model.enums[&state.comp_name].is_generic {
-            Ty::EnumInst(state.comp_name.clone(), Vec::new())
+            Ty::EnumInst(state.comp_name.clone(), Vec::new(), Vec::new())
         } else {
             Ty::Enum(state.comp_name.clone())
         }
@@ -7023,14 +7037,16 @@ fn resolve_enum_variant(
         let raw_fields = ed.variant_fields.get(&vname).cloned().unwrap_or_default();
         if ed.is_generic {
             // Const-generic enums (L1CPredHandle<C,G,H>)
-            // carry no type args in Ty::EnumInst; the
+            // carry const args in Ty::EnumInst; the
             // payload layout (CompHandle) does not depend
             // on them, so an unannotated construction
             // resolves with empty args.
-            let args = match expected {
-                Some(Ty::EnumInst(n, ts)) if n == &ename => ts.clone(),
+            let (args, cargs) = match expected {
+                Some(Ty::EnumInst(n, ts, cs)) if n == &ename => {
+                    (ts.clone(), cs.clone())
+                }
                 Some(_) => return None,
-                None if ed.type_params.is_empty() => Vec::new(),
+                None if ed.type_params.is_empty() => (Vec::new(), Vec::new()),
                 None => return None,
             };
             let mut map = FastMap::default();
@@ -7041,7 +7057,7 @@ fn resolve_enum_variant(
                 .iter()
                 .map(|t| subst_ty_simple(t, &map))
                 .collect();
-            return Some((Ty::EnumInst(ename, args), vname, fields));
+            return Some((Ty::EnumInst(ename, args, cargs), vname, fields));
         }
         return Some((Ty::Enum(ename), vname, raw_fields));
     }
@@ -7076,9 +7092,10 @@ fn subst_ty_simple(ty: &Ty, map: &FastMap<String, Ty>) -> Ty {
             ts.iter().map(|t| subst_ty_simple(t, map)).collect(),
             cs.clone(),
         ),
-        Ty::EnumInst(n, ts) => Ty::EnumInst(
+        Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
             n.clone(),
             ts.iter().map(|t| subst_ty_simple(t, map)).collect(),
+            cs.clone(),
         ),
         _ => ty.clone(),
     }
@@ -7656,7 +7673,7 @@ fn lower_eq_at(
                 .load(types::I64, MemFlagsData::trusted(), raddr, 0);
             lower_eq_at(builder, module, shared, state, &inner, lp, rp)
         }
-        Ty::Enum(name) | Ty::EnumInst(name, _) => {
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => {
             // Tag equality plus per-variant field equality
             // (batch 4d), guarded by the tag so payload
             // fields of other variants are never compared.
@@ -8600,7 +8617,7 @@ fn lower_cast(
     let target = resolve_state_ty(&c.ty, shared, state)?;
     // Fieldless enum -> int cast is the discriminant: the
     // canonical tag sign-extended from i32 (batch 4b/4d).
-    if matches!(v.ty, Ty::Enum(_) | Ty::EnumInst(_, _)) && target.is_int() {
+    if matches!(v.ty, Ty::Enum(_) | Ty::EnumInst(_, _, _)) && target.is_int() {
         let disc = match &v.kind {
             ValKind::Addr(addr) => load_disc(builder, *addr),
             ValKind::EnumConst { enum_key, variant } => {
@@ -8671,7 +8688,7 @@ fn lower_struct_lit(
             resolve_enum_variant(shared, state, &path_expr, expected)
         {
             let ename = match &ety {
-                Ty::Enum(n) | Ty::EnumInst(n, _) => n.clone(),
+                Ty::Enum(n) | Ty::EnumInst(n, _, _) => n.clone(),
                 _ => unreachable!(),
             };
             let field_names = shared
@@ -13404,9 +13421,248 @@ fn resolve_comp_name(shared: &Shared, name: &str) -> Option<String> {
         .map(|c| c.name.clone())
         .collect();
     if cands.len() == 1 {
-        cands.pop()
-    } else {
-        None
+        return cands.pop();
+    }
+    resolve_alias_comp_name(shared, name)
+}
+
+/// `CompHandle<Alias<..>>` keeps only the alias name
+/// (e.g. `GshL1T` in Nova's generic-enum
+/// `L1CPredHandle::perf`, compiled unspecialized):
+/// expand the alias with its own parameters symbolic,
+/// then match the fixed arguments (literals, module
+/// consts, defaults) against the collected
+/// instantiations of the target component. Exactly one
+/// match resolves the borrow specialization — the same
+/// unique-specialization rule as above, through the
+/// alias; zero or several matches stay an honest
+/// fallback. A repeated alias parameter must bind the
+/// same value at every position.
+fn resolve_alias_comp_name(shared: &Shared, name: &str) -> Option<String> {
+    let model = shared.model;
+    let ad = model.alias_defs.get(name)?;
+    if ad.ambiguous {
+        return None;
+    }
+    let item = model.type_items.iter().find(|t| t.ident == name)?;
+    let seg = syn::PathSegment {
+        ident: item.ident.clone(),
+        arguments: if ad.params.is_empty() {
+            syn::PathArguments::None
+        } else {
+            syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
+                colon2_token: None,
+                lt_token: Default::default(),
+                args: ad
+                    .params
+                    .iter()
+                    .map(|(_, p)| {
+                        syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
+                            qself: None,
+                            path: syn::Path::from(syn::Ident::new(
+                                p,
+                                proc_macro2::Span::call_site(),
+                            )),
+                        }))
+                    })
+                    .collect(),
+                gt_token: Default::default(),
+            })
+        },
+    };
+    let expanded = crate::types::expand_alias_item(item, &seg, 0);
+    let syn::Type::Path(tp) = &expanded else {
+        return None;
+    };
+    let tseg = tp.path.segments.last()?;
+    let tname = tseg.ident.to_string();
+    let comp = model.components.get(&tname)?;
+    if !comp.is_generic {
+        return Some(tname);
+    }
+    let provided: Vec<&syn::GenericArgument> = match &tseg.arguments {
+        syn::PathArguments::None => Vec::new(),
+        syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+        _ => return None,
+    };
+    let params: Vec<&syn::GenericParam> = comp.generics.params.iter().collect();
+    if provided.len() > params.len() {
+        return None;
+    }
+    let const_param_names: FastSet<String> = ad
+        .params
+        .iter()
+        .filter(|(is_const, _)| *is_const)
+        .map(|(_, p)| p.clone())
+        .collect();
+    let type_param_names: FastSet<String> = ad
+        .params
+        .iter()
+        .filter(|(is_const, _)| !*is_const)
+        .map(|(_, p)| p.clone())
+        .collect();
+    let (consts, struct_names, enum_names) = model_consts_names(model);
+    // Pattern per target parameter, in declaration order:
+    // a fixed value, or a symbolic alias parameter.
+    enum Pat {
+        Const(i128),
+        Type(Ty),
+        SymConst(String),
+        SymType(String),
+    }
+    let path_ident = |ty: &syn::Type| -> Option<String> {
+        match ty {
+            syn::Type::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                let s = &p.path.segments[0];
+                matches!(s.arguments, syn::PathArguments::None)
+                    .then(|| s.ident.to_string())
+            }
+            _ => None,
+        }
+    };
+    let mut pattern: Vec<Pat> = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        match param {
+            syn::GenericParam::Const(_) => {
+                let pat = match provided.get(i) {
+                    Some(syn::GenericArgument::Const(e)) => {
+                        match e {
+                            syn::Expr::Path(p)
+                                if p.qself.is_none()
+                                    && p.path.segments.len() == 1
+                                    && const_param_names
+                                        .contains(&p.path.segments[0].ident.to_string()) =>
+                            {
+                                Pat::SymConst(p.path.segments[0].ident.to_string())
+                            }
+                            _ => Pat::Const(eval_const_int(e, &consts).ok()?),
+                        }
+                    }
+                    Some(syn::GenericArgument::Type(t)) => match path_ident(t) {
+                        Some(id) if const_param_names.contains(&id) => Pat::SymConst(id),
+                        // syn parses a bare const name
+                        // (`L1_BANKS`) as a type path.
+                        Some(id) => {
+                            let expr = syn::Expr::Path(syn::ExprPath {
+                                attrs: Vec::new(),
+                                qself: None,
+                                path: syn::Path::from(syn::Ident::new(
+                                    &id,
+                                    proc_macro2::Span::call_site(),
+                                )),
+                            });
+                            Pat::Const(eval_const_int(&expr, &consts).ok()?)
+                        }
+                        None => return None,
+                    },
+                    Some(_) => return None,
+                    None => {
+                        let syn::GenericParam::Const(cpar) = param else {
+                            unreachable!()
+                        };
+                        Pat::Const(eval_const_int(cpar.default.as_ref()?, &consts).ok()?)
+                    }
+                };
+                pattern.push(pat);
+            }
+            syn::GenericParam::Type(_) => {
+                let pat = match provided.get(i) {
+                    Some(syn::GenericArgument::Type(t)) => match path_ident(t) {
+                        Some(id) if type_param_names.contains(&id) => Pat::SymType(id),
+                        _ => Pat::Type(
+                            resolve_type_with_generics(
+                                t,
+                                &consts,
+                                &struct_names,
+                                &enum_names,
+                                None,
+                                &FastSet::default(),
+                                &FastSet::default(),
+                                &model.generic_structs,
+                            )
+                            .ok()?,
+                        ),
+                    },
+                    Some(_) => return None,
+                    None => {
+                        let syn::GenericParam::Type(tpar) = param else {
+                            unreachable!()
+                        };
+                        Pat::Type(
+                            resolve_type_with_generics(
+                                tpar.default.as_ref()?,
+                                &consts,
+                                &struct_names,
+                                &enum_names,
+                                None,
+                                &FastSet::default(),
+                                &FastSet::default(),
+                                &model.generic_structs,
+                            )
+                            .ok()?,
+                        )
+                    }
+                };
+                pattern.push(pat);
+            }
+            syn::GenericParam::Lifetime(_) => return None,
+        }
+    }
+    let mut matches: Vec<String> = Vec::new();
+    for inst in &model.instantiations {
+        if inst.comp_name != tname {
+            continue;
+        }
+        let mut sym_consts: FastMap<String, i128> = FastMap::default();
+        let mut sym_types: FastMap<String, Ty> = FastMap::default();
+        let (mut ti, mut ci) = (0usize, 0usize);
+        let mut ok = true;
+        for pat in &pattern {
+            match pat {
+                Pat::Const(v) => {
+                    ok &= inst.const_args.get(ci).map(|(_, _, x)| x) == Some(v);
+                    ci += 1;
+                }
+                Pat::SymConst(id) => {
+                    match inst.const_args.get(ci) {
+                        Some((_, _, v)) => match sym_consts.get(id) {
+                            Some(old) if old != v => ok = false,
+                            _ => {
+                                sym_consts.insert(id.clone(), *v);
+                            }
+                        },
+                        None => ok = false,
+                    }
+                    ci += 1;
+                }
+                Pat::Type(t) => {
+                    ok &= inst.type_args.get(ti) == Some(t);
+                    ti += 1;
+                }
+                Pat::SymType(id) => {
+                    match inst.type_args.get(ti) {
+                        Some(t) => match sym_types.get(id) {
+                            Some(old) if old != t => ok = false,
+                            _ => {
+                                sym_types.insert(id.clone(), t.clone());
+                            }
+                        },
+                        None => ok = false,
+                    }
+                    ti += 1;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && ti == inst.type_args.len() && ci == inst.const_args.len() {
+            matches.push(inst.mangled.clone());
+        }
+    }
+    match matches.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
     }
 }
 
@@ -20220,7 +20476,7 @@ fn enum_variant_fields(
 ) -> Option<(String, Vec<Ty>, Vec<String>)> {
     let (ename, args) = match scrut_ty {
         Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
         _ => return None,
     };
     let ed = shared.model.enums.get(&ename).cloned()?;
@@ -20332,7 +20588,7 @@ fn pat_needs_test(
             }
             if ty.is_enum() {
                 let ename = match ty {
-                    Ty::Enum(n) | Ty::EnumInst(n, _) => n,
+                    Ty::Enum(n) | Ty::EnumInst(n, _, _) => n,
                     _ => unreachable!(),
                 };
                 if shared
@@ -21280,7 +21536,7 @@ fn lower_match(
                     cond = Some(res_is_ok(builder, scrut_addr));
                 } else if scrut_ty.is_enum() {
                     let ename = match &scrut_ty {
-                        Ty::Enum(n) | Ty::EnumInst(n, _) => n.clone(),
+                        Ty::Enum(n) | Ty::EnumInst(n, _, _) => n.clone(),
                         _ => unreachable!(),
                     };
                     if shared
@@ -22060,7 +22316,7 @@ fn bind_match_pat(
                 let ekey = scrut_ty.key();
                 let (ename, args) = match scrut_ty {
                     Ty::Enum(n) => (n.clone(), Vec::new()),
-                    Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+                    Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
                     _ => unreachable!(),
                 };
                 let ed = shared.model.enums.get(&ename).cloned();
@@ -22100,7 +22356,7 @@ fn bind_match_pat(
                 let ekey = scrut_ty.key();
                 let (ename, args) = match scrut_ty {
                     Ty::Enum(n) => (n.clone(), Vec::new()),
-                    Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+                    Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
                     _ => unreachable!(),
                 };
                 let ed = shared.model.enums.get(&ename).cloned();
@@ -22211,7 +22467,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "87";
+pub(crate) const CACHE_VERSION: &str = "90";
 
 
 
@@ -22704,7 +22960,7 @@ fn dep_ty_refs_uncached(ty: &Ty, names: &mut FastSet<String>, keys: &mut FastSet
                 }
             }
         }
-        Ty::EnumInst(n, ts) => {
+        Ty::EnumInst(n, ts, _) => {
             names.insert(n.clone());
             if let Some(bare) = n.rsplit("::").next() {
                 names.insert(bare.to_string());
@@ -30869,6 +31125,15 @@ mod deferred_let_tests {
             Some(DeferredKind::UnboundLatencyCaller)
         );
         assert_eq!(deferred_let_kind(&local("let x;")), Some(DeferredKind::NoInit));
+        assert_eq!(
+            deferred_let_kind(&local("let mut x = 0;")),
+            Some(DeferredKind::LiteralInit)
+        );
+        assert_eq!(
+            deferred_let_kind(&local("let mut x = -1;")),
+            Some(DeferredKind::LiteralInit)
+        );
+        assert_eq!(deferred_let_kind(&local("let mut x = 0u64;")), None);
         // Annotated and typed-initializer lets are not deferred.
         assert_eq!(deferred_let_kind(&local("let mut x: Option<u64> = None;")), None);
         assert_eq!(deferred_let_kind(&local("let mut x = Some(1u64);")), None);

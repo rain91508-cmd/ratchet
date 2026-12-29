@@ -20,6 +20,7 @@ pub mod fault;
 pub mod float;
 pub mod ic3;
 pub mod info_flow;
+pub mod inv_synth;
 pub mod lean_corpus;
 pub mod lean_scanner;
 pub mod leanspec;
@@ -65,8 +66,13 @@ pub use closure::{
 };
 pub use contract::Contract;
 pub use float::{
-    check_fp_sat, check_fp_sat_with, classify_bits, prove_fp, prove_fp_with, FpClass,
-    FpExpr, FpFormat, FpPred, FpReport, FpVerdict, RoundingMode,
+    bits_abs, bits_copysign, bits_exponent, bits_fraction, bits_is_canonical_nan,
+    bits_is_infinite, bits_is_nan, bits_is_normal, bits_is_qnan, bits_is_snan,
+    bits_is_subnormal, bits_is_zero, bits_make_nan, bits_neg, bits_pack, bits_payload,
+    bits_quiet_nan, bits_sign, check_fp_sat, check_fp_sat_with, classify_bits,
+    classify_nan_bits, is_qnan_bits, is_snan_bits, nan_payload_bits, nan_result_bits,
+    prove_fp, prove_fp_with, quiet_nan_bits, FpClass, FpExpr, FpFormat, FpNanKind,
+    FpNanPolicy, FpPred, FpReport, FpVerdict, RoundingMode,
 };
 pub use fault::{
     check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,
@@ -77,6 +83,10 @@ pub use info_flow::{
     check_info_flow, check_info_flow_with, prove_info_flow_step, prove_info_flow_step_with,
     taint_report, Declassification, InfoFlowCounterexample, InfoFlowLeg, InfoFlowOptions,
     InfoFlowPolicy, InfoFlowReport, InfoFlowVerdict, TaintFlow, TaintKind,
+};
+pub use inv_synth::{
+    synthesize_buchi_invariant, synthesize_parametric_invariant, BuchiInvariantSynthesis,
+    InvariantSynthOptions, InvariantSynthVerdict, ParametricInvariantSynthesis,
 };
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,

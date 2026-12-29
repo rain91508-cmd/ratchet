@@ -609,7 +609,7 @@ impl ParametricSystem {
         validate_expr(bad, &self.tick_scope(&census), "bad", Some(Sort::Bool))
     }
 
-    fn validate_bad(&self, bad: &Expr) -> Result<(), String> {
+    pub(crate) fn validate_bad(&self, bad: &Expr) -> Result<(), String> {
         let census = self.census()?;
         validate_expr(bad, &self.tick_scope(&census), "bad", Some(Sort::Bool))
     }
@@ -733,7 +733,7 @@ impl ParametricSystem {
     /// state / inputs / step internals gain `@t`,
     /// parameters keep their name (same value every
     /// cycle -- the whole point).
-    fn at_cycle(&self, e: &Expr, t: usize) -> Expr {
+    pub(crate) fn at_cycle(&self, e: &Expr, t: usize) -> Expr {
         let params: BTreeSet<&str> = self.params.iter().map(|p| p.name.as_str()).collect();
         e.rename(&|n| {
             if params.contains(n) {
@@ -744,7 +744,7 @@ impl ParametricSystem {
         })
     }
 
-    fn assert_init(&self, q: &mut Query) {
+    pub(crate) fn assert_init(&self, q: &mut Query) {
         for (name, expr) in &self.ts.init {
             let sort = self
                 .ts
@@ -757,7 +757,7 @@ impl ParametricSystem {
         }
     }
 
-    fn assert_tick(&self, q: &mut Query, t: usize) {
+    pub(crate) fn assert_tick(&self, q: &mut Query, t: usize) {
         for a in &self.ts.step {
             q.assert(Expr::eq(
                 Expr::var(format!("{}@{t}", a.target), a.sort),
