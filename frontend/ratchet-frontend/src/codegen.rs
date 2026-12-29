@@ -537,6 +537,21 @@ pub struct PlainCallShim {
     pub call_expr: String,
     pub args: Vec<Ty>,
     pub ret: Ty,
+    /// Instantiation identity for frontend compilation of
+    /// the body (batch 6): generic base, method, mangled
+    /// instantiation, and exact generic arguments. Empty
+    /// in cache entries from before batch 6 (cache version
+    /// bump invalidates those).
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub mangled: String,
+    #[serde(default)]
+    pub type_args: Vec<Ty>,
+    #[serde(default)]
+    pub const_args: Vec<i128>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -600,6 +615,24 @@ pub struct CodegenOutput {
     /// (honest: the stub shim still serves these).
     #[serde(default)]
     pub const_fallbacks: BTreeMap<String, String>,
+    /// Components whose `__cl_cl_new_*` definition the
+    /// frontend compiled (batch 6); the stub emits no
+    /// cl_new shim for these.
+    #[serde(default)]
+    pub cl_new_compiled: BTreeSet<String>,
+    /// cl_new synthesis/compilation failures by component
+    /// (honest: the stub shim still serves these).
+    #[serde(default)]
+    pub cl_new_fallbacks: BTreeMap<String, String>,
+    /// Plaincall instantiations whose body the frontend
+    /// compiled (batch 6); the stub emits no shim for
+    /// these. Keyed by `__cl_plaincall_*` symbol.
+    #[serde(default)]
+    pub plaincall_compiled: BTreeSet<String>,
+    /// Plaincall body compilation failures by symbol
+    /// (honest: the stub shim still serves these).
+    #[serde(default)]
+    pub plaincall_fallbacks: BTreeMap<String, String>,
 }
 
 struct Shared<'a> {
@@ -7369,6 +7402,11 @@ fn lower_generic_assoc_call(
             call_expr,
             args: arg_tys.clone(),
             ret: ret_ty.clone(),
+            base: tname.clone(),
+            method: mname.to_string(),
+            mangled: mangled.clone(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
         });
         let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
         for (i, aty) in arg_tys.iter().enumerate() {
@@ -7387,7 +7425,7 @@ fn lower_generic_assoc_call(
         }
         ptrs.push(state.desc);
         let params = vec![types::I64; ptrs.len()];
-        let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+        let _ = call_extern(builder, module, shared, &fname, &params, &[types::I32], &ptrs)?;
         if is_unit {
             return Ok(Some(Val { ty: Ty::Unit, kind: ValKind::Unit }));
         }
@@ -7717,14 +7755,32 @@ fn lower_call(
                     _ => {}
                 }
             }
-            if tname == "Caller" && mname == "unbound" {
-                let Some(ty @ Ty::Caller(_, _)) = expected.cloned() else {
+            if matches!(tname.as_str(), "Caller" | "LatencyCaller" | "ContractCaller")
+                && mname == "unbound"
+            {
+                // One type-erased facade constructor for
+                // every caller type (batch 6): all caller
+                // handles are 16/8 and CallerInner size is
+                // independent of A/R, so the per-type
+                // `__cl_caller_unbound_*` shims are gone.
+                let Some(ty) = expected.cloned() else {
                     return Err("Caller::unbound needs an expected Caller type".to_string());
                 };
+                if !matches!(ty, Ty::Caller(_, _) | Ty::LatencyCaller(_, _))
+                    && tname != "ContractCaller"
+                {
+                    return Err("Caller::unbound needs an expected Caller type".to_string());
+                }
                 let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                request_std_shim(shared, "caller_unbound", &ty);
-                let fname = format!("__cl_caller_unbound_{}", ty.key());
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    "ratchet_caller_unbound_into",
+                    &[types::I64],
+                    &[],
+                    &[out_addr],
+                )?;
                 return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
             }
             if mname == "cl_new" {
@@ -7743,20 +7799,25 @@ fn lower_call(
                                 plain.len()
                             ));
                         }
-                        let mut ptrs = Vec::new();
+                        // ABI `(out, plain..., desc) -> i32`
+                        // (batch 6): the frontend-emitted
+                        // definition writes fields through
+                        // `self` = out, so no whole-component
+                        // local is needed; the honest-fallback
+                        // stub shim matches.
+                        let ty = Ty::Struct(tname.clone());
+                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                        let mut ptrs = vec![out_addr];
                         for (i, fd) in plain.iter().enumerate() {
                             let av = lower_expr(builder, module, shared, state, &c.args[i], Some(&fd.ty))?;
                             let ap = val_ptr(builder, module, shared, state, &av)?;
                             ptrs.push(ap);
                         }
-                        let ty = Ty::Struct(tname.clone());
-                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                        ptrs.push(out_addr);
                         ptrs.push(state.desc);
                         shared.cl_new_comps.insert(tname.clone());
                         let fname = format!("__cl_cl_new_{tname}");
                         let params = vec![types::I64; ptrs.len()];
-                        let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+                        let _ = call_extern(builder, module, shared, &fname, &params, &[types::I32], &ptrs)?;
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                 }
@@ -7907,6 +7968,20 @@ fn lower_call(
                             target_ty = Some(Ty::PendingBatch(Box::new(t.clone()), n.clone()));
                         }
                     }
+                } else if seg.ident == "Pending" || seg.ident == "Next" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for a in &ab.args {
+                            if let syn::GenericArgument::Type(t) = a {
+                                let ty = resolve_state_ty(t, shared, state)?;
+                                target_ty = Some(if seg.ident == "Pending" {
+                                    Ty::Pending(Box::new(ty))
+                                } else {
+                                    Ty::Next(Box::new(ty))
+                                });
+                                break;
+                            }
+                        }
+                    }
                 } else if seg.ident == "Poison" {
                     if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
                         for a in &ab.args {
@@ -7927,6 +8002,16 @@ fn lower_call(
                         return Ok(Val { ty, kind: ValKind::Addr(addr) });
                     }
                     Ty::Poison(_) if last == "uninit" => {
+                        let addr = alloc_local(builder, state, &ty, shared.model)?;
+                        slot_new_inline(builder, shared, state, &ty, addr)?;
+                        return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                    }
+                    // Slot constructors inline (batch 6):
+                    // zeroed payload + valid byte 2, exactly
+                    // `Pending::new` / `Next::new`.
+                    Ty::Pending(_) | Ty::Next(_)
+                        if last == "new" || last == "default" =>
+                    {
                         let addr = alloc_local(builder, state, &ty, shared.model)?;
                         slot_new_inline(builder, shared, state, &ty, addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(addr) });
@@ -14781,7 +14866,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "46";
+pub(crate) const CACHE_VERSION: &str = "48";
 
 
 
@@ -16349,6 +16434,75 @@ fn const_cache_key(dep: &DepCtx, model: &Model, key: &str) -> String {
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
+
+fn cl_new_cache_key(dep: &DepCtx, model: &Model, comp_name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut names = FastSet::default();
+    names.insert(comp_name.to_string());
+    let mut s = String::new();
+    let _ = write!(s, "cl_new|{}|{}", cache_version_tag(), comp_name);
+    if let Some(comp) = model.components.get(comp_name) {
+        for fd in &comp.fields {
+            let _ = write!(s, "|{}:{:?}:{}", fd.name, fd.class, fd.ty.key());
+            dep_text_tokens(&fd.name, &mut names);
+        }
+        if let Some(reg) = &comp.registration {
+            for fr in &reg.fields {
+                let _ = write!(
+                    s,
+                    "|{}:{}:{}:{}:{:?}",
+                    fr.name, fr.class, fr.shape, fr.uninit, fr.caller_kind
+                );
+                if let Some(d) = &fr.default {
+                    let _ = write!(s, ":{}", quote::quote!(#d));
+                    dep_expr_refs(d, &mut names);
+                }
+            }
+        }
+        let ctx = dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &[]);
+        let _ = write!(s, "|{ctx}");
+    }
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
+}
+
+
+fn plaincall_cache_key(dep: &DepCtx, model: &Model, fname: &str, shim: &PlainCallShim) -> String {
+    use std::fmt::Write as _;
+    let mut names = FastSet::default();
+    names.insert(shim.base.clone());
+    names.insert(shim.method.clone());
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        "plaincall|{}|{}|{}|{}|{:?}|{:?}",
+        cache_version_tag(),
+        fname,
+        shim.base,
+        shim.method,
+        shim.type_args.iter().map(|t| t.key()).collect::<Vec<_>>(),
+        shim.const_args
+    );
+    let mut module_path: Vec<String> = Vec::new();
+    if let Some(sd) = model.structs.get(&shim.base) {
+        let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
+        if segs.len() >= 2 && segs[0] == "crate" {
+            module_path = segs[1..segs.len() - 1].to_vec();
+        } else if !segs.is_empty() {
+            module_path = segs[..segs.len() - 1].to_vec();
+        }
+    }
+    if let Some(pm) = model
+        .generic_plain_methods
+        .get(&(shim.base.clone(), shim.method.clone()))
+    {
+        names.extend(body_idents(&pm.body_info, &pm.body));
+        let _ = write!(s, "|{:016x}", body_hash(&pm.body_info, &pm.body));
+    }
+    let ctx = dep.entry_hash(std::slice::from_ref(&module_path), names, &shim.args);
+    let _ = write!(s, "|{ctx}|{}", shim.ret.key());
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
+}
+
 fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
@@ -16384,6 +16538,10 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.const_used.extend(part.const_used);
     global.const_compiled.extend(part.const_compiled);
     global.const_fallbacks.extend(part.const_fallbacks);
+    global.cl_new_compiled.extend(part.cl_new_compiled);
+    global.cl_new_fallbacks.extend(part.cl_new_fallbacks);
+    global.plaincall_compiled.extend(part.plaincall_compiled);
+    global.plaincall_fallbacks.extend(part.plaincall_fallbacks);
 }
 
 
@@ -16453,6 +16611,10 @@ pub fn capture_model(
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
@@ -16624,7 +16786,24 @@ pub fn capture_model(
         })
         .cloned()
         .collect();
-    if pending_consts.is_empty() {
+    let pending_cl_new: Vec<String> = global
+        .cl_new_comps
+        .iter()
+        .filter(|k| {
+            !global.cl_new_compiled.contains(*k) && !global.cl_new_fallbacks.contains_key(*k)
+        })
+        .cloned()
+        .collect();
+    let pending_plaincall: Vec<(String, PlainCallShim)> = global
+        .plain_call_shims
+        .iter()
+        .filter(|(k, _)| {
+            !global.plaincall_compiled.contains(*k)
+                && !global.plaincall_fallbacks.contains_key(*k)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if pending_consts.is_empty() && pending_cl_new.is_empty() && pending_plaincall.is_empty() {
         break;
     }
     for key in pending_consts {
@@ -16642,6 +16821,46 @@ pub fn capture_model(
                 crate::wasm::capture_truncate(mark);
                 global.const_fallbacks.insert(
                     key.clone(),
+                    e.lines().next().unwrap_or("").to_string(),
+                );
+            }
+        }
+    }
+    for comp in pending_cl_new {
+        let job = Job {
+            kind: JobKind::ClNew { comp: comp.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let mark = crate::wasm::capture_len();
+        crate::wasm::capture_job_begin();
+        match run_job(&isa, model, layouts, &job).0 {
+            Ok((_bytes, part)) => merge_output(&mut global, part),
+            Err(e) => {
+                crate::wasm::capture_truncate(mark);
+                global.cl_new_fallbacks.insert(
+                    comp.clone(),
+                    e.lines().next().unwrap_or("").to_string(),
+                );
+            }
+        }
+    }
+    for (fname, shim) in pending_plaincall {
+        let job = Job {
+            kind: JobKind::PlainCall { fname: fname.clone(), shim },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let mark = crate::wasm::capture_len();
+        crate::wasm::capture_job_begin();
+        match run_job(&isa, model, layouts, &job).0 {
+            Ok((_bytes, part)) => merge_output(&mut global, part),
+            Err(e) => {
+                crate::wasm::capture_truncate(mark);
+                global.plaincall_fallbacks.insert(
+                    fname.clone(),
                     e.lines().next().unwrap_or("").to_string(),
                 );
             }
@@ -17426,6 +17645,10 @@ fn compile_one_pure(
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -17992,6 +18215,10 @@ fn compile_one_action(
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18394,6 +18621,10 @@ fn compile_one_helper(
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18545,6 +18776,440 @@ fn compile_one_const(
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+
+/// Frontend-emitted `__cl_cl_new_<Comp>` definition
+/// (batch 6): synthesize the derive `cl_new` body as a
+/// struct literal from registration metadata (field
+/// class/shape/default/uninit/caller kind, batch 5b) and
+/// lower it as a synthetic plain-ABI function
+/// `(out, plain..., desc) -> i32` in the component's
+/// module. Init expressions mirror derive's `init_expr`
+/// exactly: plain params pass through, state/ghost take
+/// their default (or `Poison::uninit`), pending/next/
+/// caller construct empty/unbound, vec-shaped fields
+/// construct `Vec::new()`, array-shaped fields construct
+/// elementwise. Probe fields are an honest fallback
+/// (typed probe cells are runtime-owned until the probe
+/// batch); so is any synthesis/lowering failure — the
+/// stub shim (same name/ABI) still serves those.
+fn compile_one_cl_new(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp_name: &str,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let comp = model
+        .components
+        .get(comp_name)
+        .ok_or_else(|| format!("worker model: unknown component {comp_name}"))?
+        .clone();
+    if comp.is_generic {
+        return Err(format!("cl_new {comp_name}: generic component"));
+    }
+    let reg = comp
+        .registration
+        .clone()
+        .ok_or_else(|| {
+            format!(
+                "cl_new {comp_name}: no registration metadata ({})",
+                comp.registration_error.as_deref().unwrap_or("none")
+            )
+        })?;
+    let ctor_expr = |text: &str| -> syn::Expr {
+        syn::parse_str::<syn::Expr>(text).expect("ctor expr parses")
+    };
+    let shaped = |fd: &FieldDef, shape: &str, ctor: syn::Expr| -> Result<syn::Expr, String> {
+        match shape {
+            "single" => Ok(ctor),
+            "vec" => Ok(ctor_expr("Vec::new()")),
+            "array" => {
+                let n = match &fd.ty {
+                    Ty::Array(_, ArrayLen::Const(n)) => *n,
+                    _ => {
+                        return Err(format!(
+                            "cl_new {comp_name}: array field {} has no const length",
+                            fd.name
+                        ))
+                    }
+                };
+                let elems: syn::punctuated::Punctuated<syn::Expr, syn::token::Comma> =
+                    (0..n).map(|_| ctor.clone()).collect();
+                Ok(syn::Expr::Array(syn::ExprArray {
+                    attrs: Vec::new(),
+                    bracket_token: syn::token::Bracket::default(),
+                    elems,
+                }))
+            }
+            other => Err(format!("cl_new {comp_name}: unknown shape {other}")),
+        }
+    };
+    // Field assignments through `self` (= out): each
+    // statement reclaims its init temps, and no
+    // whole-component local is allocated (a large
+    // component would overflow the frame slot budget).
+    let mut stmts: Vec<syn::Stmt> = Vec::new();
+    for fd in &comp.fields {
+        let fr = reg
+            .fields
+            .iter()
+            .find(|f| f.name == fd.name)
+            .ok_or_else(|| format!("cl_new {comp_name}: field {} not registered", fd.name))?;
+        let init: syn::Expr = match fd.class {
+            FieldClass::Plain => ctor_expr(&fd.name),
+            FieldClass::State | FieldClass::Ghost => {
+                if fr.uninit {
+                    shaped(fd, &fr.shape, ctor_expr("Poison::uninit()"))?
+                } else {
+                    fr.default.clone().ok_or_else(|| {
+                        format!("cl_new {comp_name}: field {} has no default", fd.name)
+                    })?
+                }
+            }
+            FieldClass::Pending => {
+                let ctor = if fr.batch || matches!(fd.ty, Ty::PendingBatch(_, _)) {
+                    ctor_expr("PendingBatch::new()")
+                } else {
+                    ctor_expr("Pending::new()")
+                };
+                shaped(fd, &fr.shape, ctor)?
+            }
+            FieldClass::Next => shaped(fd, &fr.shape, ctor_expr("Next::new()"))?,
+            FieldClass::Caller => {
+                let ctor = match fr.caller_kind.as_deref() {
+                    Some("latency") => ctor_expr("LatencyCaller::unbound()"),
+                    Some("contract") => ctor_expr("ContractCaller::unbound()"),
+                    _ => ctor_expr("Caller::unbound()"),
+                };
+                shaped(fd, &fr.shape, ctor)?
+            }
+            FieldClass::Probe => {
+                return Err(format!(
+                    "cl_new {comp_name}: probe field {} is runtime-owned",
+                    fd.name
+                ))
+            }
+        };
+        let assign = syn::Expr::Assign(syn::ExprAssign {
+            attrs: Vec::new(),
+            left: Box::new(ctor_expr(&format!("self.{}", fd.name))),
+            eq_token: syn::token::Eq::default(),
+            right: Box::new(init),
+        });
+        stmts.push(syn::Stmt::Expr(assign, Some(syn::token::Semi::default())));
+    }
+    let plain: Vec<(String, Ty)> = comp
+        .fields
+        .iter()
+        .filter(|f| f.class == FieldClass::Plain)
+        .map(|f| (f.name.clone(), f.ty.clone()))
+        .collect();
+    let action = ActionDef {
+        name: "cl_new".to_string(),
+        kind: ActionKind::Callee,
+        self_kind: SelfKind::None,
+        args: plain,
+        ret: Ty::Unit,
+        body: syn::Block {
+            brace_token: syn::token::Brace::default(),
+            stmts,
+        },
+        body_info: None,
+        vis: syn::Visibility::Inherited,
+        sig: syn::parse_quote!(fn __cl_cl_new()),
+        line: 0,
+        col: 0,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
+    };
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("cl_new:{comp_name}"),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let fname = format!("__cl_cl_new_{comp_name}");
+    let mut fctx = FunctionBuilderContext::new();
+    compile_action_named(&mut module, &mut shared, &comp, &action, &mut fctx, &fname, true)
+        .map_err(|e| format!("cl_new {comp_name}: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+
+/// Frontend-emitted `__cl_plaincall_<mangled>_<method>`
+/// definition (batch 6): compile the generic plain-method
+/// body at one exact instantiation (const/type arguments
+/// bound in the synthetic component, signature already
+/// substituted at the call site). Failure is an honest
+/// fallback: the stub shim (same name, plain-call ABI
+/// `(0, args..., out, desc) -> i32`) still serves it —
+/// e.g. `O3Core::build` wiring bodies that use
+/// format!/bind-ref surface the frontend does not lower.
+fn compile_one_plaincall(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    fname: &str,
+    shim: &PlainCallShim,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    if shim.base.is_empty() {
+        return Err(format!("plaincall {fname}: no instantiation identity"));
+    }
+    let sd = model
+        .structs
+        .get(&shim.base)
+        .ok_or_else(|| format!("plaincall {fname}: unknown struct {}", shim.base))?
+        .clone();
+    let pm = model
+        .generic_plain_methods
+        .get(&(shim.base.clone(), shim.method.clone()))
+        .ok_or_else(|| {
+            format!("plaincall {fname}: no generic plain method {}::{}", shim.base, shim.method)
+        })?
+        .clone();
+    if pm.args.len() != shim.args.len() {
+        return Err(format!("plaincall {fname}: arity mismatch"));
+    }
+    let module_path = {
+        let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
+        if segs.len() >= 2 && segs[0] == "crate" {
+            segs[1..segs.len() - 1].to_vec()
+        } else if !segs.is_empty() {
+            segs[..segs.len() - 1].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let fields: Vec<FieldDef> = model
+        .structs
+        .get(&shim.mangled)
+        .map(|msd| msd.fields.clone())
+        .unwrap_or_else(|| sd.fields.clone());
+    let comp = ComponentDef {
+        name: shim.mangled.clone(),
+        module_path,
+        rust_path: sd.rust_path.clone(),
+        fields: fields
+            .iter()
+            .map(|f| FieldDef {
+                name: f.name.clone(),
+                ty: f.ty.clone(),
+                class: FieldClass::Plain,
+                probe_expr: None,
+                probe_target: None,
+            })
+            .collect(),
+        actions: Vec::new(),
+        synth: false,
+        rust_name: sd.rust_name.clone(),
+        is_generic: false,
+        generics: sd.generics.clone(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        const_param_types: Vec::new(),
+        const_args: sd
+            .const_params
+            .iter()
+            .cloned()
+            .zip(shim.const_args.iter().copied())
+            .map(|(n, v)| (n, Ty::Int(crate::types::IntTy::new(false, 64)), v))
+            .collect(),
+        type_args: sd
+            .type_params
+            .iter()
+            .cloned()
+            .zip(shim.type_args.iter().cloned())
+            .collect(),
+        method_kinds: Vec::new(),
+        registration: None,
+        registration_error: None,
+    };
+    let action = ActionDef {
+        name: pm.name.clone(),
+        kind: ActionKind::Callee,
+        self_kind: pm.self_kind,
+        args: pm
+            .args
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(shim.args.iter().cloned())
+            .collect(),
+        ret: shim.ret.clone(),
+        body: match &pm.body_info {
+            Some(info) if pm.body.stmts.is_empty() => info.materialize()?,
+            _ => pm.body.clone(),
+        },
+        body_info: pm.body_info.clone(),
+        vis: pm.vis.clone(),
+        sig: pm.sig.clone(),
+        line: pm.line,
+        col: pm.col,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
+    };
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("plaincall:{fname}"),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let mut fctx = FunctionBuilderContext::new();
+    compile_action_named(&mut module, &mut shared, &comp, &action, &mut fctx, fname, true)
+        .map_err(|e| format!("plaincall {fname}: {e}"))?;
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18710,6 +19375,10 @@ fn compile_one_plain_method(
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -18810,6 +19479,17 @@ enum JobKind {
     /// Synthetic const materialization (`__cl_const_*`),
     /// frontend-emitted from the initializer (batch 6).
     Const { key: String },
+    /// Synthetic `cl_new` construction (`__cl_cl_new_*`),
+    /// frontend-emitted from registration metadata
+    /// (batch 6).
+    ClNew { comp: String },
+    /// Generic plain-method instantiation
+    /// (`__cl_plaincall_*`), frontend-compiled from the
+    /// generic body at exact generic arguments (batch 6).
+    /// The shim record (base/method/args) is looked up in
+    /// the merged output by symbol at emit time; the job
+    /// carries it because workers re-parse the model.
+    PlainCall { fname: String, shim: PlainCallShim },
 }
 
 #[derive(Clone)]
@@ -18950,6 +19630,16 @@ fn run_job_once(
             part.const_compiled.insert(key.clone());
             Ok((bytes, part))
         }
+        JobKind::ClNew { comp } => {
+            let (bytes, mut part) = compile_one_cl_new(isa, model, layouts, comp)?;
+            part.cl_new_compiled.insert(comp.clone());
+            Ok((bytes, part))
+        }
+        JobKind::PlainCall { fname, shim } => {
+            let (bytes, mut part) = compile_one_plaincall(isa, model, layouts, fname, shim)?;
+            part.plaincall_compiled.insert(fname.clone());
+            Ok((bytes, part))
+        }
         JobKind::Instance { inst, fname } => {
             let h = find_helper_def(model, inst)
                 .ok_or_else(|| format!("worker model: unknown helper instance {}", inst.name))?;
@@ -19008,6 +19698,8 @@ fn run_job(
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
             JobKind::Pure { name } => format!("pure {name}"),
             JobKind::Const { key } => format!("const {key}"),
+            JobKind::ClNew { comp } => format!("cl_new {comp}"),
+            JobKind::PlainCall { fname, .. } => format!("plaincall {fname}"),
         };
         eprintln!(
             "job {:.4} {} stack={} ok={}",
@@ -19207,7 +19899,8 @@ struct Entry {
     wrapper: Option<(String, usize)>,
     /// (kind, name) fallback-set insertion on failure:
     /// 1 = action, 0 = plain method, 2 = derived rdy,
-    /// 3 = const materialization.
+    /// 3 = const materialization, 4 = cl_new,
+    /// 5 = plaincall instantiation.
     fallback: Option<(u8, String)>,
     warn_label: Option<String>,
     init: EntryInit,
@@ -19383,6 +20076,12 @@ impl EmitCtx<'_> {
                             3 => {
                                 self.global.const_fallbacks.insert(name, "forced fallback".to_string());
                             }
+                            4 => {
+                                self.global.cl_new_fallbacks.insert(name, "forced fallback".to_string());
+                            }
+                            5 => {
+                                self.global.plaincall_fallbacks.insert(name, "forced fallback".to_string());
+                            }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
                             }
@@ -19410,6 +20109,12 @@ impl EmitCtx<'_> {
                             }
                             3 => {
                                 self.global.const_fallbacks.insert(name, e.clone());
+                            }
+                            4 => {
+                                self.global.cl_new_fallbacks.insert(name, e.clone());
+                            }
+                            5 => {
+                                self.global.plaincall_fallbacks.insert(name, e.clone());
                             }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
@@ -19726,6 +20431,10 @@ pub fn emit_object(
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
         },
         expected_objects: FastSet::default(),
         objects_changed: false,
@@ -20054,7 +20763,26 @@ pub fn emit_object(
         })
         .cloned()
         .collect();
-    if pending_consts.is_empty() {
+    let pending_cl_new: Vec<String> = ec
+        .global
+        .cl_new_comps
+        .iter()
+        .filter(|k| {
+            !ec.global.cl_new_compiled.contains(*k)
+                && !ec.global.cl_new_fallbacks.contains_key(*k)
+        })
+        .cloned()
+        .collect();
+    let pending_plaincall: Vec<(String, PlainCallShim)> = ec.global
+        .plain_call_shims
+        .iter()
+        .filter(|(k, _)| {
+            !ec.global.plaincall_compiled.contains(*k)
+                && !ec.global.plaincall_fallbacks.contains_key(*k)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if pending_consts.is_empty() && pending_cl_new.is_empty() && pending_plaincall.is_empty() {
         break;
     }
     let mut entries: Vec<Entry> = Vec::new();
@@ -20088,8 +20816,64 @@ pub fn emit_object(
         });
     }
     ec.process(entries, false)?;
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in &pending_cl_new {
+        let obj_name = format!("model_cl_new_{}.o", safe_name(comp));
+        let ckey = cl_new_cache_key(&dep, model, comp);
+        let job = Job {
+            kind: JobKind::ClNew { comp: comp.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &ckey, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        };
+        entries.push(Entry {
+            fname: Some(obj_name),
+            key: Some(ckey),
+            job: Some(job),
+            fault_id: format!("cl_new:{comp}"),
+            wrapper: None,
+            fallback: Some((4, comp.clone())),
+            warn_label: Some(format!("cl_new fallback: {comp}")),
+            init,
+        });
     }
-    if timing { eprintln!("timing codegen helper-instances+consts: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    ec.process(entries, false)?;
+    let mut entries: Vec<Entry> = Vec::new();
+    for (fname, shim) in &pending_plaincall {
+        let obj_name = format!("model_plaincall_{}.o", safe_name(fname));
+        let ckey = plaincall_cache_key(&dep, model, fname, shim);
+        let job = Job {
+            kind: JobKind::PlainCall { fname: fname.clone(), shim: shim.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &ckey, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        };
+        entries.push(Entry {
+            fname: Some(obj_name),
+            key: Some(ckey),
+            job: Some(job),
+            fault_id: format!("plaincall:{fname}"),
+            wrapper: None,
+            fallback: Some((5, fname.clone())),
+            warn_label: Some(format!("plaincall fallback: {fname}")),
+            init,
+        });
+    }
+    ec.process(entries, false)?;
+    }
+    if timing { eprintln!("timing codegen helper-instances+consts+cl_new+plaincall: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     // Synthetic pure definitions (batch 2): one object per
     // recorded `__cl_bits_*` / `__cl_i128/u128_*` use. A

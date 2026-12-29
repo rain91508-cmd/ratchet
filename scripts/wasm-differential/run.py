@@ -435,25 +435,29 @@ def gen_shims(sidecar, L, overrides):
         elif ov and ov["kind"] == "noop_count":
             body = ("unsafe { wr64(at(COUNTER), rd64(at(COUNTER)) + 1); } "
                     + ("0" if returns else ""))
+        elif name == "ratchet_caller_unbound_into":
+            # Invented unbound caller: zeroed 16-byte handle
+            # (mirrors generic.mjs).
+            body = "unsafe { std::ptr::write_bytes(a0 as usize as *mut u8, 0, 16); }"
         elif name.startswith("__cl_cl_new_"):
-            # cl_new(plain-field args..., out, desc): zero the
-            # instance, copy each plain-field arg to its field
-            # offset (mirrors generic.mjs).
+            # cl_new(out, plain-field args..., desc) -> i32:
+            # zero the instance, copy each plain-field arg to
+            # its field offset (mirrors generic.mjs).
             comp = name[len("__cl_cl_new_"):]
             size = L.get(f"ty.s_{comp}.size", 0)
             sd = next((x for x in sidecar["runtime"]["structs"]
                        if x["name"] == comp), None)
             plain = [f for f in sd["fields"] if f["class"] == "Plain"] if sd else []
-            out_arg = f"a{len(plain)}"
+            out_arg = "a0"
             stmts = [f"std::ptr::write_bytes({out_arg} as usize as *mut u8, 0, {size});"]
             for i, f in enumerate(plain):
                 off = L.get(f"ty.s_{comp}.f.{f['name']}.off")
                 fsize = L.get(f"ty.{f['ty_key']}.size", 0)
                 if off is not None and fsize:
                     stmts.append(
-                        f"std::ptr::copy_nonoverlapping(a{i} as usize as *const u8, "
+                        f"std::ptr::copy_nonoverlapping(a{i + 1} as usize as *const u8, "
                         f"({out_arg} as usize as *mut u8).add({off}), {fsize});")
-            body = "unsafe { " + " ".join(stmts) + " }"
+            body = "unsafe { " + " ".join(stmts) + " } 0"
         elif (m := match_key(L, name, "caller", ["try_call", "call", "rdy"])):
             key, op = m
             opn = ["try_call", "call", "rdy"].index(op)
@@ -461,6 +465,20 @@ def gen_shims(sidecar, L, overrides):
             outp = "a2 as usize as *mut u8" if len(a) > 2 else "std::ptr::null_mut()"
             body = (f"unsafe {{ caller_op(a0 as usize as *const u8, {arg}, {outp}, "
                     f"{L[f'ty.{key}.arg_size']}, {L[f'ty.{key}.ret_size']}, {opn}) }}")
+        elif name.startswith("__cl_vec_new_") or name.startswith("__cl_vec_push_"):
+            # Invented Vec header {ptr, cap, len} (mirrors
+            # generic.mjs): new zeroes it; push appends when
+            # a buffer exists.
+            if name.startswith("__cl_vec_new_"):
+                body = "unsafe { std::ptr::write_bytes(a0 as usize as *mut u8, 0, 24); }"
+            else:
+                key = name[len("__cl_vec_push_"):]
+                esize = L.get(f"ty.{key[2:]}.size", 0)
+                body = ("unsafe { let buf = rd64(a0 as usize as *const u8); "
+                        "let len = rd64((a0 as usize as *const u8).add(16)); "
+                        f"if buf != 0 && {esize} != 0 {{ std::ptr::copy_nonoverlapping("
+                        f"a1 as usize as *const u8, (buf as usize as *mut u8).add(len as usize * {esize}), {esize}); }} "
+                        "wr64((a0 as usize as *mut u8).add(16), len + 1); }")
         elif (m := match_key(L, name, "vec", ["len", "data", "clear"])):
             op = m[1]
             if op == "len":

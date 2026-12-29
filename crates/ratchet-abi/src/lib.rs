@@ -519,6 +519,21 @@ pub unsafe extern "C" fn ratchet_sim_new() -> *mut Sim {
     Box::into_raw(Box::new(Sim::new()))
 }
 
+/// Write an unbound caller handle (16/8 `{inner, epoch}`,
+/// batch 6 transitional form) into `out`. Every
+/// `Caller<A, R>` / `LatencyCaller<A, R>` /
+/// `ContractCaller<M>` has this layout and `CallerInner`
+/// size is independent of `A`/`R` (all fields are
+/// `Rc`/`Option`/`Vec`), so one type-erased constructor
+/// serves every caller type until the arena binding
+/// table replaces `CallerInner` (batch 5c/6).
+#[no_mangle]
+pub unsafe extern "C" fn ratchet_caller_unbound_into(out: *mut u8) {
+    if !out.is_null() {
+        ptr::write(out as *mut Caller<(), ()>, Caller::unbound());
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ratchet_sim_new_into(out: *mut u8) {
     if !out.is_null() {

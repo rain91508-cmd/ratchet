@@ -4918,6 +4918,11 @@ fn cl_new_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
     // field defaults stay in the derive expansion.
     let mut s = String::new();
     for cname in &cg.cl_new_comps {
+        // Batch 6: frontend-compiled cl_new needs no shim;
+        // only honest fallbacks keep the stub definition.
+        if cg.cl_new_compiled.contains(cname) {
+            continue;
+        }
         let Some(comp) = model.components.get(cname) else { continue };
         if comp.is_generic {
             continue;
@@ -4939,10 +4944,10 @@ fn cl_new_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             ));
             call_args.push(format!("a{i}"));
         }
-        params.push("out: *mut u8".to_string());
+        params.insert(0, "out: *mut u8".to_string());
         params.push("_desc: *const u8".to_string());
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_cl_new_{cname}({}) {{\n    {}\n    let r = {}::cl_new({});\n    unsafe {{ std::ptr::write(out as *mut {cty}, r); }}\n}}\n\n",
+            "#[no_mangle]\npub extern \"C\" fn __cl_cl_new_{cname}({}) -> i32 {{\n    {}\n    let r = {}::cl_new({});\n    unsafe {{ std::ptr::write(out as *mut {cty}, r); }}\n    0\n}}\n\n",
             params.join(", "),
             lets.join("\n    "),
             expr_type_path(&cty),
@@ -4959,6 +4964,11 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
     // generic arguments were validated at the call site.
     let mut s = String::new();
     for (fname, shim) in &cg.plain_call_shims {
+        // Batch 6: frontend-compiled plaincall bodies need
+        // no shim; only honest fallbacks keep it.
+        if cg.plaincall_compiled.contains(fname) {
+            continue;
+        }
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         let mut lets = vec!["let _ = self_ptr;".to_string()];
         let mut call_args = Vec::new();
@@ -5006,7 +5016,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
             format!("    let r = {call};\n    let r = {conv};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn {fname}({}) {{\n{}\n{}\n}}\n\n",
+            "#[no_mangle]\npub extern \"C\" fn {fname}({}) -> i32 {{\n{}\n{}\n    0\n}}\n\n",
             params.join(", "),
             lets.join("\n    "),
             body
@@ -5790,11 +5800,6 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_mut_slice_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut [{et}] = &mut *(src as *mut {rty}); std::ptr::write(out as *mut &mut [{et}], s); }}\n}}\n\n"
                 ));
             }
-            "caller_unbound" => {
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_caller_unbound_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, <{rty}>::unbound()); }}\n}}\n\n"
-                ));
-            }
             "vec_new" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::vec::Vec::new()); }}\n}}\n\n"
@@ -5946,7 +5951,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 29;
+const STUB_SIGNATURE_VERSION: u64 = 31;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -7169,6 +7174,14 @@ fn runtime_abi_sidecar(
             .sum::<usize>(),
         "contracts": contracts.len(),
     });
+    let construction_summary = serde_json::json!({
+        "const_compiled": cg.const_compiled.len(),
+        "const_fallbacks": cg.const_fallbacks,
+        "cl_new_compiled": cg.cl_new_compiled.len(),
+        "cl_new_fallbacks": cg.cl_new_fallbacks,
+        "plaincall_compiled": cg.plaincall_compiled.len(),
+        "plaincall_fallbacks": cg.plaincall_fallbacks,
+    });
     let action_summary = serde_json::json!({
         "actions": actions.len(),
         "callees": actions.iter().filter(|a| a["kind"] == "callee").count(),
@@ -7202,6 +7215,7 @@ fn runtime_abi_sidecar(
         "components": components,
         "contracts": contracts,
         "registration_summary": registration_summary,
+        "construction_summary": construction_summary,
     })
 }
 
@@ -8386,7 +8400,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 52;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 54;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
