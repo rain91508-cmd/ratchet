@@ -76,6 +76,13 @@ sequences need them; drivers spawned in `run()` exist from Main on.
 - **One external caller per callee.** Two masters driving one slave share
   caller clones (same inner); a second distinct caller bound to the same
   callee is an elaboration error. Rebinding a tapped caller is a hard error.
+- **Reactive/quiescence:** `spawn_reactive_responder` +
+  `spawn_backpressure_sink` with `DelayPattern` stalls;
+  `QuiescenceTracker` objection holds phase until outstanding=0.
+  Killable sequences + weighted arbitration; captured-data temporal
+  assertions; transition/N-way coverage with JSON merge. Details in
+  `references/stimulus-coverage.md`; tests `tests/uvm_*2.rs`,
+  `tests/uvm_reactive.rs`.
 - **Scoreboards buffer both sides.** Actual may arrive before expected
   (bypass paths); use `Scoreboard` (in-order) or `TaggedScoreboard`
   (out-of-order by key), feed expected from a tap/predictor, call

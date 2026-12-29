@@ -65,7 +65,7 @@ fn ty_has_param(ty: &Ty) -> bool {
             ty_has_param(a) || ty_has_param(r)
         }
         Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
-        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        Ty::EnumInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
         _ => false,
     }
 }
@@ -257,7 +257,11 @@ fn subst_canonical(
             ts.iter().map(s).collect(),
             cs.iter().map(|c| len(c, const_map)).collect(),
         ),
-        Ty::EnumInst(n, ts) => Ty::EnumInst(n.clone(), ts.iter().map(s).collect()),
+        Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
+            n.clone(),
+            ts.iter().map(s).collect(),
+            cs.iter().map(|c| len(c, const_map)).collect(),
+        ),
         _ => ty.clone(),
     }
 }
@@ -616,7 +620,7 @@ impl<'m> Canon<'m> {
                     .collect();
                 self.tagged(variants, ed.discriminants.clone())
             }
-            Ty::EnumInst(name, ts) => {
+            Ty::EnumInst(name, ts, _) => {
                 let ed = self
                     .model
                     .enums
@@ -912,7 +916,7 @@ fn canonical_field_values(
                     }
                 }
             }
-            Ty::Enum(_) | Ty::EnumInst(_, _) => {
+            Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
                 if let Some(l) = &layout {
                     for v in &l.variants {
                         put(
@@ -1080,7 +1084,7 @@ impl LayoutPlan {
                     Ty::Tuple(es) => {
                         es.iter().any(|e| has_unknown_handle(model, e))
                     }
-                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                         ts.iter().any(|t| has_unknown_handle(model, t))
                     }
                     _ => false,
@@ -1116,7 +1120,7 @@ impl LayoutPlan {
                     add_ty(model, o, types, order);
                     add_ty(model, e, types, order);
                 }
-                Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                     for t in ts {
                         add_ty(model, t, types, order);
                     }
@@ -1217,7 +1221,7 @@ impl LayoutPlan {
                         has_handle_or_opaque(k) || has_handle_or_opaque(v)
                     }
                     Ty::Tuple(es) => es.iter().any(has_handle_or_opaque),
-                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                         ts.iter().any(has_handle_or_opaque)
                     }
                     _ => false,
@@ -1263,7 +1267,7 @@ impl LayoutPlan {
                             collect_opaque(e, out);
                         }
                     }
-                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                    Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                         for t in ts {
                             collect_opaque(t, out);
                         }
@@ -1478,7 +1482,7 @@ impl LayoutPlan {
                         }
                     }
                 }
-                Ty::Enum(name) | Ty::EnumInst(name, _) => {
+                Ty::Enum(name) | Ty::EnumInst(name, _, _) => {
                     push(
                         format!("{prefix}.size"),
                         format!("std::mem::size_of::<{rty}>()"),
@@ -1895,9 +1899,27 @@ fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bo
             format!("{base}<{}>", parts.join(", "))
         }
         Ty::Enum(n) => enum_rust_path(n),
-        Ty::EnumInst(n, ts) => {
-            let parts: Vec<String> = ts.iter().map(|t| rust_type_inner(t, structs, canonical)).collect();
-            format!("{}<{}>", enum_rust_path(n), parts.join(", "))
+        Ty::EnumInst(n, ts, cs) => {
+            // Interleave type/const args in declaration
+            // order is unavailable here; model enums are
+            // const-only or type-only in practice, and
+            // rust_type is only rendered for concrete
+            // instantiations. Const args must render or
+            // the stub layout expr is E0107
+            // (PredHandle<> / L1CPredHandle<>).
+            let mut parts: Vec<String> =
+                ts.iter().map(|t| rust_type_inner(t, structs, canonical)).collect();
+            for c in cs {
+                parts.push(match c {
+                    crate::types::ArrayLen::Const(v) => v.to_string(),
+                    crate::types::ArrayLen::Param(p) => p.clone(),
+                });
+            }
+            if parts.is_empty() {
+                enum_rust_path(n)
+            } else {
+                format!("{}<{}>", enum_rust_path(n), parts.join(", "))
+            }
         }
         Ty::Param(n) => n.clone(),
         Ty::Array(e, len) => {

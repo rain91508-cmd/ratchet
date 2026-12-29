@@ -113,7 +113,7 @@ const MANIFEST_VERSION: u32 = 8;
 // 53: canonical tuple destructure rewriting in retained
 // bodies (tuple args, pure-ret tuples, container-of-tuple
 // for loops; stub text changes under the same hashes).
-const STUB_MODULE_CACHE_VERSION: &str = "56";
+const STUB_MODULE_CACHE_VERSION: &str = "63";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2332,7 +2332,7 @@ fn ty_has_param(ty: &Ty) -> bool {
             ty_has_param(a) || ty_has_param(r)
         }
         Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
-        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        Ty::EnumInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
         _ => false,
     }
 }
@@ -2604,7 +2604,7 @@ fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
         Ty::StructInst(n, ts, _) => {
             !model.structs.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
         }
-        Ty::EnumInst(n, ts) => {
+        Ty::EnumInst(n, ts, _) => {
             !model.enums.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
         }
         Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) | Ty::Option(e)
@@ -3500,6 +3500,134 @@ fn conv_expr(expr: &str, ty: &Ty, to_canon: bool, model: &Model) -> String {
     }
 }
 
+
+/// Retained inherent method on a component / enum /
+/// generic struct whose std signature mentions
+/// Option/Result/tuple/container types: the body is
+/// canonicalized (fields are canonical), so run it in a
+/// closure returning the canonical type and convert
+/// args/return at the boundary, keeping the public std
+/// signature (Nova PL2CacheCL::peek_fresh returning
+/// Option<(..)>; canonicalizing the sig itself breaks
+/// stub callers/tests expecting std tuples).
+fn canon_boundary_eligible(
+    f: &syn::ImplItemFn,
+    owner: &str,
+    model: &Model,
+) -> bool {
+    let mname = f.sig.ident.to_string();
+    let pm = model
+        .plain_methods
+        .get(&(owner.to_string(), mname.clone()))
+        .or_else(|| {
+            model
+                .generic_plain_methods
+                .get(&(owner.to_string(), mname.clone()))
+        });
+    let Some(pm) = pm else { return false };
+    if f.sig.constness.is_some()
+        || f.sig.asyncness.is_some()
+        || f.sig.unsafety.is_some()
+        || !f.sig.generics.params.is_empty()
+        || (!ty_needs_conv(&pm.ret)
+            && !pm.args.iter().any(|(_, t)| ty_needs_conv(t)))
+    {
+        return false;
+    }
+    let mut arg_idx = 0usize;
+    for input in &f.sig.inputs {
+        let syn::FnArg::Typed(pt) = input else { continue };
+        let aty = pm.args.get(arg_idx).map(|(_, t)| t.clone());
+        arg_idx += 1;
+        let Some(aty) = aty else { continue };
+        if !ty_needs_conv(&aty) {
+            continue;
+        }
+        if !matches!(&*pt.pat, syn::Pat::Ident(_))
+            || matches!(&*pt.ty, syn::Type::Reference(_))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn wrap_canon_boundary(
+    f: &mut syn::ImplItemFn,
+    std_sig: syn::Signature,
+    owner: &str,
+    model: &Model,
+) {
+    let mname = f.sig.ident.to_string();
+    let pm = model
+        .plain_methods
+        .get(&(owner.to_string(), mname.clone()))
+        .or_else(|| {
+            model
+                .generic_plain_methods
+                .get(&(owner.to_string(), mname.clone()))
+        });
+    let Some(pm) = pm else {
+        f.sig = std_sig;
+        return;
+    };
+    if f.sig.constness.is_some()
+        || f.sig.asyncness.is_some()
+        || f.sig.unsafety.is_some()
+        || !f.sig.generics.params.is_empty()
+        || (!ty_needs_conv(&pm.ret)
+            && !pm.args.iter().any(|(_, t)| ty_needs_conv(t)))
+    {
+        f.sig = std_sig;
+        return;
+    }
+    // Arg shadows: std -> canonical for simple ident args.
+    let mut prelude = String::new();
+    let mut arg_idx = 0usize;
+    for input in &std_sig.inputs {
+        let syn::FnArg::Typed(pt) = input else { continue };
+        let aty = pm.args.get(arg_idx).map(|(_, t)| t.clone());
+        arg_idx += 1;
+        let Some(aty) = aty else { continue };
+        if !ty_needs_conv(&aty) {
+            continue;
+        }
+        let syn::Pat::Ident(pi) = &*pt.pat else {
+            f.sig = std_sig;
+            return;
+        };
+        if matches!(&*pt.ty, syn::Type::Reference(_)) {
+            f.sig = std_sig;
+            return;
+        }
+        let name = pi.ident.to_string();
+        let conv = conv_expr(&name, &aty, true, model);
+        prelude.push_str(&format!("let {name} = {conv};\n"));
+    }
+    let canon_ret = match &f.sig.output {
+        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string(),
+        syn::ReturnType::Default => "()".to_string(),
+    };
+    let body = f.block.to_token_stream().to_string();
+    let ret_conv = if pm.ret.is_unit() {
+        "__cl_ret".to_string()
+    } else {
+        conv_expr("__cl_ret", &pm.ret, false, model)
+    };
+    let wrapped = format!(
+        "{{ {prelude} let __cl_ret: {canon_ret} = (|| -> {canon_ret} {body})(); {ret_conv} }}"
+    );
+    match syn::parse_str::<syn::Block>(&wrapped) {
+        Ok(block) => {
+            f.block = block;
+            f.sig = std_sig;
+        }
+        Err(_) => {
+            f.sig = std_sig;
+        }
+    }
+}
+
 fn emit_source_item(
     item: &syn::Item,
     model: &Model,
@@ -3728,9 +3856,79 @@ fn emit_source_item(
         }
         syn::Item::Impl(imp) => {
             let mut patched = imp.clone();
+            // Inherent impl on a component / enum / generic
+            // struct: the retained generic body is
+            // canonicalized (constructors/patterns become
+            // ClOpt/ClRes/ClTuple); wrap_canon_boundary
+            // converts at the std signature boundary — a
+            // std `Option<..>` return against a
+            // `ClOpt::Some(..)` body is E0308 (Nova
+            // PL2CacheCL::peek_fresh). Plain
+            // non-generic structs keep std sigs:
+            // patch_plain_impl shims compiled bodies and
+            // converts at the boundary.
+            let canon_sig = imp.trait_.is_none()
+                && match &*imp.self_ty {
+                    syn::Type::Path(tp) => tp
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| {
+                            let n = seg.ident.to_string();
+                            model.components.contains_key(&n)
+                                || model.enums.contains_key(&n)
+                                || model
+                                    .structs
+                                    .get(&n)
+                                    .map(|s| s.is_generic)
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
+            let owner_name = match &*imp.self_ty {
+                syn::Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            if canon_sig {
+                rewrite_canon_type(&mut patched.self_ty);
+                rewrite_canon_generics(&mut patched.generics);
+                for ii in &mut patched.items {
+                    match ii {
+                        syn::ImplItem::Const(c) => {
+                            rewrite_canon_type(&mut c.ty);
+                            rewrite_canon_expr(&mut c.expr);
+                        }
+                        syn::ImplItem::Type(t) => rewrite_canon_type(&mut t.ty),
+                        _ => {}
+                    }
+                }
+            }
             for ii in &mut patched.items {
                 if let syn::ImplItem::Fn(f) = ii {
-                    rewrite_canon_body_sig(&mut f.block, Some(&f.sig.clone()), Some(model));
+                    if canon_sig
+                        && canon_boundary_eligible(f, &owner_name, model)
+                    {
+                        let std_sig = f.sig.clone();
+                        rewrite_canon_sig(&mut f.sig);
+                        rewrite_canon_body_sig(
+                            &mut f.block,
+                            Some(&f.sig.clone()),
+                            Some(model),
+                        );
+                        wrap_canon_boundary(f, std_sig, &owner_name, model);
+                    } else {
+                        rewrite_canon_body_sig(
+                            &mut f.block,
+                            Some(&f.sig.clone()),
+                            Some(model),
+                        );
+                    }
                 }
             }
             if patched.trait_.is_some() {
@@ -3765,13 +3963,18 @@ fn emit_source_item(
                     if let Some(seg) = tp.path.segments.last() {
                         let n = seg.ident.to_string();
                         let has_struct_item = index.struct_item_names.contains(&n);
-                        if !model.structs.contains_key(&n) && !has_struct_item {
+                        let is_enum = model.enums.contains_key(&n);
+                        if !model.structs.contains_key(&n) && !has_struct_item && !is_enum {
                             return Ok(());
                         }
                         if model.components.contains_key(&n) && component_has_missing(model, &n) {
                             return Ok(());
                         }
-                        if !model.components.contains_key(&n) {
+                        // Enum inherent impls (Nova
+                        // CPredEngine::from_u8) are retained
+                        // as-is; patch_plain_impl shims only
+                        // plain structs.
+                        if !model.components.contains_key(&n) && !is_enum {
                             patch_plain_impl(&mut patched, &n, model, cg);
                         }
                     }
@@ -4538,19 +4741,27 @@ fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> Res
     })
 }
 
+/// Split-crate stub rendering re-exports and references
+/// model items across crate boundaries, so every
+/// non-public visibility (`pub(super)`, `pub(crate)`,
+/// private) widens to `pub` in the emitted stub: a
+/// `pub(super)` payload type (Nova `ClearBankCheck`)
+/// otherwise fails E0603/E0616 in the importing and
+/// layout crates. The stub is generated code; widening
+/// changes no layout or semantics.
 fn widen_fields_vis(fields: &mut syn::Fields) {
     match fields {
         syn::Fields::Named(named) => {
             for f in &mut named.named {
-                if matches!(f.vis, syn::Visibility::Inherited) {
-                    f.vis = syn::parse_quote!(pub(crate));
+                if !matches!(f.vis, syn::Visibility::Public(_)) {
+                    f.vis = syn::parse_quote!(pub);
                 }
             }
         }
         syn::Fields::Unnamed(unnamed) => {
             for f in &mut unnamed.unnamed {
-                if matches!(f.vis, syn::Visibility::Inherited) {
-                    f.vis = syn::parse_quote!(pub(crate));
+                if !matches!(f.vis, syn::Visibility::Public(_)) {
+                    f.vis = syn::parse_quote!(pub);
                 }
             }
         }
@@ -4561,118 +4772,69 @@ fn widen_fields_vis(fields: &mut syn::Fields) {
 fn widen_item_vis(item: &mut syn::Item) {
     match item {
         syn::Item::Fn(f) => {
-            if matches!(f.vis, syn::Visibility::Inherited) {
-                f.vis = syn::parse_quote!(pub(crate));
+            if !matches!(f.vis, syn::Visibility::Public(_)) {
+                f.vis = syn::parse_quote!(pub);
             }
         }
         syn::Item::Struct(s) => {
-            if matches!(s.vis, syn::Visibility::Inherited) {
-                s.vis = syn::parse_quote!(pub(crate));
+            if !matches!(s.vis, syn::Visibility::Public(_)) {
+                s.vis = syn::parse_quote!(pub);
             }
             widen_fields_vis(&mut s.fields);
         }
         syn::Item::Enum(e) => {
-            if matches!(e.vis, syn::Visibility::Inherited) {
-                e.vis = syn::parse_quote!(pub(crate));
+            if !matches!(e.vis, syn::Visibility::Public(_)) {
+                e.vis = syn::parse_quote!(pub);
             }
+            // Variant fields inherit the enum's visibility;
+            // a qualifier there is E0449.
         }
         syn::Item::Const(c) => {
-            if matches!(c.vis, syn::Visibility::Inherited) {
-                c.vis = syn::parse_quote!(pub(crate));
+            if !matches!(c.vis, syn::Visibility::Public(_)) {
+                c.vis = syn::parse_quote!(pub);
             }
         }
         syn::Item::Type(t) => {
-            if matches!(t.vis, syn::Visibility::Inherited) {
-                t.vis = syn::parse_quote!(pub(crate));
+            if !matches!(t.vis, syn::Visibility::Public(_)) {
+                t.vis = syn::parse_quote!(pub);
             }
         }
         syn::Item::Trait(t) => {
-            if matches!(t.vis, syn::Visibility::Inherited) {
-                t.vis = syn::parse_quote!(pub(crate));
+            if !matches!(t.vis, syn::Visibility::Public(_)) {
+                t.vis = syn::parse_quote!(pub);
             }
         }
         syn::Item::Use(u) => {
             // Child modules may re-import through a parent's
             // private `use` (`use super::BANK_BYTE_EMPTY`);
             // after the split that crosses crates.
-            if matches!(u.vis, syn::Visibility::Inherited) {
-                u.vis = syn::parse_quote!(pub(crate));
+            if !matches!(u.vis, syn::Visibility::Public(_)) {
+                u.vis = syn::parse_quote!(pub);
             }
         }
         syn::Item::Impl(imp) => {
             if imp.trait_.is_none() {
                 for ii in &mut imp.items {
                     if let syn::ImplItem::Fn(f) = ii {
-                        if matches!(f.vis, syn::Visibility::Inherited) {
-                            f.vis = syn::parse_quote!(pub(crate));
+                        if !matches!(f.vis, syn::Visibility::Public(_)) {
+                            f.vis = syn::parse_quote!(pub);
                         }
                     }
                 }
             }
         }
-        syn::Item::Mod(m) => {
-            if let Some((_, items)) = &mut m.content {
-                for it in items.iter_mut() {
-                    widen_item_vis(it);
-                }
-            }
-        }
+        syn::Item::Mod(m) => widen_module_vis(m),
         _ => {}
     }
 }
 
 fn widen_module_vis(m: &mut syn::ItemMod) {
+    if !matches!(m.vis, syn::Visibility::Public(_)) {
+        m.vis = syn::parse_quote!(pub);
+    }
     if let Some((_, items)) = &mut m.content {
         for it in items.iter_mut() {
-            match it {
-                syn::Item::Fn(f) => {
-                    if matches!(f.vis, syn::Visibility::Inherited) {
-                        f.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Impl(imp) => {
-                    for ii in &mut imp.items {
-                        if let syn::ImplItem::Fn(f) = ii {
-                            if matches!(f.vis, syn::Visibility::Inherited) {
-                                f.vis = syn::parse_quote!(pub(crate));
-                            }
-                        }
-                    }
-                }
-                syn::Item::Struct(s) => {
-                    if matches!(s.vis, syn::Visibility::Inherited) {
-                        s.vis = syn::parse_quote!(pub(crate));
-                    }
-                    widen_fields_vis(&mut s.fields);
-                }
-                syn::Item::Enum(e) => {
-                    if matches!(e.vis, syn::Visibility::Inherited) {
-                        e.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Const(c) => {
-                    if matches!(c.vis, syn::Visibility::Inherited) {
-                        c.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Type(t) => {
-                    if matches!(t.vis, syn::Visibility::Inherited) {
-                        t.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Trait(t) => {
-                    if matches!(t.vis, syn::Visibility::Inherited) {
-                        t.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Use(u) => {
-                    if matches!(u.vis, syn::Visibility::Inherited) {
-                        u.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-                syn::Item::Mod(nested) => widen_module_vis(nested),
-                _ => {}
-            }
+            widen_item_vis(it);
         }
     }
 }
@@ -5312,7 +5474,7 @@ fn concrete_ty_ok(model: &Model, ty: &Ty) -> bool {
                 && cs.iter().all(|c| matches!(c, crate::types::ArrayLen::Const(_)))
         }
         Ty::Enum(n) => model.enums.contains_key(n),
-        Ty::EnumInst(n, ts) => {
+        Ty::EnumInst(n, ts, _) => {
             model.enums.contains_key(n) && ts.iter().all(|t| concrete_ty_ok(model, t))
         }
         Ty::CompHandle(n) => {
@@ -5468,11 +5630,12 @@ fn subst_concrete_ty(
 ) -> Ty {
     let base = crate::model::subst_ty(ty, type_map, const_map);
     match &base {
-        Ty::EnumInst(n, ts) => Ty::EnumInst(
+        Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
             n.clone(),
             ts.iter()
                 .map(|t| subst_concrete_ty(t, type_map, const_map))
                 .collect(),
+            cs.clone(),
         ),
         Ty::Box(e) => Ty::Box(Box::new(subst_concrete_ty(e, type_map, const_map))),
         Ty::VecDeque(e) => {
@@ -5566,6 +5729,27 @@ fn concrete_wrappers(
     // does not express.
     for (fname, shim) in &cg.plain_call_shims {
         if shim.generic_method {
+            continue;
+        }
+        // Seeded TB entry methods with a self receiver
+        // (O3CoreBareMetalTb::commit_pc(&self), ...) have
+        // no associated-fn call form; the concrete
+        // wrapper would omit the receiver (E0061). Their
+        // compiled plaincall objects serve NO_STUB/wasm;
+        // the stub typed method serves rustc.
+        let self_kind = model
+            .generic_plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+            .or_else(|| {
+                model
+                    .plain_methods
+                    .get(&(shim.base.clone(), shim.method.clone()))
+            })
+            .map(|pm| pm.self_kind);
+        if matches!(
+            self_kind,
+            Some(SelfKind::Ref | SelfKind::MutRef | SelfKind::Value)
+        ) {
             continue;
         }
         let Some(rest) = shim.call_expr.strip_prefix("crate::") else {
@@ -5770,7 +5954,7 @@ fn concrete_wrappers(
             | Ty::LatencyCaller(a, r)
             | Ty::HashMap(a, r)
             | Ty::Result(a, r) => ty_contains_ref(a) || ty_contains_ref(r),
-            Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+            Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                 ts.iter().any(ty_contains_ref)
             }
             _ => false,
@@ -6973,7 +7157,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 51;
+const STUB_SIGNATURE_VERSION: u64 = 52;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -9797,7 +9981,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 65;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 73;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

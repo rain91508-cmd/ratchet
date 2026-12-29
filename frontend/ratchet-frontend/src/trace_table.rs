@@ -118,7 +118,7 @@ fn flattenable(model: &Model, ty: &Ty, depth: usize) -> bool {
             .get(name)
             .map(|ed| ed.cl_trace)
             .unwrap_or(false),
-        Ty::EnumInst(name, _) => model
+        Ty::EnumInst(name, _, _) => model
             .enums
             .get(name)
             .map(|ed| ed.cl_trace)
@@ -248,7 +248,7 @@ fn leaves_for(
             }
             Ok(out)
         }
-        Ty::Enum(_) | Ty::EnumInst(_, _) => {
+        Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
             let (ed_name, variants) = enum_variants(model, ty)?;
             let lay = canonical_layout_of(model, ty)?;
             let n = variants.len();
@@ -401,7 +401,7 @@ fn enum_variants(
 ) -> Result<(String, Vec<(String, Vec<(String, Ty)>)>), String> {
     let (name, ts): (&str, &[Ty]) = match ty {
         Ty::Enum(n) => (n, &[]),
-        Ty::EnumInst(n, ts) => (n, ts),
+        Ty::EnumInst(n, ts, _) => (n, ts),
         _ => return Err(format!("not an enum type `{}`", ty.key())),
     };
     let ed = model

@@ -90,6 +90,19 @@ export class RatchetHost {
     this.layouts = this.computeLayouts();
     this.descPtr = this.alloc(this.runtime.layout_fields.length * 8, 8);
     this.writeLayoutTable();
+    // Sidecar sections only needed to build the layout
+    // table / descriptor maps: drop them so a Nova-scale
+    // sidecar (34 MB JSON; types/structs/layout_fields
+    // dominate) does not stay resident through wasm
+    // compilation, the memory peak of a JS run.
+    for (const k of ['types', 'structs', 'enums', 'layout_fields',
+                     'actions', 'consts']) {
+      delete this.runtime[k];
+    }
+    for (const k of ['export_sigs', 'exports', 'layouts',
+                     'op_histogram']) {
+      delete sidecar[k];
+    }
   }
 
   // ---- memory helpers ----
