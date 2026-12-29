@@ -1502,6 +1502,11 @@ fn check_call_target(func: &Expr) -> Option<Error> {
                 let (ty, ctor) = (&segs[segs.len() - 2], segs[segs.len() - 1].as_str());
                 if (ty == "PendingBatch" && matches!(ctor, "new" | "default"))
                     || (ty == "Poison" && ctor == "uninit")
+                    // ProbeVal<T> construction (spec §1 probe
+                    // payload): stamping a tag is write-only
+                    // plain-data construction; the read
+                    // (.probe_value()) is banned by name below.
+                    || (ty == "ProbeVal" && matches!(ctor, "new" | "default" | "from"))
                     || (ty == "Default" && ctor == "default")
                 {
                     return None;
@@ -2272,6 +2277,24 @@ impl Deriver {
         match expr {
             Expr::MethodCall(mc) => {
                 let op = mc.method.to_string();
+                // Probe payload read ban (spec §1): .probe_value()
+                // is the one ProbeVal<T> extraction and is
+                // testbench-only, banned by name in every checked
+                // body (the name is distinct so Pending/Poison/
+                // Option .get() stay legal). Writing/propagating
+                // a ProbeVal and wrapping_add/wrapping_sub
+                // transforms stay legal; they expose nothing.
+                if op == "probe_value" {
+                    self.errors.push(Error::new_spanned(
+                        expr,
+                        "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code (ProbeVal::new, propagation, wrapping_add/wrapping_sub) and is read from testbench code only",
+                    ));
+                    self.walk_expr(&mc.receiver, false);
+                    for arg in &mc.args {
+                        self.walk_expr(arg, false);
+                    }
+                    return;
+                }
                 // Interface-only access (§3): borrowing a subcomponent
                 // (or reading its identity / bound state) inside an
                 // action is a direct cross-component dependency the
@@ -3532,10 +3555,42 @@ const SYNTH_BANNED_TYPES: &[&str] = &["usize", "isize", "f32", "f64", "char"];
 
 fn synth_banned_in(tokens: &TokenStream2) -> Option<String> {
     fn scan(ts: &TokenStream2) -> Option<String> {
-        for tt in ts.clone() {
+        let mut it = ts.clone().into_iter().peekable();
+        while let Some(tt) = it.next() {
             match tt {
                 proc_macro2::TokenTree::Ident(id) => {
                     let s = id.to_string();
+                    // ProbeVal<T> (spec §1 probe payload) is
+                    // zero-width/excluded: its inner type is
+                    // not synth storage, so usize/float tags
+                    // do not trip the ban. Skip the <...> group.
+                    if s == "ProbeVal" {
+                        if matches!(it.peek(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '<') {
+                            let mut depth = 0i32;
+                            for tt in it.by_ref() {
+                                match tt {
+                                    proc_macro2::TokenTree::Punct(p) if p.as_char() == '<' => {
+                                        depth += 1
+                                    }
+                                    proc_macro2::TokenTree::Punct(p) if p.as_char() == '>' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    proc_macro2::TokenTree::Punct(p)
+                                        if p.as_char() == '-' =>
+                                    {
+                                        // `->` inside: the `>` is not
+                                        // a generic close.
+                                        depth += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if SYNTH_BANNED_TYPES.contains(&s.as_str()) {
                         return Some(s);
                     }
@@ -4059,6 +4114,22 @@ fn is_canon_ctor(func: &Expr) -> bool {
     }
 }
 
+/// `ProbeVal::new(..)` / `::default()` / `::from(..)` (any
+/// module prefix, turbofish included): probe-payload value
+/// construction admitted in state defaults.
+fn is_probe_val_ctor(func: &Expr) -> bool {
+    let Expr::Path(p) = func else { return false };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    segs.len() >= 2
+        && segs[segs.len() - 2] == "ProbeVal"
+        && matches!(segs[segs.len() - 1].as_str(), "new" | "default" | "from")
+}
+
 fn check_default_expr(expr: &Expr) -> Option<Error> {
     let err = |msg: &str| Some(Error::new_spanned(expr, msg.to_string()));
     match expr {
@@ -4096,6 +4167,14 @@ fn check_default_expr(expr: &Expr) -> Option<Error> {
         // Some / Ok / Err defaults to ClTupleN / ClOpt::Some /
         // ClRes constructors; those are value construction.
         Expr::Call(c) if canonical_layout() && is_canon_ctor(&c.func) => {
+            c.args.iter().find_map(check_default_expr)
+        }
+        // ProbeVal<T> construction in a state default (spec §1
+        // probe payload): `ProbeVal::new(0)`,
+        // `[ProbeVal::new(0); N]`, a struct-literal tag field.
+        // Value construction like the canonical constructors;
+        // the argument is checked by the same rule.
+        Expr::Call(c) if is_probe_val_ctor(&c.func) => {
             c.args.iter().find_map(check_default_expr)
         }
         _ => err(
@@ -5027,9 +5106,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ::std::option::Option::None,
                     ::std::option::Option::None,
                     false,
-                    ::std::rc::Rc::new(::std::cell::Cell::new(
-                        ::std::option::Option::<#inner>::None,
-                    )) as ::std::rc::Rc<dyn ::std::any::Any>,
+                    ::std::rc::Rc::new(::ratchet::ProbeCell::<#inner>::new())
+                        as ::std::rc::Rc<dyn ::std::any::Any>,
                     ::std::rc::Rc::new(|| false),
                     ::std::rc::Rc::new(|| {}),
                     true,
@@ -7444,6 +7522,12 @@ impl PureWalk<'_> {
             Expr::Call(c) => self.call(c, top),
             Expr::MethodCall(mc) => {
                 let method = mc.method.to_string();
+                if method == "probe_value" {
+                    return Err(Error::new_spanned(
+                        expr,
+                        "probe payload (spec §1): `.probe_value()` in a #[cl_pure] helper reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code and is read from testbench code only",
+                    ));
+                }
                 if matches!(method.as_str(), "borrow" | "borrow_mut") {
                     return Err(Error::new_spanned(
                         expr,
@@ -8537,6 +8621,56 @@ mod tests {
             .expect("div-assign probe must fail")
             .to_string();
         assert!(msg.contains("probe!"), "{msg}");
+    }
+
+    #[test]
+    fn probe_val_read_banned_construction_admitted() {
+        // Probe payload (spec §1): .probe_value() in a checked
+        // body is a named macro error; ProbeVal::new and
+        // wrapping transforms are admitted write/transform.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn step(&mut self) {
+                        self.acc_next.set(self.seq_ctr.probe_value());
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("probe_value read must fail")
+        .to_string();
+        assert!(msg.contains("probe payload"), "{msg}");
+        assert!(msg.contains("probe_value"), "{msg}");
+
+        expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn step(&mut self) {
+                        let tag = ProbeVal::new(7u64);
+                        self.seq_ctr_next.set(tag.wrapping_add(1));
+                        self.seq_ctr_next.set(tag.wrapping_sub(1));
+                    }
+                }
+            ),
+        )
+        .expect("probe payload construction/transform admitted");
+
+        // State defaults: counter and array forms.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = ProbeVal::new(0))]
+                pub seq_ctr: ProbeVal<u64>,
+                #[state(default = [ProbeVal::new(0); 4])]
+                pub entry_seqnum: [ProbeVal<u64>; 4],
+            }
+        ))
+        .expect("parse component");
+        expand_component(&comp).expect("probe payload state defaults ok");
     }
 
     #[test]

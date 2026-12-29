@@ -86,7 +86,12 @@
 //!    probes, including itself. Storage: `Probe<T>` lives only in
 //!    a `#[probe]` field, `ProbeState<T>` only in a
 //!    `#[probe(state, ..)]` field (excluded from SV layout facts
-//!    like ghost state).
+//!    like ghost state). Probe payload `ProbeVal<T>` is the
+//!    opposite storage shape: ordinary payload/state/next data
+//!    (not wiring), zero-width in SV layout facts, write/
+//!    transform-only in checked code — a `probe_value()` call
+//!    in checked code rejects by name, while construction,
+//!    propagation, and `wrapping_add`/`wrapping_sub` pass.
 //! 5. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
 //!    `*WithOverflow` checked forms) in checked code rejects, as do
@@ -523,6 +528,9 @@ impl<'tcx> Checker<'tcx> {
                 {
                     return; // hierarchy link, not data
                 }
+                if krate == "ratchet" && name == "ProbeVal" {
+                    return; // probe payload: zero-width, inner excluded
+                }
                 if self.is_component_adt(def) {
                     return; // embedded: rejected by the storage walk
                 }
@@ -588,6 +596,11 @@ impl<'tcx> Checker<'tcx> {
                 let key = (def, format!("{:?}", args));
                 if stack.contains(&key) {
                     return false;
+                }
+                if self.crate_name(def) == "ratchet"
+                    && self.tcx.item_name(def).to_string() == "ProbeVal"
+                {
+                    return false; // probe payload inner is excluded
                 }
                 // Generic arguments first (Option<f64>, Pending<f64>),
                 // then ADT fields for user structs.
@@ -720,6 +733,13 @@ impl<'tcx> Checker<'tcx> {
                                 ),
                                 width,
                             );
+                        }
+                        "ProbeVal" => {
+                            let (edesc, _) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            return (format!("probe-val<0>({edesc})"), Some(0));
                         }
                         "Probe" | "ProbeState" => {
                             let (edesc, ew) = type_args
@@ -2765,7 +2785,9 @@ impl<'tcx> Checker<'tcx> {
             // not cover probe accessors. A Probe/ProbeHandle value
             // obtained without a field projection (helper return,
             // trait impl) still cannot be sampled in checked code.
-            if (def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
+            if (def_path.contains("::ProbeVal")
+                && def_path.ends_with("::probe_value"))
+                || ((def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
                 && (def_path.ends_with("::sample")
                     || def_path.ends_with("::get")
                     || def_path.ends_with("::__cl_layer_cell")
@@ -2777,7 +2799,7 @@ impl<'tcx> Checker<'tcx> {
                     || def_path.ends_with("::__cl_store_opt")
                     || def_path.ends_with("::__cl_cell")
                     || def_path.ends_with("::__cl_forced_cell")
-                    || def_path.ends_with("::__cl_new"))
+                    || def_path.ends_with("::__cl_new")))
             {
                 self.err(
                     span,

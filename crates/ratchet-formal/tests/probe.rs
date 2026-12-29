@@ -716,3 +716,129 @@ fn stateful_probe_read_and_contract_refuse_by_name() {
     };
     assert!(err.contains("not a stateful probe"), "named target refusal: {err}");
 }
+
+// ---------- probe payload values (ProbeVal<T>) ----------
+//
+// Excluded from the transition system: no state variable or
+// leaf for the tag/seqnum/counter payload (Next/Pending valid
+// bits remain), propagation and wrapping transforms encode,
+// .probe_value() refuses by name.
+
+const SRC_TAGGED: &str = r#"
+use ratchet::{cl_component, cl_impl, Caller, Next, Pending, ProbeVal};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedDelta {
+    pub seqnum: ProbeVal<u64>,
+    pub value: u64,
+}
+
+#[cl_component]
+pub struct TagPipeCL {
+    #[state(default = ProbeVal::new(0))]
+    pub seq_ctr: ProbeVal<u64>,
+    #[next]
+    pub seq_ctr_next: Next<ProbeVal<u64>>,
+    #[state(default = [ProbeVal::new(0); 4])]
+    pub entry_seqnum: [ProbeVal<u64>; 4],
+    #[next]
+    pub entry_seqnum_next: Next<[ProbeVal<u64>; 4]>,
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<TaggedEntry>,
+    #[pending(vis = bypass)]
+    pub delta: Pending<TaggedDelta>,
+    #[caller]
+    pub send: Caller<TaggedEntry, ()>,
+}
+impl TagPipeCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl TagPipeCL {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, data: u64) {
+        let entry = TaggedEntry { data, tag: self.seq_ctr };
+        self.req.set(entry);
+    }
+    #[callee(vis = bypass)]
+    pub fn recv_delta(&mut self, d: TaggedDelta) {
+        self.delta.set(d);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            let entry = self.req.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[1] = entry.tag.wrapping_add(16);
+            seqs[2] = entry.tag.wrapping_sub(1);
+            self.entry_seqnum_next.set(seqs);
+            self.seq_ctr_next.set(entry.tag.wrapping_add(1));
+            self.acc_next.set(self.acc + entry.data);
+            let _ = self.send.try_call(entry);
+        }
+        if self.delta.valid() {
+            let d = self.delta.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[3] = d.seqnum;
+            self.entry_seqnum_next.set(seqs);
+            self.acc_next.set(self.acc + d.value);
+        }
+    }
+}
+"#;
+
+#[test]
+fn probe_val_excluded_from_transition_system() {
+    let e = encode(&[SRC_TAGGED], &EncodeConfig::new("TagPipeCL"))
+        .expect("encode tagged");
+    let names: Vec<&str> = e.ts.state.iter().map(|v| v.name.as_str()).collect();
+    // Exact census: only Next/Pending valid bits and the
+    // real payload (data/value/acc); no tag/seqnum/counter
+    // payload leaf.
+    assert_eq!(
+        names,
+        [
+            "seq_ctr_next.valid",
+            "entry_seqnum_next.valid",
+            "acc",
+            "acc_next.valid",
+            "acc_next.value",
+            "req.valid",
+            "req.consumed",
+            "req.payload.data",
+            "delta.valid",
+            "delta.consumed",
+            "delta.payload.value",
+        ],
+        "formal state census"
+    );
+    assert!(
+        e.ts.shapes.iter().any(|s| s == "probe-val"),
+        "shape ledger: {:?}",
+        e.ts.shapes
+    );
+}
+
+#[test]
+fn probe_val_read_refuses_by_name() {
+    let src = SRC_TAGGED.replace(
+        "self.acc_next.set(self.acc + entry.data);",
+        "self.acc_next.set(entry.tag.probe_value());",
+    );
+    let err = match encode(&[&src], &EncodeConfig::new("TagPipeCL")) {
+        Ok(_) => panic!("probe_value read must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("probe payload"), "named refusal: {err}");
+    assert!(err.contains("probe_value"), "named refusal: {err}");
+}

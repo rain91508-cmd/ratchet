@@ -42,7 +42,7 @@ pub use latency::{
     bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,
 };
 pub use const_val::Const;
-pub use probe::{Probe, ProbeCell, ProbeHandle, ProbeState};
+pub use probe::{Probe, ProbeCell, ProbeHandle, ProbeState, ProbeVal};
 pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,

@@ -623,3 +623,209 @@ fn release_stateful_probe_is_named_error() {
     let cycles = sim.probe::<u64>("perf.cycles");
     cycles.release();
 }
+
+// ---- Probe payload values (ProbeVal<T>) ----
+//
+// `ProbeVal<T>` rides inside ordinary payload/state/next data:
+// design code stamps, propagates, and transforms it
+// (wrapping_add/wrapping_sub) but cannot read it back
+// (.probe_value() is banned in checked bodies, macro scan);
+// the testbench reads it via probe_value(). Zero-width in
+// layout/FST/KDB: the tag leaf never appears.
+
+use ratchet::{ClTrace, ProbeVal, SvLayout};
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct TaggedDelta {
+    pub seqnum: ProbeVal<u64>,
+    pub value: u64,
+}
+
+#[cl_component]
+pub struct TagPipe {
+    // Probe payload as a #[state] counter (Nova seq_ctr shape).
+    #[state(default = ProbeVal::new(0))]
+    pub seq_ctr: ProbeVal<u64>,
+    #[next]
+    pub seq_ctr_next: Next<ProbeVal<u64>>,
+    // Array of probe payload state (per-entry seqnums).
+    #[state(default = [ProbeVal::new(0); 4])]
+    pub entry_seqnum: [ProbeVal<u64>; 4],
+    #[next]
+    pub entry_seqnum_next: Next<[ProbeVal<u64>; 4]>,
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<TaggedEntry>,
+    #[pending(vis = bypass)]
+    pub delta: Pending<TaggedDelta>,
+    #[caller]
+    pub send: Caller<TaggedEntry, ()>,
+}
+
+impl TagPipe {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl TagPipe {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, data: u64) {
+        // Stamp from the counter (advance in step, below).
+        let entry = TaggedEntry { data, tag: self.seq_ctr };
+        self.req.set(entry);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn recv_delta(&mut self, d: TaggedDelta) {
+        self.delta.set(d);
+    }
+
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            let entry = self.req.consume();
+            // Offset transform without read (decode shape), and
+            // record into the seqnum array state via next.
+            let mut seqs = self.entry_seqnum;
+            seqs[1] = entry.tag.wrapping_add(16);
+            seqs[2] = entry.tag.wrapping_sub(1);
+            self.entry_seqnum_next.set(seqs);
+            // Advance the counter transform-only.
+            self.seq_ctr_next.set(entry.tag.wrapping_add(1));
+            self.acc_next.set(self.acc + entry.data);
+            let _ = self.send.try_call(entry);
+        }
+        if self.delta.valid() {
+            let d = self.delta.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[3] = d.seqnum;
+            self.entry_seqnum_next.set(seqs);
+        }
+    }
+}
+
+#[cl_component]
+pub struct TagSink {
+    #[pending]
+    pub req: Pending<TaggedEntry>,
+    #[state(default = 0)]
+    pub seen: u64,
+}
+
+impl TagSink {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl TagSink {
+    #[callee]
+    pub fn recv(&mut self, e: TaggedEntry) {
+        self.req.set(e);
+    }
+    #[commit]
+    pub fn up(&mut self) {
+        if self.req.valid() {
+            let e = self.req.consume();
+            self.seen = self.seen + e.data;
+        }
+    }
+}
+
+#[test]
+fn probe_val_propagates_and_reads_from_testbench() {
+    // Value surface: new/From/Default, opaque Debug, wrapping.
+    assert_eq!(ProbeVal::new(7u64).probe_value(), 7);
+    assert_eq!(ProbeVal::<u64>::from(8).probe_value(), 8);
+    assert_eq!(ProbeVal::<u64>::default().probe_value(), 0);
+    assert_eq!(ProbeVal::new(u64::MAX).wrapping_add(1).probe_value(), 0);
+    assert_eq!(ProbeVal::new(0u64).wrapping_sub(1).probe_value(), u64::MAX);
+    assert_eq!(ProbeVal::new(3usize).wrapping_add(2).probe_value(), 5);
+    assert_eq!(ProbeVal::new(-1i64).wrapping_sub(1).probe_value(), -2);
+    assert_eq!(format!("{:?}", ProbeVal::new(42u64)), "ProbeVal(..)");
+    let entry_dbg = format!(
+        "{:?}",
+        TaggedEntry { data: 1, tag: ProbeVal::new(42) }
+    );
+    assert!(entry_dbg.contains("ProbeVal(..)"), "{entry_dbg}");
+    assert!(!entry_dbg.contains("42"), "tag must not leak: {entry_dbg}");
+
+    // Layout: tag is zero-width; entry packs as data alone.
+    let layout = TaggedEntry::sv_layout().expect("entry layout");
+    assert_eq!(layout.width, 64);
+    assert_eq!(
+        layout.describe(),
+        "struct TaggedEntry<64>{data:u64@0,tag:probe-val<0>(u64)@64}"
+    );
+    assert_eq!(
+        <[ProbeVal<u64>; 4] as SvLayout>::sv_layout().unwrap().width,
+        0
+    );
+
+    let mut sim = Sim::new();
+    let pipe = sim.add_named("pipe", TagPipe::construct());
+    let sink = sim.add_named("sink", TagSink::construct());
+    bind(&mut pipe.borrow_mut().send, &sink, TagSink::recv_ref());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &pipe, TagPipe::recv_ref());
+    let mut dprod = Caller::unbound();
+    bind(&mut dprod, &pipe, TagPipe::recv_delta_ref());
+    sim.declare_external(&prod);
+    sim.declare_external(&dprod);
+    sim.elaborate().expect("elaborate");
+
+    // FST/KDB trace leaves exclude every probe payload leaf:
+    // no tag/seqnum/seq_ctr/entry_seqnum signal, data present.
+    let snap = sim.design_snapshot();
+    for seg in ["tag", "seqnum", "seq_ctr", "entry_seqnum"] {
+        assert!(
+            snap.trace_signals
+                .iter()
+                .all(|d| !d.path.iter().any(|s| s == seg || s.starts_with(&format!("{seg}[")))),
+            "probe payload leaf {seg} in trace signals: {:?}",
+            snap.trace_signals.iter().map(|d| d.dotted()).collect::<Vec<_>>()
+        );
+    }
+    assert!(snap
+        .trace_signals
+        .iter()
+        .any(|d| d.path == vec!["pipe", "req", "payload", "data"]));
+
+    sim.tick_reset();
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 0);
+    // Stamp tag 0, counter advances to 1 (next commits next tick).
+    sim.tick_with(|| assert!(prod.try_call(10).is_some()));
+    sim.tick(); // req consumed in step; entry forwarded to sink
+    sim.tick(); // next values committed
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 1);
+    assert_eq!(pipe.borrow().entry_seqnum[1].probe_value(), 16, "tag 0 + 16");
+    assert_eq!(pipe.borrow().entry_seqnum[2].probe_value(), u64::MAX, "tag 0 - 1 wraps");
+    assert_eq!(pipe.borrow().acc, 10);
+    // Delta payload propagates its seqnum into array state.
+    sim.tick_with(|| {
+        assert!(dprod
+            .try_call(TaggedDelta { seqnum: ProbeVal::new(99), value: 5 })
+            .is_some())
+    });
+    sim.tick();
+    sim.tick();
+    assert_eq!(pipe.borrow().entry_seqnum[3].probe_value(), 99);
+    // Second entry stamps tag 1.
+    sim.tick_with(|| assert!(prod.try_call(20).is_some()));
+    sim.tick();
+    sim.tick();
+    assert_eq!(pipe.borrow().entry_seqnum[1].probe_value(), 17, "tag 1 + 16");
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 2);
+}

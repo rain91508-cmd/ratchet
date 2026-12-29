@@ -1,5 +1,13 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.33)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.34)
 
+v0.34 (2026-12-29): probe payload values (§1):
+`ProbeVal<T: Copy>` tags riding inside payload/state/
+next/delta data (seqnums), write/propagate/transform-only
+in checked code (`ProbeVal::new`, `wrapping_add`/
+`wrapping_sub`), read only from the testbench via
+`.probe_value()` (banned by name in checked code);
+zero-width and excluded from SV/VPP, formal leaves, and
+FST/KDB trace leaves. Additive.
 v0.33 (2026-12-29): stateful probes (§1):
 `#[probe(state, layer = "...", default = ..)]`
 `ProbeState<T>` accumulators written only through
@@ -775,11 +783,14 @@ formal layer encodes them as the config constants they are; the
 late named topology error (§3) remains as backstop for
 un-annotated sites.
 
-### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up; stateful probes 2026-12-29]**
+### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up; stateful probes + probe payload 2026-12-29]**
 
 A probe is a separate component field, in one of three
 forms: computed (Q6, below), `rw` force/release (Q7), or
-stateful accumulator (both below). A computed probe:
+stateful accumulator (both below). Probe *payload* values
+(`ProbeVal<T>`, last subsection) are the fourth form: not
+a `#[probe]` field but a tag type riding inside ordinary
+data. A computed probe:
 
 ```rust
 #[probe(layer = "debug", expr = self.pc + self.base)]
@@ -1010,6 +1021,60 @@ signal; snapshot and KDB listing name it with the `state`
 marker (above). The frontend compiled-simulation emitter
 refuses `probe!(..)` by name rather than silently dropping
 accumulation; the CL simulator is the execution path.
+
+
+**Probe payload values (`ProbeVal<T>`).** A sequence number
+or tag that must ride with data through pending slots,
+caller arguments, next/delta payloads, and state — for
+testbench correlation only — is a `ProbeVal<T: Copy>`
+field inside the payload struct, or a state field itself:
+
+```rust
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+#[state(default = ProbeVal::new(0))]
+pub seq_ctr: ProbeVal<u64>,
+#[state(default = [ProbeVal::new(0); 4])]
+pub entry_seqnum: [ProbeVal<u64>; 4],
+```
+
+The inner value is private. Design (checked) code may
+only **write, propagate, and transform** it:
+`ProbeVal::new(v)` (also `From<T>` and `Default` when
+`T: Default`), copy/move propagation through pending/
+caller/next/delta/state, and transform-without-read
+`wrapping_add`/`wrapping_sub` (integer `T`, returning
+`ProbeVal<T>`) for seqnum offsets. There is no
+`PartialEq`/`Ord`, arithmetic operator, `Deref`, or
+`Display`, and `Debug` is opaque (`ProbeVal(..)`), so a
+derived `Debug` on a containing struct cannot leak the
+tag into design-visible formatting. The sole read is
+`.probe_value()`, testbench/monitor code only: the name
+is banned in checked bodies at the macro scan (actions,
+callees, guards, `#[cl_pure]` helpers), in SV/VPP and
+formal lowering, and in the rustc driver — a named
+"probe payload" error at each layer. (The read is not
+spelled `.get()` precisely so the ban can be by name
+without breaking `Pending`/`Poison`/`Option` reads.)
+
+**Exclusions.** `ProbeVal<T>` is zero-width everywhere
+outside the CL simulator: it packs no bits in SV/VPP
+(struct/tuple/array/enum payload layout, ports, and
+registers omit it; construction, propagation, and
+wrapping transforms lower to no-ops, and arithmetic,
+comparison, cast, or branch use is a named error), it
+creates no formal state variable or leaf (propagation
+and transforms encode as empty leaves; `.probe_value()`
+refuses by name), and it contributes no FST/KDB trace
+leaf. The surrounding control still exists: a
+`Next<ProbeVal<T>>`/`Pending<ProbeVal<T>>` keeps its
+valid (and consumed) bits — only the payload is
+excluded. Trace exclusion of a containing struct uses
+its derived `ClTrace` flattening, as for any payload
+type; without the derive the struct keeps the opaque
+raw-image trace fallback.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 

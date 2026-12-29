@@ -1788,6 +1788,7 @@ impl Sim {
                     layout: None,
                     probe_layer: None,
                     probe_target: None,
+                    probe_state: false,
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -1918,6 +1919,7 @@ impl Sim {
                         layout: None,
                         probe_layer: None,
                         probe_target: None,
+                        probe_state: false,
                     });
                 }
                 // Raw ring state (batch 11c): header

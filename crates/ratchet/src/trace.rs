@@ -455,6 +455,19 @@ impl<T: TraceValue> TraceValue for crate::Const<T> {
     }
 }
 
+/// `ProbeVal<T>` contributes no trace leaves, whatever `T`
+/// is: probe payload is excluded from FST/KDB signals (spec
+/// §1 probe payload), so a payload struct's tag leaf never
+/// appears and describe/sample stay in lockstep at zero
+/// leaves. (A containing struct still needs
+/// `#[derive(ClTrace)]` to flatten at all; without it the
+/// whole struct is the opaque raw-image fallback, as for any
+/// payload type.)
+impl<T: Copy> TraceValue for crate::ProbeVal<T> {
+    fn trace_describe(_path: &mut Vec<String>, _out: &mut Vec<TraceSignalDef>) {}
+    fn trace_sample(&self, _out: &mut Vec<TraceLeaf>) {}
+}
+
 impl<T: TraceValue, const N: usize> TraceValue for [T; N] {
     fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         // Element segment is `name[i]` (GTKWave/Surfer array form):
@@ -656,6 +669,17 @@ impl<T: TraceValue> TraceDescribeDispatch for &crate::Const<T> {
     }
 }
 impl<T: TraceValue> TraceSampleDispatch for &crate::Const<T> {
+    fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+        self.trace_sample(out);
+    }
+}
+
+impl<T: Copy> TraceDescribeDispatch for &crate::ProbeVal<T> {
+    fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        <crate::ProbeVal<T> as TraceValue>::trace_describe(path, out);
+    }
+}
+impl<T: Copy> TraceSampleDispatch for &crate::ProbeVal<T> {
     fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
         self.trace_sample(out);
     }

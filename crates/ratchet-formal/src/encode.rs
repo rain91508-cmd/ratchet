@@ -1037,6 +1037,12 @@ enum Ty {
     Array(Box<Ty>, usize),
     Option(Box<Ty>),
     Enum(String, Vec<(String, Vec<Ty>)>),
+    /// Probe payload `ProbeVal<T>` (spec §1): no leaves,
+    /// excluded from the transition system. Propagation and
+    /// wrapping transforms encode as the empty value; reading
+    /// it back (.probe_value(), arithmetic, comparison,
+    /// branch) is a named refusal.
+    ProbeVal(Box<Ty>),
 }
 
 impl Ty {
@@ -1067,6 +1073,7 @@ impl Ty {
             Ty::Bool => out.push((prefix.into(), Sort::Bool)),
             Ty::Int { width, .. } => out.push((prefix.into(), Sort::Bv(*width))),
             Ty::Unit => {}
+            Ty::ProbeVal(_) => {}
             Ty::Struct(_, fields) => {
                 for (n, t) in fields {
                     t.leaves_at(&format!("{prefix}.{n}"), out);
@@ -1117,6 +1124,19 @@ impl Ty {
             Ty::Array(t, n) => format!("[{}; {n}]", t.describe()),
             Ty::Option(t) => format!("Option<{}>", t.describe()),
             Ty::Enum(n, _) => n.clone(),
+            Ty::ProbeVal(t) => format!("ProbeVal<{}>", t.describe()),
+        }
+    }
+    fn contains_probe_val(&self) -> bool {
+        match self {
+            Ty::ProbeVal(_) => true,
+            Ty::Struct(_, fields) => fields.iter().any(|(_, t)| t.contains_probe_val()),
+            Ty::Tuple(ts) => ts.iter().any(|t| t.contains_probe_val()),
+            Ty::Array(t, _) | Ty::Option(t) => t.contains_probe_val(),
+            Ty::Enum(_, variants) => variants
+                .iter()
+                .any(|(_, ts)| ts.iter().any(|t| t.contains_probe_val())),
+            _ => false,
         }
     }
 }
@@ -2061,6 +2081,14 @@ fn resolve_ty(
                         .first()
                         .ok_or("Poison without type argument")?;
                     resolve_ty(inner, cfg, subst, world)?
+                }
+                // ProbeVal<T> (spec §1 probe payload): no
+                // leaves, excluded from the transition system.
+                "ProbeVal" => {
+                    let inner = type_args
+                        .first()
+                        .ok_or("ProbeVal without type argument")?;
+                    Ty::ProbeVal(Box::new(resolve_ty(inner, cfg, subst, world)?))
                 }
                 // Const<T> (§1): an elaboration constant; encodes
                 // as its inner type with the config value, exactly
@@ -5029,6 +5057,8 @@ fn ty_res(ty: &Ty) -> TyRes {
             bits: *bits,
         },
         Ty::Unit => TyRes::Unit,
+        // Probe payload: no leaves; transcription shape is unit.
+        Ty::ProbeVal(_) => TyRes::Unit,
         Ty::Struct(name, fields) => TyRes::Struct(
             name.clone(),
             Box::new(ty_res_list(
@@ -8519,6 +8549,13 @@ impl<'a> Lower<'a> {
         cond: &Expr,
     ) -> EncResult<Val> {
         use syn::BinOp::*;
+        if a.ty.contains_probe_val() || b.ty.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): operator over {} / {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only (ProbeVal::new, propagation, wrapping_add/wrapping_sub), excluded from the formal encoding, and .probe_value() is testbench-only (named refusal)",
+                a.ty.describe(),
+                b.ty.describe()
+            ));
+        }
         // Composite equality: any non-scalar leaf key (enum
         // .tag, struct fields, option payload). A unit-variant
         // enum has exactly one leaf (.tag); comparing Val::expr
@@ -10659,6 +10696,11 @@ impl<'a> Lower<'a> {
         cond: &Expr,
     ) -> EncResult<Val> {
         let mname = mc.method.to_string();
+        if mname == "probe_value" {
+            return err(
+                "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code, excluded from the formal encoding, and read from testbench code only (named refusal)",
+            );
+        }
         // self.plain_method(args)
         if let syn::Expr::Path(p) = &*mc.receiver {
             if p.path.is_ident("self") && self.read_local("self").is_none() {
@@ -10946,6 +10988,23 @@ impl<'a> Lower<'a> {
         let arg = |this: &mut Self, i: usize| -> EncResult<Val> {
             this.expr(&mc.args[i], cond)
         };
+        if let Ty::ProbeVal(inner) = &base.ty {
+            let inner = (**inner).clone();
+            return match mname {
+                "wrapping_add" | "wrapping_sub" => {
+                    // Transform-without-read: evaluate the
+                    // offset for obligations, discard it.
+                    let _ = arg(self, 0)?;
+                    self.shape("probe-val");
+                    Ok(Val { ty: Ty::ProbeVal(Box::new(inner)), leaves: BTreeMap::new() })
+                }
+                "clone" => Ok(base),
+                _ => err(format!(
+                    "probe payload (spec §1): method {mname} on ProbeVal<{}> is not in the formal subset; design code may only stamp (ProbeVal::new), propagate, clone, and wrapping_add/wrapping_sub a probe payload value (named refusal)",
+                    inner.describe()
+                )),
+            };
+        }
         match mname {
             "clone" => Ok(base),
             "into" => Ok(base),
@@ -11625,6 +11684,57 @@ impl<'a> Lower<'a> {
                 ));
             }
             _ => {}
+        }
+        // ProbeVal<T> construction (spec §1 probe payload):
+        // stamp a tag; no leaves in the encoding. Inner type
+        // from the turbofish segment or the argument value;
+        // ::default() without either is ProbeVal<u64> shape
+        // only where a declared type coerces it (expand/coerce
+        // paths key on leaves, which are empty either way).
+        if segs.len() >= 2
+            && segs[segs.len() - 2] == "ProbeVal"
+            && matches!(last.as_str(), "new" | "default" | "from")
+        {
+            self.shape("probe-val");
+            let seg_ty = if let syn::Expr::Path(p) = &*c.func {
+                p.path
+                    .segments
+                    .iter()
+                    .find(|seg| seg.ident == "ProbeVal")
+                    .and_then(|seg| {
+                        let mut path = syn::Path {
+                            leading_colon: None,
+                            segments: syn::punctuated::Punctuated::new(),
+                        };
+                        path.segments.push(seg.clone());
+                        resolve_ty(
+                            &syn::Type::Path(syn::TypePath { qself: None, path }),
+                            self.cfg,
+                            &self.subst,
+                            self.world,
+                        )
+                        .ok()
+                    })
+                    .filter(|t| matches!(t, Ty::ProbeVal(_)))
+            } else {
+                None
+            };
+            let arg_ty = if last == "default" {
+                None
+            } else {
+                let a = arg_exprs.first().ok_or("ProbeVal::new needs exactly one argument")?;
+                Some(self.expr(a, cond)?.ty)
+            };
+            let ty = match (seg_ty, arg_ty) {
+                (Some(t), _) => t,
+                (None, Some(a)) => Ty::ProbeVal(Box::new(a)),
+                (None, None) => Ty::ProbeVal(Box::new(Ty::Int {
+                    width: 64,
+                    signed: false,
+                    bits: false,
+                })),
+            };
+            return Ok(Val { ty, leaves: BTreeMap::new() });
         }
         // Enum tuple variant: Enum::Variant(args) or Variant(args).
         let enum_name = if segs.len() >= 2 {
@@ -13645,6 +13755,7 @@ fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
                 out.push((prefix.into(), Sort::Bv(*width), *signed))
             }
             Ty::Unit => {}
+            Ty::ProbeVal(_) => {}
             Ty::Struct(_, fields) => {
                 for (n, t) in fields {
                     walk(t, &format!("{prefix}.{n}"), out);

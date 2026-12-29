@@ -53,6 +53,22 @@
 //! derive a formal leaf from, and force/release refuse by
 //! name (the accumulator is design-written observation state,
 //! not a storage target).
+//!
+//! A probe payload value [`ProbeVal<T>`] is the field-level
+//! form: a `Copy` value that rides inside ordinary payload /
+//! state / next data (a sequence-number tag on an entry, say)
+//! and propagates with it, but that checked design code can
+//! only write and transform, never read back into logic. It
+//! has no arithmetic, comparison, `Deref`, or `Display`
+//! surface; the one read, `probe_value()`, is banned by name
+//! in checked bodies (macro scan, SV/formal lowering, driver)
+//! and is for testbench code only. The integer
+//! `wrapping_add` / `wrapping_sub` transforms return a new
+//! `ProbeVal` without exposing the value, so a counter can
+//! advance and a tag can be offset in design code.
+//! `ProbeVal<T>` is zero-width everywhere hardware is
+//! described: SV/VPP emission, the formal encoding, FST
+//! leaves, and KDB signals all exclude it, whatever `T` is.
 
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
@@ -105,6 +121,96 @@ impl<T: Copy> Default for ProbeCell<T> {
         Self::new()
     }
 }
+
+/// A probe payload value: observation data that rides inside
+/// ordinary payload/state/next values and propagates with
+/// them, write/transform-only in checked design code.
+///
+/// Construct with [`ProbeVal::new`] (or `From<T>` /
+/// `Default`), copy it around inside structs, arrays, slots,
+/// and caller arguments, and advance integer tags with
+/// `wrapping_add` / `wrapping_sub` — those return a new
+/// `ProbeVal` and never expose the inner value. There is
+/// deliberately no `PartialEq`/`Ord`, no arithmetic operators,
+/// no `Deref`, and no `Display`; `Debug` is opaque
+/// (`ProbeVal(..)`) so a derived `Debug` on a containing
+/// struct cannot leak the value into design-visible output.
+///
+/// The one read is [`ProbeVal::probe_value`], testbench-only:
+/// calling `.probe_value()` in a checked body (action,
+/// callee, guard, pure helper, probe/ghost update) is a named
+/// error at the macro scan, and SV/formal lowering and the
+/// driver reject it likewise, so the tag can never feed
+/// design logic. Testbench code reads it off a borrowed
+/// component or a consumed payload value.
+///
+/// Zero-width in every hardware description: SV/VPP
+/// emission, the formal encoding, FST trace leaves, and KDB
+/// signals exclude `ProbeVal<T>` fields entirely (a struct
+/// `{ data: u64, tag: ProbeVal<u64> }` packs as 64 bits).
+#[derive(Clone, Copy)]
+pub struct ProbeVal<T: Copy> {
+    value: T,
+}
+
+impl<T: Copy> ProbeVal<T> {
+    /// Wrap a value as probe payload. Design code may stamp
+    /// a tag from any value it can compute (a counter read,
+    /// say); it just may not read the tag back.
+    pub const fn new(value: T) -> Self {
+        ProbeVal { value }
+    }
+
+    /// The wrapped value. **Testbench/monitor context only**
+    /// — checked bodies may not call `.probe_value()` (named
+    /// error at the macro, SV/formal, and driver layers);
+    /// read it from testbench code off a borrowed component
+    /// or a payload value the testbench consumed.
+    pub fn probe_value(&self) -> T {
+        self.value
+    }
+}
+
+impl<T: Copy> From<T> for ProbeVal<T> {
+    fn from(value: T) -> Self {
+        ProbeVal::new(value)
+    }
+}
+
+impl<T: Copy + Default> Default for ProbeVal<T> {
+    fn default() -> Self {
+        ProbeVal::new(T::default())
+    }
+}
+
+/// Opaque on purpose: a containing struct may derive
+/// `Debug`, but the probe payload never prints.
+impl<T: Copy> std::fmt::Debug for ProbeVal<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProbeVal(..)")
+    }
+}
+
+/// Transform-without-read integer advance/offset: the result
+/// is still a `ProbeVal`, so design code can stamp
+/// `seqnum.wrapping_add(offset)` or count
+/// `seqnum.wrapping_sub(1)` without ever observing the tag.
+/// Wrapping semantics match the inner integer type exactly.
+macro_rules! probe_val_wrapping {
+    ($($t:ty),*) => {$(
+        impl ProbeVal<$t> {
+            /// `self + rhs`, wrapping, still probe payload.
+            pub fn wrapping_add(self, rhs: $t) -> Self {
+                ProbeVal::new(self.value.wrapping_add(rhs))
+            }
+            /// `self - rhs`, wrapping, still probe payload.
+            pub fn wrapping_sub(self, rhs: $t) -> Self {
+                ProbeVal::new(self.value.wrapping_sub(rhs))
+            }
+        }
+    )*};
+}
+probe_val_wrapping!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 /// A declared probe field's storage: the last end-of-tick sampled
 /// value plus the held force value (`rw` probes), shared with
@@ -174,15 +280,17 @@ impl<T: Copy> Probe<T> {
 /// two shared cells at offsets 0 and 8 (16 bytes total).
 #[repr(C)]
 pub struct ProbeState<T: Copy> {
-    cell: Rc<Cell<Option<T>>>,
+    cell: Rc<ProbeCell<T>>,
     layer_on: Rc<Cell<bool>>,
 }
 
 impl<T: Copy> ProbeState<T> {
     #[doc(hidden)]
     pub fn __cl_new(default: T) -> Self {
+        let cell = ProbeCell::new();
+        cell.set(Some(default));
         ProbeState {
-            cell: Rc::new(Cell::new(Some(default))),
+            cell: Rc::new(cell),
             layer_on: Rc::new(Cell::new(true)),
         }
     }
@@ -205,7 +313,7 @@ impl<T: Copy> ProbeState<T> {
     }
 
     #[doc(hidden)]
-    pub fn __cl_cell(&self) -> Rc<Cell<Option<T>>> {
+    pub fn __cl_cell(&self) -> Rc<ProbeCell<T>> {
         self.cell.clone()
     }
 
