@@ -467,6 +467,25 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "FpDivSqrtCL", file: "fp_divsqrt" },
 ];
 
+/// Source labels parallel to `stdlib_sources(file)`, for
+/// source-span attribution in `Encoded::source_map`.
+pub fn stdlib_source_names(file: &str) -> Vec<String> {
+    let names: &[&str] = if file == "packet" {
+        &["packet.rs", "helpers.rs"]
+    } else if file == "pipeline" {
+        &["pipeline.rs", "lib.rs", "packet.rs", "helpers.rs"]
+    } else {
+        // file label is the stdlib module stem.
+        return vec![
+            format!("{file}.rs"),
+            "packet.rs".to_string(),
+            "helpers.rs".to_string(),
+        ];
+    };
+    names.iter().map(|n| n.to_string()).collect()
+}
+
 pub fn encode_corpus_entry(entry: &CorpusEntry) -> Result<Encoded, String> {
-    encode(&stdlib_sources(entry.file), &corpus_config(entry.name))
+    let cfg = corpus_config(entry.name).source_names(stdlib_source_names(entry.file));
+    encode(&stdlib_sources(entry.file), &cfg)
 }

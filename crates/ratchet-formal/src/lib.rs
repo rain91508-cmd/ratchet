@@ -55,6 +55,7 @@ pub use cegar::{
 pub use code_coverage::{
     merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
     CodeCoveragePoint, CodeCoverageReport, McDcDecisionPatterns, McDcWitness,
+    SourceLineCoverage,
 };
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use closure::{
@@ -124,7 +125,7 @@ pub use smt::{
 pub use solver::{
     AgreementPolicy, EngineCapabilities, EngineConfig, EngineKind, QueryNeeds, SolverConfig,
 };
-pub use ts::{SlicedProof, TransitionSystem};
+pub use ts::{SlicedProof, SourceMap, SourceSpan, TransitionSystem};
 pub use vacuity::{
     check_vacuity, check_vacuity_block, check_vacuity_with, named_vacuity_obligations,
     trace_vacuity, vacuity_covers, vacuity_obligations, TraceVacuityLeg,

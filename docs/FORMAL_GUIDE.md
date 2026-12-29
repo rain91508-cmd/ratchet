@@ -1968,9 +1968,8 @@ configuration governing every leg.
 Code coverage (`crate::code_coverage`) is the structural
 complement of covergroups: the census is derived from the
 transition system itself, never hand-listed. Statement =
-one point per SSA step / next-state / output assignment
-(the transition system carries no source spans, so there
-is no source-line mapping); branch = both arms of every
+one point per SSA step / next-state / output assignment;
+branch = both arms of every
 `ite` in a design expression, counted only when reached
 (an `ite` in an untaken arm is not reached that tick);
 condition = true/false outcome of every `and`/`or`/
@@ -2003,6 +2002,34 @@ report.category(CodeCoverageKind::Branch); // (hit, total)
 report.uncovered();                        // never-hit points
 let json = report.to_json();               // ratchet.code-coverage/1
 let ucis = report.to_ucis_xml();           // UCIS code-coverage sections
+```
+
+Source-span attribution: the encoder records, per SSA
+assignment, the statement/expression it was lowered from
+(`Encoded::source_map`, parallel to `ts.step` /
+`ts.next_state` / `ts.outputs`; synthetic encoder
+assignments outside any source statement carry no span,
+never a fabricated line). Build the collector with
+`CodeCoverage::from_encoded(&enc)` (or `with_source_map`)
+and statement/branch/condition points carry `span`
+(source index into `EncodeConfig::source_names`, 1-based
+lines); `report.source_lines()` rolls statement points up
+per source line and `report.uncovered_lines()` lists the
+never-hit lines. JSON points carry `span` plus a `lines`
+rollup; UCIS `sourceFiles` names the labeled sources and
+spanned bins carry a `ratchet_span` userAttr. A collector
+built without a map (hand-built transition system) lists
+the missing source-line mapping in `excluded`, and a
+drifted map (span vectors not parallel to the transition
+system) refuses by name at census time. Toggle/FSM/
+assertion points are signal-level and carry no span.
+
+```rust
+let mut cc = CodeCoverage::from_encoded(&enc)?;
+cc.sample_trace(&input_rows)?;
+let report = cc.report();
+report.source_lines();      // per-line hit/total rollup
+report.uncovered_lines();   // lines never sampled
 ```
 
 Collection is a runtime option like covergroups (default

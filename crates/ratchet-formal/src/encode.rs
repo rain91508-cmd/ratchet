@@ -44,7 +44,7 @@ use crate::contract::{
 };
 use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
-use crate::ts::{Env, TransitionSystem, Var};
+use crate::ts::{Env, SourceMap, SourceSpan, TransitionSystem, Var};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::parse::Parser as _;
 
@@ -81,6 +81,12 @@ pub struct EncodeConfig {
     /// transition system's assumptions; never set by corpus
     /// configs.
     pub schedule_drop_edges: Vec<(usize, usize)>,
+    /// Labels for the `sources` slice, parallel to it, for
+    /// source-span attribution (`Encoded::source_map`).
+    /// Empty = `source#<i>` labels; a non-empty list whose
+    /// length differs from the source count refuses by name
+    /// at encode time.
+    pub source_names: Vec<String>,
 }
 
 impl EncodeConfig {
@@ -129,6 +135,10 @@ impl EncodeConfig {
     }
     pub fn schedule_drop_edge(mut self, a: usize, b: usize) -> Self {
         self.schedule_drop_edges.push((a, b));
+        self
+    }
+    pub fn source_names(mut self, names: Vec<String>) -> Self {
+        self.source_names = names;
         self
     }
 }
@@ -1410,6 +1420,9 @@ struct EnumDef {
 #[derive(Clone)]
 struct FnDef {
     name: String,
+    /// Index into the `sources` slice this helper was
+    /// parsed from (source-span attribution).
+    source: usize,
     type_params: Vec<String>,
     const_params: Vec<String>,
     args: Vec<(String, syn::Type)>,
@@ -1554,7 +1567,7 @@ fn raw_generic_params(g: &syn::Generics) -> Vec<(String, String)> {
         .collect()
 }
 
-fn collect_world(items: &[syn::Item], world: &mut World) {
+fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
     for item in items {
         match item {
             syn::Item::Struct(s) => {
@@ -1761,6 +1774,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                 ));
                 world.fns.push(FnDef {
                     name: f.sig.ident.to_string(),
+                    source,
                     type_params: tp,
                     const_params: cp,
                     args,
@@ -1778,7 +1792,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
             }
             syn::Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
-                    collect_world(items, world);
+                    collect_world(items, source, world);
                 }
             }
             syn::Item::Impl(imp) => {
@@ -1840,6 +1854,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         ));
                         world.fns.push(FnDef {
                             name: m.sig.ident.to_string(),
+                            source,
                             type_params: tp,
                             const_params: cp,
                             args,
@@ -2389,6 +2404,9 @@ enum MethodKind {
 #[derive(Clone)]
 struct Method {
     name: String,
+    /// Index into the `sources` slice this method was
+    /// parsed from (source-span attribution).
+    source: usize,
     kind: MethodKind,
     guard: Option<syn::Expr>,
     vis: Option<Vis>,
@@ -2475,6 +2493,12 @@ pub struct ProbeLayer {
 
 pub struct Encoded {
     pub ts: TransitionSystem,
+    /// Source-span sidecar parallel to `ts.step` /
+    /// `ts.next_state` / `ts.outputs`: the statement /
+    /// expression each SSA assignment was lowered from,
+    /// for source-line code coverage. Synthetic encoder
+    /// assignments carry `None`, never a fabricated line.
+    pub source_map: SourceMap,
     pub invariant: Option<Prop>,
     pub props: Vec<(String, Prop)>,
     pub assumes: Vec<(String, Prop)>,
@@ -2695,10 +2719,10 @@ fn parse_component(
 ) -> EncResult<(Component, World)> {
     let mut world = World::default();
     let mut files = Vec::new();
-    for src in sources {
+    for (source_idx, src) in sources.iter().enumerate() {
         let file: syn::File =
             syn::parse_str(src).map_err(|e| format!("source parse: {e}"))?;
-        collect_world(&file.items, &mut world);
+        collect_world(&file.items, source_idx, &mut world);
         files.push(file);
     }
     // Hierarchy dispatch: a top with CompHandle fields is
@@ -2730,7 +2754,7 @@ fn parse_component(
     let mut props = Vec::new();
     let mut assumes = Vec::new();
     let mut covers = Vec::new();
-    for file in &files {
+    for (source_idx, file) in files.iter().enumerate() {
         for item in &file.items {
             match item {
                 syn::Item::Struct(s) if s.ident == cfg.component => {
@@ -2776,7 +2800,7 @@ fn parse_component(
                     }
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
-                            methods.push(parse_method(m, cfg, &subst, &world)?);
+                            methods.push(parse_method(m, source_idx, cfg, &subst, &world)?);
                         }
                     }
                 }
@@ -2835,9 +2859,9 @@ fn find_struct<'a>(
 fn impl_methods<'a>(
     files: &'a [syn::File],
     name: &str,
-) -> Vec<&'a syn::ImplItemFn> {
+) -> Vec<(usize, &'a syn::ImplItemFn)> {
     let mut out = Vec::new();
-    for file in files {
+    for (source_idx, file) in files.iter().enumerate() {
         for item in &file.items {
             if let syn::Item::Impl(imp) = item {
                 let self_name = match &*imp.self_ty {
@@ -2852,7 +2876,7 @@ fn impl_methods<'a>(
                 if self_name == name {
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
-                            out.push(m);
+                            out.push((source_idx, m));
                         }
                     }
                 }
@@ -3163,8 +3187,8 @@ fn parse_hierarchy(
     }
     // Top methods (once blocks, plain construct).
     let mut methods: Vec<Method> = Vec::new();
-    for m in impl_methods(files, &cfg.component) {
-        methods.push(parse_method(m, cfg, &Subst::default(), world)?);
+    for (source_idx, m) in impl_methods(files, &cfg.component) {
+        methods.push(parse_method(m, source_idx, cfg, &Subst::default(), world)?);
     }
     // Subcomponents.
     let mut renames: Vec<RawRename> = Vec::new();
@@ -3205,12 +3229,12 @@ fn parse_hierarchy(
             sub_fields.push(field);
         }
         let raw_methods = impl_methods(files, &type_name);
-        for m in &raw_methods {
+        for (_, m) in &raw_methods {
             let mname = m.sig.ident.to_string();
             rename.insert(mname.clone(), format!("{inst}__{mname}"));
         }
-        for m in raw_methods {
-            let mut method = parse_method(m, cfg, &subst, world)?;
+        for (source_idx, m) in raw_methods {
+            let mut method = parse_method(m, source_idx, cfg, &subst, world)?;
             method.name = format!("{inst}__{}", method.name);
             let toks = |b: &syn::Block| {
                 raw_tokens(quote::ToTokens::to_token_stream(b))
@@ -3276,6 +3300,7 @@ fn parse_hierarchy(
     // Bind graph from construct().
     let construct = impl_methods(files, &cfg.component)
         .into_iter()
+        .map(|(_, m)| m)
         .find(|m| m.sig.ident == "construct")
         .ok_or_else(|| {
             format!(
@@ -3948,6 +3973,7 @@ fn parse_caller_field(
 
 fn parse_method(
     m: &syn::ImplItemFn,
+    source: usize,
     cfg: &EncodeConfig,
     subst: &Subst,
     world: &World,
@@ -4209,6 +4235,7 @@ fn parse_method(
         never_panics || (total && kind != MethodKind::Plain);
     Ok(Method {
         name: m.sig.ident.to_string(),
+        source,
         kind,
         guard,
         vis,
@@ -6428,6 +6455,10 @@ struct Lower<'a> {
     world: &'a World,
     cfg: &'a EncodeConfig,
     env: Env,
+    /// Source index of the method/helper body currently
+    /// lowering (source-span attribution); set at every
+    /// body entry, restored on exit.
+    cur_source: usize,
     constraints: Vec<Expr>,
     obligations: BTreeMap<String, Vec<Expr>>,
     shapes: BTreeSet<String>,
@@ -6492,6 +6523,43 @@ struct Lower<'a> {
 impl<'a> Lower<'a> {
     fn shape(&mut self, s: &str) {
         self.shapes.insert(s.to_string());
+    }
+
+    /// Convert a syn span to a source span under the
+    /// current body source. A span with no real location
+    /// (line 0: synthesized / re-parsed tokens) maps to
+    /// `None` -- never a fabricated line.
+    fn source_span(&self, span: proc_macro2::Span) -> Option<SourceSpan> {
+        let start = span.start();
+        let end = span.end();
+        if start.line == 0 {
+            return None;
+        }
+        Some(SourceSpan {
+            source: self.cur_source,
+            start_line: start.line as u32,
+            start_col: start.column as u32,
+            end_line: end.line as u32,
+            end_col: end.column as u32,
+        })
+    }
+
+    /// Lower a method/helper body under its own source
+    /// index, restoring the caller's afterwards.
+    fn body_value(
+        &mut self,
+        source: usize,
+        block: &syn::Block,
+        cond: &Expr,
+    ) -> EncResult<Val> {
+        let saved_source = self.cur_source;
+        let saved_span = self.env.cur_span;
+        self.cur_source = source;
+        self.env.cur_span = None;
+        let r = self.block_value(block, cond);
+        self.cur_source = saved_source;
+        self.env.cur_span = saved_span;
+        r
     }
 
     fn subst_snapshot(
@@ -7976,7 +8044,7 @@ impl<'a> Lower<'a> {
                     self.returned = Expr::Bool(false);
                     self.ret_ty = m.ret.clone();
                     self.helper_depth += 1;
-                    let tail = self.block_value(&m.block, &exec_cond);
+                    let tail = self.body_value(m.source, &m.block, &exec_cond);
                     self.helper_depth -= 1;
                     let ret = self.finish_value(tail?);
                     if op == "call" {
@@ -8782,6 +8850,17 @@ impl<'a> Lower<'a> {
     }
 
     fn expr(&mut self, e: &syn::Expr, cond: &Expr) -> EncResult<Val> {
+        use syn::spanned::Spanned as _;
+        let saved = self.env.cur_span;
+        if let Some(span) = self.source_span(e.span()) {
+            self.env.cur_span = Some(span);
+        }
+        let r = self.expr_inner(e, cond);
+        self.env.cur_span = saved;
+        r
+    }
+
+    fn expr_inner(&mut self, e: &syn::Expr, cond: &Expr) -> EncResult<Val> {
         match e {
             syn::Expr::Lit(l) => match &l.lit {
                 syn::Lit::Int(i) => {
@@ -11342,6 +11421,7 @@ impl<'a> Lower<'a> {
                     world: self.world,
                     cfg: self.cfg,
                     env: Env::new(),
+                    cur_source: self.cur_source,
                     constraints: Vec::new(),
                     obligations: BTreeMap::new(),
                     shapes: BTreeSet::new(),
@@ -11853,7 +11933,7 @@ impl<'a> Lower<'a> {
                 .push((m.name.clone(), m.total_variant.clone()));
         }
         self.helper_depth += 1;
-        let tail = self.block_value(&m.block, cond);
+        let tail = self.body_value(m.source, &m.block, cond);
         self.helper_depth -= 1;
         if pushed_variant {
             self.total_context.pop();
@@ -12104,7 +12184,7 @@ impl<'a> Lower<'a> {
                 .push((fdef.name.clone(), fdef.total_variant.clone()));
         }
         self.helper_depth += 1;
-        let tail = self.block_value(&fdef.block, cond);
+        let tail = self.body_value(fdef.source, &fdef.block, cond);
         self.helper_depth -= 1;
         if pushed_variant {
             self.total_context.pop();
@@ -12177,6 +12257,17 @@ impl<'a> Lower<'a> {
     }
 
     fn stmt(&mut self, stmt: &syn::Stmt, cond: &Expr) -> EncResult<Val> {
+        use syn::spanned::Spanned as _;
+        let saved = self.env.cur_span;
+        if let Some(span) = self.source_span(stmt.span()) {
+            self.env.cur_span = Some(span);
+        }
+        let r = self.stmt_inner(stmt, cond);
+        self.env.cur_span = saved;
+        r
+    }
+
+    fn stmt_inner(&mut self, stmt: &syn::Stmt, cond: &Expr) -> EncResult<Val> {
         match stmt {
             syn::Stmt::Local(local) => {
                 let init = local
@@ -14382,12 +14473,25 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 "latency unit: formal encoding of #[latency(N, pipelined|multicycle)] queue/countdown state is a named exclusion (latency contract not encoded; no same-cycle approximation)".to_string());
         }
     }
+    if !cfg.source_names.is_empty() && cfg.source_names.len() != sources.len() {
+        return Err(format!(
+            "source_names: {} labels for {} sources (named refusal; labels are parallel to the sources slice)",
+            cfg.source_names.len(),
+            sources.len()
+        ));
+    }
+    let source_names: Vec<String> = if cfg.source_names.is_empty() {
+        (0..sources.len()).map(|i| format!("source#{i}")).collect()
+    } else {
+        cfg.source_names.clone()
+    };
     let (comp, world) = parse_component(sources, cfg)?;
     let contracts = build_contracts(&comp, cfg)?;
     let mut ts = TransitionSystem {
         name: cfg.component.clone(),
         ..Default::default()
     };
+    let mut output_spans: Vec<Option<SourceSpan>> = Vec::new();
     let mut env = Env::new();
     let mut auto_invariant: Vec<Expr> = Vec::new();
     // Boundary state variables + env definitions.
@@ -14554,6 +14658,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         world: &world,
         cfg,
         env,
+        cur_source: 0,
         constraints: Vec::new(),
         obligations: BTreeMap::new(),
         shapes: BTreeSet::new(),
@@ -15381,6 +15486,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     // Commit blocks in declaration order.
     let mut commit_idx = 0usize;
     for m in comp.methods.iter().filter(|m| m.kind == MethodKind::Commit) {
+        lower.cur_source = m.source;
+        lower.env.cur_span = None;
         lower.subst = owner_subst(&comp, &m.name);
         lower.shape("commit-block");
         lower.prefix = format!("__commit{commit_idx}_");
@@ -15396,7 +15503,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 m.total_variant.clone(),
             ));
         }
-        let commit_result = lower.block_value(&m.block, &Expr::Bool(true));
+        let commit_result = lower.body_value(m.source, &m.block, &Expr::Bool(true));
         if m.total {
             lower.total_context.pop();
         }
@@ -15485,6 +15592,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             .collect();
         lower.current_action = a.display.clone();
         let m = comp.methods[a.method].clone();
+        lower.cur_source = m.source;
+        lower.env.cur_span = None;
         lower.subst = owner_subst(&comp, &m.name);
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
@@ -15500,7 +15609,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         .total_context
                         .push((a.display.clone(), m.total_variant.clone()));
                 }
-                let once_result = lower.block_value(&m.block, &Expr::Bool(true));
+                let once_result = lower.body_value(m.source, &m.block, &Expr::Bool(true));
                 if m.total {
                     lower.total_context.pop();
                 }
@@ -15617,7 +15726,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         origin,
                     );
                 }
-                let tail = lower.block_value(&m.block, &called)?;
+                let tail = lower.body_value(m.source, &m.block, &called)?;
                 let ret = lower.finish_value(tail);
                 let mut ret_exprs = Vec::new();
                 for (suffix, sort) in leaf_spec(&m.ret) {
@@ -15640,6 +15749,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                     ret_exprs.push((suffix.clone(), out_expr.clone()));
                     ts.outputs.push((format!("{base}_ret{suffix}"), out_expr));
+                    output_spans.push(lower.env.cur_span);
                 }
                 let post_snapshot: BTreeMap<String, Expr> = ts
                     .state
@@ -15717,6 +15827,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         .iter()
         .map(|v| (v.name.clone(), lower.env.read(&v.name)))
         .collect();
+    debug_assert_eq!(lower.env.assign_spans.len(), ts.step.len());
+    debug_assert_eq!(output_spans.len(), ts.outputs.len());
+    let source_map = SourceMap {
+        source_names,
+        step_spans: lower.env.assign_spans.clone(),
+        next_state_spans: ts
+            .state
+            .iter()
+            .map(|v| lower.env.cur_spans.get(&v.name).copied())
+            .collect(),
+        output_spans,
+    };
     ts.obligations = lower
         .obligations
         .iter()
@@ -15926,6 +16048,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
     Ok(Encoded {
         ts,
+        source_map,
         invariant: comp.invariant,
         props: comp.props,
         assumes: comp.assumes,

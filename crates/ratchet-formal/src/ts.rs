@@ -29,6 +29,74 @@ pub struct Assign {
     pub expr: Expr,
 }
 
+/// Source location of one encoded site: index into the
+/// `sources` slice passed to `encode` (named by
+/// `SourceMap::source_names`), 1-based lines, 0-based
+/// columns (proc-macro2 `span-locations` convention).
+/// Recorded by the encoder while lowering the statement /
+/// expression that produced an SSA assignment; synthetic
+/// encoder assignments outside any source statement carry
+/// `None`, never a fabricated location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceSpan {
+    pub source: usize,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+impl SourceSpan {
+    /// `name:line:col` (end appended when it differs).
+    pub fn render(&self, source_name: &str) -> String {
+        if self.end_line == self.start_line {
+            format!(
+                "{source_name}:{}:{}-{}",
+                self.start_line, self.start_col, self.end_col
+            )
+        } else {
+            format!(
+                "{source_name}:{}:{}-{}:{}",
+                self.start_line, self.start_col, self.end_line, self.end_col
+            )
+        }
+    }
+}
+
+/// Encoder source map for one transition system: the
+/// source-span sidecar `Encoded::source_map` carries next
+/// to `Encoded::ts` (the transition system itself stays
+/// span-free so hand-built systems and every existing
+/// consumer are untouched). Span vectors are parallel to
+/// `ts.step` / `ts.next_state` / `ts.outputs`; a consumer
+/// validating against a transition system refuses by name
+/// on length drift instead of misattributing lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceMap {
+    /// Label per `sources` index (`EncodeConfig::source_names`,
+    /// defaulting to `source#<i>`).
+    pub source_names: Vec<String>,
+    pub step_spans: Vec<Option<SourceSpan>>,
+    pub next_state_spans: Vec<Option<SourceSpan>>,
+    pub output_spans: Vec<Option<SourceSpan>>,
+}
+
+impl SourceMap {
+    pub fn source_name(&self, source: usize) -> String {
+        self.source_names
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| format!("source#{source}"))
+    }
+    /// (spanned, total) over step assignments.
+    pub fn step_coverage(&self) -> (usize, usize) {
+        (
+            self.step_spans.iter().filter(|s| s.is_some()).count(),
+            self.step_spans.len(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TransitionSystem {
     pub name: String,
@@ -995,6 +1063,16 @@ impl SafetyProof {
 pub struct Env {
     pub cur: BTreeMap<String, Expr>,
     pub assigns: Vec<Assign>,
+    /// Span of the source statement/expression currently
+    /// lowering, set by the encoder; stamped onto every
+    /// assignment created under it.
+    pub cur_span: Option<SourceSpan>,
+    /// Parallel to `assigns`: span stamped at creation.
+    pub assign_spans: Vec<Option<SourceSpan>>,
+    /// Last-write span per named quantity, for attributing
+    /// next-state / output sites to the statement that last
+    /// wrote the value they carry.
+    pub cur_spans: BTreeMap<String, SourceSpan>,
     counter: usize,
 }
 
@@ -1003,6 +1081,9 @@ impl Env {
         Env::default()
     }
     pub fn define(&mut self, name: &str, e: Expr) {
+        if let Some(span) = self.cur_span {
+            self.cur_spans.insert(name.to_string(), span);
+        }
         self.cur.insert(name.to_string(), e);
     }
     pub fn read(&self, name: &str) -> Expr {
@@ -1021,6 +1102,10 @@ impl Env {
             sort,
             expr: e,
         });
+        self.assign_spans.push(self.cur_span);
+        if let Some(span) = self.cur_span {
+            self.cur_spans.insert(name.to_string(), span);
+        }
         let v = Expr::var(target, sort);
         self.cur.insert(name.to_string(), v.clone());
         v

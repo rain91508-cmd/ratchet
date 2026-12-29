@@ -1308,6 +1308,58 @@ fn guide_code_coverage_example() {
 }
 
 #[test]
+fn guide_source_span_example() {
+    // docs/FORMAL_GUIDE.md source-span attribution paragraph.
+    use ratchet_formal::code_coverage::CodeCoverage;
+    use ratchet_formal::{encode, EncodeConfig};
+    let src = r#"
+use ratchet::{cl_component, cl_impl, Next, Pending};
+#[cl_component]
+pub struct GuideSpanCL {
+    #[state(default = 0)]
+    pub count: u64,
+    #[next]
+    pub count_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<bool>,
+}
+impl GuideSpanCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl GuideSpanCL {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: bool) { self.req.set(v); }
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            self.count_next.set(self.count + 1);
+            let _ = self.req.consume();
+        }
+    }
+}
+"#;
+    let cfg = EncodeConfig::new("GuideSpanCL")
+        .source_names(vec!["guide_span.rs".to_string()]);
+    let enc = encode(&[src], &cfg).unwrap();
+    let mut cc = CodeCoverage::from_encoded(&enc).unwrap();
+    let input_rows: Vec<BTreeMap<String, u128>> = vec![enc
+        .ts
+        .inputs
+        .iter()
+        .map(|v| (v.name.clone(), 0))
+        .collect()];
+    cc.sample_trace(&input_rows).unwrap();
+    let report = cc.report();
+    assert!(!report.source_lines().is_empty());
+    assert!(report
+        .source_lines()
+        .iter()
+        .all(|l| l.source_name == "guide_span.rs"));
+    assert!(report.to_json().contains("\"lines\":["));
+}
+
+#[test]
 fn guide_coverage_closure_example() {
     // docs/FORMAL_GUIDE.md coverage closure paragraph:
     // phase/count machine, count 3 + illegal overflow
