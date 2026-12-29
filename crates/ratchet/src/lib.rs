@@ -41,7 +41,7 @@ pub use latency::{
     bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,
 };
 pub use const_val::Const;
-pub use probe::{Probe, ProbeHandle};
+pub use probe::{Probe, ProbeCell, ProbeHandle};
 pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
@@ -902,6 +902,12 @@ pub struct RawMethodDesc {
     pub latency_kind: Option<&'static str>,
     pub call: Option<RawCallTrampoline>,
     pub rdy: Option<RawRdyTrampoline>,
+    /// Latency advance/clear trampolines (batch 10b):
+    /// uniform ABI with the raw `LatencyState` pointer
+    /// in the instance slot. `None` for non-latency
+    /// methods and when synthesis did not compile.
+    pub advance_fn: Option<RawExecFn>,
+    pub clear_fn: Option<RawExecFn>,
     pub summary: &'static [&'static str],
     pub guard_summary: &'static [&'static str],
 }
@@ -925,6 +931,25 @@ pub struct RawHookDesc {
     pub field: &'static str,
     pub shape: &'static str,
     pub paired: Option<&'static str>,
+}
+
+/// One probe in a registration descriptor (batch
+/// 10b). Trampolines are the uniform exec ABI on the
+/// component instance: sample evaluates the probe
+/// expression/target and stores into the raw probe
+/// cell; apply writes a held force into the target
+/// (rw only, null otherwise); clear_force drops the
+/// held force. Null when synthesis did not compile
+/// (typed closures serve).
+#[doc(hidden)]
+pub struct RawProbeDesc {
+    pub name: &'static str,
+    pub layer: &'static str,
+    pub rw: bool,
+    pub apply_at_end: bool,
+    pub sample_fn: Option<RawExecFn>,
+    pub apply_fn: Option<RawExecFn>,
+    pub clear_force_fn: Option<RawExecFn>,
 }
 
 /// Table-driven registration descriptor for one
@@ -957,7 +982,7 @@ pub struct RawCompDesc {
     pub reset_fn: Option<RawExecFn>,
     pub auto_commit_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
-    pub probes: &'static [&'static str],
+    pub probes: &'static [RawProbeDesc],
     /// Stub fault reporter (`__cl_fault_panic`): raw
     /// exec trampolines return fault codes; tick
     /// reports them through here so messages match the

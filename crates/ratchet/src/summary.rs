@@ -647,6 +647,10 @@ pub struct LatencyRecord {
     pub info: crate::latency::LatencyInfo,
     pub advance: Rc<dyn Fn()>,
     pub clear: Rc<dyn Fn()>,
+    /// Raw `LatencyState` pointer for the descriptor
+    /// advance/clear trampolines (batch 10b); 0 when
+    /// the registrar caller did not supply one.
+    pub state_ptr: u64,
 }
 
 pub struct CallerFieldRecord {
@@ -768,6 +772,21 @@ impl Registrar {
         advance: Rc<dyn Fn()>,
         clear: Rc<dyn Fn()>,
     ) {
+        self.latency_raw(comp, name, info, advance, clear, 0)
+    }
+
+    /// `latency` plus the raw state pointer (batch 10b,
+    /// derive-generated registration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn latency_raw(
+        &mut self,
+        comp: usize,
+        name: &str,
+        info: crate::latency::LatencyInfo,
+        advance: Rc<dyn Fn()>,
+        clear: Rc<dyn Fn()>,
+        state_ptr: u64,
+    ) {
         let field = crate::latency::LatencyInfo::state_field(name);
         if !self.comps[comp].fields.iter().any(|f| f.name == field) {
             self.comps[comp].fields.push(FieldInfo {
@@ -797,6 +816,7 @@ impl Registrar {
             info,
             advance,
             clear,
+            state_ptr,
         });
     }
 

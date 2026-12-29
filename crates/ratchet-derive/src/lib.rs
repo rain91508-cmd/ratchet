@@ -6215,12 +6215,13 @@ pub fn expand_impl_with(
                     );
                     let __advance_state = __state.clone();
                     let __clear_state = __state.clone();
-                    reg.latency(
+                    reg.latency_raw(
                         comp,
                         #mname_str,
                         __info,
                         ::std::rc::Rc::new(move || __advance_state.borrow_mut().advance()),
                         ::std::rc::Rc::new(move || __clear_state.borrow_mut().clear()),
+                        &*__state.borrow() as *const ::ratchet::LatencyState<#ret_ty> as u64,
                     );
                 }));
             }

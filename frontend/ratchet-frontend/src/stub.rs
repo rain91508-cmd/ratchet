@@ -5779,6 +5779,27 @@ fn raw_desc_source(
                 comp.name
             ));
         }
+        for pr in &reg.probes {
+            for kind in ["sample", "apply", "clear_force"] {
+                if kind == "apply" && !pr.rw {
+                    continue;
+                }
+                externs.push(format!(
+                    "fn __cl_probetramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                    comp.name, pr.name
+                ));
+            }
+        }
+        for a in &comp.actions {
+            if a.kind == ActionKind::Latency {
+                for kind in ["advance", "clear"] {
+                    externs.push(format!(
+                        "fn __cl_latencytramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                        comp.name, a.name
+                    ));
+                }
+            }
+        }
     }
     if !externs.is_empty() {
         s.push_str(&format!("extern \"C\" {{\n    {}\n}}\n", externs.join("\n    ")));
@@ -5850,8 +5871,17 @@ fn raw_desc_source(
                 Some((c, k)) => (*c as u64, format!("Some({k:?})")),
                 None => (0, "None".to_string()),
             };
+            let (advance_fn, clear_fn) =
+                if a.latency.is_some() && cg.hook_compiled.contains(&comp.name) {
+                    (
+                        format!("Some(__cl_latencytramp_{}_{}_advance)", comp.name, a.name),
+                        format!("Some(__cl_latencytramp_{}_{}_clear)", comp.name, a.name),
+                    )
+                } else {
+                    ("None".to_string(), "None".to_string())
+                };
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, summary: {}, guard_summary: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -5859,6 +5889,8 @@ fn raw_desc_source(
                 lat_kind,
                 call,
                 rdy,
+                advance_fn,
+                clear_fn,
                 summary_refs_source(&a.summary),
                 summary_refs_source(&a.guard_summary),
             )
@@ -5902,7 +5934,31 @@ fn raw_desc_source(
             "None".to_string()
         }
     };
-    let probes: Vec<String> = reg.probes.iter().map(|p| format!("{:?}", p.name)).collect();
+    let probes: Vec<String> = reg
+        .probes
+        .iter()
+        .map(|pr| {
+            let f = |kind: &str| -> String {
+                if cg.hook_compiled.contains(&comp.name)
+                    && (kind != "apply" || pr.rw)
+                {
+                    format!("Some(__cl_probetramp_{}_{}_{kind})", comp.name, pr.name)
+                } else {
+                    "None".to_string()
+                }
+            };
+            format!(
+                "::ratchet::RawProbeDesc {{ name: {:?}, layer: {:?}, rw: {}, apply_at_end: {}, sample_fn: {}, apply_fn: {}, clear_force_fn: {} }}",
+                pr.name,
+                pr.layer,
+                pr.rw,
+                pr.apply_at_end,
+                f("sample"),
+                f("apply"),
+                f("clear_force"),
+            )
+        })
+        .collect();
     let _ = model;
     s.push_str(&format!(
         "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
@@ -6240,7 +6296,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 41;
+const STUB_SIGNATURE_VERSION: u64 = 42;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -11717,7 +11773,7 @@ pub fn registration_differential(
                         }
                     }
                     "interfaces" => self.interfaces += 1,
-                    "latency" => {
+                    "latency" | "latency_raw" => {
                         if let Some(n) = args.get(1).and_then(|a| lit_str(a)) {
                             let info = args
                                 .get(2)

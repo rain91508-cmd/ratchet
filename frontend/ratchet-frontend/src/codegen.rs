@@ -11102,6 +11102,23 @@ fn lower_method_call(
                     switch_block(builder, state, merge_b);
                     Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
                 }
+                // Probe force write (batch 10b): payload
+                // overwrite, valid=1, consumed=0, bypassing
+                // the set-on-valid fault.
+                "__cl_force_set" => {
+                    if m.args.len() != 1 {
+                        return Err("Pending::__cl_force_set expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, recv_addr, arg_ptr, size)?;
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 1);
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    store_flag_byte(builder, ca, 0);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
                 // Hook ops (batch 10a), typed semantics:
                 // clear_consumed invalidates a consumed
                 // slot (stale payload retained);
@@ -11237,6 +11254,101 @@ fn lower_method_call(
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 _ => Err(format!("unsupported Poison method `{method}`")),
+            }
+        }
+        Ty::Probe(elem) => {
+            // Raw probe cells (batch 10b): field is two
+            // Rc pointers (sampled +0, forced +8); each
+            // allocation's data (RcInner counters 16 B)
+            // is payload at +16, valid byte at
+            // +16+size(elem).
+            let cell_data = |builder: &mut FunctionBuilder, off: i64| -> Value {
+                let rc = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    recv_addr,
+                    off as i32,
+                );
+                builder.ins().iadd_imm_s(rc, 16)
+            };
+            match method.as_str() {
+                "__cl_store" => {
+                    if m.args.len() != 1 {
+                        return Err("Probe::__cl_store expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let data = cell_data(builder, 0);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, data, arg_ptr, size)?;
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 1);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "__cl_store_opt" => {
+                    if m.args.len() != 1 {
+                        return Err("Probe::__cl_store_opt expects one arg".to_string());
+                    }
+                    let opt_ty = Ty::Option(elem.clone());
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(&opt_ty))?;
+                    let opt_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let data = cell_data(builder, 0);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    let is_some = opt_is_some(builder, opt_ptr);
+                    let some_b = new_block(builder, state);
+                    let none_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(is_some, some_b, &[], none_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, some_b);
+                    let off = tagged_payload_off(builder, shared, state, &opt_ty)?;
+                    let psrc = builder.ins().iadd(opt_ptr, off);
+                    emit_copy(builder, state, data, psrc, size)?;
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 1);
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, none_b);
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 0);
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "forced" | "sample" => {
+                    let opt_ty = Ty::Option(elem.clone());
+                    let out = alloc_local(builder, state, &opt_ty, shared.model)?;
+                    let data = cell_data(builder, if method == "forced" { 8 } else { 0 });
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    let va = builder.ins().iadd(data, size);
+                    let valid_b = load_flag_byte(builder, va);
+                    let is_valid =
+                        builder.ins().icmp_imm_s(IntCC::Equal, valid_b, 1);
+                    let some_b = new_block(builder, state);
+                    let none_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(is_valid, some_b, &[], none_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, some_b);
+                    tagged_make(builder, shared, state, &opt_ty, 1, Some((elem, data)), out)?;
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, none_b);
+                    tagged_make(builder, shared, state, &opt_ty, 0, None, out)?;
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: opt_ty, kind: ValKind::Addr(out) })
+                }
+                "__cl_clear_forced" => {
+                    let data = cell_data(builder, 8);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 0);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                _ => Err(format!("unsupported Probe method `{method}`")),
             }
         }
         Ty::LatencyCaller(arg_ty, ret_ty) => {
@@ -17342,7 +17454,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "59";
+pub(crate) const CACHE_VERSION: &str = "60";
 
 
 
@@ -18985,6 +19097,25 @@ fn hook_cache_key(dep: &DepCtx, model: &Model, comp_name: &str) -> String {
                     }
                 }
                 s.push('|');
+            }
+        }
+        if let Some(reg) = &comp.registration {
+            for pr in &reg.probes {
+                let _ = write!(
+                    s,
+                    "|probe:{}:{}:{}:{:?}:{:?}:{:?}",
+                    pr.name, pr.layer, pr.rw, pr.target_field,
+                    pr.target_index, pr.target_kind
+                );
+                if let Some(e) = &pr.expr {
+                    let _ = write!(s, ":{}", quote::quote!(#e));
+                    dep_expr_refs(e, &mut names);
+                }
+            }
+        }
+        for a in &comp.actions {
+            if a.kind == ActionKind::Latency {
+                let _ = write!(s, "|latency:{}:{}", a.name, a.ret.key());
             }
         }
         let ctx = dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &[]);
@@ -20868,6 +20999,267 @@ fn hook_action(
     })
 }
 
+pub(crate) fn probe_tramp_symbol(comp: &str, probe: &str, kind: &str) -> String {
+    format!("__cl_probetramp_{comp}_{probe}_{kind}")
+}
+
+pub(crate) fn latency_tramp_symbol(comp: &str, method: &str, kind: &str) -> String {
+    format!("__cl_latencytramp_{comp}_{method}_{kind}")
+}
+
+/// Emit a uniform `(instance, desc) -> i32` wrapper
+/// around a compiled action symbol (dummy out slot),
+/// as the exec/hook trampolines.
+fn emit_exec_wrapper(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    sym: &str,
+    action_sym: &str,
+) -> Result<(), String> {
+    let sig = sysv_sig(&[types::I64; 2], &[types::I32]);
+    let fid = module
+        .declare_function(sym, Linkage::Export, &sig)
+        .map_err(|e| format!("declare {sym}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), sym.to_string()));
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let p = builder.block_params(entry).to_vec();
+    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        16,
+        4,
+    ));
+    let out_addr = builder.ins().stack_addr(types::I64, slot, 0);
+    let res = call_extern(
+        &mut builder,
+        module,
+        shared,
+        action_sym,
+        &[types::I64; 3],
+        &[types::I32],
+        &[p[0], out_addr, p[1]],
+    )?;
+    builder.ins().return_(&[res[0]]);
+    builder.seal_block(entry);
+    builder.finalize(module.target_config());
+    if !capture_fn(sym, &ctx.func, shared) {
+        module
+            .define_function(fid, &mut ctx)
+            .map_err(|e| format!("define {sym}: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// Synthesize one probe hook action (batch 10b):
+/// sample stores the probe expression / rw target
+/// read into the raw sampled cell; apply writes a
+/// held force into the target; clear_force drops it.
+/// Bodies mirror the derive registration closures.
+fn probe_hook_action(
+    comp: &ComponentDef,
+    probe: &ratchet_derive::ProbeRegistration,
+    kind: &str,
+) -> Result<ActionDef, String> {
+    let p = syn::Ident::new(&probe.name, proc_macro2::Span::call_site());
+    let place = |probe: &ratchet_derive::ProbeRegistration| -> Result<syn::Expr, String> {
+        let tf = probe
+            .target_field
+            .as_deref()
+            .ok_or_else(|| format!("probe {}: rw without target field", probe.name))?;
+        let t = syn::Ident::new(tf, proc_macro2::Span::call_site());
+        Ok(match probe.target_index {
+            Some(i) => syn::parse_quote!(self.#t[#i]),
+            None => syn::parse_quote!(self.#t),
+        })
+    };
+    let stmt: syn::Stmt = match kind {
+        "sample" => {
+            if probe.rw {
+                let place = place(probe)?;
+                let read: syn::Expr = match probe.target_kind.as_deref() {
+                    Some("state") => syn::parse_quote!(Some(#place)),
+                    Some("poison") => syn::parse_quote!(
+                        if #place.is_init() { Some(#place.get()) } else { None }
+                    ),
+                    Some("pending") | Some("next") => syn::parse_quote!(
+                        if #place.valid() { Some(#place.peek()) } else { None }
+                    ),
+                    other => {
+                        return Err(format!(
+                            "probe {}: unknown target kind {other:?}",
+                            probe.name
+                        ))
+                    }
+                };
+                syn::parse_quote!(self.#p.__cl_store_opt(#read);)
+            } else {
+                let expr = probe.expr.as_ref().ok_or_else(|| {
+                    format!("probe {}: read probe without expr", probe.name)
+                })?;
+                syn::parse_quote!(self.#p.__cl_store(#expr);)
+            }
+        }
+        "apply" => {
+            let place = place(probe)?;
+            let write: syn::Stmt = match probe.target_kind.as_deref() {
+                Some("state") => syn::parse_quote!(#place = __cl_v;),
+                Some("poison") | Some("next") => {
+                    syn::parse_quote!(#place.set(__cl_v);)
+                }
+                Some("pending") => {
+                    syn::parse_quote!(#place.__cl_force_set(__cl_v);)
+                }
+                other => {
+                    return Err(format!(
+                        "probe {}: unknown target kind {other:?}",
+                        probe.name
+                    ))
+                }
+            };
+            syn::parse_quote!(
+                if let Some(__cl_v) = self.#p.forced() { #write }
+            )
+        }
+        "clear_force" => syn::parse_quote!(self.#p.__cl_clear_forced();),
+        _ => return Err(format!("probe hook {kind}: unknown kind")),
+    };
+    let name = format!("__cl_probehook_{}_{kind}", probe.name);
+    let nident = syn::Ident::new(&name, proc_macro2::Span::call_site());
+    let _ = comp;
+    Ok(ActionDef {
+        name,
+        kind: ActionKind::Commit,
+        self_kind: SelfKind::MutRef,
+        args: Vec::new(),
+        ret: Ty::Unit,
+        body: syn::Block {
+            brace_token: syn::token::Brace::default(),
+            stmts: vec![stmt],
+        },
+        body_info: None,
+        vis: syn::Visibility::Inherited,
+        sig: syn::parse_quote!(fn #nident(&mut self)),
+        line: 0,
+        col: 0,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
+    })
+}
+
+/// Latency advance/clear trampolines (batch 10b):
+/// `(state, desc) -> i32` over the raw ring
+/// (head +8, len +16, cap +24, entries +32; entry
+/// countdown u32 at stride offsets). Advance
+/// saturating-decrements every live countdown; clear
+/// zeroes head/len (payloads are CL Copy values; the
+/// typed clear additionally drops, unobservable for
+/// Copy).
+fn emit_latency_trampolines(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(), String> {
+    let cl = shared
+        .layouts
+        .canonical
+        .get(&action.ret.key())
+        .ok_or_else(|| {
+            format!(
+                "latency {}::{}: return type {} has no canonical layout",
+                comp.name,
+                action.name,
+                action.ret.key()
+            )
+        })?;
+    let align = (cl.align as usize).max(1);
+    let payload_off = (4 + align - 1) & !(align - 1);
+    let entry_align = align.max(4);
+    let stride = (payload_off + cl.size as usize + entry_align - 1)
+        & !(entry_align - 1);
+    for kind in ["advance", "clear"] {
+        let sym = latency_tramp_symbol(&comp.name, &action.name, kind);
+        let sig = sysv_sig(&[types::I64; 2], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let p = builder.block_params(entry).to_vec();
+        let state = p[0];
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        if kind == "clear" {
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero64, state, 8);
+            builder.ins().store(MemFlagsData::trusted(), zero64, state, 16);
+            builder.ins().return_(&[zero32]);
+            builder.seal_block(entry);
+        } else {
+            let head = builder.ins().load(types::I64, MemFlagsData::trusted(), state, 8);
+            let len = builder.ins().load(types::I64, MemFlagsData::trusted(), state, 16);
+            let cap = builder.ins().load(types::I64, MemFlagsData::trusted(), state, 24);
+            let entries = builder.ins().load(types::I64, MemFlagsData::trusted(), state, 32);
+            let stride_v = builder.ins().iconst(types::I64, stride as i64);
+            let loop_b = builder.create_block();
+            let body_b = builder.create_block();
+            let done_b = builder.create_block();
+            builder.append_block_param(loop_b, types::I64);
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(loop_b, &[BlockArg::Value(zero64)]);
+            builder.seal_block(entry);
+            builder.switch_to_block(loop_b);
+            let i = builder.block_params(loop_b)[0];
+            let more = builder.ins().icmp(IntCC::UnsignedLessThan, i, len);
+            builder.ins().brif(more, body_b, &[], done_b, &[]);
+            builder.switch_to_block(body_b);
+            let idx0 = builder.ins().iadd(head, i);
+            let over = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx0, cap);
+            let idx1 = builder.ins().isub(idx0, cap);
+            let idx = builder.ins().select(over, idx1, idx0);
+            let off = builder.ins().imul(idx, stride_v);
+            let eaddr = builder.ins().iadd(entries, off);
+            let cd = builder.ins().load(types::I32, MemFlagsData::trusted(), eaddr, 0);
+            let one32 = builder.ins().iconst(types::I32, 1);
+            let dec = builder.ins().isub(cd, one32);
+            let pos = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, cd, 0);
+            let next = builder.ins().select(pos, dec, zero32);
+            builder.ins().store(MemFlagsData::trusted(), next, eaddr, 0);
+            let i1 = builder.ins().iadd_imm_s(i, 1);
+            builder.ins().jump(loop_b, &[BlockArg::Value(i1)]);
+            builder.seal_block(loop_b);
+            builder.seal_block(body_b);
+            builder.switch_to_block(done_b);
+            builder.ins().return_(&[zero32]);
+            builder.seal_block(done_b);
+        }
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_one_hooks(
     isa: &cranelift_codegen::isa::OwnedTargetIsa,
     model: &Model,
@@ -20972,6 +21364,40 @@ fn compile_one_hooks(
             module
                 .define_function(fid, &mut ctx)
                 .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    // Probe trampolines (batch 10b), same object:
+    // sample/apply/clear_force per declared probe.
+    if let Some(reg) = &comp.registration {
+        for probe in &reg.probes {
+            for kind in ["sample", "apply", "clear_force"] {
+                if kind == "apply" && !probe.rw {
+                    continue;
+                }
+                let action = probe_hook_action(&comp, probe, kind)?;
+                let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+                let mut fctx = FunctionBuilderContext::new();
+                compile_action_named(
+                    &mut module,
+                    &mut shared,
+                    &comp,
+                    &action,
+                    &mut fctx,
+                    &action_sym,
+                    false,
+                )
+                .map_err(|e| {
+                    format!("probe {kind} {}::{}: {e}", comp.name, probe.name)
+                })?;
+                let sym = probe_tramp_symbol(&comp.name, &probe.name, kind);
+                emit_exec_wrapper(&mut module, &mut shared, &sym, &action_sym)?;
+            }
+        }
+    }
+    // Latency advance/clear trampolines (batch 10b).
+    for action in &comp.actions {
+        if action.kind == ActionKind::Latency {
+            emit_latency_trampolines(&mut module, &mut shared, &comp, action)?;
         }
     }
     let bytes = if crate::wasm::capture_active() {

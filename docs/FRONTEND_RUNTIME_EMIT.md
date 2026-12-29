@@ -1897,6 +1897,65 @@ trace field/interface sampling, external
 testbench closures (Nova has 0 probes / 0 latency
 units; stdlib has 2 latency units).
 
+### 10b: probe/latency raw state + trampolines (implemented)
+
+Batch 10 step (2). Raw state first: probe cells are
+`ProbeCell<T>` (repr(C) payload + valid byte at
+`size_of::<T>()`, replacing `Cell<Option<T>>` whose
+layout was unspecified; the `Probe<T>` field stays
+two Rc pointers, sampled +0 / forced +8, data at
+allocation +16), and latency queue state is a raw
+ring (`LatencyState` repr(C): info/head/len/cap/
+entries at 0/8/16/24/32, `LatencyEntry<R>` countdown
+u32 + payload, replacing the VecDeque; typed
+accept/resp/advance/clear are the same operations
+over the ring, clear/drop still drop live payloads
+on the typed path). Derive registration passes the
+raw `LatencyState` pointer to the registrar
+(`latency_raw`).
+
+Frontend synthesis rides the 10a hooks object
+(all-or-nothing per component; codegen cache 60,
+stub signature 42): per probe,
+`__cl_probetramp_<Comp>_<probe>_sample/_apply/
+_clear_force` synthesized from the registration
+record (sample stores the expression / rw target
+read into the raw cell, apply writes a held force
+per target kind, clear_force drops it), with inline
+`Probe::__cl_store/__cl_store_opt/forced/sample/
+__cl_clear_forced` and `Pending::__cl_force_set`
+lowering; per latency method,
+`__cl_latencytramp_<Comp>_<method>_advance/_clear`
+CLIF over the ring with the canonical entry stride
+baked in (clear zeroes head/len; payloads are CL
+Copy values). The descriptor carries
+`RawProbeDesc` tables (name/layer/rw/apply_at_end +
+trampolines, replacing the name list) and
+`advance_fn`/`clear_fn` method words; at elaborate
+`Sim` replaces the typed probe/latency closures
+(`__cl_raw_probe_count` / `__cl_raw_latency_count`),
+phase points and layer gating unchanged.
+`LatencyCaller` dispatch (rdy/call/resp) still goes
+through the typed bind_latency state — the ring is
+shared, so dispatch and trampolines agree; the
+dispatch flip is with bind/add_named.
+
+Nova has 0 probes / 0 latency units: imports
+unchanged at 437, 0 fallbacks, wasm defined 4,629,
+driver differential unchanged (3/4, FST leaf
+failure identical: 175,253/198,044). Stdlib: 17/17
+hook objects compiled incl. `FpuLatencyCL`
+div/sqrt advance/clear trampolines, 0 fallbacks.
+Gates green: bench `--verify`, oracle + `--split`,
+wasm-differential 9/9, layout, summary,
+registration (visitor accepts `latency_raw`),
+schedule differentials; ratchet probe (17) +
+latency (7) tests and
+`crates/ratchet/tests/raw_probe_latency.rs` pin the
+substitution. Remaining typed tick closures: trace
+field/interface sampling, external testbench
+closures.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

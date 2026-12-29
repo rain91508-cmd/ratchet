@@ -619,6 +619,10 @@ pub struct Sim {
     /// Reset/auto-commit/clear hooks whose typed closure
     /// was replaced by a raw hook trampoline (batch 10a).
     raw_hook_count: usize,
+    /// Probe/latency closures replaced by raw
+    /// trampolines at elaborate (batch 10b).
+    raw_probe_count: usize,
+    raw_latency_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -803,6 +807,8 @@ impl Sim {
             raw_comps: Vec::new(),
             raw_exec_count: 0,
             raw_hook_count: 0,
+            raw_probe_count: 0,
+            raw_latency_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -1311,6 +1317,113 @@ impl Sim {
         self.raw_hook_count = count;
     }
 
+    /// Probe/latency closures executing through raw
+    /// trampolines after elaborate (batch 10b).
+    #[doc(hidden)]
+    pub fn __cl_raw_probe_count(&self) -> usize {
+        self.raw_probe_count
+    }
+    #[doc(hidden)]
+    pub fn __cl_raw_latency_count(&self) -> usize {
+        self.raw_latency_count
+    }
+
+    /// Tick-over-tables, probe/latency half (batch
+    /// 10b): replace typed probe sample/apply/
+    /// clear-force and latency advance/clear closures
+    /// with descriptor trampolines. Probe trampolines
+    /// run on the component instance (raw probe cells
+    /// in the field); latency trampolines run on the
+    /// raw `LatencyState` pointer the registrar
+    /// captured. Phase points and layer gating are
+    /// unchanged (the same closure slots).
+    fn install_raw_probe_latency(&mut self) {
+        let mut probes = 0usize;
+        let mut latencies = 0usize;
+        for raw in &self.raw_comps {
+            for pd in raw.desc.probes {
+                let Some(rec) = self
+                    .reg
+                    .probes
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == pd.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(instance, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw probe trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = pd.sample_fn {
+                    rec.sample = wrap(f);
+                    probes += 1;
+                }
+                if let (Some(f), Some(_)) = (pd.apply_fn, &rec.apply) {
+                    rec.apply = Some(wrap(f));
+                    probes += 1;
+                }
+                if let Some(f) = pd.clear_force_fn {
+                    rec.clear_force = wrap(f);
+                    probes += 1;
+                }
+            }
+            for md in raw.desc.methods {
+                if md.advance_fn.is_none() && md.clear_fn.is_none() {
+                    continue;
+                }
+                let Some(rec) = self
+                    .reg
+                    .latencies
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == md.name)
+                else {
+                    continue;
+                };
+                if rec.state_ptr == 0 {
+                    continue;
+                }
+                let state = rec.state_ptr;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(state, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw latency trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = md.advance_fn {
+                    rec.advance = wrap(f);
+                    latencies += 1;
+                }
+                if let Some(f) = md.clear_fn {
+                    rec.clear = wrap(f);
+                    latencies += 1;
+                }
+            }
+        }
+        self.raw_probe_count = probes;
+        self.raw_latency_count = latencies;
+    }
+
     /// Number of dual-registered raw descriptors.
     #[doc(hidden)]
     pub fn __cl_raw_comp_count(&self) -> usize {
@@ -1557,12 +1670,14 @@ impl Sim {
                 .filter(|x| x.comp == raw.comp)
                 .map(|x| x.name.as_str())
                 .collect();
-            if typed_probes.len() != desc.probes.len()
-                || !desc.probes.iter().all(|p| typed_probes.contains(p))
+            let desc_probes: Vec<&str> =
+                desc.probes.iter().map(|p| p.name).collect();
+            if typed_probes.len() != desc_probes.len()
+                || !desc_probes.iter().all(|p| typed_probes.contains(p))
             {
                 return err(format!(
-                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {:?}",
-                    desc.mangled, desc.probes
+                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {desc_probes:?}",
+                    desc.mangled
                 ));
             }
         }
@@ -1578,6 +1693,7 @@ impl Sim {
         self.check_raw_registration()?;
         self.install_raw_exec();
         self.install_raw_hooks();
+        self.install_raw_probe_latency();
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();
@@ -2335,7 +2451,7 @@ impl Sim {
                 let cell = rec
                     .cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
@@ -2346,7 +2462,7 @@ impl Sim {
                 let forced = rec
                     .forced_cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
