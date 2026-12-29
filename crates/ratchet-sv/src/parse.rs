@@ -31,10 +31,13 @@ pub struct FieldDef {
     pub default: Option<Expr>,
     pub uninit: bool,
     /// `#[probe(layer = "...", expr = ...)]` (spec probe
-    /// layers) or `#[probe(rw, layer = "...", target = ...)]`
-    /// (force/release Q7). Emission policy per layer is an
-    /// `EmitConfig` argument (strip default, ports/bind per
-    /// layer, ruled Q8); force itself is CL-sim only.
+    /// layers), `#[probe(rw, layer = "...", target = ...)]`
+    /// (force/release Q7), or `#[probe(state, layer = "...",
+    /// default = ..)]` (stateful accumulator). Emission policy
+    /// per layer is an `EmitConfig` argument (strip default,
+    /// ports/bind per layer, ruled Q8); force and stateful
+    /// accumulation are CL-sim only — a stateful probe always
+    /// strips, whatever the layer policy.
     pub probe: Option<ProbeDef>,
 }
 
@@ -44,6 +47,8 @@ pub struct ProbeDef {
     pub expr: Option<Expr>,
     pub rw: bool,
     pub target: Option<Expr>,
+    pub state: bool,
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone)]
@@ -328,6 +333,8 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                 let mut expr: Option<Expr> = None;
                 let mut rw = false;
                 let mut target: Option<Expr> = None;
+                let mut state = false;
+                let mut probe_default: Option<Expr> = None;
                 for part in split_top_level_pub(attr_tokens(attr)) {
                     let part_text = part.to_string();
                     let toks: Vec<_> = part.into_iter().collect();
@@ -339,8 +346,12 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                             rw = true;
                             continue;
                         }
+                        if part_text.trim() == "state" {
+                            state = true;
+                            continue;
+                        }
                         return Err(EmitError(format!(
-                            "field {name}: unknown #[probe] argument `{}` (expected layer/expr or rw/target)",
+                            "field {name}: unknown #[probe] argument `{}` (expected layer/expr, rw/target, or state/default)",
                             part_text.trim()
                         )));
                     };
@@ -379,9 +390,17 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                                 EmitError(format!("field {name}: bad probe target: {e}"))
                             })?);
                         }
+                        "default" => {
+                            probe_default =
+                                Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                    EmitError(format!(
+                                        "field {name}: bad probe default: {e}"
+                                    ))
+                                })?);
+                        }
                         other => {
                             return Err(EmitError(format!(
-                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr or rw/target)"
+                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr, rw/target, or state/default)"
                             )))
                         }
                     }
@@ -404,12 +423,34 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                         "field {name}: #[probe(rw, ...)] requires target = self.<field> (probe force/release Q7)"
                     )));
                 }
-                if !rw && expr.is_none() {
+                if state && (rw || expr.is_some() || target.is_some()) {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(state, ...)] takes default = expr only, not rw/expr/target (stateful probe)"
+                    )));
+                }
+                if state && probe_default.is_none() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(state, ...)] requires default = expr (stateful probe)"
+                    )));
+                }
+                if !state && probe_default.is_some() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe] default = ... requires the state flag (stateful probe)"
+                    )));
+                }
+                if !rw && !state && expr.is_none() {
                     return Err(EmitError(format!(
                         "field {name}: #[probe] requires expr = ..."
                     )));
                 }
-                probe = Some(ProbeDef { layer, expr, rw, target });
+                probe = Some(ProbeDef {
+                    layer,
+                    expr,
+                    rw,
+                    target,
+                    state,
+                    default: probe_default,
+                });
             }
             _ => {}
         }

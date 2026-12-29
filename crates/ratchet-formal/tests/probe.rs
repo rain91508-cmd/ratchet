@@ -602,3 +602,243 @@ fn hierarchy_subcomponent_probe_contract_resolves() {
     };
     assert!(err.contains("rw probe"), "named hierarchy rw refusal: {err}");
 }
+
+// ---------- stateful probes: stripped, no derived leaf ----------
+
+const SRC_STATE: &str = r#"
+use ratchet::{cl_component, cl_impl, probe, Next, Pending, Probe, ProbeState};
+
+#[cl_component]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "debug", expr = self.pc + self.base)]
+    pub pc_probe: Probe<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+}
+impl FetchCL {
+    pub fn construct() -> Self { Self::cl_new(4096) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        self.redir.set(v);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+#[test]
+fn stateful_probe_excluded_no_leaf_ledger_names_state() {
+    let cfg = EncodeConfig::new("FetchCL").config_value("base", "4096");
+    let with = encode(&[SRC_STATE], &cfg).expect("encode stateful");
+    let without = encode(&[SRC_PLAIN], &cfg).expect("encode plain");
+    // Differential: accumulator + probe! updates change
+    // nothing discharge reads.
+    assert_eq!(ts_fingerprint(&with), ts_fingerprint(&without));
+    assert!(with.ts.state.iter().all(|v| v.name != "cycles" && v.name != "peak"));
+    // No derived leaf for the accumulator; computed probe
+    // still derives.
+    assert_eq!(with.probe_leaves, vec!["pc_probe"]);
+    assert!(!with.ts.leaves.contains_key("cycles"));
+    assert!(!with.ts.leaves.contains_key("peak"));
+    let ledger: Vec<(&str, &str, bool, bool)> = with
+        .probe_layers
+        .iter()
+        .map(|p| (p.field.as_str(), p.layer.as_str(), p.rw, p.state))
+        .collect();
+    assert_eq!(
+        ledger,
+        vec![
+            ("pc_probe", "debug", false, false),
+            ("cycles", "perf", false, true),
+            ("peak", "perf", false, true),
+        ]
+    );
+    for shape in ["probe-state", "probe-state-update", "probe-layer:perf"] {
+        assert!(
+            with.ts.shapes.iter().any(|s| s == shape),
+            "shape {shape}: {:?}",
+            with.ts.shapes
+        );
+    }
+}
+
+#[test]
+fn stateful_probe_read_and_contract_refuse_by_name() {
+    let cfg = EncodeConfig::new("FetchCL").config_value("base", "4096");
+    // Body read.
+    let src = SRC_STATE.replace(
+        "self.pc_next.set(self.pc + 4);",
+        "self.pc_next.set(self.cycles.get());",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("accumulator read must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("probe"), "named refusal: {err}");
+    // Contract read: no derived leaf exists to substitute.
+    let src = SRC_STATE.replace(
+        "#[callee(vis = bypass)]",
+        "#[callee(vis = bypass)]\n    #[requires(self.cycles >= 0)]",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("accumulator contract must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("stateful probe"), "named stateful refusal: {err}");
+    // probe! on a computed probe field refuses, not strips.
+    let src = SRC_STATE.replace(
+        "probe!(self.cycles += 1);",
+        "probe!(self.pc_probe += 1);",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("probe! on computed probe must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("not a stateful probe"), "named target refusal: {err}");
+}
+
+// ---------- probe payload values (ProbeVal<T>) ----------
+//
+// Excluded from the transition system: no state variable or
+// leaf for the tag/seqnum/counter payload (Next/Pending valid
+// bits remain), propagation and wrapping transforms encode,
+// .probe_value() refuses by name.
+
+const SRC_TAGGED: &str = r#"
+use ratchet::{cl_component, cl_impl, Caller, Next, Pending, ProbeVal};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedDelta {
+    pub seqnum: ProbeVal<u64>,
+    pub value: u64,
+}
+
+#[cl_component]
+pub struct TagPipeCL {
+    #[state(default = ProbeVal::new(0))]
+    pub seq_ctr: ProbeVal<u64>,
+    #[next]
+    pub seq_ctr_next: Next<ProbeVal<u64>>,
+    #[state(default = [ProbeVal::new(0); 4])]
+    pub entry_seqnum: [ProbeVal<u64>; 4],
+    #[next]
+    pub entry_seqnum_next: Next<[ProbeVal<u64>; 4]>,
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<TaggedEntry>,
+    #[pending(vis = bypass)]
+    pub delta: Pending<TaggedDelta>,
+    #[caller]
+    pub send: Caller<TaggedEntry, ()>,
+}
+impl TagPipeCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl TagPipeCL {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, data: u64) {
+        let entry = TaggedEntry { data, tag: self.seq_ctr };
+        self.req.set(entry);
+    }
+    #[callee(vis = bypass)]
+    pub fn recv_delta(&mut self, d: TaggedDelta) {
+        self.delta.set(d);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            let entry = self.req.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[1] = entry.tag.wrapping_add(16);
+            seqs[2] = entry.tag.wrapping_sub(1);
+            self.entry_seqnum_next.set(seqs);
+            self.seq_ctr_next.set(entry.tag.wrapping_add(1));
+            self.acc_next.set(self.acc + entry.data);
+            let _ = self.send.try_call(entry);
+        }
+        if self.delta.valid() {
+            let d = self.delta.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[3] = d.seqnum;
+            self.entry_seqnum_next.set(seqs);
+            self.acc_next.set(self.acc + d.value);
+        }
+    }
+}
+"#;
+
+#[test]
+fn probe_val_excluded_from_transition_system() {
+    let e = encode(&[SRC_TAGGED], &EncodeConfig::new("TagPipeCL"))
+        .expect("encode tagged");
+    let names: Vec<&str> = e.ts.state.iter().map(|v| v.name.as_str()).collect();
+    // Exact census: only Next/Pending valid bits and the
+    // real payload (data/value/acc); no tag/seqnum/counter
+    // payload leaf.
+    assert_eq!(
+        names,
+        [
+            "seq_ctr_next.valid",
+            "entry_seqnum_next.valid",
+            "acc",
+            "acc_next.valid",
+            "acc_next.value",
+            "req.valid",
+            "req.consumed",
+            "req.payload.data",
+            "delta.valid",
+            "delta.consumed",
+            "delta.payload.value",
+        ],
+        "formal state census"
+    );
+    assert!(
+        e.ts.shapes.iter().any(|s| s == "probe-val"),
+        "shape ledger: {:?}",
+        e.ts.shapes
+    );
+}
+
+#[test]
+fn probe_val_read_refuses_by_name() {
+    let src = SRC_TAGGED.replace(
+        "self.acc_next.set(self.acc + entry.data);",
+        "self.acc_next.set(entry.tag.probe_value());",
+    );
+    let err = match encode(&[&src], &EncodeConfig::new("TagPipeCL")) {
+        Ok(_) => panic!("probe_value read must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("probe payload"), "named refusal: {err}");
+    assert!(err.contains("probe_value"), "named refusal: {err}");
+}
