@@ -595,8 +595,10 @@ pub struct ExternalId {
 struct RawCompRecord {
     comp: usize,
     /// Instance pointer for tick-over-tables (9f).
-    #[allow(dead_code)]
     instance: u64,
+    /// Layout descriptor pointer exec trampolines
+    /// receive as `desc`.
+    layouts: u64,
     desc: &'static crate::RawCompDesc,
 }
 
@@ -611,6 +613,9 @@ pub struct Sim {
     /// Dual-registered table-driven descriptors (batch
     /// 9c); empty for purely typed registration.
     raw_comps: Vec<RawCompRecord>,
+    /// Once/commit actions whose exec closure was
+    /// replaced by a raw exec trampoline at elaborate.
+    raw_exec_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -793,6 +798,7 @@ impl Sim {
             bound_gen_checked: 0,
             reg: Registrar::new(),
             raw_comps: Vec::new(),
+            raw_exec_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -1199,9 +1205,59 @@ impl Sim {
         &mut self,
         comp: usize,
         instance: u64,
+        layouts: u64,
         desc: &'static crate::RawCompDesc,
     ) {
-        self.raw_comps.push(RawCompRecord { comp, instance, desc });
+        self.raw_comps.push(RawCompRecord { comp, instance, layouts, desc });
+    }
+
+    /// Once/commit actions executing through raw exec
+    /// trampolines after elaborate (batch 9f).
+    #[doc(hidden)]
+    pub fn __cl_raw_exec_count(&self) -> usize {
+        self.raw_exec_count
+    }
+
+    /// Tick-over-tables, action half (batch 9f): for
+    /// every dual-registered component, replace the
+    /// typed exec closure of each once/commit action
+    /// that has a frontend exec trampoline with a call
+    /// through the descriptor table. Schedule, commit
+    /// phase, and parallel batches consume the same
+    /// closure slot, so ordering semantics are
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as compiled
+    /// dispatch already skips it for callees. Faults
+    /// report through the descriptor's fault_panic.
+    fn install_raw_exec(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            for action in raw.desc.actions {
+                let Some(exec) = action.exec else { continue };
+                let Some(rec) = self
+                    .reg
+                    .actions
+                    .iter_mut()
+                    .find(|a| a.comp == raw.comp && a.name == action.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                rec.exec = Rc::new(move || {
+                    let fault = unsafe { exec(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(f) => unsafe { f(fault) },
+                            None => panic!("CL fault {fault} in raw exec trampoline"),
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_exec_count = count;
     }
 
     /// Number of dual-registered raw descriptors.
@@ -1469,6 +1525,7 @@ impl Sim {
             );
         }
         self.check_raw_registration()?;
+        self.install_raw_exec();
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();

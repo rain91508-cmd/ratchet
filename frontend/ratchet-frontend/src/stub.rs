@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "50";
+const STUB_MODULE_CACHE_VERSION: &str = "51";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -5890,7 +5890,7 @@ fn raw_desc_source(
     let probes: Vec<String> = reg.probes.iter().map(|p| format!("{:?}", p.name)).collect();
     let _ = model;
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    probes: &[{}],\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
@@ -5933,7 +5933,7 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
         let cty = comp.rust_path.clone();
         let register = if has_desc.contains(cname) {
             format!(
-                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
+                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
             )
         } else {
             String::new()
@@ -6222,7 +6222,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 39;
+const STUB_SIGNATURE_VERSION: u64 = 40;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8697,7 +8697,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 62;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 63;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

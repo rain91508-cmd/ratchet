@@ -1798,6 +1798,54 @@ either to one generic facade over stub-compiled
 registration function pointers would drop the import
 count without dropping rustc, so it is not done.
 
+### 9f: tick-over-tables action exec (implemented slice); Sim emission blocker
+
+Batch 9 step (6), verified slice. At elaborate,
+after the 9c differential check, `Sim` replaces the
+typed exec closure of every once/commit action that
+has a frontend exec trampoline (descriptor table,
+dual-registered components) with a call through the
+table: `exec(instance, layouts)`, faults reported
+through the descriptor's new `fault_panic` word
+(stub `__cl_fault_panic`, so messages match the
+typed path). Schedule, COMMIT phase, and parallel
+batches consume the same closure slot, so ordering
+is unchanged; the RefCell borrow check the typed
+closure performed is skipped, as compiled dispatch
+already skips it for callees. Nova: all 95
+once/commit actions execute through exec
+trampolines in tick; imports unchanged at 437,
+0 fallbacks, driver 3/4 with the pre-existing FST
+leaf failure unchanged. A ratchet unit test
+(`tests/raw_exec.rs`) pins the substitution.
+
+What does not flip, precisely: elaborate, tick
+phases, and trace still run in the typed `Sim`
+(imports elaborate 1, sim_tick_with_ctx 1,
+sim_tick_reset 1, trace_finish 1, sim_new_into 1,
+sim_set_sched_seed 1). Remaining typed closures in
+tick: auto_commit/clear/reset hooks (descriptor
+carries HookOps but no hook trampolines yet), probe
+sample/apply/clear-force, latency advance, trace
+field/interface sampling, external testbench
+closures. Full Sim emission needs, in dependency
+order: hook trampolines synthesized from HookOps;
+probe/latency raw state + trampolines; trace
+describe/sample trampolines + host FST I/O contract
+(also the bind-flip prerequisite in 9e); a repr(C)
+arena Sim layout compiled wiring can construct and
+tick without the typed facade; elaborate input from
+raw tables/bindings in compiled code (the pure elab
+core already runs in the frontend); external closure
+ABI; parallel tick semantics or an explicit
+serial-only frontend tick. Bind (370) and add_named
+(51) remain per 9e. Remaining Nova imports: runtime
+433 (bind 370, add_named 51, declare_external 5,
+elaborate/trace_finish/caller_unbound_into/
+sim_new_into/sim_set_sched_seed/sim_tick_reset/
+sim_tick_with_ctx 1 each), alloc 1 (format), host 3
+(alloc/realloc/free), driver 0.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

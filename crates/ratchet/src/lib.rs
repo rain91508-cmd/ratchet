@@ -949,6 +949,11 @@ pub struct RawCompDesc {
     pub auto_commit: &'static [RawHookDesc],
     pub clear: &'static [RawHookDesc],
     pub probes: &'static [&'static str],
+    /// Stub fault reporter (`__cl_fault_panic`): raw
+    /// exec trampolines return fault codes; tick
+    /// reports them through here so messages match the
+    /// typed path. `None` in hand-built descriptors.
+    pub fault_panic: Option<unsafe extern "C-unwind" fn(i32) -> !>,
 }
 
 /// One binding entry: raw dispatch fields first (fixed
