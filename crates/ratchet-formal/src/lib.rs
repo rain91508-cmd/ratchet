@@ -5,6 +5,8 @@
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
 pub mod buchi;
+pub mod cegar;
+pub mod code_coverage;
 pub mod cex;
 pub mod closure;
 pub mod compose_gate;
@@ -35,6 +37,14 @@ pub mod ts;
 pub mod vacuity;
 pub mod vcgen;
 
+pub use cegar::{
+    cone_of_influence, prove_safety_cegar, prove_safety_cegar_with,
+    slice_transition_system, CegarIteration, CegarOptions, CegarReport, CegarVerdict,
+};
+pub use code_coverage::{
+    merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
+    CodeCoveragePoint, CodeCoverageReport,
+};
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use closure::{
     check_coverage_closure, check_coverage_closure_with, ClosureKind, ClosureLeg,

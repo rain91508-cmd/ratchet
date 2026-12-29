@@ -1,0 +1,1095 @@
+//! Code coverage (2026-12-28): statement / branch /
+//! condition / toggle / FSM / assertion coverage over an
+//! encoded transition system, complementing the functional
+//! covergroups in `coverage.rs`.
+//!
+//! The census is derived from the transition system itself,
+//! never hand-listed, so it cannot drift from the design:
+//!   - statement: one point per SSA step assignment,
+//!     next-state assignment, and output assignment (the
+//!     transition system carries no source spans, so the
+//!     assignment site is the statement; there is no
+//!     source-line mapping to report against);
+//!   - branch: both arms of every `ite` in a design
+//!     expression (step / next-state / output), counted
+//!     only when the `ite` is reached -- an `ite` nested in
+//!     an untaken arm is not reached that tick;
+//!   - condition: true/false outcome of every operand of a
+//!     boolean `and` / `or` / `implies` in a design
+//!     expression, under the same reachability rule
+//!     (operand outcomes, not full MC/DC independence);
+//!   - toggle: per-bit 0->1 and 1->0 transitions of state,
+//!     input, and output signals between consecutive
+//!     sampled ticks (Bool and bitvector signals; Int and
+//!     datatype signals have no finite bit census and are
+//!     listed as excluded, never silently dropped);
+//!   - FSM: visited values and taken transitions of state
+//!     variables with a small finite domain (Bool, or
+//!     bitvector up to `fsm_max_width`, default 4); wider
+//!     or Int/datatype state is excluded by name unless
+//!     explicitly selected, which refuses;
+//!   - assertion: pass/fail counts of every encoder
+//!     obligation class, evaluated each tick. SVA property
+//!     attempt coverage is the vacuity checker's territory,
+//!     not duplicated here.
+//!
+//! Collection mirrors covergroups: runtime on/off (default
+//! on; off samples nothing and clears toggle continuity so
+//! a gap never fabricates a transition), per-point counts
+//! including zeros, merge of runs over the identical census
+//! (mismatch refuses by name), JSON export
+//! (`ratchet.code-coverage/1`), and UCIS 1.0 XML
+//! code-coverage sections (statement/branch/toggle/FSM/
+//! assertion) next to the functional subset in
+//! `coverage.rs`. Boundary: UCIS output is not validated
+//! against `ucis.xsd` (no schema or consumer on the build
+//! host), same as the functional export. Spec-application,
+//! datatype, and quantified expressions in design or
+//! obligation positions refuse by name at census time --
+//! they have no concrete evaluation to instrument.
+
+use crate::crg::CrgError;
+use crate::smt::{Expr, Sort};
+use crate::ts::TransitionSystem;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Res<T> = Result<T, CrgError>;
+
+fn refused<T>(msg: String) -> Res<T> {
+    Err(CrgError::Refused(msg))
+}
+
+/// One code-coverage category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCoverageKind {
+    Statement,
+    Branch,
+    Condition,
+    Toggle,
+    FsmState,
+    FsmTransition,
+    Assertion,
+}
+
+impl CodeCoverageKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            CodeCoverageKind::Statement => "statement",
+            CodeCoverageKind::Branch => "branch",
+            CodeCoverageKind::Condition => "condition",
+            CodeCoverageKind::Toggle => "toggle",
+            CodeCoverageKind::FsmState => "fsm-state",
+            CodeCoverageKind::FsmTransition => "fsm-transition",
+            CodeCoverageKind::Assertion => "assertion",
+        }
+    }
+    pub fn all() -> Vec<CodeCoverageKind> {
+        vec![
+            CodeCoverageKind::Statement,
+            CodeCoverageKind::Branch,
+            CodeCoverageKind::Condition,
+            CodeCoverageKind::Toggle,
+            CodeCoverageKind::FsmState,
+            CodeCoverageKind::FsmTransition,
+            CodeCoverageKind::Assertion,
+        ]
+    }
+}
+
+/// Census options.
+#[derive(Clone, Debug)]
+pub struct CodeCoverageOptions {
+    /// Widest bitvector state variable auto-selected as an
+    /// FSM (domain 2^width values, squared transitions).
+    /// Default 4; above 6 refuses by name.
+    pub fsm_max_width: u32,
+    /// Explicit FSM state variables. Empty = auto-select
+    /// every Bool / narrow-bitvector state variable.
+    /// Naming a non-state, Int/datatype, or too-wide
+    /// variable refuses by name.
+    pub fsm_vars: Vec<String>,
+    pub toggle_state: bool,
+    pub toggle_inputs: bool,
+    pub toggle_outputs: bool,
+}
+
+impl Default for CodeCoverageOptions {
+    fn default() -> Self {
+        CodeCoverageOptions {
+            fsm_max_width: 4,
+            fsm_vars: Vec::new(),
+            toggle_state: true,
+            toggle_inputs: true,
+            toggle_outputs: true,
+        }
+    }
+}
+
+/// One census point with its hit count (zeros included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeCoveragePoint {
+    pub id: String,
+    pub kind: CodeCoverageKind,
+    pub name: String,
+    pub count: u64,
+}
+
+impl CodeCoveragePoint {
+    pub fn hit(&self) -> bool {
+        self.count > 0
+    }
+}
+
+/// A collected code-coverage report over one design census.
+#[derive(Clone, Debug)]
+pub struct CodeCoverageReport {
+    pub design: String,
+    pub samples: u64,
+    pub enabled: bool,
+    pub points: Vec<CodeCoveragePoint>,
+    /// Signals/variables with no finite census in a
+    /// category, each with its reason. Never silent.
+    pub excluded: Vec<String>,
+}
+
+impl CodeCoverageReport {
+    /// (hit, total) for one category.
+    pub fn category(&self, kind: CodeCoverageKind) -> (usize, usize) {
+        let mut hit = 0;
+        let mut total = 0;
+        for p in &self.points {
+            if p.kind == kind {
+                total += 1;
+                if p.hit() {
+                    hit += 1;
+                }
+            }
+        }
+        (hit, total)
+    }
+    pub fn hit(&self) -> usize {
+        self.points.iter().filter(|p| p.hit()).count()
+    }
+    pub fn total(&self) -> usize {
+        self.points.len()
+    }
+    pub fn pct(&self) -> f64 {
+        if self.total() == 0 {
+            100.0
+        } else {
+            self.hit() as f64 * 100.0 / self.total() as f64
+        }
+    }
+    pub fn category_pct(&self, kind: CodeCoverageKind) -> f64 {
+        let (hit, total) = self.category(kind);
+        if total == 0 {
+            100.0
+        } else {
+            hit as f64 * 100.0 / total as f64
+        }
+    }
+    /// Every point never hit, in census order.
+    pub fn uncovered(&self) -> Vec<&CodeCoveragePoint> {
+        self.points.iter().filter(|p| !p.hit()).collect()
+    }
+    pub fn point(&self, id: &str) -> Option<&CodeCoveragePoint> {
+        self.points.iter().find(|p| p.id == id)
+    }
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "code coverage {}: {}/{} points ({:.1}%) over {} samples\n",
+            self.design,
+            self.hit(),
+            self.total(),
+            self.pct(),
+            self.samples
+        );
+        for kind in CodeCoverageKind::all() {
+            let (hit, total) = self.category(kind);
+            if total > 0 {
+                s.push_str(&format!(
+                    "  {}: {hit}/{total} ({:.1}%)\n",
+                    kind.name(),
+                    self.category_pct(kind)
+                ));
+            }
+        }
+        for e in &self.excluded {
+            s.push_str(&format!("  excluded: {e}\n"));
+        }
+        if !self.enabled {
+            s.push_str("  (collection disabled)\n");
+        }
+        s
+    }
+
+    /// Machine-readable export, schema
+    /// `ratchet.code-coverage/1`. Hand-rolled: no new
+    /// dependency.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"schema\":\"ratchet.code-coverage/1\",\"design\":");
+        json_escape(&self.design, &mut out);
+        out.push_str(&format!(
+            ",\"enabled\":{},\"samples\":{},\"hit\":{},\"total\":{},\"pct\":{:.4},\"categories\":{{",
+            self.enabled,
+            self.samples,
+            self.hit(),
+            self.total(),
+            self.pct()
+        ));
+        for (i, kind) in CodeCoverageKind::all().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let (hit, total) = self.category(*kind);
+            out.push_str(&format!(
+                "\"{}\":{{\"hit\":{},\"total\":{},\"pct\":{:.4}}}",
+                kind.name(),
+                hit,
+                total,
+                self.category_pct(*kind)
+            ));
+        }
+        out.push_str("},\"points\":[");
+        for (i, p) in self.points.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            json_escape(&p.id, &mut out);
+            out.push_str(&format!(",\"kind\":\"{}\",\"name\":", p.kind.name()));
+            json_escape(&p.name, &mut out);
+            out.push_str(&format!(",\"count\":{}}}", p.count));
+        }
+        out.push_str("],\"excluded\":[");
+        for (i, e) in self.excluded.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_escape(e, &mut out);
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// UCIS 1.0 XML code-coverage sections: one
+    /// `instanceCoverages` holding `statementCoverage`,
+    /// `branchCoverage`, `conditionCoverage`,
+    /// `toggleCoverage`, `fsmCoverage`, and
+    /// `assertionCoverage`, every census point with its
+    /// count including zeros. Ratchet-only data (stable
+    /// point id, samples, enabled, exclusions) rides
+    /// `userAttr`. Boundary: not validated against
+    /// `ucis.xsd`, same as the functional export.
+    pub fn to_ucis_xml(&self) -> String {
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n");
+        out.push_str("  <sourceFiles>\n");
+        out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
+        out.push_str("  </sourceFiles>\n");
+        out.push_str("  <historyNodes>\n");
+        out.push_str("    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n");
+        out.push_str("  </historyNodes>\n");
+        out.push_str(&format!(
+            "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
+            xml_attr(&self.design)
+        ));
+        let sections: [(CodeCoverageKind, &str, &str); 7] = [
+            (
+                CodeCoverageKind::Statement,
+                "statementCoverage",
+                "statement",
+            ),
+            (CodeCoverageKind::Branch, "branchCoverage", "branchBin"),
+            (
+                CodeCoverageKind::Condition,
+                "conditionCoverage",
+                "conditionBin",
+            ),
+            (CodeCoverageKind::Toggle, "toggleCoverage", "toggleBin"),
+            (CodeCoverageKind::FsmState, "fsmCoverage", "fsmState"),
+            (
+                CodeCoverageKind::FsmTransition,
+                "fsmCoverage",
+                "fsmTransition",
+            ),
+            (
+                CodeCoverageKind::Assertion,
+                "assertionCoverage",
+                "assertionBin",
+            ),
+        ];
+        // fsm-state and fsm-transition share one section.
+        let mut fsm_open = false;
+        for (kind, section, elem) in sections {
+            let pts: Vec<&CodeCoveragePoint> =
+                self.points.iter().filter(|p| p.kind == kind).collect();
+            if pts.is_empty() {
+                continue;
+            }
+            if kind == CodeCoverageKind::FsmTransition && fsm_open {
+                // continue inside the open fsmCoverage
+            } else {
+                if fsm_open {
+                    out.push_str("    </fsmCoverage>\n");
+                    fsm_open = false;
+                }
+                out.push_str(&format!("    <{section}>\n"));
+                if kind == CodeCoverageKind::FsmState {
+                    fsm_open = true;
+                }
+            }
+            for (key, p) in pts.iter().enumerate() {
+                out.push_str(&format!(
+                    "      <{elem} name=\"{}\" key=\"{key}\">\n",
+                    xml_attr(&p.name)
+                ));
+                out.push_str(&format!(
+                    "        <contents coverageCount=\"{}\"/>\n",
+                    p.count
+                ));
+                xml_user_attr(&mut out, "        ", "ratchet_id", &p.id);
+                out.push_str(&format!("      </{elem}>\n"));
+            }
+            if kind != CodeCoverageKind::FsmState {
+                out.push_str(&format!("    </{section}>\n"));
+                if kind == CodeCoverageKind::FsmTransition {
+                    fsm_open = false;
+                }
+            }
+        }
+        if fsm_open {
+            out.push_str("    </fsmCoverage>\n");
+        }
+        xml_user_attr(
+            &mut out,
+            "    ",
+            "ratchet_samples",
+            &self.samples.to_string(),
+        );
+        xml_user_attr(
+            &mut out,
+            "    ",
+            "ratchet_enabled",
+            if self.enabled { "true" } else { "false" },
+        );
+        for e in &self.excluded {
+            xml_user_attr(&mut out, "    ", "ratchet_excluded", e);
+        }
+        out.push_str("  </instanceCoverages>\n");
+        out.push_str("</UCIS>\n");
+        out
+    }
+}
+
+/// Merge runs over the identical census: counts and samples
+/// sum, `enabled` is true when any run collected. Design,
+/// point set, or exclusion mismatch refuses by name --
+/// never a partial merge.
+pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCoverageReport> {
+    let Some(first) = reports.first() else {
+        return refused("code coverage merge: no reports".into());
+    };
+    let mut merged = first.clone();
+    for r in &reports[1..] {
+        if r.design != merged.design
+            || r.excluded != merged.excluded
+            || r.points.len() != merged.points.len()
+            || r.points
+                .iter()
+                .zip(merged.points.iter())
+                .any(|(a, b)| a.id != b.id || a.kind != b.kind || a.name != b.name)
+        {
+            return refused(format!(
+                "code coverage merge: census mismatch between `{}` and `{}` (design, point set, or exclusions differ)",
+                merged.design, r.design
+            ));
+        }
+        merged.samples += r.samples;
+        merged.enabled = merged.enabled || r.enabled;
+        for (a, b) in r.points.iter().zip(merged.points.iter_mut()) {
+            b.count += a.count;
+        }
+    }
+    Ok(merged)
+}
+
+fn json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn xml_escape(s: &str, attr: bool, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attr => out.push_str("&quot;"),
+            '\'' if attr => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("&#x{:X};", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn xml_attr(s: &str) -> String {
+    let mut out = String::new();
+    xml_escape(s, true, &mut out);
+    out
+}
+
+fn xml_user_attr(out: &mut String, indent: &str, key: &str, value: &str) {
+    let mut text = String::new();
+    xml_escape(value, false, &mut text);
+    out.push_str(&format!(
+        "{indent}<userAttr key=\"{key}\" type=\"str\">{text}</userAttr>\n"
+    ));
+}
+
+/// One toggle signal: category, name, width.
+#[derive(Clone)]
+struct ToggleSignal {
+    category: &'static str,
+    name: String,
+    width: u32,
+}
+
+/// Code-coverage collector bound to one transition system
+/// census.
+pub struct CodeCoverage {
+    ts: TransitionSystem,
+    points: Vec<CodeCoveragePoint>,
+    index: BTreeMap<String, usize>,
+    excluded: Vec<String>,
+    toggle_signals: Vec<ToggleSignal>,
+    fsm_vars: Vec<String>,
+    samples: u64,
+    enabled: bool,
+    /// Previous tick's toggle signal values, keyed
+    /// `category:name`. Cleared by `begin_run` and by
+    /// turning collection off, so a discontinuity never
+    /// fabricates a transition.
+    prev: BTreeMap<String, u128>,
+}
+
+impl CodeCoverage {
+    pub fn new(ts: TransitionSystem) -> Res<CodeCoverage> {
+        Self::with_options(ts, CodeCoverageOptions::default())
+    }
+
+    pub fn with_options(ts: TransitionSystem, options: CodeCoverageOptions) -> Res<CodeCoverage> {
+        if options.fsm_max_width > 6 {
+            return refused(format!(
+                "code coverage: fsm_max_width {} > 6 (transition census would exceed 4096 points per variable)",
+                options.fsm_max_width
+            ));
+        }
+        let mut points: Vec<CodeCoveragePoint> = Vec::new();
+        let mut excluded: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut add = |points: &mut Vec<CodeCoveragePoint>,
+                       kind: CodeCoverageKind,
+                       id: String,
+                       name: String|
+         -> Res<()> {
+            if !seen.insert(id.clone()) {
+                return refused(format!(
+                    "code coverage census of {}: duplicate point `{id}`",
+                    ts.name
+                ));
+            }
+            points.push(CodeCoveragePoint {
+                id,
+                kind,
+                name,
+                count: 0,
+            });
+            Ok(())
+        };
+
+        // Design expression sites, in execution order.
+        let mut sites: Vec<(String, &Expr)> = Vec::new();
+        for a in &ts.step {
+            sites.push((format!("step:{}", a.target), &a.expr));
+        }
+        for (name, e) in &ts.next_state {
+            sites.push((format!("next:{name}"), e));
+        }
+        for (name, e) in &ts.outputs {
+            sites.push((format!("output:{name}"), e));
+        }
+
+        // Census validation: concrete-evaluable expressions
+        // over defined variables only.
+        let mut defined: BTreeSet<String> = BTreeSet::new();
+        for v in ts.state.iter().chain(ts.inputs.iter()) {
+            defined.insert(v.name.clone());
+        }
+        for a in &ts.step {
+            validate_expr(&ts.name, &format!("step:{}", a.target), &a.expr, &defined)?;
+            defined.insert(a.target.clone());
+        }
+        for (site, e) in sites.iter().skip(ts.step.len()) {
+            validate_expr(&ts.name, site, e, &defined)?;
+        }
+        for (class, e) in &ts.obligations {
+            validate_expr(&ts.name, &format!("obligation:{class}"), e, &defined)?;
+        }
+
+        for (site, e) in &sites {
+            add(
+                &mut points,
+                CodeCoverageKind::Statement,
+                format!("statement:{site}"),
+                site.clone(),
+            )?;
+            census_expr(site, e, "root", &mut points, &mut add)?;
+        }
+
+        // Toggle census.
+        let mut toggle_signals: Vec<ToggleSignal> = Vec::new();
+        let mut toggle_of = |category: &'static str,
+                             name: &str,
+                             sort: Sort,
+                             points: &mut Vec<CodeCoveragePoint>,
+                             excluded: &mut Vec<String>,
+                             signals: &mut Vec<ToggleSignal>|
+         -> Res<()> {
+            let width = match sort {
+                Sort::Bool => 1,
+                Sort::Bv(w) if (1..=128).contains(&w) => w,
+                Sort::Bv(w) => {
+                    excluded.push(format!(
+                        "toggle {category}:{name}: bitvector width {w} has no per-bit census"
+                    ));
+                    return Ok(());
+                }
+                Sort::Int => {
+                    excluded.push(format!(
+                        "toggle {category}:{name}: Int signal has no finite bit census"
+                    ));
+                    return Ok(());
+                }
+                Sort::Data(d) => {
+                    excluded.push(format!(
+                        "toggle {category}:{name}: datatype `{d}` signal has no bit census"
+                    ));
+                    return Ok(());
+                }
+            };
+            for bit in 0..width {
+                for dir in ["0->1", "1->0"] {
+                    add(
+                        points,
+                        CodeCoverageKind::Toggle,
+                        format!("toggle:{category}:{name}[{bit}]:{dir}"),
+                        format!("{category}:{name}[{bit}] {dir}"),
+                    )?;
+                }
+            }
+            signals.push(ToggleSignal {
+                category,
+                name: name.to_string(),
+                width,
+            });
+            Ok(())
+        };
+        if options.toggle_state {
+            for v in &ts.state {
+                toggle_of(
+                    "state",
+                    &v.name,
+                    v.sort,
+                    &mut points,
+                    &mut excluded,
+                    &mut toggle_signals,
+                )?;
+            }
+        }
+        if options.toggle_inputs {
+            for v in &ts.inputs {
+                toggle_of(
+                    "input",
+                    &v.name,
+                    v.sort,
+                    &mut points,
+                    &mut excluded,
+                    &mut toggle_signals,
+                )?;
+            }
+        }
+        if options.toggle_outputs {
+            for (name, e) in &ts.outputs {
+                toggle_of(
+                    "output",
+                    name,
+                    e.sort(),
+                    &mut points,
+                    &mut excluded,
+                    &mut toggle_signals,
+                )?;
+            }
+        }
+
+        // FSM census.
+        let mut fsm_vars: Vec<String> = Vec::new();
+        let fsm_domain = |sort: Sort| -> Option<u128> {
+            match sort {
+                Sort::Bool => Some(2),
+                Sort::Bv(w) if w >= 1 && w <= options.fsm_max_width => Some(1u128 << w),
+                _ => None,
+            }
+        };
+        if options.fsm_vars.is_empty() {
+            for v in &ts.state {
+                match fsm_domain(v.sort) {
+                    Some(_) => fsm_vars.push(v.name.clone()),
+                    None => excluded.push(format!(
+                        "fsm state:{}: sort {:?} has no small finite domain (fsm_max_width {})",
+                        v.name, v.sort, options.fsm_max_width
+                    )),
+                }
+            }
+        } else {
+            for name in &options.fsm_vars {
+                let Some(v) = ts.state.iter().find(|v| &v.name == name) else {
+                    return refused(format!(
+                        "code coverage: fsm_vars names `{name}`, not a state variable of {}",
+                        ts.name
+                    ));
+                };
+                if fsm_domain(v.sort).is_none() {
+                    return refused(format!(
+                        "code coverage: fsm_vars `{name}` sort {:?} has no small finite domain (fsm_max_width {})",
+                        v.sort, options.fsm_max_width
+                    ));
+                }
+                if fsm_vars.contains(name) {
+                    return refused(format!("code coverage: fsm_vars duplicates `{name}`"));
+                }
+                fsm_vars.push(name.clone());
+            }
+        }
+        for name in &fsm_vars {
+            let v = ts.state.iter().find(|v| &v.name == name).unwrap();
+            let domain = fsm_domain(v.sort).unwrap();
+            for value in 0..domain {
+                add(
+                    &mut points,
+                    CodeCoverageKind::FsmState,
+                    format!("fsm-state:{name}={value}"),
+                    format!("{name}={value}"),
+                )?;
+            }
+            for from in 0..domain {
+                for to in 0..domain {
+                    add(
+                        &mut points,
+                        CodeCoverageKind::FsmTransition,
+                        format!("fsm-transition:{name}:{from}->{to}"),
+                        format!("{name} {from}->{to}"),
+                    )?;
+                }
+            }
+        }
+
+        // Assertion census: encoder obligation classes.
+        let mut classes: BTreeSet<&str> = BTreeSet::new();
+        for (class, _) in &ts.obligations {
+            if !classes.insert(class.as_str()) {
+                return refused(format!(
+                    "code coverage census of {}: duplicate obligation class `{class}`",
+                    ts.name
+                ));
+            }
+            for outcome in ["pass", "fail"] {
+                add(
+                    &mut points,
+                    CodeCoverageKind::Assertion,
+                    format!("assertion:{class}:{outcome}"),
+                    format!("{class} {outcome}"),
+                )?;
+            }
+        }
+
+        let index = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.clone(), i))
+            .collect();
+        Ok(CodeCoverage {
+            ts,
+            points,
+            index,
+            excluded,
+            toggle_signals,
+            fsm_vars,
+            samples: 0,
+            enabled: true,
+            prev: BTreeMap::new(),
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    /// Runtime on/off. Turning off clears toggle continuity;
+    /// counts already collected are preserved.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.prev.clear();
+        }
+    }
+    pub fn with_enabled(mut self, enabled: bool) -> CodeCoverage {
+        self.set_enabled(enabled);
+        self
+    }
+    /// Start a new run: toggle continuity resets, counts do
+    /// not.
+    pub fn begin_run(&mut self) {
+        self.prev.clear();
+    }
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+    pub fn report(&self) -> CodeCoverageReport {
+        CodeCoverageReport {
+            design: self.ts.name.clone(),
+            samples: self.samples,
+            enabled: self.enabled,
+            points: self.points.clone(),
+            excluded: self.excluded.clone(),
+        }
+    }
+
+    fn bump(&mut self, id: &str) {
+        if let Some(&i) = self.index.get(id) {
+            self.points[i].count += 1;
+        }
+    }
+
+    /// Sample one tick from an explicit boundary state and
+    /// inputs. Returns (next state, outputs) exactly as
+    /// `TransitionSystem::eval_tick` computes them; missing
+    /// state/input values refuse by name. While disabled,
+    /// nothing is counted (the tick is still evaluated and
+    /// returned).
+    pub fn sample_tick(
+        &mut self,
+        state: &BTreeMap<String, u128>,
+        inputs: &BTreeMap<String, u128>,
+    ) -> Res<(BTreeMap<String, u128>, BTreeMap<String, u128>)> {
+        for v in &self.ts.state {
+            if !state.contains_key(&v.name) {
+                return refused(format!(
+                    "code coverage sample of {}: missing state `{}`",
+                    self.ts.name, v.name
+                ));
+            }
+        }
+        for v in &self.ts.inputs {
+            if !inputs.contains_key(&v.name) {
+                return refused(format!(
+                    "code coverage sample of {}: missing input `{}`",
+                    self.ts.name, v.name
+                ));
+            }
+        }
+        for v in self.ts.state.iter().chain(self.ts.inputs.iter()) {
+            let value = if self.ts.state.iter().any(|s| s.name == v.name) {
+                state[&v.name]
+            } else {
+                inputs[&v.name]
+            };
+            let in_range = match v.sort {
+                Sort::Bool => value <= 1,
+                Sort::Bv(w) if w < 128 => value < (1u128 << w),
+                _ => true,
+            };
+            if !in_range {
+                return refused(format!(
+                    "code coverage sample of {}: value {value} out of range for `{}` sort {:?}",
+                    self.ts.name, v.name, v.sort
+                ));
+            }
+        }
+        let mut env: BTreeMap<String, u128> = BTreeMap::new();
+        for v in &self.ts.state {
+            env.insert(v.name.clone(), state[&v.name]);
+        }
+        for v in &self.ts.inputs {
+            env.insert(v.name.clone(), inputs[&v.name]);
+        }
+        // Evaluate in execution order, instrumenting each
+        // site as it is reached.
+        let step: Vec<(String, Expr)> = self
+            .ts
+            .step
+            .iter()
+            .map(|a| (a.target.clone(), a.expr.clone()))
+            .collect();
+        for (target, expr) in &step {
+            if self.enabled {
+                self.bump(&format!("statement:step:{target}"));
+                self.instrument(&format!("step:{target}"), expr, "root", &env);
+            }
+            let value = expr.eval(&env);
+            env.insert(target.clone(), value);
+        }
+        let next_sites: Vec<(String, Expr)> = self.ts.next_state.clone();
+        let mut next: BTreeMap<String, u128> = BTreeMap::new();
+        for (name, expr) in &next_sites {
+            if self.enabled {
+                self.bump(&format!("statement:next:{name}"));
+                self.instrument(&format!("next:{name}"), expr, "root", &env);
+            }
+            next.insert(name.clone(), expr.eval(&env));
+        }
+        let output_sites: Vec<(String, Expr)> = self.ts.outputs.clone();
+        let mut outputs: BTreeMap<String, u128> = BTreeMap::new();
+        for (name, expr) in &output_sites {
+            if self.enabled {
+                self.bump(&format!("statement:output:{name}"));
+                self.instrument(&format!("output:{name}"), expr, "root", &env);
+            }
+            outputs.insert(name.clone(), expr.eval(&env));
+        }
+        if self.enabled {
+            self.samples += 1;
+            // Assertion: obligation pass/fail this tick.
+            let obligations: Vec<(String, Expr)> = self.ts.obligations.clone();
+            for (class, expr) in &obligations {
+                let outcome = if expr.eval(&env) != 0 { "fail" } else { "pass" };
+                self.bump(&format!("assertion:{class}:{outcome}"));
+            }
+            // FSM: value at tick start, transition to next.
+            for name in self.fsm_vars.clone() {
+                let from = state[name.as_str()];
+                let to = next[name.as_str()];
+                self.bump(&format!("fsm-state:{name}={from}"));
+                self.bump(&format!("fsm-transition:{name}:{from}->{to}"));
+            }
+            // Toggle: against the previous sampled tick.
+            let mut current: BTreeMap<String, u128> = BTreeMap::new();
+            for sig in &self.toggle_signals.clone() {
+                let value = match sig.category {
+                    "state" => state[sig.name.as_str()],
+                    "input" => inputs[sig.name.as_str()],
+                    _ => outputs[sig.name.as_str()],
+                };
+                let key = format!("{}:{}", sig.category, sig.name);
+                if let Some(&prev) = self.prev.get(&key) {
+                    for bit in 0..sig.width {
+                        let was = (prev >> bit) & 1;
+                        let now = (value >> bit) & 1;
+                        if was != now {
+                            let dir = if was == 0 { "0->1" } else { "1->0" };
+                            self.bump(&format!(
+                                "toggle:{}:{}[{bit}]:{dir}",
+                                sig.category, sig.name
+                            ));
+                        }
+                    }
+                }
+                current.insert(key, value);
+            }
+            self.prev = current;
+        }
+        Ok((next, outputs))
+    }
+
+    /// Sample a trace of input rows from the initial state.
+    /// Toggle continuity resets at the trace start. Returns
+    /// the final boundary state.
+    pub fn sample_trace(
+        &mut self,
+        input_rows: &[BTreeMap<String, u128>],
+    ) -> Res<BTreeMap<String, u128>> {
+        self.begin_run();
+        let mut state = self.ts.initial_state();
+        for row in input_rows {
+            let (next, _) = self.sample_tick(&state, row)?;
+            state = next;
+        }
+        Ok(state)
+    }
+
+    /// Count branch arms and condition outcomes reached in
+    /// one design expression under `env`. Values come from
+    /// `Expr::eval` itself, so instrumentation cannot
+    /// diverge from concrete semantics.
+    fn instrument(&mut self, site: &str, expr: &Expr, path: &str, env: &BTreeMap<String, u128>) {
+        match expr {
+            Expr::Ite(cond, then, els) => {
+                let taken = cond.eval(env) != 0;
+                let arm = if taken { "then" } else { "else" };
+                self.bump(&format!("branch:{site}:{path}:{arm}"));
+                self.instrument(site, cond, &child(path, 0), env);
+                if taken {
+                    self.instrument(site, then, &child(path, 1), env);
+                } else {
+                    self.instrument(site, els, &child(path, 2), env);
+                }
+            }
+            Expr::And(operands) | Expr::Or(operands) => {
+                for (i, operand) in operands.iter().enumerate() {
+                    let outcome = if operand.eval(env) != 0 {
+                        "true"
+                    } else {
+                        "false"
+                    };
+                    self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
+                    self.instrument(site, operand, &child(path, i), env);
+                }
+            }
+            Expr::Implies(a, b) => {
+                for (i, operand) in [a.as_ref(), b.as_ref()].iter().enumerate() {
+                    let outcome = if operand.eval(env) != 0 {
+                        "true"
+                    } else {
+                        "false"
+                    };
+                    self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
+                    self.instrument(site, operand, &child(path, i), env);
+                }
+            }
+            _ => {
+                for (i, sub) in children(expr).iter().enumerate() {
+                    self.instrument(site, sub, &child(path, i), env);
+                }
+            }
+        }
+    }
+}
+
+fn child(path: &str, i: usize) -> String {
+    if path.is_empty() {
+        format!("{i}")
+    } else {
+        format!("{path}.{i}")
+    }
+}
+
+/// Direct subexpressions, in census/instrument order.
+fn children(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => Vec::new(),
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, _, _) => vec![a.as_ref()],
+        Expr::Eq(a, b) | Expr::BvBin(_, a, b) | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+            vec![a.as_ref(), b.as_ref()]
+        }
+        Expr::Ite(c, a, b) => vec![c.as_ref(), a.as_ref(), b.as_ref()],
+        Expr::And(v) | Expr::Or(v) => v.iter().collect(),
+        Expr::Implies(a, b) => vec![a.as_ref(), b.as_ref()],
+        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => args.iter().collect(),
+        Expr::Forall(_, body) | Expr::Exists(_, body) => vec![body.as_ref()],
+    }
+}
+
+fn census_expr(
+    site: &str,
+    expr: &Expr,
+    path: &str,
+    points: &mut Vec<CodeCoveragePoint>,
+    add: &mut dyn FnMut(&mut Vec<CodeCoveragePoint>, CodeCoverageKind, String, String) -> Res<()>,
+) -> Res<()> {
+    match expr {
+        Expr::Ite(_, _, _) => {
+            for arm in ["then", "else"] {
+                add(
+                    points,
+                    CodeCoverageKind::Branch,
+                    format!("branch:{site}:{path}:{arm}"),
+                    format!("{site} ite@{path} {arm}"),
+                )?;
+            }
+        }
+        Expr::And(operands) | Expr::Or(operands) => {
+            for i in 0..operands.len() {
+                for outcome in ["true", "false"] {
+                    add(
+                        points,
+                        CodeCoverageKind::Condition,
+                        format!("condition:{site}:{path}:op{i}:{outcome}"),
+                        format!("{site} cond@{path} op{i} {outcome}"),
+                    )?;
+                }
+            }
+        }
+        Expr::Implies(_, _) => {
+            for i in 0..2 {
+                for outcome in ["true", "false"] {
+                    add(
+                        points,
+                        CodeCoverageKind::Condition,
+                        format!("condition:{site}:{path}:op{i}:{outcome}"),
+                        format!("{site} cond@{path} op{i} {outcome}"),
+                    )?;
+                }
+            }
+        }
+        _ => {}
+    }
+    for (i, sub) in children(expr).iter().enumerate() {
+        census_expr(site, sub, &child(path, i), points, add)?;
+    }
+    Ok(())
+}
+
+fn validate_expr(design: &str, site: &str, expr: &Expr, defined: &BTreeSet<String>) -> Res<()> {
+    match expr {
+        Expr::App(name, _, _) => {
+            return refused(format!(
+                "code coverage census of {design}: {site} contains spec application `{name}` (no concrete evaluation to instrument; expand first)"
+            ));
+        }
+        Expr::DataApp(name, _, _) => {
+            return refused(format!(
+                "code coverage census of {design}: {site} contains datatype application `{name}` (no concrete evaluation to instrument)"
+            ));
+        }
+        Expr::Forall(..) | Expr::Exists(..) => {
+            return refused(format!(
+                "code coverage census of {design}: {site} contains a quantifier (no concrete evaluation to instrument)"
+            ));
+        }
+        _ => {}
+    }
+    let mut free = BTreeMap::new();
+    expr.free_vars(&mut free);
+    for name in free.keys() {
+        if !defined.contains(name) {
+            return refused(format!(
+                "code coverage census of {design}: {site} reads undefined variable `{name}`"
+            ));
+        }
+    }
+    for sub in children(expr) {
+        validate_expr(design, site, sub, defined)?;
+    }
+    Ok(())
+}
