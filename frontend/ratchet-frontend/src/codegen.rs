@@ -3,7 +3,7 @@
 use crate::layouts::{rust_type, LayoutPlan};
 use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ActionKind, ComponentDef, FieldClass, FieldDef, HelperDef, HelperInstance, Model, PlainMethodDef, SelfKind, StructDef};
 use serde::{Deserialize, Serialize};
-use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
+use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     types, AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Signature, StackSlotData,
@@ -53,6 +53,9 @@ const FAULT_SUB_OVERFLOW: i32 = 3002;
 const FAULT_MUL_OVERFLOW: i32 = 3003;
 const FAULT_DIV_ZERO: i32 = 3004;
 const FAULT_DIV_OVERFLOW: i32 = 3005;
+/// Panicking integer methods: next_power_of_two / abs /
+/// ilog2 overflow or domain errors, clamp with min > max.
+const FAULT_INT_METHOD_OVERFLOW: i32 = 3009;
 
 fn const_lookup<'a>(shared: &'a Shared, name: &str) -> Option<&'a crate::model::ConstDef> {
     let key = crate::types::resolve_name(name);
@@ -576,6 +579,24 @@ pub struct CodegenOutput {
     pub format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     #[serde(default)]
     pub sim_add_named: BTreeSet<String>,
+    /// Components wired through the generic host
+    /// `__cl_host_add_named` import (batch 11a).
+    #[serde(default)]
+    pub generic_add_named: BTreeSet<String>,
+    /// Bind shim names wired through the generic host
+    /// `__cl_host_bind` import (batch 11a).
+    #[serde(default)]
+    pub generic_binds: BTreeSet<String>,
+    /// Declared/contract generic binds by shim name:
+    /// (kind, encoded info) (batch 13d). Encoding:
+    /// declared `set=a,b;consume=c;payload=d;reads=e`,
+    /// contract `Interface|method|k=v,k=v`.
+    #[serde(default)]
+    pub generic_bind_info: BTreeMap<String, (String, String)>,
+    /// Generic host Sim ops used (`declare_external`,
+    /// batch 11a).
+    #[serde(default)]
+    pub host_sim_ops: BTreeSet<String>,
     #[serde(default)]
     pub bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     #[serde(default)]
@@ -695,6 +716,10 @@ struct Shared<'a> {
     result_helpers: BTreeMap<String, Ty>,
     format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     sim_add_named: BTreeSet<String>,
+    generic_add_named: BTreeSet<String>,
+    generic_binds: BTreeSet<String>,
+    generic_bind_info: BTreeMap<String, (String, String)>,
+    host_sim_ops: BTreeSet<String>,
     bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
@@ -4377,16 +4402,855 @@ fn register_inner_items(
     Ok(())
 }
 
+
+/// Deferred type inference for unannotated lets whose
+/// initializer does not determine the type:
+/// `let mut x = None; x = Some(v); ... x.field`,
+/// `let mut c = Caller::unbound(); bind(&mut c, ..);
+/// self.callers.push(c)`, and `let x; x = v;`.
+/// Rust infers these from later uses; the frontend used to
+/// default `None` to `Option<usize>` (field access on the
+/// payload then failed) and reject `Caller::unbound`
+/// outright. The scan walks the block once with scratch
+/// bindings (so `matched` in `Some(matched)` is typed by
+/// the enclosing `if let Some(matched) = self.matched`)
+/// and records type evidence from assignments, typed
+/// places the candidate is stored into, `push`/`set`/
+/// `insert` receivers, `bind` action references, struct
+/// literal fields, annotated lets, and equality against a
+/// typed value. Evidence must agree exactly and match the
+/// initializer kind; any conflict (or a shadowed binding
+/// of the same name) yields no inference and the previous
+/// honest fallback, never a guessed type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeferredKind {
+    NoneInit,
+    UnboundCaller,
+    UnboundLatencyCaller,
+    UnboundContractCaller,
+    NoInit,
+}
+
+fn deferred_let_kind(local: &syn::Local) -> Option<DeferredKind> {
+    // Only unannotated identifier lets are candidates.
+    let syn::Pat::Ident(_) = &local.pat else {
+        return None;
+    };
+    let Some(init) = &local.init else {
+        return Some(DeferredKind::NoInit);
+    };
+    if init.diverge.is_some() {
+        return None;
+    }
+    match &*init.expr {
+        syn::Expr::Path(p)
+            if p.path.segments.len() == 1 && p.path.segments[0].ident == "None" =>
+        {
+            Some(DeferredKind::NoneInit)
+        }
+        syn::Expr::Call(c) => {
+            let syn::Expr::Path(p) = &*c.func else {
+                return None;
+            };
+            if p.path.segments.len() != 2 || p.path.segments[1].ident != "unbound" {
+                return None;
+            }
+            match p.path.segments[0].ident.to_string().as_str() {
+                "Caller" => Some(DeferredKind::UnboundCaller),
+                "LatencyCaller" => Some(DeferredKind::UnboundLatencyCaller),
+                "ContractCaller" => Some(DeferredKind::UnboundContractCaller),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ty_is_concrete(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown | Ty::Param(_) => false,
+        Ty::Array(e, n) | Ty::PendingBatch(e, n) => {
+            matches!(n, ArrayLen::Const(_)) && ty_is_concrete(e)
+        }
+        Ty::Bits(n) => matches!(n, ArrayLen::Const(_)),
+        Ty::Slice(e)
+        | Ty::Vec(e)
+        | Ty::Option(e)
+        | Ty::Pending(e)
+        | Ty::Next(e)
+        | Ty::Poison(e)
+        | Ty::Probe(e)
+        | Ty::Box(e)
+        | Ty::VecDeque(e)
+        | Ty::Ref(e)
+        | Ty::RefMut(e) => ty_is_concrete(e),
+        Ty::Tuple(es) => es.iter().all(ty_is_concrete),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_is_concrete(a) && ty_is_concrete(r)
+        }
+        Ty::StructInst(_, ts, cs) => {
+            ts.iter().all(ty_is_concrete)
+                && cs.iter().all(|c| matches!(c, ArrayLen::Const(_)))
+        }
+        Ty::EnumInst(_, ts) => ts.iter().all(ty_is_concrete),
+        _ => true,
+    }
+}
+
+fn deferred_evidence_ok(kind: DeferredKind, ty: &Ty) -> bool {
+    if !ty_is_concrete(ty) {
+        return false;
+    }
+    match kind {
+        DeferredKind::NoneInit => matches!(ty, Ty::Option(_)),
+        DeferredKind::UnboundCaller => matches!(ty, Ty::Caller(_, _)),
+        DeferredKind::UnboundLatencyCaller => matches!(ty, Ty::LatencyCaller(_, _)),
+        // ContractCaller<M> is an opaque marker type in the
+        // model; any concrete evidence type is the caller's
+        // to validate at lowering (unbound accepts it).
+        DeferredKind::UnboundContractCaller => true,
+        DeferredKind::NoInit => true,
+    }
+}
+
+/// An unsuffixed integer literal's inferred type (i32) is a
+/// default, not evidence: Rust would infer it from the
+/// candidate's real type, so recording it could fix the
+/// wrong width. Such right-hand sides give no evidence.
+fn expr_ty_is_literal_defaulted(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i.suffix().is_empty(),
+            syn::Lit::Float(f) => f.suffix().is_empty(),
+            _ => false,
+        },
+        syn::Expr::Paren(p) => expr_ty_is_literal_defaulted(&p.expr),
+        syn::Expr::Group(g) => expr_ty_is_literal_defaulted(&g.expr),
+        syn::Expr::Unary(u) => expr_ty_is_literal_defaulted(&u.expr),
+        syn::Expr::Call(c) => {
+            let is_some = matches!(&*c.func, syn::Expr::Path(p)
+                if p.path.segments.len() == 1 && p.path.segments[0].ident == "Some");
+            is_some && c.args.iter().any(expr_ty_is_literal_defaulted)
+        }
+        syn::Expr::Tuple(t) => t.elems.iter().any(expr_ty_is_literal_defaulted),
+        syn::Expr::Array(a) => a.elems.iter().any(expr_ty_is_literal_defaulted),
+        syn::Expr::Repeat(r) => expr_ty_is_literal_defaulted(&r.expr),
+        _ => false,
+    }
+}
+
+struct DeferredEvidence {
+    kinds: FastMap<String, DeferredKind>,
+    /// Agreed type per candidate; `None` value = conflict.
+    agreed: FastMap<String, Option<Ty>>,
+}
+
+impl DeferredEvidence {
+    fn record(&mut self, active: &FastSet<String>, name: &str, ty: Ty) {
+        if !active.contains(name) {
+            return;
+        }
+        let Some(kind) = self.kinds.get(name).copied() else {
+            return;
+        };
+        if !deferred_evidence_ok(kind, &ty) {
+            // Evidence of the wrong shape means our reading
+            // of the use is not the candidate's type (or the
+            // program is ill-typed); poison the candidate so
+            // no other evidence fixes a type either.
+            self.agreed.insert(name.to_string(), None);
+            return;
+        }
+        match self.agreed.get(name) {
+            None => {
+                self.agreed.insert(name.to_string(), Some(ty));
+            }
+            Some(Some(prev)) if *prev == ty => {}
+            Some(_) => {
+                self.agreed.insert(name.to_string(), None);
+            }
+        }
+    }
+}
+
+fn pat_ident_names(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            out.push(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                pat_ident_names(sub, out);
+            }
+        }
+        syn::Pat::Tuple(tp) => {
+            for e in &tp.elems {
+                pat_ident_names(e, out);
+            }
+        }
+        syn::Pat::TupleStruct(ts) => {
+            for e in &ts.elems {
+                pat_ident_names(e, out);
+            }
+        }
+        syn::Pat::Struct(ps) => {
+            for f in &ps.fields {
+                pat_ident_names(&f.pat, out);
+            }
+        }
+        syn::Pat::Reference(pr) => pat_ident_names(&pr.pat, out),
+        syn::Pat::Type(pt) => pat_ident_names(&pt.pat, out),
+        syn::Pat::Or(po) => {
+            for e in &po.cases {
+                pat_ident_names(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bind pattern names to types for the evidence scan,
+/// covering struct/enum-variant payloads beyond the
+/// Some/Ok/Err forms `bind_pat_ty_for_infer` handles.
+fn bind_pat_ty_deferred(shared: &Shared, state: &mut State, pat: &syn::Pat, ty: &Ty) {
+    match pat {
+        syn::Pat::Struct(ps) => {
+            let segs: Vec<String> = ps
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            // Enum variant with named fields: Enum::Variant { .. }
+            let variant_fields: Option<(Vec<String>, Vec<Ty>)> = if segs.len() >= 2 {
+                let ename = crate::types::resolve_name(&segs[segs.len() - 2]);
+                shared.model.enums.get(&ename).and_then(|ed| {
+                    let v = &segs[segs.len() - 1];
+                    Some((
+                        ed.variant_field_names.get(v)?.clone(),
+                        ed.variant_fields.get(v)?.clone(),
+                    ))
+                })
+            } else {
+                None
+            };
+            for f in &ps.fields {
+                let fname = match &f.member {
+                    syn::Member::Named(id) => id.to_string(),
+                    syn::Member::Unnamed(i) => i.index.to_string(),
+                };
+                let fty = if let Some((names, tys)) = &variant_fields {
+                    names
+                        .iter()
+                        .position(|n| *n == fname)
+                        .and_then(|i| tys.get(i).cloned())
+                } else {
+                    let sname = match ty {
+                        Ty::Struct(n) => Some(n.clone()),
+                        Ty::StructInst(_, _, _) => {
+                            let key = ty.key();
+                            Some(key.strip_prefix("s_").unwrap_or(&key).to_string())
+                        }
+                        _ => segs.last().map(|n| crate::types::resolve_name(n)),
+                    };
+                    sname.and_then(|n| {
+                        shared
+                            .model
+                            .structs
+                            .get(&n)
+                            .and_then(|sd| sd.fields.iter().find(|x| x.name == fname))
+                            .map(|x| x.ty.clone())
+                    })
+                };
+                if let Some(fty) = fty {
+                    bind_pat_ty_deferred(shared, state, &f.pat, &fty);
+                } else {
+                    bind_pat_ty_deferred(shared, state, &f.pat, &Ty::Unknown);
+                }
+            }
+        }
+        syn::Pat::TupleStruct(ts) => {
+            let vname = ts
+                .path
+                .segments
+                .last()
+                .map(|x| x.ident.to_string())
+                .unwrap_or_default();
+            let payloads: Option<Vec<Ty>> = match (ty, vname.as_str()) {
+                (Ty::Option(e), "Some") => Some(vec![(**e).clone()]),
+                (Ty::Result(ok, _), "Ok") => Some(vec![(**ok).clone()]),
+                (Ty::Result(_, err), "Err") => Some(vec![(**err).clone()]),
+                (Ty::Enum(n), _) | (Ty::EnumInst(n, _), _) => shared
+                    .model
+                    .enums
+                    .get(n)
+                    .and_then(|ed| ed.variant_fields.get(&vname).cloned()),
+                (Ty::Struct(n), _) => shared.model.structs.get(n).map(|sd| {
+                    sd.fields.iter().map(|f| f.ty.clone()).collect()
+                }),
+                _ => None,
+            };
+            for (i, ep) in ts.elems.iter().enumerate() {
+                let ety = payloads
+                    .as_ref()
+                    .and_then(|ps| ps.get(i).cloned())
+                    .unwrap_or(Ty::Unknown);
+                bind_pat_ty_deferred(shared, state, ep, &ety);
+            }
+        }
+        syn::Pat::Or(po) => {
+            if let Some(first) = po.cases.first() {
+                bind_pat_ty_deferred(shared, state, first, ty);
+            }
+        }
+        _ => bind_pat_ty_for_infer(state, pat, ty),
+    }
+}
+
+fn deferred_path_name(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Paren(p) => deferred_path_name(&p.expr),
+        syn::Expr::Group(g) => deferred_path_name(&g.expr),
+        _ => None,
+    }
+}
+
+/// Element type of a `for pat in expr` iteration, for
+/// scratch bindings in the evidence scan.
+fn deferred_iter_elem_ty(shared: &Shared, state: &State, e: &syn::Expr) -> Option<Ty> {
+    match e {
+        syn::Expr::Paren(p) => deferred_iter_elem_ty(shared, state, &p.expr),
+        syn::Expr::Group(g) => deferred_iter_elem_ty(shared, state, &g.expr),
+        syn::Expr::Reference(r) => {
+            let inner = infer_expr_ty(shared, state, &r.expr)?;
+            let elem = deferred_collection_elem(&inner)?;
+            Some(Ty::Ref(Box::new(elem)))
+        }
+        syn::Expr::Range(r) => {
+            let start = r.start.as_ref().and_then(|s| infer_expr_ty(shared, state, s));
+            match start {
+                Some(t) if !expr_ty_is_literal_defaulted(r.start.as_deref().unwrap()) => {
+                    Some(t)
+                }
+                _ => Some(Ty::Int(IntTy::usize())),
+            }
+        }
+        syn::Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            match method.as_str() {
+                "iter" => {
+                    let recv = infer_expr_ty(shared, state, &m.receiver)?;
+                    let elem = deferred_collection_elem(&recv)?;
+                    Some(Ty::Ref(Box::new(elem)))
+                }
+                "into_iter" | "drain" => {
+                    let recv = infer_expr_ty(shared, state, &m.receiver)?;
+                    deferred_collection_elem(&recv)
+                }
+                "copied" | "cloned" => {
+                    let elem = deferred_iter_elem_ty(shared, state, &m.receiver)?;
+                    match elem {
+                        Ty::Ref(i) | Ty::RefMut(i) => Some(*i),
+                        t => Some(t),
+                    }
+                }
+                "enumerate" => {
+                    let elem = deferred_iter_elem_ty(shared, state, &m.receiver)?;
+                    Some(Ty::Tuple(vec![Ty::Int(IntTy::usize()), elem]))
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            let ty = infer_expr_ty(shared, state, e)?;
+            // Iterating a reference to a collection yields
+            // references; iterating the collection yields
+            // values. A fat slice reference is the former.
+            match &ty {
+                Ty::Ref(inner) | Ty::RefMut(inner) => {
+                    deferred_collection_elem(inner).map(|el| Ty::Ref(Box::new(el)))
+                }
+                _ => deferred_collection_elem(&ty),
+            }
+        }
+    }
+}
+
+fn deferred_collection_elem(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Vec(e) | Ty::VecDeque(e) | Ty::Slice(e) | Ty::Array(e, _) | Ty::PendingBatch(e, _) => {
+            Some((**e).clone())
+        }
+        Ty::HashMap(k, v) => Some(Ty::Tuple(vec![
+            Ty::Ref(k.clone()),
+            Ty::Ref(v.clone()),
+        ])),
+        Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Box(inner) => deferred_collection_elem(inner),
+        _ => None,
+    }
+}
+
+fn scan_deferred_block(
+    shared: &Shared,
+    state: &mut State,
+    block: &syn::Block,
+    active: &FastSet<String>,
+    ev: &mut DeferredEvidence,
+    top: bool,
+) {
+    state.push_scope();
+    let mut active = active.clone();
+    for stmt in &block.stmts {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                let ann_ty = match &local.pat {
+                    syn::Pat::Type(pt) => resolve_state_ty(&pt.ty, shared, state).ok(),
+                    _ => None,
+                };
+                if let Some(init) = &local.init {
+                    // `let y: T = candidate;` is exact evidence.
+                    if let (Some(aty), Some(name)) =
+                        (&ann_ty, deferred_path_name(&init.expr))
+                    {
+                        ev.record(&active, &name, aty.clone());
+                    }
+                    scan_deferred_expr(shared, state, &init.expr, &active, ev);
+                    if let Some((_, diverge)) = &init.diverge {
+                        scan_deferred_expr(shared, state, diverge, &active, ev);
+                    }
+                }
+                // Bind for later inference; a binding of a
+                // candidate name shadows the candidate unless
+                // it is the candidate declaration itself.
+                let pat = match &local.pat {
+                    syn::Pat::Type(pt) => &*pt.pat,
+                    p => p,
+                };
+                let is_candidate_decl = top && deferred_let_kind(local).is_some();
+                let mut names = Vec::new();
+                pat_ident_names(pat, &mut names);
+                if !is_candidate_decl {
+                    for n in &names {
+                        active.remove(n);
+                    }
+                }
+                let bind_ty = if is_candidate_decl {
+                    Ty::Unknown
+                } else if let Some(t) = ann_ty {
+                    t
+                } else if let Some(init) = &local.init {
+                    infer_expr_ty(shared, state, &init.expr).unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
+                };
+                bind_pat_ty_deferred(shared, state, pat, &bind_ty);
+            }
+            syn::Stmt::Expr(e, _) => {
+                scan_deferred_expr(shared, state, e, &active, ev);
+            }
+            syn::Stmt::Macro(m) => {
+                // Macro token streams are not walked; the
+                // common assert!/format! forms carry no
+                // candidate-typing evidence.
+                let _ = m;
+            }
+            syn::Stmt::Item(_) => {}
+        }
+    }
+    state.pop_scope();
+}
+
+fn scan_deferred_expr(
+    shared: &Shared,
+    state: &mut State,
+    e: &syn::Expr,
+    active: &FastSet<String>,
+    ev: &mut DeferredEvidence,
+) {
+    match e {
+        syn::Expr::Block(b) => {
+            scan_deferred_block(shared, state, &b.block, active, ev, false);
+        }
+        syn::Expr::Unsafe(u) => {
+            scan_deferred_block(shared, state, &u.block, active, ev, false);
+        }
+        syn::Expr::If(i) => {
+            if let syn::Expr::Let(le) = &*i.cond {
+                scan_deferred_expr(shared, state, &le.expr, active, ev);
+                let scrut_ty =
+                    infer_expr_ty(shared, state, &le.expr).unwrap_or(Ty::Unknown);
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&le.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &le.pat, &scrut_ty);
+                scan_deferred_block(shared, state, &i.then_branch, &inner_active, ev, false);
+                state.pop_scope();
+            } else {
+                scan_deferred_expr(shared, state, &i.cond, active, ev);
+                scan_deferred_block(shared, state, &i.then_branch, active, ev, false);
+            }
+            if let Some((_, else_e)) = &i.else_branch {
+                scan_deferred_expr(shared, state, else_e, active, ev);
+            }
+        }
+        syn::Expr::While(w) => {
+            if let syn::Expr::Let(le) = &*w.cond {
+                scan_deferred_expr(shared, state, &le.expr, active, ev);
+                let scrut_ty =
+                    infer_expr_ty(shared, state, &le.expr).unwrap_or(Ty::Unknown);
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&le.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &le.pat, &scrut_ty);
+                scan_deferred_block(shared, state, &w.body, &inner_active, ev, false);
+                state.pop_scope();
+            } else {
+                scan_deferred_expr(shared, state, &w.cond, active, ev);
+                scan_deferred_block(shared, state, &w.body, active, ev, false);
+            }
+        }
+        syn::Expr::Loop(l) => {
+            scan_deferred_block(shared, state, &l.body, active, ev, false);
+        }
+        syn::Expr::ForLoop(f) => {
+            scan_deferred_expr(shared, state, &f.expr, active, ev);
+            let elem_ty =
+                deferred_iter_elem_ty(shared, state, &f.expr).unwrap_or(Ty::Unknown);
+            let mut inner_active = active.clone();
+            let mut names = Vec::new();
+            pat_ident_names(&f.pat, &mut names);
+            for n in &names {
+                inner_active.remove(n);
+            }
+            state.push_scope();
+            bind_pat_ty_deferred(shared, state, &f.pat, &elem_ty);
+            scan_deferred_block(shared, state, &f.body, &inner_active, ev, false);
+            state.pop_scope();
+        }
+        syn::Expr::Match(m) => {
+            scan_deferred_expr(shared, state, &m.expr, active, ev);
+            let scrut_ty = infer_expr_ty(shared, state, &m.expr).unwrap_or(Ty::Unknown);
+            for arm in &m.arms {
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&arm.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &arm.pat, &scrut_ty);
+                if let Some((_, guard)) = &arm.guard {
+                    scan_deferred_expr(shared, state, guard, &inner_active, ev);
+                }
+                scan_deferred_expr(shared, state, &arm.body, &inner_active, ev);
+                state.pop_scope();
+            }
+        }
+        syn::Expr::Closure(c) => {
+            let mut inner_active = active.clone();
+            state.push_scope();
+            for input in &c.inputs {
+                let mut names = Vec::new();
+                pat_ident_names(input, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                let pty = match input {
+                    syn::Pat::Type(pt) => {
+                        resolve_state_ty(&pt.ty, shared, state).unwrap_or(Ty::Unknown)
+                    }
+                    _ => Ty::Unknown,
+                };
+                bind_pat_ty_deferred(shared, state, input, &pty);
+            }
+            scan_deferred_expr(shared, state, &c.body, &inner_active, ev);
+            state.pop_scope();
+        }
+        syn::Expr::Assign(a) => {
+            // `candidate = rhs` types the candidate by rhs;
+            // `typed_place = candidate` types it by the place.
+            if let Some(name) = deferred_path_name(&a.left) {
+                if active.contains(&name) && ev.kinds.contains_key(&name) {
+                    if !expr_ty_is_literal_defaulted(&a.right) {
+                        if let Some(t) = infer_expr_ty(shared, state, &a.right) {
+                            ev.record(active, &name, t);
+                        }
+                    }
+                }
+            }
+            if let Some(name) = deferred_path_name(&a.right) {
+                if active.contains(&name) && ev.kinds.contains_key(&name) {
+                    if let Some(t) = infer_expr_ty(shared, state, &a.left) {
+                        ev.record(active, &name, t);
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &a.left, active, ev);
+            scan_deferred_expr(shared, state, &a.right, active, ev);
+        }
+        syn::Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            // Receiver-typed evidence: push/set/insert of
+            // the candidate into a typed container/slot.
+            let arg_idx = match method.as_str() {
+                "push" | "push_back" | "push_front" | "set" => Some(0),
+                "insert" => Some(1),
+                _ => None,
+            };
+            if let Some(idx) = arg_idx {
+                if let Some(arg) = m.args.get(idx) {
+                    if let Some(name) = deferred_path_name(arg) {
+                        if active.contains(&name) && ev.kinds.contains_key(&name) {
+                            if let Some(recv_ty) =
+                                infer_expr_ty(shared, state, &m.receiver)
+                            {
+                                let recv_ty = match recv_ty {
+                                    Ty::Ref(i) | Ty::RefMut(i) | Ty::Box(i) => *i,
+                                    t => t,
+                                };
+                                let elem = match (&recv_ty, method.as_str()) {
+                                    (Ty::Vec(e), "push")
+                                    | (Ty::Vec(e), "insert")
+                                    | (Ty::VecDeque(e), "push_back")
+                                    | (Ty::VecDeque(e), "push_front")
+                                    | (Ty::VecDeque(e), "insert")
+                                    | (Ty::PendingBatch(e, _), "push")
+                                    | (Ty::Pending(e), "set")
+                                    | (Ty::Next(e), "set")
+                                    | (Ty::Poison(e), "set") => Some((**e).clone()),
+                                    (Ty::HashMap(_, v), "insert") => {
+                                        Some((**v).clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(elem) = elem {
+                                    ev.record(active, &name, elem);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &m.receiver, active, ev);
+            for arg in &m.args {
+                scan_deferred_expr(shared, state, arg, active, ev);
+            }
+        }
+        syn::Expr::Call(c) => {
+            // bind(&mut candidate, &handle, Comp::action_ref(..))
+            // types the candidate as Caller<action arg, ret>.
+            if let syn::Expr::Path(p) = &*c.func {
+                if p.path.segments.len() == 1 {
+                    let fname = p.path.segments[0].ident.to_string();
+                    if (fname == "bind" || fname == "bind_latency")
+                        && c.args.len() == 3
+                    {
+                        let caller_expr = match &c.args[0] {
+                            syn::Expr::Reference(r) => &*r.expr,
+                            e => e,
+                        };
+                        if let Some(name) = deferred_path_name(caller_expr) {
+                            if active.contains(&name) && ev.kinds.contains_key(&name) {
+                                if let Some(ty) =
+                                    deferred_bind_caller_ty(shared, state, c, &fname)
+                                {
+                                    ev.record(active, &name, ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &c.func, active, ev);
+            for arg in &c.args {
+                scan_deferred_expr(shared, state, arg, active, ev);
+            }
+        }
+        syn::Expr::Struct(s) => {
+            // Struct literal field types are exact evidence.
+            let segs: Vec<String> = s
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            let sname = segs
+                .last()
+                .map(|n| crate::types::resolve_name(n))
+                .unwrap_or_default();
+            for fv in &s.fields {
+                if let Some(name) = deferred_path_name(&fv.expr) {
+                    if active.contains(&name) && ev.kinds.contains_key(&name) {
+                        let fname = match &fv.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        if let Some(fd) = shared
+                            .model
+                            .structs
+                            .get(&sname)
+                            .and_then(|sd| sd.fields.iter().find(|x| x.name == fname))
+                        {
+                            ev.record(active, &name, fd.ty.clone());
+                        }
+                    }
+                }
+                scan_deferred_expr(shared, state, &fv.expr, active, ev);
+            }
+            if let Some(rest) = &s.rest {
+                scan_deferred_expr(shared, state, rest, active, ev);
+            }
+        }
+        syn::Expr::Binary(b) => {
+            if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+                for (cand_side, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                    if let Some(name) = deferred_path_name(cand_side) {
+                        if active.contains(&name)
+                            && ev.kinds.contains_key(&name)
+                            && !expr_ty_is_literal_defaulted(other)
+                        {
+                            if let Some(t) = infer_expr_ty(shared, state, other) {
+                                ev.record(active, &name, t);
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &b.left, active, ev);
+            scan_deferred_expr(shared, state, &b.right, active, ev);
+        }
+        syn::Expr::Tuple(t) => {
+            for e in &t.elems {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Array(a) => {
+            for e in &a.elems {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Repeat(r) => {
+            scan_deferred_expr(shared, state, &r.expr, active, ev);
+        }
+        syn::Expr::Reference(r) => {
+            scan_deferred_expr(shared, state, &r.expr, active, ev);
+        }
+        syn::Expr::Unary(u) => {
+            scan_deferred_expr(shared, state, &u.expr, active, ev);
+        }
+        syn::Expr::Paren(p) => {
+            scan_deferred_expr(shared, state, &p.expr, active, ev);
+        }
+        syn::Expr::Group(g) => {
+            scan_deferred_expr(shared, state, &g.expr, active, ev);
+        }
+        syn::Expr::Field(f) => {
+            scan_deferred_expr(shared, state, &f.base, active, ev);
+        }
+        syn::Expr::Index(ix) => {
+            scan_deferred_expr(shared, state, &ix.expr, active, ev);
+            scan_deferred_expr(shared, state, &ix.index, active, ev);
+        }
+        syn::Expr::Cast(c) => {
+            scan_deferred_expr(shared, state, &c.expr, active, ev);
+        }
+        syn::Expr::Try(t) => {
+            scan_deferred_expr(shared, state, &t.expr, active, ev);
+        }
+        syn::Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Break(b) => {
+            if let Some(e) = &b.expr {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Range(r) => {
+            if let Some(e) = &r.start {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+            if let Some(e) = &r.end {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Let(le) => {
+            scan_deferred_expr(shared, state, &le.expr, active, ev);
+        }
+        _ => {}
+    }
+}
+
+/// Caller type implied by `bind(&mut c, &handle,
+/// Comp::action_ref(..))`: the handle's component and the
+/// named action fix `Caller<arg, ret>` exactly.
+fn deferred_bind_caller_ty(
+    shared: &Shared,
+    state: &State,
+    c: &syn::ExprCall,
+    fname: &str,
+) -> Option<Ty> {
+    let handle_expr = match &c.args[1] {
+        syn::Expr::Reference(r) => &*r.expr,
+        e => e,
+    };
+    let handle_ty = infer_expr_ty(shared, state, handle_expr)?;
+    let comp_name = match &handle_ty {
+        Ty::CompHandle(n) => resolve_comp_name(shared, n)?,
+        Ty::Ref(i) | Ty::RefMut(i) => match &**i {
+            Ty::CompHandle(n) => resolve_comp_name(shared, n)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let syn::Expr::Call(ref_call) = &c.args[2] else {
+        return None;
+    };
+    let syn::Expr::Path(ref_path) = &*ref_call.func else {
+        return None;
+    };
+    let ref_name = ref_path.path.segments.last()?.ident.to_string();
+    let action_name = ref_name.strip_suffix("_ref")?;
+    let comp = shared.model.components.get(&comp_name)?;
+    let action = comp.actions.iter().find(|a| a.name == action_name)?;
+    let arg_ty = match action.args.len() {
+        0 => Ty::Unit,
+        1 => action.args[0].1.clone(),
+        _ => Ty::Tuple(action.args.iter().map(|(_, t)| t.clone()).collect()),
+    };
+    if fname == "bind_latency" {
+        Some(Ty::LatencyCaller(
+            Box::new(arg_ty),
+            Box::new(action.ret.clone()),
+        ))
+    } else {
+        Some(Ty::Caller(Box::new(arg_ty), Box::new(action.ret.clone())))
+    }
+}
+
 /// Types for unannotated `let` bindings that the initializer
 /// alone cannot determine:
 /// - sail-style `let __ret = { ... Ok(x) ... }; (__ret, __ctx)`
 ///   where the block's expected tuple type fixes `__ret`
 ///   (Ok/Err otherwise have no expected Result type);
 /// - `let opc;` assigned on all paths before use, typed by
-///   the (agreeing) assignment right-hand sides.
+///   the (agreeing) assignment right-hand sides;
+/// - deferred lets (`let mut x = None;`, `let mut c =
+///   Caller::unbound();`) typed by later-use evidence
+///   (see DeferredEvidence).
 fn scan_inferred_lets(
     shared: &Shared,
-    state: &State,
+    state: &mut State,
     block: &syn::Block,
     expected: Option<&Ty>,
 ) -> FastMap<String, Ty> {
@@ -4506,55 +5370,42 @@ fn scan_inferred_lets(
             }
         }
     }
-    // `let x;` with no annotation: collect assignment RHS types.
-    let mut no_init: Vec<String> = Vec::new();
-    for stmt in &block.stmts {
-        if let syn::Stmt::Local(local) = stmt {
-            if local.init.is_none() {
-                if let syn::Pat::Ident(pi) = &local.pat {
-                    no_init.push(pi.ident.to_string());
+    // Deferred lets: `let mut x = None;`, `let mut c =
+    // Caller::unbound();`, `let x;` typed by later uses.
+    {
+        let mut kinds: FastMap<String, DeferredKind> = FastMap::default();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Local(local) = stmt {
+                if let (syn::Pat::Ident(pi), Some(kind)) =
+                    (&local.pat, deferred_let_kind(local))
+                {
+                    kinds.insert(pi.ident.to_string(), kind);
                 }
             }
         }
-    }
-    if !no_init.is_empty() {
-        struct AssignScan<'a> {
-            names: &'a [String],
-            found: Vec<(String, syn::Expr)>,
-        }
-        impl<'ast> syn::visit::Visit<'ast> for AssignScan<'_> {
-            fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-                if let syn::Expr::Path(p) = &*node.left {
-                    if p.path.segments.len() == 1 {
-                        let name = p.path.segments[0].ident.to_string();
-                        if self.names.contains(&name) {
-                            self.found.push((name, (*node.right).clone()));
+        if !kinds.is_empty() {
+            let active: FastSet<String> = kinds.keys().cloned().collect();
+            let mut ev = DeferredEvidence {
+                kinds,
+                agreed: FastMap::default(),
+            };
+            scan_deferred_block(shared, state, block, &active, &mut ev, true);
+            for (name, agreed) in ev.agreed {
+                if let Some(t) = agreed {
+                    // Deferred evidence is exact (typed
+                    // places/receivers); it wins over a
+                    // tail/return-derived guess, and a
+                    // conflict with that guess drops both.
+                    match out.get(&name) {
+                        Some(prev) if *prev != t => {
+                            out.remove(&name);
+                        }
+                        _ => {
+                            out.insert(name, t);
                         }
                     }
-                }
-                syn::visit::visit_expr_assign(self, node);
-            }
-        }
-        let mut scan = AssignScan { names: &no_init, found: Vec::new() };
-        scan.visit_block(block);
-        for name in &no_init {
-            let mut agreed: Option<Ty> = None;
-            let mut conflict = false;
-            for (n, rhs) in &scan.found {
-                if n != name {
-                    continue;
-                }
-                if let Some(t) = infer_expr_ty(shared, state, rhs) {
-                    match &agreed {
-                        None => agreed = Some(t),
-                        Some(prev) if *prev == t => {}
-                        Some(_) => conflict = true,
-                    }
-                }
-            }
-            if !conflict {
-                if let Some(t) = agreed {
-                    out.entry(name.clone()).or_insert(t);
+                } else {
+                    out.remove(&name);
                 }
             }
         }
@@ -4657,7 +5508,12 @@ fn lower_block(
         state.pop_scope();
         m
     };
-    let inferred_lets = scan_inferred_lets(shared, state, block, expected);
+    let inferred_lets = {
+        state.push_scope();
+        let m = scan_inferred_lets(shared, state, block, expected);
+        state.pop_scope();
+        m
+    };
     let mut tail: Option<Val> = None;
     let n = block.stmts.len();
     for (i, stmt) in block.stmts.iter().enumerate() {
@@ -8028,11 +8884,14 @@ fn infer_expr_ty(
                     _ => Some(Ty::Bits(ArrayLen::Const(0))),
                 },
                 Ty::Int(it) => match method.as_str() {
+                    "checked_ilog2" | "checked_ilog10" => Some(Ty::Option(Box::new(
+                        Ty::Int(IntTy::new(false, 32)),
+                    ))),
                     m if m.starts_with("checked_") => {
                         Some(Ty::Option(Box::new(Ty::Int(it))))
                     }
                     "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros"
-                    | "leading_ones" | "trailing_ones" => {
+                    | "leading_ones" | "trailing_ones" | "ilog2" | "ilog10" => {
                         Some(Ty::Int(IntTy::new(false, 32)))
                     }
                     "is_power_of_two" | "is_multiple_of" | "is_positive" | "is_negative" => {
@@ -8877,7 +9736,10 @@ fn lower_call(
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 1 {
             let name = p.path.segments[0].ident.to_string();
-            if name == "bind" && c.args.len() == 3 {
+            if ((name == "bind" || name == "bind_latency" || name == "bind_contract")
+                && c.args.len() == 3)
+                || (name == "bind_declared" && c.args.len() == 4)
+            {
                 // bind(&mut caller, &handle, Comp::action_ref(..))
                 let caller_expr = match &c.args[0] {
                     syn::Expr::Reference(r) => &*r.expr,
@@ -8940,7 +9802,17 @@ fn lower_call(
                     None => comp.rust_path.clone(),
                 };
                 let ref_expr = format!("{}::{}({})", comp_expr, ref_name, ref_args.join(", "));
-                let shim_name = format!("__cl_bind_{}_{}_{}", caller_ty.key(), comp_name, ref_name);
+                let shim_name = format!(
+                    "__cl_bind{}_{}_{}_{}",
+                    match name.as_str() {
+                        "bind_declared" => "_declared",
+                        "bind_contract" => "_contract",
+                        _ => "",
+                    },
+                    caller_ty.key(),
+                    comp_name,
+                    ref_name
+                );
                 // Family index distinguishes shims with same name.
                 let shim_name = if ref_args.is_empty() {
                     shim_name
@@ -8958,19 +9830,141 @@ fn lower_call(
                     format!("{shim_name}_{}", suffix.join("_"))
                 };
                 let ndyn = dyn_args.len();
+                let action_name = ref_name
+                    .strip_suffix("_ref")
+                    .unwrap_or(&ref_name)
+                    .to_string();
+                // Batch 11a: generic host bind where the
+                // descriptor gate holds and the family
+                // index is a single const/dyn value.
+                // Batch 13d: declared/contract info rides
+                // the host import's key string slot.
+                let bind_info: Option<(String, String)> = match name.as_str() {
+                    "bind_declared" => Some((
+                        "declared".to_string(),
+                        parse_declared_summary(&c.args[3])?,
+                    )),
+                    "bind_contract" => Some((
+                        "contract".to_string(),
+                        contract_info_encoding(shared, &action_name)?,
+                    )),
+                    _ => None,
+                };
+                let generic_sizes = match &caller_ty {
+                    Ty::Caller(a, r) => match (
+                        canon_ty_size(shared, a),
+                        canon_ty_size(shared, r),
+                    ) {
+                        (Some(x), Some(y)) => Some((x, y)),
+                        _ => None,
+                    },
+                    // Latency accept: arg tuple in, unit
+                    // out (resp rides the ring).
+                    Ty::LatencyCaller(a, _r) => {
+                        canon_ty_size(shared, a).map(|x| (x, 0))
+                    }
+                    _ => {
+                        // ContractCaller<M>: marker erased;
+                        // sizes from the callee action.
+                        comp.actions
+                            .iter()
+                            .find(|a| a.name == action_name)
+                            .and_then(|a| {
+                                let arg = match a.args.len() {
+                                    0 => Some(0),
+                                    1 => canon_ty_size(shared, &a.args[0].1),
+                                    _ => None,
+                                };
+                                match (arg, canon_ty_size(shared, &a.ret)) {
+                                    (Some(x), Some(y)) => Some((x, y)),
+                                    _ => None,
+                                }
+                            })
+                    }
+                };
+                let generic = ndyn <= 1
+                    && ref_args.len() <= 1
+                    && generic_sizes.is_some()
+                    && host_wiring_comp(shared, &comp_name);
+                if bind_info.is_some() && !generic {
+                    return Err(format!(
+                        "{name}: generic host bind unavailable for {comp_name}.{action_name} (descriptor gate)"
+                    ));
+                }
                 shared
                     .bind_shims
                     .entry(shim_name.clone())
                     .or_insert((
-                        caller_ty,
-                        comp_name,
+                        caller_ty.clone(),
+                        comp_name.clone(),
                         ref_expr,
                         ndyn,
-                        ref_name
-                            .strip_suffix("_ref")
-                            .unwrap_or(&ref_name)
-                            .to_string(),
+                        action_name.clone(),
                     ));
+                if generic {
+                    shared.generic_binds.insert(shim_name.clone());
+                    if let Some(info) = &bind_info {
+                        shared
+                            .generic_bind_info
+                            .insert(shim_name.clone(), info.clone());
+                    }
+                    let (arg_size, ret_size) = generic_sizes.unwrap();
+                    let index = if let Some(d) = dyn_args.first() {
+                        *d
+                    } else if let Some(a) = ref_args.first() {
+                        let v: i64 = a.parse().unwrap_or(-1);
+                        builder.ins().iconst(types::I64, v)
+                    } else {
+                        builder.ins().iconst(types::I64, -1)
+                    };
+                    let (comp_ptr, comp_len) = str_ptr_len(
+                        builder, module, shared, state, &comp_name,
+                    )?;
+                    let (meth_ptr, meth_len) = str_ptr_len(
+                        builder, module, shared, state, &action_name,
+                    )?;
+                    let key_string = match &bind_info {
+                        Some((_, info)) => info.clone(),
+                        None => caller_ty.key(),
+                    };
+                    let (key_ptr, key_len) = str_ptr_len(
+                        builder, module, shared, state, &key_string,
+                    )?;
+                    let arg_size_v =
+                        builder.ins().iconst(types::I64, arg_size as i64);
+                    let ret_size_v =
+                        builder.ins().iconst(types::I64, ret_size as i64);
+                    let ptrs = vec![
+                        caller_addr,
+                        handle_addr,
+                        comp_ptr,
+                        comp_len,
+                        meth_ptr,
+                        meth_len,
+                        index,
+                        arg_size_v,
+                        ret_size_v,
+                        key_ptr,
+                        key_len,
+                    ];
+                    let params = vec![types::I64; ptrs.len()];
+                    let host_fn = match name.as_str() {
+                        "bind_latency" => "__cl_host_bind_latency",
+                        "bind_declared" => "__cl_host_bind_declared",
+                        "bind_contract" => "__cl_host_bind_contract",
+                        _ => "__cl_host_bind",
+                    };
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        host_fn,
+                        &params,
+                        &[],
+                        &ptrs,
+                    )?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
                 let mut ptrs = vec![caller_addr, handle_addr];
                 ptrs.extend(dyn_args);
                 let params = vec![types::I64; ptrs.len()];
@@ -9121,6 +10115,30 @@ fn lower_call(
                     &[],
                     &[out_addr],
                 )?;
+                return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+            }
+            if tname == "Probe" && mname == "__cl_new" {
+                // Two zeroed Rc cells (counters pinned
+                // 1/1, payload +16, valid byte after
+                // payload); host allocator zeroes.
+                let Some(ty) = expected.cloned() else {
+                    return Err("Probe::__cl_new needs an expected Probe type".to_string());
+                };
+                let Ty::Probe(elem) = &ty else {
+                    return Err("Probe::__cl_new needs an expected Probe type".to_string());
+                };
+                let elem = (**elem).clone();
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let elem_size = size_of_ty(builder, shared, state, &elem)?;
+                let cell_size = builder.ins().iadd_imm_s(elem_size, 17);
+                let align = builder.ins().iconst(types::I64, 8);
+                let one = builder.ins().iconst(types::I64, 1);
+                for off in [0i32, 8] {
+                    let cell = heap_alloc(builder, module, shared, cell_size, align)?;
+                    store_word(builder, one, cell, 0);
+                    store_word(builder, one, cell, 8);
+                    store_word(builder, cell, out_addr, off);
+                }
                 return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
             }
             if mname == "cl_new" {
@@ -10071,6 +11089,324 @@ fn lower_name_string(
     }
 }
 
+/// Batch 11a wiring-flip gate (codegen predictor):
+/// the component can register/bind through the two
+/// generic host imports over its descriptor table.
+/// Descriptor completeness that only the stub knows
+/// (trampoline/hook/trace synthesis results) is
+/// checked there; an incomplete descriptor keeps a
+/// typed arm inside the generic shim, so this gate
+/// only excludes content with no table form at all:
+/// probes, latency methods, interface contracts,
+/// missing registration metadata, and non-migrated
+/// instance layout.
+
+/// Batch 13d: statically parse a `DeclaredSummary`
+/// builder chain (`DeclaredSummary::new()
+/// .set_writes(&["a"]).reads(&["b"])`) into the host
+/// encoding `set=a;consume=;payload=;reads=b`. Any
+/// non-literal form is an error (honest fallback).
+fn parse_declared_summary(expr: &syn::Expr) -> Result<String, String> {
+    fn str_list(expr: &syn::Expr) -> Result<Vec<String>, String> {
+        let inner = match expr {
+            syn::Expr::Reference(r) => &*r.expr,
+            e => e,
+        };
+        let syn::Expr::Array(arr) = inner else {
+            return Err("bind_declared: declared lists must be string array literals".to_string());
+        };
+        let mut out = Vec::new();
+        for e in &arr.elems {
+            let syn::Expr::Lit(lit) = e else {
+                return Err("bind_declared: declared lists must be string literals".to_string());
+            };
+            let syn::Lit::Str(ls) = &lit.lit else {
+                return Err("bind_declared: declared lists must be string literals".to_string());
+            };
+            out.push(ls.value());
+        }
+        Ok(out)
+    }
+    let mut set_writes: Vec<String> = Vec::new();
+    let mut consume_writes: Vec<String> = Vec::new();
+    let mut payload_writes: Vec<String> = Vec::new();
+    let mut reads: Vec<String> = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur {
+            syn::Expr::MethodCall(mc) => {
+                if mc.args.len() != 1 {
+                    return Err("bind_declared: builder methods take one list".to_string());
+                }
+                let list = str_list(&mc.args[0])?;
+                match mc.method.to_string().as_str() {
+                    "set_writes" => set_writes = list,
+                    "consume_writes" => consume_writes = list,
+                    "payload_writes" => payload_writes = list,
+                    "reads" => reads = list,
+                    other => {
+                        return Err(format!(
+                            "bind_declared: unknown DeclaredSummary builder {other}"
+                        ))
+                    }
+                }
+                cur = &mc.receiver;
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = &*call.func else {
+                    return Err("bind_declared: declared must be a DeclaredSummary builder chain".to_string());
+                };
+                let last = path
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if last != "new" && last != "default" {
+                    return Err("bind_declared: declared must start at DeclaredSummary::new()".to_string());
+                }
+                break;
+            }
+            syn::Expr::Struct(st) => {
+                for f in &st.fields {
+                    let syn::Member::Named(ident) = &f.member else {
+                        return Err("bind_declared: bad DeclaredSummary field".to_string());
+                    };
+                    // Vec<String> literal forms are not
+                    // statically parsed; builder only.
+                    let _ = ident;
+                    return Err("bind_declared: use the DeclaredSummary builder chain".to_string());
+                }
+                break;
+            }
+            _ => {
+                return Err("bind_declared: declared must be a DeclaredSummary builder chain".to_string())
+            }
+        }
+    }
+    Ok(format!(
+        "set={};consume={};payload={};reads={}",
+        set_writes.join(","),
+        consume_writes.join(","),
+        payload_writes.join(","),
+        reads.join(",")
+    ))
+}
+
+/// Batch 13d: contract encoding for `bind_contract`:
+/// the unique interface contract whose method matches
+/// the bound action, as `Interface|method|k=v,k=v`.
+/// Ambiguous/absent contracts are an error (honest
+/// fallback; the caller marker type is erased in Ty).
+fn contract_info_encoding(
+    shared: &Shared,
+    action_name: &str,
+) -> Result<String, String> {
+    let mut found: Vec<String> = Vec::new();
+    for tr in &shared.model.interface_traits {
+        if let Ok(contracts) = ratchet_derive::derive_interface_contracts(tr) {
+            for c in contracts {
+                if c.method == action_name {
+                    let bound = c
+                        .bound
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    found.push(format!("{}|{}|{}", c.interface, c.method, bound));
+                }
+            }
+        }
+    }
+    match found.len() {
+        1 => Ok(found.pop().unwrap()),
+        0 => Err(format!(
+            "bind_contract: no interface contract for method {action_name}"
+        )),
+        n => Err(format!(
+            "bind_contract: {n} interface contracts for method {action_name}; ambiguous"
+        )),
+    }
+}
+
+
+/// Batch 13d: resolve `ContractCaller<Marker<..>>`
+/// (opaque Ty) to `Caller<Arg, Ret>` from the
+/// interface trait method the marker names
+/// (`PutIfcPut`, or `queue_ifc::Enq<T>` module form).
+fn contract_caller_ty(shared: &Shared, state: &State, opaque: &str) -> Option<Ty> {
+    let ty: syn::Type = syn::parse_str(opaque).ok()?;
+    let syn::Type::Path(tp) = &ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != "ContractCaller" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+        return None;
+    };
+    let marker = ab.args.iter().find_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t.clone()),
+        _ => None,
+    })?;
+    let syn::Type::Path(mp) = &marker else { return None };
+    let mseg = mp.path.segments.last()?;
+    let marker_name = mseg.ident.to_string();
+    let module_hint = if mp.path.segments.len() > 1 {
+        Some(mp.path.segments[mp.path.segments.len() - 2].ident.to_string())
+    } else {
+        None
+    };
+    let mut marker_args: Vec<syn::Type> = Vec::new();
+    if let syn::PathArguments::AngleBracketed(mab) = &mseg.arguments {
+        for a in &mab.args {
+            if let syn::GenericArgument::Type(t) = a {
+                marker_args.push(t.clone());
+            }
+        }
+    }
+    for tr in &shared.model.interface_traits {
+        let iface = tr.ident.to_string();
+        // module form: queue_ifc -> QueueIfc
+        let module_matches = module_hint.as_ref().map(|m| {
+            m.split('_')
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<String>()
+                == iface
+        });
+        for item in &tr.items {
+            let syn::TraitItem::Fn(m) = item else { continue };
+            let method = m.sig.ident.to_string();
+            let mut cap = method.chars();
+            let cap_method = match cap.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + cap.as_str(),
+                None => method.clone(),
+            };
+            let matches = marker_name == format!("{iface}{cap_method}")
+                || (marker_name == cap_method && module_matches == Some(true));
+            if !matches {
+                continue;
+            }
+            // trait generic params <- marker args
+            let trait_params: Vec<String> = tr
+                .generics
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let mut subst: FastMap<String, Ty> = FastMap::default();
+            for (param, arg) in trait_params.iter().zip(marker_args.iter()) {
+                let resolved = resolve_state_ty(arg, shared, state).ok()?;
+                subst.insert(param.clone(), resolved);
+            }
+            let arg_ty = m.sig.inputs.iter().find_map(|i| match i {
+                syn::FnArg::Typed(t) => Some((*t.ty).clone()),
+                _ => None,
+            });
+            let arg_ty = match arg_ty {
+                Some(t) => {
+                    let tp: FastSet<String> = trait_params.iter().cloned().collect();
+                    let cp: FastSet<String> = FastSet::default();
+                    let consts = state_const_vals(shared, state);
+                    let (_, struct_names, enum_names) = model_consts_names(shared.model);
+                    let resolved = resolve_type_with_generics(
+                        &t,
+                        &consts,
+                        &struct_names,
+                        &enum_names,
+                        Some(&state.comp_name),
+                        &tp,
+                        &cp,
+                        &shared.model.generic_structs,
+                    )
+                    .ok()?;
+                    subst_ty(&resolved, &subst, &FastMap::default())
+                }
+                None => Ty::Unit,
+            };
+            let ret_ty = match &m.sig.output {
+                syn::ReturnType::Default => Ty::Unit,
+                syn::ReturnType::Type(_, t) => {
+                    let tp: FastSet<String> = trait_params.iter().cloned().collect();
+                    let cp: FastSet<String> = FastSet::default();
+                    let consts = state_const_vals(shared, state);
+                    let (_, struct_names, enum_names) = model_consts_names(shared.model);
+                    let resolved = resolve_type_with_generics(
+                        t,
+                        &consts,
+                        &struct_names,
+                        &enum_names,
+                        Some(&state.comp_name),
+                        &tp,
+                        &cp,
+                        &shared.model.generic_structs,
+                    )
+                    .ok()?;
+                    subst_ty(&resolved, &subst, &FastMap::default())
+                }
+            };
+            return Some(Ty::Caller(Box::new(arg_ty), Box::new(ret_ty)));
+        }
+    }
+    None
+}
+
+fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
+    let Some(comp) = shared.model.components.get(comp_name) else {
+        return false;
+    };
+    if comp.is_generic {
+        return false;
+    }
+    let Some(reg) = &comp.registration else {
+        return false;
+    };
+    // Batch 13d: probes and interface contracts are
+    // host-table content now (probe trampolines +
+    // descriptor contracts), not wiring exclusions.
+    let Some(canon) = shared.layouts.canonical.get(&format!("s_{comp_name}"))
+    else {
+        return false;
+    };
+    if canon.size == 0 {
+        return false;
+    }
+    reg.caller_fields.iter().all(|name| {
+        canon.field_offsets.iter().any(|(n, _)| n == name)
+    })
+}
+
+/// Canonical byte size of a caller arg/ret type for
+/// the generic host bind (0 for unit); None when the
+/// layout is uncovered (bind keeps its shim).
+fn canon_ty_size(shared: &Shared, ty: &Ty) -> Option<u64> {
+    if matches!(ty, Ty::Unit) {
+        return Some(0);
+    }
+    shared.layouts.canonical.get(&ty.key()).map(|c| c.size)
+}
+
+/// Materialize a static string as (ptr, len) values
+/// for the generic host wiring imports.
+fn str_ptr_len(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    text: &str,
+) -> Result<(Value, Value), String> {
+    let fat = str_lit_fat(builder, module, shared, state, text)?;
+    Ok((load_word(builder, fat, 0), load_word(builder, fat, 8)))
+}
+
 fn resolve_comp_name(shared: &Shared, name: &str) -> Option<String> {
     if shared.model.components.get(name).map(|c| !c.is_generic).unwrap_or(false) {
         return Some(name.to_string());
@@ -10679,6 +12015,14 @@ fn lower_method_call(
         Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
         t => t.clone(),
     };
+    // Batch 13d: ContractCaller dispatch is Caller
+    // dispatch over the contract signature.
+    let recv_ty = match &recv_ty {
+        Ty::Opaque(name) => {
+            contract_caller_ty(shared, state, name).unwrap_or_else(|| recv_ty.clone())
+        }
+        _ => recv_ty,
+    };
     let recv_val = Val {
         ty: recv_ty.clone(),
         kind: recv.kind.clone(),
@@ -10855,8 +12199,18 @@ fn lower_method_call(
                     let out_ty = Ty::CompHandle(comp_name.clone());
                     let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
                     shared.sim_add_named.insert(comp_name.clone());
-                    let fname = format!("__cl_sim_add_named_{comp_name}");
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64, types::I64, types::I64], &[], &[recv_addr, name_addr, comp_addr, out_addr])?;
+                    if host_wiring_comp(shared, &comp_name) {
+                        shared
+                            .generic_add_named
+                            .insert(comp_name.clone());
+                        let (m_ptr, m_len) = str_ptr_len(
+                            builder, module, shared, state, &comp_name,
+                        )?;
+                        let _ = call_extern(builder, module, shared, "__cl_host_add_named", &[types::I64; 6], &[], &[recv_addr, name_addr, comp_addr, out_addr, m_ptr, m_len])?;
+                    } else {
+                        let fname = format!("__cl_sim_add_named_{comp_name}");
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64, types::I64, types::I64], &[], &[recv_addr, name_addr, comp_addr, out_addr])?;
+                    }
                     return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
                 }
                 "declare_external" => {
@@ -10871,26 +12225,31 @@ fn lower_method_call(
                         Ty::Ref(i) | Ty::RefMut(i) => (**i).clone(),
                         t => t.clone(),
                     };
-                    request_std_shim(shared, "sim_declare_external", &caller_ty);
-                    let fname = format!("__cl_sim_declare_external_{}", caller_ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, caller_addr])?;
+                    let _ = &caller_ty;
+                    shared
+                        .host_sim_ops
+                        .insert("declare_external".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_declare_external", &[types::I64, types::I64], &[], &[recv_addr, caller_addr])?;
                     return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
                 }
                 "elaborate" => {
                     let ty = Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String));
                     let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                    request_std_shim(shared, "sim_elaborate", &ty);
-                    let fname = format!("__cl_sim_elaborate_{}", ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                    shared.host_sim_ops.insert("elaborate".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_elaborate", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                 }
                 "trace_finish" => {
                     let ty = Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Opaque("::std::io::Error".to_string())));
                     let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                    request_std_shim(shared, "sim_trace_finish", &ty);
-                    let fname = format!("__cl_sim_trace_finish_{}", ty.key());
-                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                    shared.host_sim_ops.insert("trace_finish".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_trace_finish", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                }
+                "tick" => {
+                    shared.host_sim_ops.insert("tick".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_tick", &[types::I64], &[], &[recv_addr])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
                 }
                 "tick_reset" => {
                     let _ = call_extern(builder, module, shared, "ratchet_sim_tick_reset", &[types::I64], &[], &[recv_addr])?;
@@ -11352,70 +12711,170 @@ fn lower_method_call(
             }
         }
         Ty::LatencyCaller(arg_ty, ret_ty) => {
+            // Inline dispatch (batch 11c): rdy/call go
+            // through the binding entry trampolines
+            // (frontend accept/rdy for raw bind, typed
+            // adapter for typed bind_latency);
+            // resp_valid/resp read the raw ring from
+            // entry latency_ctx, falling back to the
+            // per-type shim when no raw state is
+            // installed (typed bind).
             let key = recv_ty.key();
             match method.as_str() {
                 "rdy" => {
-                    let fname = format!("__cl_latcaller_{key}_rdy");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let b = caller_raw_rdy(builder, state, &e);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
-                "call" => {
+                "call" | "try_call" => {
                     if m.args.len() != 1 {
                         return Err("LatencyCaller::call expects one arg".to_string());
                     }
                     let v = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
                     let v = coerce_val_state(builder, module, shared, state, &v, arg_ty)?;
                     let ap = val_ptr(builder, module, shared, state, &v)?;
-                    let fname = format!("__cl_latcaller_{key}_call");
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[recv_addr, ap],
-                    )?;
-                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                    let dummy = alloc_local(builder, state, &Ty::Unit, shared.model)?;
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let is_rdy = caller_raw_rdy(builder, state, &e);
+                    if method == "call" {
+                        let not_rdy = builder.ins().icmp_imm_s(IntCC::Equal, is_rdy, 0);
+                        emit_cond_fault(builder, state, not_rdy, FAULT_CALLER_CALL_NOT_RDY);
+                        caller_raw_call(builder, shared, state, &e, ap, dummy)?;
+                        Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                    } else {
+                        let opt_ty = Ty::Option(Box::new(Ty::Unit));
+                        let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
+                        let some_b = new_block(builder, state);
+                        let none_b = new_block(builder, state);
+                        let merge_b = new_block(builder, state);
+                        builder.ins().brif(is_rdy, some_b, &[], none_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, some_b);
+                        caller_raw_call(builder, shared, state, &e, ap, dummy)?;
+                        tagged_make(builder, shared, state, &opt_ty, 1, None, opt_addr)?;
+                        builder.ins().jump(merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, none_b);
+                        tagged_make(builder, shared, state, &opt_ty, 0, None, opt_addr)?;
+                        builder.ins().jump(merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, merge_b);
+                        Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
+                    }
                 }
-                "resp_valid" => {
-                    let fname = format!("__cl_latcaller_{key}_resp_valid");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
-                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
-                }
-                "resp" => {
+                "resp_valid" | "resp" => {
+                    let cl = shared
+                        .layouts
+                        .canonical
+                        .get(&ret_ty.key())
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("latency resp type {} uncovered", ret_ty.key())
+                        })?;
+                    let align = (cl.align as usize).max(1);
+                    let payload_off = (4 + align - 1) & !(align - 1);
+                    let entry_align = align.max(4);
+                    let stride = (payload_off + cl.size as usize
+                        + entry_align - 1)
+                        & !(entry_align - 1);
                     let out_addr = alloc_local(builder, state, ret_ty, shared.model)?;
-                    let fname = format!("__cl_latcaller_{key}_resp");
-                    let _ = call_extern(
+                    let result_slot = alloc_local(
                         builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[recv_addr, out_addr],
+                        state,
+                        &Ty::Int(IntTy::usize()),
+                        shared.model,
                     )?;
-                    if ret_ty.is_scalar() {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    store_word(builder, zero, result_slot, 0);
+                    let cell = load_word(builder, recv_addr, 0);
+                    let entry = builder.ins().iadd_imm_s(cell, 24);
+                    let lat_state = load_word(builder, entry, 136);
+                    let has_raw = builder.ins().icmp(IntCC::NotEqual, lat_state, zero);
+                    let raw_b = new_block(builder, state);
+                    let shim_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(has_raw, raw_b, &[], shim_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, raw_b);
+                    let head = load_word(builder, lat_state, 8);
+                    let len = load_word(builder, lat_state, 16);
+                    let cap = load_word(builder, lat_state, 24);
+                    let entries = load_word(builder, lat_state, 32);
+                    let stride_v = builder.ins().iconst(types::I64, stride as i64);
+                    let eoff = builder.ins().imul(head, stride_v);
+                    let eaddr = builder.ins().iadd(entries, eoff);
+                    let countdown = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        eaddr,
+                        0,
+                    );
+                    let len_pos = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
+                    let cd_zero = builder.ins().icmp_imm_s(IntCC::Equal, countdown, 0);
+                    let valid = builder.ins().band(len_pos, cd_zero);
+                    if method == "resp_valid" {
+                        let valid64 = builder.ins().uextend(types::I64, valid);
+                        store_word(builder, valid64, result_slot, 0);
+                    } else {
+                        let not_valid =
+                            builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                        emit_cond_fault(
+                            builder,
+                            state,
+                            not_valid,
+                            FAULT_CALLER_CALL_NOT_RDY,
+                        );
+                        let payload = builder
+                            .ins()
+                            .iadd_imm_s(eaddr, payload_off as i64);
+                        let size_v = builder.ins().iconst(types::I64, cl.size as i64);
+                        emit_copy(builder, state, out_addr, payload, size_v)?;
+                        let head1 = builder.ins().iadd_imm_s(head, 1);
+                        let over = builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, head1, cap);
+                        let head_wrapped = builder.ins().isub(head1, cap);
+                        let new_head = builder.ins().select(over, head_wrapped, head1);
+                        store_word(builder, new_head, lat_state, 8);
+                        let len1 = builder.ins().iadd_imm_s(len, -1);
+                        store_word(builder, len1, lat_state, 16);
+                    }
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, shim_b);
+                    if method == "resp_valid" {
+                        let fname = format!("__cl_latcaller_{key}_resp_valid");
+                        let res = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64],
+                            &[types::I32],
+                            &[recv_addr],
+                        )?;
+                        let r64 = builder.ins().uextend(types::I64, res[0]);
+                        store_word(builder, r64, result_slot, 0);
+                    } else {
+                        let fname = format!("__cl_latcaller_{key}_resp");
+                        let _ = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64, types::I64],
+                            &[],
+                            &[recv_addr, out_addr],
+                        )?;
+                    }
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    if method == "resp_valid" {
+                        let r = load_word(builder, result_slot, 0);
+                        let b = builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                        Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                    } else if ret_ty.is_scalar() {
                         let v = builder
                             .ins()
                             .load(cl_type(ret_ty)?, MemFlagsData::trusted(), out_addr, 0);
@@ -12409,6 +13868,88 @@ fn emit_option_from_cond(
     Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
 }
 
+/// next_power_of_two for an unsigned receiver: returns
+/// (result, overflowed). Overflow is receiver > 2^(bits-1);
+/// the result value is then unspecified (callers fault or
+/// wrap it in None). 0 maps to 1, matching core.
+fn emit_next_power_of_two(
+    builder: &mut FunctionBuilder,
+    ty: &Ty,
+    it: &IntTy,
+    lv: Value,
+) -> Result<(Value, Value), String> {
+    let one = emit_iconst(builder, ty, 1)?;
+    let zero = emit_iconst(builder, ty, 0)?;
+    let m1 = builder.ins().isub(lv, one);
+    let clz = builder.ins().clz(m1);
+    let bits_v = emit_iconst(builder, ty, it.bits as i128)?;
+    let shift = builder.ins().isub(bits_v, clz);
+    let res = builder.ins().ishl(one, shift);
+    let is_zero = builder.ins().icmp(IntCC::Equal, lv, zero);
+    let res = builder.ins().select(is_zero, one, res);
+    // Highest representable power of two: 1 << (bits - 1).
+    let highest = emit_iconst(builder, ty, 1i128 << (it.bits - 1).min(126))?;
+    let highest = if it.bits >= 128 {
+        let sh = emit_iconst(builder, ty, 127)?;
+        builder.ins().ishl(one, sh)
+    } else {
+        highest
+    };
+    let ov = builder.ins().icmp(IntCC::UnsignedGreaterThan, lv, highest);
+    Ok((res, ov))
+}
+
+/// div_euclid/rem_euclid (bits < 128): returns (result,
+/// overflowed) where overflow is divisor 0 or MIN / -1,
+/// matching checked_*_euclid. The hardware op uses a safe
+/// divisor so it cannot trap.
+fn emit_euclid(
+    builder: &mut FunctionBuilder,
+    ty: &Ty,
+    it: &IntTy,
+    lv: Value,
+    rv: Value,
+    is_div: bool,
+) -> Result<(Value, Value), String> {
+    let zero = emit_iconst(builder, ty, 0)?;
+    let one = emit_iconst(builder, ty, 1)?;
+    let rhs_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+    let min_neg_one = if it.signed {
+        let min = emit_iconst(builder, ty, -(1i128 << (it.bits - 1)))?;
+        let neg_one = emit_iconst(builder, ty, -1)?;
+        let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+        let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+        builder.ins().band(is_min, is_neg_one)
+    } else {
+        builder.ins().iconst(types::I8, 0)
+    };
+    let ov = builder.ins().bor(rhs_zero, min_neg_one);
+    let safe_rv = builder.ins().select(ov, one, rv);
+    if !it.signed {
+        let res = if is_div {
+            builder.ins().udiv(lv, safe_rv)
+        } else {
+            builder.ins().urem(lv, safe_rv)
+        };
+        return Ok((res, ov));
+    }
+    let q0 = builder.ins().sdiv(lv, safe_rv);
+    let r0 = builder.ins().srem(lv, safe_rv);
+    // Euclidean adjustment when the truncating remainder is
+    // negative: q -= sign(divisor), r += |divisor|.
+    let r_neg = builder.ins().icmp(IntCC::SignedLessThan, r0, zero);
+    let d_pos = builder.ins().icmp(IntCC::SignedGreaterThan, safe_rv, zero);
+    let q_down = builder.ins().isub(q0, one);
+    let q_up = builder.ins().iadd(q0, one);
+    let q_adj = builder.ins().select(d_pos, q_down, q_up);
+    let r_plus = builder.ins().iadd(r0, safe_rv);
+    let r_minus = builder.ins().isub(r0, safe_rv);
+    let r_adj = builder.ins().select(d_pos, r_plus, r_minus);
+    let q = builder.ins().select(r_neg, q_adj, q0);
+    let r = builder.ins().select(r_neg, r_adj, r0);
+    Ok((if is_div { q } else { r }, ov))
+}
+
 fn lower_int_method(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -12446,6 +13987,30 @@ fn lower_int_method(
         };
         Ok(rv)
     };
+    if method == "checked_ilog2" {
+        if !m.args.is_empty() {
+            return Err("checked_ilog2 expects no args".to_string());
+        }
+        let zero = emit_iconst(builder, &ty, 0)?;
+        let is_some = if it.signed {
+            builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero)
+        } else {
+            builder.ins().icmp(IntCC::NotEqual, lv, zero)
+        };
+        let clz = builder.ins().clz(lv);
+        let top = emit_iconst(builder, &ty, it.bits as i128 - 1)?;
+        let res = builder.ins().isub(top, clz);
+        let res32 = if it.bits < 32 {
+            builder.ins().uextend(types::I32, res)
+        } else if it.bits > 32 {
+            builder.ins().ireduce(types::I32, res)
+        } else {
+            res
+        };
+        let u32ty = Ty::Int(IntTy::new(false, 32));
+        let payload = Val { ty: u32ty.clone(), kind: ValKind::Scalar(res32) };
+        return emit_option_from_cond(builder, module, shared, state, &u32ty, is_some, &payload);
+    }
     if matches!(
         method,
         "checked_add"
@@ -12456,6 +14021,10 @@ fn lower_int_method(
             | "checked_rem"
             | "checked_shl"
             | "checked_shr"
+            | "checked_next_power_of_two"
+            | "checked_abs"
+            | "checked_div_euclid"
+            | "checked_rem_euclid"
     ) {
         // checked_* -> Option<Self>: None exactly on overflow
         // (or div/rem by zero, MIN / -1, shift >= bit width),
@@ -12566,6 +14135,51 @@ fn lower_int_method(
                 } else {
                     builder.ins().ushr(lv, rv)
                 };
+                (res, ov)
+            }
+            "checked_next_power_of_two" => {
+                if it.signed {
+                    return Err(format!(
+                        "integer method `checked_next_power_of_two` does not exist on {}",
+                        ty.key()
+                    ));
+                }
+                if !m.args.is_empty() {
+                    return Err("checked_next_power_of_two expects no args".to_string());
+                }
+                let (res, ov) = emit_next_power_of_two(builder, &ty, &it, lv)?;
+                (res, ov)
+            }
+            "checked_abs" => {
+                if !it.signed {
+                    return Err(format!(
+                        "integer method `checked_abs` does not exist on {}",
+                        ty.key()
+                    ));
+                }
+                if !m.args.is_empty() {
+                    return Err("checked_abs expects no args".to_string());
+                }
+                let zero = emit_iconst(builder, &ty, 0)?;
+                let neg = builder.ins().isub(zero, lv);
+                let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+                let res = builder.ins().select(is_neg, neg, lv);
+                let min = emit_iconst(
+                    builder,
+                    &ty,
+                    if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) },
+                )?;
+                let ov = builder.ins().icmp(IntCC::Equal, lv, min);
+                (res, ov)
+            }
+            "checked_div_euclid" | "checked_rem_euclid" => {
+                if it.bits == 128 {
+                    return Err(format!(
+                        "integer method `{method}` on 128-bit ints is not supported"
+                    ));
+                }
+                let rv = lower_rhs(builder, module, shared, state)?;
+                let (res, ov) = emit_euclid(builder, &ty, &it, lv, rv, method == "checked_div_euclid")?;
                 (res, ov)
             }
             _ => {
@@ -12843,10 +14457,288 @@ fn lower_int_method(
             let rem_zero = builder.ins().icmp(IntCC::Equal, rem, zero);
             builder.ins().select(rhs_zero, lhs_zero, rem_zero)
         }
-        "count_ones" => builder.ins().popcnt(lv),
-        "leading_zeros" => builder.ins().clz(lv),
-        "trailing_zeros" => builder.ins().ctz(lv),
-        "swap_bytes" => builder.ins().bswap(lv),
+        // Bit counts return u32 in Rust, whatever the
+        // receiver width.
+        "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros"
+        | "leading_ones" | "trailing_ones" | "ilog2" => {
+            out_ty = Ty::Int(IntTy::new(false, 32));
+            let raw = match method {
+                "count_ones" => builder.ins().popcnt(lv),
+                "count_zeros" => {
+                    let ones = builder.ins().popcnt(lv);
+                    let bits_v = emit_iconst(builder, &ty, it.bits as i128)?;
+                    builder.ins().isub(bits_v, ones)
+                }
+                "leading_zeros" => builder.ins().clz(lv),
+                "trailing_zeros" => builder.ins().ctz(lv),
+                "leading_ones" => {
+                    let inv = builder.ins().bnot(lv);
+                    builder.ins().clz(inv)
+                }
+                "trailing_ones" => {
+                    let inv = builder.ins().bnot(lv);
+                    builder.ins().ctz(inv)
+                }
+                _ => {
+                    // ilog2: panics on non-positive receivers.
+                    let zero = emit_iconst(builder, &ty, 0)?;
+                    let bad = if it.signed {
+                        builder.ins().icmp(IntCC::SignedLessThanOrEqual, lv, zero)
+                    } else {
+                        builder.ins().icmp(IntCC::Equal, lv, zero)
+                    };
+                    emit_cond_fault(builder, state, bad, FAULT_INT_METHOD_OVERFLOW);
+                    let clz = builder.ins().clz(lv);
+                    let top = emit_iconst(builder, &ty, it.bits as i128 - 1)?;
+                    builder.ins().isub(top, clz)
+                }
+            };
+            if it.bits < 32 {
+                builder.ins().uextend(types::I32, raw)
+            } else if it.bits > 32 {
+                builder.ins().ireduce(types::I32, raw)
+            } else {
+                raw
+            }
+        }
+        "next_power_of_two" => {
+            if it.signed {
+                return Err(format!(
+                    "integer method `next_power_of_two` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let (res, ov) = emit_next_power_of_two(builder, &ty, &it, lv)?;
+            emit_cond_fault(builder, state, ov, FAULT_INT_METHOD_OVERFLOW);
+            res
+        }
+        "abs" | "saturating_abs" | "wrapping_abs" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `{method}` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let neg = builder.ins().isub(zero, lv);
+            let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+            let res = builder.ins().select(is_neg, neg, lv);
+            let min = emit_iconst(
+                builder,
+                &ty,
+                if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) },
+            )?;
+            let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+            match method {
+                "abs" => {
+                    emit_cond_fault(builder, state, is_min, FAULT_INT_METHOD_OVERFLOW);
+                    res
+                }
+                "saturating_abs" => {
+                    let max = emit_iconst(
+                        builder,
+                        &ty,
+                        if it.bits >= 128 {
+                            i128::MAX
+                        } else {
+                            (1i128 << (it.bits - 1)) - 1
+                        },
+                    )?;
+                    builder.ins().select(is_min, max, res)
+                }
+                // wrapping_abs(MIN) == MIN, which the select
+                // above already produces (0 - MIN wraps).
+                _ => res,
+            }
+        }
+        "clamp" => {
+            if m.args.len() != 2 {
+                return Err("integer method `clamp` expects two args".to_string());
+            }
+            let lo_v = lower_expr(builder, module, shared, state, &m.args[0], Some(&ty))?;
+            let lo_c = coerce_val(builder, &lo_v, &ty)?;
+            let lo = load_scalar(builder, &lo_c)?;
+            let hi_v = lower_expr(builder, module, shared, state, &m.args[1], Some(&ty))?;
+            let hi_c = coerce_val(builder, &hi_v, &ty)?;
+            let hi = load_scalar(builder, &hi_c)?;
+            let bad = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                },
+                lo,
+                hi,
+            );
+            emit_cond_fault(builder, state, bad, FAULT_INT_METHOD_OVERFLOW);
+            let lt_lo = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::UnsignedLessThan
+                },
+                lv,
+                lo,
+            );
+            let raised = builder.ins().select(lt_lo, lo, lv);
+            let gt_hi = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                },
+                raised,
+                hi,
+            );
+            builder.ins().select(gt_hi, hi, raised)
+        }
+        "div_euclid" | "rem_euclid" => {
+            if it.bits == 128 {
+                return Err(format!(
+                    "integer method `{method}` on 128-bit ints is not supported"
+                ));
+            }
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let (res, ov) =
+                emit_euclid(builder, &ty, &it, lv, rv, method == "div_euclid")?;
+            emit_cond_fault(builder, state, ov, FAULT_INT_METHOD_OVERFLOW);
+            res
+        }
+        "div_ceil" => {
+            if it.signed {
+                return Err(format!(
+                    "integer method `div_ceil` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            if it.bits == 128 {
+                return Err(
+                    "integer method `div_ceil` on 128-bit ints is not supported"
+                        .to_string(),
+                );
+            }
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_DIV_ZERO);
+            let q = builder.ins().udiv(lv, rv);
+            let r = builder.ins().urem(lv, rv);
+            let has_rem = builder.ins().icmp(IntCC::NotEqual, r, zero);
+            let one = emit_iconst(builder, &ty, 1)?;
+            let bump = builder.ins().select(has_rem, one, zero);
+            builder.ins().iadd(q, bump)
+        }
+        "saturating_div" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_DIV_ZERO);
+            if it.bits == 128 {
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let (l_lo, l_hi) = builder.ins().isplit(lv);
+                let (r_lo, r_hi) = builder.ins().isplit(rv);
+                let fname = if it.signed { "__cl_i128_div" } else { "__cl_u128_div" };
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    fname,
+                    &[types::I64, types::I64, types::I64, types::I64, types::I64],
+                    &[],
+                    &[l_lo, l_hi, r_lo, r_hi, out_addr],
+                )?;
+                let res = builder
+                    .ins()
+                    .load(types::I128, MemFlagsData::trusted(), out_addr, 0);
+                if it.signed {
+                    let min = emit_iconst(builder, &ty, i128::MIN)?;
+                    let neg_one = emit_iconst(builder, &ty, -1)?;
+                    let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+                    let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+                    let both = builder.ins().band(is_min, is_neg_one);
+                    let max = emit_iconst(builder, &ty, i128::MAX)?;
+                    builder.ins().select(both, max, res)
+                } else {
+                    res
+                }
+            } else if it.signed {
+                // MIN / -1 saturates to MAX; use a safe
+                // divisor so the hardware op cannot trap.
+                let min = emit_iconst(builder, &ty, -(1i128 << (it.bits - 1)))?;
+                let neg_one = emit_iconst(builder, &ty, -1)?;
+                let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+                let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+                let both = builder.ins().band(is_min, is_neg_one);
+                let one = emit_iconst(builder, &ty, 1)?;
+                let safe_rv = builder.ins().select(both, one, rv);
+                let res = builder.ins().sdiv(lv, safe_rv);
+                let max = emit_iconst(builder, &ty, (1i128 << (it.bits - 1)) - 1)?;
+                builder.ins().select(both, max, res)
+            } else {
+                builder.ins().udiv(lv, rv)
+            }
+        }
+        "is_positive" | "is_negative" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `{method}` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            out_ty = Ty::Bool;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            if method == "is_positive" {
+                builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero)
+            } else {
+                builder.ins().icmp(IntCC::SignedLessThan, lv, zero)
+            }
+        }
+        "signum" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `signum` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let one = emit_iconst(builder, &ty, 1)?;
+            let neg_one = emit_iconst(builder, &ty, -1)?;
+            let is_pos = builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero);
+            let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+            let r = builder.ins().select(is_pos, one, zero);
+            builder.ins().select(is_neg, neg_one, r)
+        }
+        "midpoint" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            if it.signed {
+                if it.bits == 128 {
+                    return Err(
+                        "integer method `midpoint` on i128 is not supported"
+                            .to_string(),
+                    );
+                }
+                // a/2 + b/2 + (a%2 + b%2)/2, truncating
+                // division, matching core's rounding.
+                let two = emit_iconst(builder, &ty, 2)?;
+                let a_half = builder.ins().sdiv(lv, two);
+                let b_half = builder.ins().sdiv(rv, two);
+                let a_rem = builder.ins().srem(lv, two);
+                let b_rem = builder.ins().srem(rv, two);
+                let rem_sum = builder.ins().iadd(a_rem, b_rem);
+                let corr = builder.ins().sdiv(rem_sum, two);
+                let sum = builder.ins().iadd(a_half, b_half);
+                builder.ins().iadd(sum, corr)
+            } else {
+                let both = builder.ins().band(lv, rv);
+                let xor = builder.ins().bxor(lv, rv);
+                let one = emit_iconst(builder, &ty, 1)?;
+                let half = builder.ins().ushr(xor, one);
+                builder.ins().iadd(both, half)
+            }
+        }
+        "swap_bytes" | "to_be" | "from_be" => builder.ins().bswap(lv),
+        // Little-endian targets (x86_64 / wasm32).
+        "to_le" | "from_le" => lv,
         "reverse_bits" => builder.ins().bitrev(lv),
         _ => return Err(format!("unsupported integer method `{method}` on {}", ty.key())),
     };
@@ -12963,140 +14855,21 @@ fn eval_const_expr(
     const_types: &FastMap<String, Ty>,
     expected: Option<&Ty>,
 ) -> Result<(i128, Ty), String> {
-    match expr {
-        syn::Expr::Lit(l) => match &l.lit {
-            syn::Lit::Int(i) => {
-                let ty = int_ty_from_suffix(i.suffix())
-                    .or_else(|| expected.cloned().filter(|t| t.is_int()))
-                    .unwrap_or(Ty::Int(IntTy::new(true, 32)));
-                let v = i
-                    .base10_parse::<u128>()
-                    .map_err(|e| format!("bad const int literal: {e}"))?
-                    as i128;
-                Ok((v, ty))
-            }
-            syn::Lit::Bool(b) => Ok((if b.value { 1 } else { 0 }, Ty::Bool)),
-            _ => Err("unsupported const_lit literal".to_string()),
-        },
-        syn::Expr::Path(p) => {
-            if p.path.segments.len() == 1 {
-                let name = p.path.segments[0].ident.to_string();
-                if let Some(v) = consts.get(&name) {
-                    let ty = const_types
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or(Ty::Int(IntTy::usize()));
-                    return Ok((*v, ty));
-                }
-                return Err(format!("unknown const `{name}` in const_lit!"));
-            }
-            if p.path.segments.len() == 2 {
-                let tname = p.path.segments[0].ident.to_string();
-                let assoc = p.path.segments[1].ident.to_string();
-                let ty = int_ty_from_suffix(&tname)
-                    .ok_or_else(|| format!("unknown const type `{tname}`"))?;
-                let it = ty.int().unwrap();
-                let v = match assoc.as_str() {
-                    "MAX" => {
-                        if it.signed {
-                            if it.bits >= 128 { i128::MAX } else { (1i128 << (it.bits - 1)) - 1 }
-                        } else if it.bits >= 128 {
-                            u128::MAX as i128
-                        } else {
-                            (1i128 << it.bits) - 1
-                        }
-                    }
-                    "MIN" => {
-                        if it.signed {
-                            if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) }
-                        } else {
-                            0
-                        }
-                    }
-                    "BITS" => it.bits as i128,
-                    _ => return Err(format!("unsupported const path `{tname}::{assoc}`")),
-                };
-                return Ok((v, ty));
-            }
-            Err("unsupported const_lit path".to_string())
-        }
-        syn::Expr::Unary(u) => {
-            let (v, ty) = eval_const_expr(&u.expr, consts, const_types, expected)?;
-            match u.op {
-                syn::UnOp::Neg(_) => Ok((-v, ty)),
-                syn::UnOp::Not(_) => {
-                    if ty == Ty::Bool {
-                        Ok((if v == 0 { 1 } else { 0 }, Ty::Bool))
-                    } else {
-                        Ok((!v, ty))
-                    }
-                }
-                _ => Err("unsupported unary op in const_lit!".to_string()),
-            }
-        }
-        syn::Expr::Cast(c) => {
-            let (v, _) = eval_const_expr(&c.expr, consts, const_types, None)?;
-            let target = resolve_type(
-                &c.ty,
-                consts,
-                &FastSet::default(),
-                &FastSet::default(),
-                None,
-                &FastSet::default(),
-                &FastSet::default(),
-            )?;
-            let it = target.int().ok_or("const_lit cast target must be integer")?;
-            let mask = if it.bits >= 128 {
-                u128::MAX
-            } else {
-                (1u128 << it.bits) - 1
-            };
-            let mut r = (v as u128) & mask;
-            if it.signed && it.bits < 128 && (r & (1u128 << (it.bits - 1))) != 0 {
-                r |= !mask;
-            }
-            Ok((r as i128, target))
-        }
-        syn::Expr::Binary(b) => {
-            let (lv, lty) = eval_const_expr(&b.left, consts, const_types, expected)?;
-            let (rv, rty) = eval_const_expr(&b.right, consts, const_types, Some(&lty))?;
-            let ty = if lty.is_int() { lty } else { rty };
-            let v = match b.op {
-                syn::BinOp::Add(_) => lv.wrapping_add(rv),
-                syn::BinOp::Sub(_) => lv.wrapping_sub(rv),
-                syn::BinOp::Mul(_) => lv.wrapping_mul(rv),
-                syn::BinOp::Div(_) => {
-                    if rv == 0 { return Err("const_lit! divide by zero".to_string()); }
-                    lv / rv
-                }
-                syn::BinOp::Rem(_) => {
-                    if rv == 0 { return Err("const_lit! remainder by zero".to_string()); }
-                    lv % rv
-                }
-                syn::BinOp::BitAnd(_) => lv & rv,
-                syn::BinOp::BitOr(_) => lv | rv,
-                syn::BinOp::BitXor(_) => lv ^ rv,
-                syn::BinOp::Shl(_) => lv.wrapping_shl(rv as u32),
-                syn::BinOp::Shr(_) => lv.wrapping_shr(rv as u32),
-                syn::BinOp::Eq(_) => return Ok((if lv == rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Ne(_) => return Ok((if lv != rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Lt(_) => return Ok((if lv < rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Le(_) => return Ok((if lv <= rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Gt(_) => return Ok((if lv > rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Ge(_) => return Ok((if lv >= rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::And(_) => return Ok((if lv != 0 && rv != 0 { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Or(_) => return Ok((if lv != 0 || rv != 0 { 1 } else { 0 }, Ty::Bool)),
-                _ => return Err("unsupported binary op in const_lit!".to_string()),
-            };
-            Ok((v, ty))
-        }
-        syn::Expr::Paren(p) => eval_const_expr(&p.expr, consts, const_types, expected),
-        syn::Expr::Group(g) => eval_const_expr(&g.expr, consts, const_types, expected),
-        _ => Err(format!(
-            "unsupported const_lit! expression: {}",
-            quote::quote!(#expr)
-        )),
-    }
+    // One evaluator for every const context (model const
+    // definitions, assoc const patterns, block const items,
+    // const_lit!): integer methods, checked_*/Option
+    // unwrapping, and Rust const overflow semantics live in
+    // types::eval_const_int_typed.
+    let (v, ty) = crate::types::eval_const_int_typed(
+        expr,
+        consts,
+        Some(const_types),
+        expected,
+    )?;
+    let ty = ty
+        .or_else(|| expected.cloned())
+        .unwrap_or(Ty::Int(IntTy::new(true, 32)));
+    Ok((v, ty))
 }
 
 
@@ -17454,7 +19227,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "60";
+pub(crate) const CACHE_VERSION: &str = "64";
 
 
 
@@ -19185,6 +20958,10 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.result_helpers.extend(part.result_helpers);
     global.format_shims.extend(part.format_shims);
     global.sim_add_named.extend(part.sim_add_named);
+    global.generic_add_named.extend(part.generic_add_named);
+    global.generic_binds.extend(part.generic_binds);
+    global.generic_bind_info.extend(part.generic_bind_info);
+    global.host_sim_ops.extend(part.host_sim_ops);
     global.bind_shims.extend(part.bind_shims);
     global.fallback_plain_methods.extend(part.fallback_plain_methods);
     global.fallback_actions.extend(part.fallback_actions);
@@ -19264,6 +21041,10 @@ pub fn capture_model(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -19632,7 +21413,19 @@ pub fn capture_model(
     // Synthetic pure definitions for every recorded use.
     // A failure here is a frontend bug, not an honest
     // fallback: the name would become a shim import.
-    let pure_names: Vec<String> = global.pure_ops.iter().cloned().collect();
+    let mut pure_names: Vec<String> = global.pure_ops.iter().cloned().collect();
+    // Trace capture hooks (batch 12c): always emitted so a
+    // host driver can install them into binding entries
+    // (trace ctx/pre/post words) at trace start; the
+    // compiled dispatch call_indirects through the table,
+    // so the hooks must be compiled functions, not host
+    // callbacks. Capture ctx layout (host-owned):
+    // {gate, fired, arg_buf, ret_buf} u64 words.
+    for name in ["__cl_trace_pre", "__cl_trace_post"] {
+        if !pure_names.iter().any(|n| n == name) {
+            pure_names.push(name.to_string());
+        }
+    }
     for name in pure_names {
         let job = Job {
             kind: JobKind::Pure { name: name.clone() },
@@ -19685,6 +21478,11 @@ fn pure_sig(name: &str) -> Result<(Vec<Type>, Vec<Type>), String> {
         "__cl_i128_div" | "__cl_i128_rem" | "__cl_u128_div" | "__cl_u128_rem" => {
             return Ok((i64s(5), Vec::new()));
         }
+        // Trace capture hooks (batch 12c): dispatch hook
+        // ABI pre(ctx, entry, arg) -> state,
+        // post(ctx, entry, state, ret).
+        "__cl_trace_pre" => return Ok((i64s(3), i64s(1))),
+        "__cl_trace_post" => return Ok((i64s(4), Vec::new())),
         _ => {}
     }
     let (_, op) = parse_bits_name(name).ok_or_else(|| format!("unknown pure function {name}"))?;
@@ -19985,12 +21783,88 @@ fn emit_divmod128(
     (p[0], p[1], p[2], p[3])
 }
 
+
+/// Trace capture hook body (batch 12c). Capture ctx
+/// (host-owned, u64 words): gate at +0, fired at +8,
+/// arg_buf at +16, ret_buf at +24. Pre: if gate, copy
+/// arg_size (entry+72) bytes from arg to arg_buf and set
+/// fired; returns state 0. Post: if gate, copy ret_size
+/// (entry+80) bytes from ret to ret_buf. Mirrors the
+/// typed CallCapture install_trace semantics (capture
+/// only in gate-effective cycles; arg/ret retain last
+/// captured values, host clears fired per sample).
+fn emit_trace_hook_body(
+    builder: &mut FunctionBuilder,
+    pre: bool,
+    params: &[Value],
+) -> Result<(), String> {
+    let ctx = params[0];
+    let entry = params[1];
+    let src = if pre { params[2] } else { params[3] };
+    let zero = iconst64(builder, 0);
+    let gate = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ctx, 0);
+    let gated = builder.ins().icmp(IntCC::NotEqual, gate, zero);
+    let gated_block = builder.create_block();
+    let head = builder.create_block();
+    builder.append_block_param(head, types::I64);
+    let body = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(gated, gated_block, &[], done, &[]);
+    builder.switch_to_block(gated_block);
+    if pre {
+        let one = iconst64(builder, 1);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), one, ctx, 8);
+    }
+    builder.ins().jump(head, &[BlockArg::Value(zero)]);
+    builder.switch_to_block(head);
+    let pos = builder.block_params(head)[0];
+    let size = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry,
+        if pre { 72 } else { 80 },
+    );
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, pos, size);
+    builder.ins().brif(more, body, &[], done, &[]);
+    builder.switch_to_block(body);
+    let dst_base = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx,
+        if pre { 16 } else { 24 },
+    );
+    let saddr = builder.ins().iadd(src, pos);
+    let daddr = builder.ins().iadd(dst_base, pos);
+    let b = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), saddr, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), b, daddr, 0);
+    let next = builder.ins().iadd_imm_s(pos, 1);
+    builder.ins().jump(head, &[BlockArg::Value(next)]);
+    builder.switch_to_block(done);
+    if pre {
+        builder.ins().return_(&[zero]);
+    } else {
+        builder.ins().return_(&[]);
+    }
+    Ok(())
+}
+
 fn emit_pure_body(
     builder: &mut FunctionBuilder,
     name: &str,
     params: &[Value],
 ) -> Result<(), String> {
     let zero = iconst64(builder, 0);
+    if name == "__cl_trace_pre" || name == "__cl_trace_post" {
+        return emit_trace_hook_body(builder, name == "__cl_trace_pre", params);
+    }
     // i128/u128 div/rem: (a_lo, a_hi, b_lo, b_hi, out).
     if let Some(rest) = name
         .strip_prefix("__cl_u128_")
@@ -20340,6 +22214,10 @@ fn compile_one_pure(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20367,7 +22245,7 @@ fn compile_one_pure(
     builder.switch_to_block(entry);
     let entry_params = builder.block_params(entry).to_vec();
     emit_pure_body(&mut builder, name, &entry_params)?;
-    builder.seal_block(entry);
+    builder.seal_all_blocks();
     builder.finalize(module.target_config());
     if !capture_fn(name, &ctx.func, &shared) {
         if let Err(e) = module.define_function(fid, &mut ctx) {
@@ -20396,6 +22274,10 @@ fn compile_one_pure(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -20498,6 +22380,10 @@ fn compile_one_tramp(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20660,6 +22546,10 @@ fn compile_one_tramp(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -20738,6 +22628,10 @@ fn compile_one_exec_tramp(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -20810,6 +22704,10 @@ fn compile_one_exec_tramp(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -21260,6 +23158,239 @@ fn emit_latency_trampolines(
     Ok(())
 }
 
+
+/// Latency accept/rdy trampolines (batch 11c), same
+/// binding-entry ABI as callee trampolines: rdy reads
+/// the raw ring state pointer from entry latency_ctx
+/// (+136) and reports len < capacity; accept evaluates
+/// the compute body and enqueues the result with
+/// countdown = cycles. Descriptor call/rdy words for
+/// latency methods point here.
+fn emit_latency_accept_rdy(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(), String> {
+    let (cycles, kind) = action
+        .latency
+        .clone()
+        .ok_or_else(|| format!("latency {}::{}: no contract", comp.name, action.name))?;
+    let capacity: i64 = if kind == "pipelined" {
+        cycles as i64 + 1
+    } else {
+        1
+    };
+    let cl = shared
+        .layouts
+        .canonical
+        .get(&action.ret.key())
+        .ok_or_else(|| {
+            format!(
+                "latency {}::{}: return type {} has no canonical layout",
+                comp.name,
+                action.name,
+                action.ret.key()
+            )
+        })?
+        .clone();
+    let align = (cl.align as usize).max(1);
+    let payload_off = (4 + align - 1) & !(align - 1);
+    let entry_align = align.max(4);
+    let stride = (payload_off + cl.size as usize + entry_align - 1)
+        & !(entry_align - 1);
+    // Arg tuple offsets, as the callee trampoline.
+    let offsets: Vec<u64> = if action.args.len() > 1 {
+        let tuple_ty =
+            Ty::Tuple(action.args.iter().map(|(_, t)| t.clone()).collect());
+        let tcl = crate::layouts::canonical_layout_of(shared.model, &tuple_ty)
+            .map_err(|e| format!("latency arg tuple layout: {e}"))?;
+        tcl.field_offsets.iter().map(|(_, o)| *o).collect()
+    } else {
+        vec![0; action.args.len()]
+    };
+    // --- rdy: (instance, index, desc, entry) -> i32
+    {
+        let sym = latency_tramp_symbol(&comp.name, &action.name, "rdy");
+        let sig = sysv_sig(&[types::I64; 4], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry_b = builder.create_block();
+        builder.append_block_params_for_function_params(entry_b);
+        builder.switch_to_block(entry_b);
+        let p = builder.block_params(entry_b).to_vec();
+        let state = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), p[3], 136);
+        let len = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 16);
+        let ready = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, len, capacity);
+        let r = builder.ins().uextend(types::I32, ready);
+        builder.ins().return_(&[r]);
+        builder.seal_block(entry_b);
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    // --- accept: (instance, index, args, out, desc, entry) -> i32
+    {
+        let sym = latency_tramp_symbol(&comp.name, &action.name, "accept");
+        let sig = sysv_sig(&[types::I64; 6], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry_b = builder.create_block();
+        builder.append_block_params_for_function_params(entry_b);
+        builder.switch_to_block(entry_b);
+        let p = builder.block_params(entry_b).to_vec();
+        let state = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), p[5], 136);
+        let len = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 16);
+        let full = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, capacity);
+        let full_b = builder.create_block();
+        let go_b = builder.create_block();
+        builder.ins().brif(full, full_b, &[], go_b, &[]);
+        builder.seal_block(entry_b);
+        builder.switch_to_block(full_b);
+        let eleven = builder.ins().iconst(types::I32, 11);
+        builder.ins().return_(&[eleven]);
+        builder.seal_block(full_b);
+        builder.switch_to_block(go_b);
+        // Compute body into a ret slot.
+        let slot_size = (cl.size as u32).max(8);
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            slot_size,
+            3,
+        ));
+        let ret_addr = builder.ins().stack_addr(types::I64, slot, 0);
+        let mut call_ptrs: Vec<Value> = vec![p[0]];
+        for off in &offsets {
+            if *off == 0 {
+                call_ptrs.push(p[2]);
+            } else {
+                call_ptrs.push(builder.ins().iadd_imm_s(p[2], *off as i64));
+            }
+        }
+        call_ptrs.push(ret_addr);
+        call_ptrs.push(p[4]);
+        let params = vec![types::I64; call_ptrs.len()];
+        let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+        let res = call_extern(
+            &mut builder,
+            module,
+            shared,
+            &action_sym,
+            &params,
+            &[types::I32],
+            &call_ptrs,
+        )?;
+        let code = res[0];
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        let is_err = builder.ins().icmp(IntCC::NotEqual, code, zero32);
+        let err_b = builder.create_block();
+        let ok_b = builder.create_block();
+        builder.ins().brif(is_err, err_b, &[], ok_b, &[]);
+        builder.seal_block(go_b);
+        builder.switch_to_block(err_b);
+        builder.ins().return_(&[code]);
+        builder.seal_block(err_b);
+        builder.switch_to_block(ok_b);
+        // Enqueue at (head + len) % cap.
+        let head = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 8);
+        let cap = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 24);
+        let entries = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 32);
+        let idx0 = builder.ins().iadd(head, len);
+        let over = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx0, cap);
+        let idx1 = builder.ins().isub(idx0, cap);
+        let idx = builder.ins().select(over, idx1, idx0);
+        let stride_v = builder.ins().iconst(types::I64, stride as i64);
+        let off = builder.ins().imul(idx, stride_v);
+        let eaddr = builder.ins().iadd(entries, off);
+        let cd = builder.ins().iconst(types::I32, cycles as i64);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), cd, eaddr, 0);
+        // Copy resp bytes to payload.
+        let mut o = 0usize;
+        while o + 8 <= cl.size as usize {
+            let v = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ret_addr,
+                o as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                v,
+                eaddr,
+                (payload_off + o) as i32,
+            );
+            o += 8;
+        }
+        while o < cl.size as usize {
+            let v = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                ret_addr,
+                o as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                v,
+                eaddr,
+                (payload_off + o) as i32,
+            );
+            o += 1;
+        }
+        let len1 = builder.ins().iadd_imm_s(len, 1);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), len1, state, 16);
+        builder.ins().return_(&[zero32]);
+        builder.seal_block(ok_b);
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_one_hooks(
     isa: &cranelift_codegen::isa::OwnedTargetIsa,
     model: &Model,
@@ -21300,6 +23431,10 @@ fn compile_one_hooks(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -21398,6 +23533,7 @@ fn compile_one_hooks(
     for action in &comp.actions {
         if action.kind == ActionKind::Latency {
             emit_latency_trampolines(&mut module, &mut shared, &comp, action)?;
+            emit_latency_accept_rdy(&mut module, &mut shared, &comp, action)?;
         }
     }
     let bytes = if crate::wasm::capture_active() {
@@ -21422,6 +23558,10 @@ fn compile_one_hooks(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -21962,6 +24102,10 @@ fn compile_one_action(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -21998,6 +24142,10 @@ fn compile_one_action(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22365,6 +24513,10 @@ fn compile_one_helper(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22411,6 +24563,10 @@ fn compile_one_helper(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22535,6 +24691,10 @@ fn compile_one_const(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22572,6 +24732,10 @@ fn compile_one_const(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22703,12 +24867,9 @@ fn compile_one_cl_new(
                 };
                 shaped(fd, &fr.shape, ctor)?
             }
-            FieldClass::Probe => {
-                return Err(format!(
-                    "cl_new {comp_name}: probe field {} is runtime-owned",
-                    fd.name
-                ))
-            }
+            // Batch 13d: probe fields construct their
+            // two cells in cl_new (derive does the same).
+            FieldClass::Probe => shaped(fd, &fr.shape, ctor_expr("Probe::__cl_new()"))?,
         };
         let assign = syn::Expr::Assign(syn::ExprAssign {
             attrs: Vec::new(),
@@ -22773,6 +24934,10 @@ fn compile_one_cl_new(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -22810,6 +24975,10 @@ fn compile_one_cl_new(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -22978,6 +25147,10 @@ fn compile_one_plaincall(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -23014,6 +25187,10 @@ fn compile_one_plaincall(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -23151,6 +25328,10 @@ fn compile_one_plain_method(
         result_helpers: BTreeMap::new(),
         format_shims: BTreeMap::new(),
         sim_add_named: BTreeSet::new(),
+        generic_add_named: BTreeSet::new(),
+        generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
+        host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
@@ -23189,6 +25370,10 @@ fn compile_one_plain_method(
         result_helpers: shared.result_helpers,
         format_shims: shared.format_shims,
         sim_add_named: shared.sim_add_named,
+        generic_add_named: shared.generic_add_named,
+        generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
+        host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
         fallback_actions: BTreeSet::new(),
@@ -24316,6 +26501,10 @@ pub fn emit_object(
             result_helpers: BTreeMap::new(),
             format_shims: BTreeMap::new(),
             sim_add_named: BTreeSet::new(),
+            generic_add_named: BTreeSet::new(),
+            generic_binds: BTreeSet::new(),
+            generic_bind_info: BTreeMap::new(),
+            host_sim_ops: BTreeSet::new(),
             bind_shims: BTreeMap::new(),
             fallback_plain_methods: BTreeSet::new(),
             fallback_actions: BTreeSet::new(),
@@ -25154,4 +27343,102 @@ fn compile_action_named(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod deferred_let_tests {
+    use super::*;
+
+    fn local(src: &str) -> syn::Local {
+        let stmt: syn::Stmt = syn::parse_str(src).unwrap();
+        match stmt {
+            syn::Stmt::Local(l) => l,
+            _ => panic!("not a local"),
+        }
+    }
+
+    #[test]
+    fn deferred_kinds() {
+        assert_eq!(
+            deferred_let_kind(&local("let mut x = None;")),
+            Some(DeferredKind::NoneInit)
+        );
+        assert_eq!(
+            deferred_let_kind(&local("let mut c = Caller::unbound();")),
+            Some(DeferredKind::UnboundCaller)
+        );
+        assert_eq!(
+            deferred_let_kind(&local("let mut c = LatencyCaller::unbound();")),
+            Some(DeferredKind::UnboundLatencyCaller)
+        );
+        assert_eq!(deferred_let_kind(&local("let x;")), Some(DeferredKind::NoInit));
+        // Annotated and typed-initializer lets are not deferred.
+        assert_eq!(deferred_let_kind(&local("let mut x: Option<u64> = None;")), None);
+        assert_eq!(deferred_let_kind(&local("let mut x = Some(1u64);")), None);
+        assert_eq!(deferred_let_kind(&local("let (a, b) = (1, 2);")), None);
+    }
+
+    #[test]
+    fn evidence_must_match_kind_and_agree() {
+        let mut kinds = FastMap::default();
+        kinds.insert("x".to_string(), DeferredKind::NoneInit);
+        kinds.insert("c".to_string(), DeferredKind::UnboundCaller);
+        let active: FastSet<String> = kinds.keys().cloned().collect();
+        let mut ev = DeferredEvidence {
+            kinds,
+            agreed: FastMap::default(),
+        };
+        let opt_u64 = Ty::Option(Box::new(Ty::Int(IntTy::new(false, 64))));
+        ev.record(&active, "x", opt_u64.clone());
+        ev.record(&active, "x", opt_u64.clone());
+        assert_eq!(ev.agreed["x"], Some(opt_u64));
+        // Conflicting evidence drops the inference.
+        ev.record(
+            &active,
+            "x",
+            Ty::Option(Box::new(Ty::Int(IntTy::new(false, 32)))),
+        );
+        assert_eq!(ev.agreed["x"], None);
+        // Wrong-shaped evidence poisons the candidate.
+        ev.record(&active, "c", Ty::Int(IntTy::usize()));
+        assert_eq!(ev.agreed["c"], None);
+        // Shadowed (inactive) names record nothing.
+        let inactive: FastSet<String> = FastSet::default();
+        let mut kinds2 = FastMap::default();
+        kinds2.insert("y".to_string(), DeferredKind::NoneInit);
+        let mut ev2 = DeferredEvidence {
+            kinds: kinds2,
+            agreed: FastMap::default(),
+        };
+        ev2.record(
+            &inactive,
+            "y",
+            Ty::Option(Box::new(Ty::Int(IntTy::usize()))),
+        );
+        assert!(ev2.agreed.is_empty());
+    }
+
+    #[test]
+    fn literal_defaults_are_not_evidence() {
+        let e: syn::Expr = syn::parse_str("Some(1)").unwrap();
+        assert!(expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("Some(1u64)").unwrap();
+        assert!(!expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("Some(v)").unwrap();
+        assert!(!expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("-1").unwrap();
+        assert!(expr_ty_is_literal_defaulted(&e));
+    }
+
+    #[test]
+    fn concrete_check_rejects_params_and_unknown() {
+        assert!(ty_is_concrete(&Ty::Option(Box::new(Ty::Struct(
+            "S".to_string()
+        )))));
+        assert!(!ty_is_concrete(&Ty::Option(Box::new(Ty::Unknown))));
+        assert!(!ty_is_concrete(&Ty::Array(
+            Box::new(Ty::Bool),
+            ArrayLen::Param("N".to_string())
+        )));
+    }
 }

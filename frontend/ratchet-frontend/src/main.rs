@@ -1,4 +1,5 @@
 mod check;
+mod chost;
 mod codegen;
 mod hash;
 mod layouts;
@@ -7,6 +8,7 @@ mod parse_cache;
 mod resident;
 mod schedule;
 mod stub;
+mod trace_table;
 mod wasm;
 mod types;
 

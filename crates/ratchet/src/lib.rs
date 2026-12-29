@@ -47,6 +47,11 @@ pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
     parse_trace_range_spec, ExternalId, MethodRef, Sim,
 };
+#[doc(hidden)]
+pub use sim::{
+    __cl_bind_latency_raw_entry, __cl_bind_raw_entry, __cl_set_caller_contract,
+    __cl_set_caller_declared,
+};
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
 pub use tap::{TapQueue, TapRecorder};
@@ -908,6 +913,26 @@ pub struct RawMethodDesc {
     /// methods and when synthesis did not compile.
     pub advance_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
+    /// Latency response geometry (batch 11c): canonical
+    /// resp size/align, ring entry stride, payload
+    /// offset within an entry. Zero for non-latency
+    /// methods / uncovered resp layout.
+    pub resp_size: u64,
+    pub resp_align: u64,
+    pub entry_stride: u64,
+    pub payload_off: u64,
+    /// Trace leaf tables (batch 10c): argument leaves
+    /// (path relative to the method scope, offsets
+    /// relative to the argument tuple), return leaves
+    /// (path under `ret`, offsets relative to the
+    /// return value), and latency response leaves
+    /// (path under `resp`, offsets relative to the
+    /// response value; empty for non-latency methods).
+    /// Empty when the frontend could not cover a type
+    /// (typed trace metadata then serves).
+    pub arg_leaves: &'static [RawTraceLeaf],
+    pub ret_leaves: &'static [RawTraceLeaf],
+    pub resp_leaves: &'static [RawTraceLeaf],
     pub summary: &'static [&'static str],
     pub guard_summary: &'static [&'static str],
 }
@@ -952,6 +977,121 @@ pub struct RawProbeDesc {
     pub clear_force_fn: Option<RawExecFn>,
 }
 
+/// One trace leaf in a descriptor trace table (batch
+/// 10c): the data form of derive `describe_dispatch` /
+/// `sample_dispatch` for one flattened signal.
+/// `path` is dot-joined segments relative to the
+/// section/method scope, with `{0}`/`{1}`/... repeat
+/// placeholders substituted per element (empty path =
+/// the scope itself). `offset`/`byte_len` locate the
+/// value bytes relative to the element/value base.
+/// `mode`: 0 = little-endian integer bits (low
+/// `width` bits), 1 = big-endian byte image (opaque
+/// fallback, MSB byte first), 2 = enum tag mapped
+/// through `tag_map` (discriminants in declaration
+/// order; sample is the variant index), 3 = flag byte
+/// == 1, 4 = flag byte != 0, 5 = constant x,
+/// 6 = conditional little-endian, 7 = conditional
+/// big-endian. Conditional leaves x-fill unless every
+/// condition in `conds` holds: `(offset, value, kind)`
+/// with kind 0 = byte == value, 1 = byte != value,
+/// 2 = u32 tag == value, 3 = u64 word > value
+/// (batch written count vs entry index). `kind`:
+/// 0 Logic, 1 Bit,
+/// 2 Signed, 3 Enum (`enum_names` in declaration
+/// order).
+#[doc(hidden)]
+pub struct RawTraceLeaf {
+    pub path: &'static str,
+    pub width: u32,
+    pub kind: u8,
+    pub enum_names: &'static [&'static str],
+    pub offset: u64,
+    pub byte_len: u64,
+    pub mode: u8,
+    pub conds: &'static [(u64, i64, u8)],
+    pub tag_map: &'static [i64],
+}
+
+/// One repeat dimension of a trace section: `count`
+/// elements at `stride` bytes; the path placeholder
+/// is the dimension index. `count == u64::MAX` marks
+/// the vec dimension (count frozen from the live vec
+/// length at trace start).
+#[doc(hidden)]
+pub struct RawTraceRepeat {
+    pub count: u64,
+    pub stride: u64,
+}
+
+/// One traced-field section in a descriptor (batch
+/// 10c). `repeat_kind`: 0 = single (element base =
+/// instance + `base_offset`), 1 = fixed repeats
+/// (element base adds sum of index*stride), 2 = vec
+/// (element base = vec data pointer read at instance
+/// + `base_offset` + 8, length word at +16; count
+/// frozen at trace start, later shrink x-fills,
+/// growth is ignored), 3 = pending batch entries
+/// (fixed repeats; entry leaves x-fill unless the
+/// written word at instance + `aux_offset` exceeds
+/// the entry index).
+#[doc(hidden)]
+pub struct RawTraceField {
+    pub name: &'static str,
+    pub class: &'static str,
+    pub repeat_kind: u8,
+    pub base_offset: u64,
+    pub aux_offset: u64,
+    pub repeats: &'static [RawTraceRepeat],
+    pub leaves: &'static [RawTraceLeaf],
+}
+
+/// Arena Sim header (batch 10d): the repr(C) layout a
+/// host driver (JS wasm / C-ld native) constructs and
+/// ticks without the typed `Sim` facade. All words
+/// u64. `comps` points at `comp_count` `RawArenaComp`
+/// rows; `schedule` at `schedule_len` action indices
+/// (into the concatenated descriptor action tables,
+/// in registration order) for the serial tick;
+/// `cycle` is the tick counter. Elaborate (schedule
+/// construction + checks) runs in the frontend over
+/// the same descriptor tables (pure elab core), so
+/// the host only executes: reset hooks, then per
+/// cycle the scheduled exec trampolines with
+/// auto-commit/clear phases, probe/latency
+/// trampolines at their phase points, and trace
+/// sampling from the leaf tables.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RawSimHeader {
+    pub magic: u64,
+    pub version: u64,
+    pub cycle: u64,
+    pub comp_count: u64,
+    pub comps: u64,
+    pub schedule_len: u64,
+    pub schedule: u64,
+    pub seed: u64,
+}
+
+/// One arena component row: instance pointer,
+/// descriptor pointer, layout descriptor pointer,
+/// instance-name string (ptr/len).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RawArenaComp {
+    pub instance: u64,
+    pub descriptor: u64,
+    pub layouts: u64,
+    pub name_ptr: u64,
+    pub name_len: u64,
+}
+
+pub const RAW_SIM_MAGIC: u64 = 0x5241_5443_4845_5401; // "RATCHET\x01"
+pub const RAW_SIM_VERSION: u64 = 1;
+
 /// Table-driven registration descriptor for one
 /// component (batch 9c): the frontend-metadata form of
 /// what derive-generated `cl_register` /
@@ -962,10 +1102,16 @@ pub struct RawProbeDesc {
 /// `name` is the base type name (typed registrar name);
 /// `mangled` is the frontend specialization name.
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub struct RawCompDesc {
     pub name: &'static str,
     pub mangled: &'static str,
     pub synth: &'static str,
+    /// Canonical instance size in bytes (batch 10f:
+    /// generic add_named copies the constructed value
+    /// into arena storage of this size; 0 = uncovered,
+    /// per-component shim serves).
+    pub instance_size: u64,
     pub fields: &'static [RawFieldDesc],
     pub actions: &'static [RawActionDesc],
     pub methods: &'static [RawMethodDesc],
@@ -983,6 +1129,14 @@ pub struct RawCompDesc {
     pub auto_commit_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
     pub probes: &'static [RawProbeDesc],
+    /// Trace leaf sections (batch 10c): one section
+    /// per traced field part (vec/batch fields get a
+    /// repeat section; a batch also gets its `len`
+    /// section), differentially checked against the
+    /// typed describe at elaboration and interpreted
+    /// for sampling in place of the typed sample
+    /// closures. Empty when uncovered.
+    pub trace_fields: &'static [RawTraceField],
     /// Stub fault reporter (`__cl_fault_panic`): raw
     /// exec trampolines return fault codes; tick
     /// reports them through here so messages match the

@@ -3,7 +3,7 @@
 use crate::layouts::rust_type;
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
-use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
+use crate::types::{eval_const_int, eval_const_int_typed, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use crate::hash::{FastMap, FastSet};
 pub use crate::parse_cache::{BodyEntry, BodyInfo, BodyKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,10 @@ pub struct FieldDef {
 pub struct StructDef {
     pub name: String,
     pub is_component: bool,
+    /// `#[derive(ClTrace)]` present (batch 10c trace
+    /// tables: derived structs flatten, others trace
+    /// as one opaque leaf).
+    pub cl_trace: bool,
     pub fields: Vec<FieldDef>,
     pub rust_name: String,
     pub rust_path: String,
@@ -45,6 +49,8 @@ pub struct StructDef {
 #[derive(Clone, Debug)]
 pub struct EnumDef {
     pub name: String,
+    /// `#[derive(ClTrace)]` present (batch 10c).
+    pub cl_trace: bool,
     pub variants: Vec<String>,
     /// Discriminant per variant (parallel to `variants`):
     /// explicit value evaluated, else previous + 1. `None`
@@ -319,6 +325,25 @@ fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.path().segments.last().map(|s| s.ident == name).unwrap_or(false))
+}
+
+/// `#[derive(.., ClTrace, ..)]` present (batch 10c).
+fn has_cl_trace_derive(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("derive")
+            && a.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            )
+            .map(|paths| {
+                paths.iter().any(|p| {
+                    p.segments
+                        .last()
+                        .map(|seg| seg.ident == "ClTrace")
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
@@ -1982,6 +2007,7 @@ fn specialize_generic_structs(
             StructDef {
                 name: mangled.clone(),
                 is_component: false,
+                cl_trace: structs.get(&name).map(|o| o.cl_trace).unwrap_or(false),
                 fields,
                 rust_name,
                 rust_path: inst_rust_path,
@@ -3179,6 +3205,52 @@ fn parse_model_inner(
             format!("{}::{}", path.join("::"), name)
         }
     };
+    // Declared const types for the typed const evaluator:
+    // width-sensitive methods (next_power_of_two,
+    // leading_zeros, checked_*, ...) need the receiver
+    // width, which the i128 value map alone does not carry.
+    // Types are known before values resolve. Qualified keys
+    // for every def; a bare name only when every def of that
+    // name agrees on the type, so a bare lookup can never
+    // pick a wrong width. Scalar types resolve without
+    // const values; a type that needs them (array length)
+    // stays Unknown and simply gives no width information.
+    let mut const_decl_tys: FastMap<(Vec<String>, String), Ty> = FastMap::default();
+    let mut const_types_env: FastMap<String, Ty> = FastMap::default();
+    {
+        let mut bare_tys: FastMap<String, Option<Ty>> = FastMap::default();
+        for (path, c) in &const_items {
+            set_module_map(&module_maps, path);
+            let name = c.ident.to_string();
+            let ty = resolve_type_with_generics(
+                &c.ty,
+                &FastMap::default(),
+                &struct_names,
+                &enum_names,
+                None,
+                &FastSet::default(),
+                &FastSet::default(),
+                &generic_structs,
+            )
+            .unwrap_or(Ty::Unknown);
+            const_types_env.insert(qualified_key(path, &name), ty.clone());
+            match bare_tys.get(&name) {
+                None => {
+                    bare_tys.insert(name.clone(), Some(ty.clone()));
+                }
+                Some(Some(prev)) if *prev != ty => {
+                    bare_tys.insert(name.clone(), None);
+                }
+                _ => {}
+            }
+            const_decl_tys.insert((path.clone(), name), ty);
+        }
+        for (name, ty) in bare_tys {
+            if let Some(ty) = ty {
+                const_types_env.insert(name, ty);
+            }
+        }
+    }
     let mut const_def_vals: FastMap<(Vec<String>, String), i128> = FastMap::default();
     // Incremental per-module eval envs. Rebuilding the env
     // (and bare-agree map) for every unresolved const was
@@ -3239,7 +3311,11 @@ fn parse_model_inner(
             set_module_map(&module_maps, path);
             let resolved = {
                 let env = const_envs.get(path).unwrap();
-                eval_const_int(&c.expr, env).ok()
+                let decl_ty = const_decl_tys.get(&(path.clone(), name.clone()));
+                let expected = decl_ty.filter(|t| **t != Ty::Unknown);
+                eval_const_int_typed(&c.expr, env, Some(&const_types_env), expected)
+                    .ok()
+                    .map(|(v, _)| v)
             };
             if let Some(v) = resolved {
                 const_def_vals.insert((path.clone(), name.clone()), v);
@@ -3513,6 +3589,7 @@ fn parse_model_inner(
                 key.clone(),
                 EnumDef {
                     name: key.clone(),
+                    cl_trace: has_cl_trace_derive(&e.attrs),
                     variants,
                     discriminants,
                     variant_fields,
@@ -3614,6 +3691,7 @@ fn parse_model_inner(
             StructDef {
                 name: key.clone(),
                 is_component,
+                cl_trace: has_cl_trace_derive(&s.attrs),
                 fields,
                 rust_name: rust_name_for(&name, &s.generics),
                 rust_path,
@@ -4312,6 +4390,7 @@ fn parse_model_inner(
         let sdef = StructDef {
             name: inst.mangled.clone(),
             is_component: true,
+            cl_trace: false,
             fields,
             rust_name,
             rust_path: sdef_rust_path,

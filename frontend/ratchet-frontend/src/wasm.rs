@@ -38,8 +38,13 @@
 //! - Stack: explicit frames in linear memory under the
 //!   exported mutable `__cl_sp` global (init
 //!   `STACK_TOP`; host may relocate before calling).
-//!   Frame size is the used stack-slot extent, not the
-//!   full 64 KiB native slot. `stack_addr` is
+//!   Frame size is the full stack-slot size: locals are
+//!   256-byte-stride slots, and a large struct/array
+//!   local accessed through its base `stack_addr` (field
+//!   / element offsets computed from it) extends past
+//!   base+256, so a used-extent frame lets a callee
+//!   spill into the caller's low locals (batch 12b:
+//!   Nova build wiring). `stack_addr` is
 //!   frame_base + offset.
 //! - `func_addr` yields the wasm function index; the
 //!   exported `__cl_table` holds every function (imports
@@ -1278,6 +1283,18 @@ fn alloc_locals_reuse(
             e.1 = e.1.max(2 * block_end(bi) + 1);
         }
     }
+    // A definition with no uses has interval [p, p];
+    // it is still written (block-param parallel copy,
+    // multi-result store), so it must not share a local
+    // with a sibling definition at the same point or a
+    // value live through that point: extend every
+    // interval to at least [p, p+1]. (Batch 13: unused
+    // exit-block params of __cl_u128_div shared the used
+    // result param's local and clobbered it in the
+    // parallel copy, which writes params in order.)
+    for e in interval.values_mut() {
+        e.1 = e.1.max(e.0 + 1);
+    }
     // Linear scan. Entry params are pre-assigned in
     // `locals`/`local_tys` and enter as active intervals
     // holding their fixed indices.
@@ -1347,7 +1364,117 @@ fn alloc_locals_reuse(
             local_tys[*l as usize] = wt;
         }
     }
+    if std::env::var_os("RATCHET_WASM_REUSE_VERIFY").is_some() {
+        verify_reuse(f, blocks, &block_insts, &live_in, &live_out, locals, &interval);
+    }
     Ok(())
+}
+
+/// Brute-force interference check for the reuse
+/// allocator (debug aid, RATCHET_WASM_REUSE_VERIFY=1):
+/// at every program point, no two simultaneously-live
+/// values may share a local, and a definition (inst
+/// result or block param, used or not — it is still
+/// written) may not share with a value live across it.
+/// A result may share with an argument that dies at
+/// that instruction (args are read before results are
+/// stored), and a block param may share with a branch
+/// argument (parallel copy stages through temps).
+fn verify_reuse(
+    f: &CapturedFn,
+    blocks: &[Block],
+    block_insts: &[Vec<cranelift_codegen::ir::Inst>],
+    live_in: &[std::collections::HashSet<Value>],
+    live_out: &[std::collections::HashSet<Value>],
+    locals: &HashMap<Value, Vec<u32>>,
+    interval: &HashMap<Value, (usize, usize)>,
+) {
+    let func = &f.func;
+    let share = |a: Value, b: Value| -> bool {
+        a != b
+            && locals
+                .get(&a)
+                .map(|la| {
+                    locals
+                        .get(&b)
+                        .map(|lb| la.iter().any(|x| lb.contains(x)))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+    };
+    let mut conflicts = 0usize;
+    let mut report = |ctx: &str, a: Value, b: Value| {
+        conflicts += 1;
+        if conflicts <= 40 {
+            eprintln!(
+                "reuse conflict {}: {ctx}: {a} locals {:?} interval {:?} vs {b} locals {:?} interval {:?}",
+                f.name,
+                locals.get(&a),
+                interval.get(&a),
+                locals.get(&b),
+                interval.get(&b),
+            );
+        }
+    };
+    for (bi, b) in blocks.iter().enumerate() {
+        // Block entry: params vs live-through + each other.
+        let params: Vec<Value> = func.dfg.block_params(*b).to_vec();
+        for (i, p) in params.iter().enumerate() {
+            for x in &live_in[bi] {
+                if share(*p, *x) {
+                    report("param vs live-in", *p, *x);
+                }
+            }
+            for q in &params[i + 1..] {
+                if share(*p, *q) {
+                    report("param vs param", *p, *q);
+                }
+            }
+        }
+        // Walk backwards maintaining live-after set.
+        let mut live: std::collections::HashSet<Value> = live_out[bi].clone();
+        for inst in block_insts[bi].iter().rev() {
+            let results: Vec<Value> = func.dfg.inst_results(*inst).to_vec();
+            for (i, r) in results.iter().enumerate() {
+                for x in &live {
+                    if share(*r, *x) {
+                        report("result vs live-after", *r, *x);
+                    }
+                }
+                for q in &results[i + 1..] {
+                    if share(*r, *q) {
+                        report("result vs result", *r, *q);
+                    }
+                }
+            }
+            for r in &results {
+                live.remove(r);
+            }
+            for a in func.dfg.inst_args(*inst) {
+                live.insert(*a);
+            }
+            for bc in func.dfg.insts[*inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                for a in bc.args(&func.dfg.value_lists) {
+                    if let cranelift_codegen::ir::BlockArg::Value(v) = a {
+                        live.insert(v);
+                    }
+                }
+            }
+            let lv: Vec<Value> = live.iter().copied().collect();
+            for (i, a) in lv.iter().enumerate() {
+                for b2 in &lv[i + 1..] {
+                    if share(*a, *b2) {
+                        report("live pair", *a, *b2);
+                    }
+                }
+            }
+        }
+    }
+    if conflicts > 0 {
+        eprintln!("reuse verify {}: {conflicts} conflicts", f.name);
+    }
 }
 
 fn translate_fn(
@@ -1404,6 +1531,14 @@ fn translate_fn(
             }
         }
     }
+    // The used-extent bound above under-counts a large
+    // local whose base is the highest used stack_addr:
+    // field/element accesses extend past base+256 into
+    // what would be the callee frame. The sized stack
+    // slot is the sound bound (one slot per function).
+    for slot in func.sized_stack_slots.values() {
+        frame_size = frame_size.max(slot.size);
+    }
     frame_size = (frame_size + 15) & !15;
 
     // Local allocation.
@@ -1457,7 +1592,12 @@ fn translate_fn(
                     .sum::<usize>()
         })
         .sum();
-    if est_locals > 30_000 || std::env::var_os("RATCHET_WASM_LOCAL_REUSE").is_some() {
+    let force_reuse = match std::env::var("RATCHET_WASM_LOCAL_REUSE") {
+        Ok(v) if v == "1" => true,
+        Ok(v) => f.name.contains(&v),
+        Err(_) => false,
+    };
+    if est_locals > 30_000 || force_reuse {
         alloc_locals_reuse(f, &blocks, &block_index, &params, &mut locals, &mut local_tys)?;
     } else {
         for b in &blocks {

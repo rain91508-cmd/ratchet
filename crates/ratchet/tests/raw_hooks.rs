@@ -55,6 +55,7 @@ static DESC: RawCompDesc = RawCompDesc {
     name: "Stage",
     mangled: "Stage",
     synth: "none",
+    instance_size: 0,
     fields: &[],
     actions: &[],
     methods: &[],
@@ -66,6 +67,7 @@ static DESC: RawCompDesc = RawCompDesc {
     auto_commit_fn: Some(raw_auto_commit),
     clear_fn: Some(raw_clear),
     probes: &[],
+    trace_fields: &[],
     fault_panic: None,
 };
 

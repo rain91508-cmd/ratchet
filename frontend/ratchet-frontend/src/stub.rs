@@ -1184,6 +1184,10 @@ fn frontend_version() -> String {
         std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_NO_DECL_CHUNK").is_some(),
         crate::codegen::fault_collision_test(),
+    ) + &format!(
+        ":{}:{}",
+        std::env::var_os("RATCHET_FRONTEND_C_HOST").is_some(),
+        std::env::var_os("RATCHET_FRONTEND_NO_STUB").is_some(),
     )
 }
 
@@ -2443,6 +2447,7 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
         (3006, "attempt to calculate the remainder with a divisor of zero"),
         (3007, "attempt to calculate the remainder with overflow"),
         (3008, "attempt to negate with overflow"),
+        (3009, "attempt to compute with overflow in an integer method"),
         (5001, "called `Option::unwrap()` on a `None` value"),
         (6001, "CL hard error: push() on a full PendingBatch (len == capacity; entry would be lost)"),
         (7001, "Bits::get: index out of range"),
@@ -5654,7 +5659,7 @@ fn concrete_wrappers(
 /// `batch_check:field[@elem]:initial:segment_max`,
 /// `call:field[@elem]:Form`. Ghost updates are omitted
 /// (no typed-summary counterpart).
-fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
+fn summary_refs_vec(sm: &ratchet_derive::DerivedSummary) -> Vec<String> {
     fn elem(e: &ratchet_derive::SummaryElem) -> String {
         match e {
             ratchet_derive::SummaryElem::Whole => String::new(),
@@ -5713,7 +5718,12 @@ fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
     for c in &sm.calls {
         refs.push(format!("call:{}{}:{}", c.caller_field, elem(&c.elem), c.form));
     }
-    let items: Vec<String> = refs.iter().map(|r| format!("{r:?}")).collect();
+    refs
+}
+
+fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
+    let items: Vec<String> =
+        summary_refs_vec(sm).iter().map(|r| format!("{r:?}")).collect();
     format!("&[{}]", items.join(", "))
 }
 
@@ -5731,6 +5741,38 @@ fn opt_str_source(v: &Option<String>) -> String {
 /// the table frontend emission will produce, and
 /// elaboration differentially checks it against the
 /// typed registrar.
+/// Descriptor summary refs with checked-helper calls
+/// charged in (batch 10e), so raw registration can
+/// decode them without helper resolution. Falls back
+/// to uncharged refs when a helper cannot resolve
+/// (raw registration then errors by name; dual
+/// registration differential still passes).
+fn charged_summary_refs(
+    model: &Model,
+    comp: &crate::model::ComponentDef,
+    sm: &ratchet_derive::DerivedSummary,
+) -> String {
+    match crate::schedule::charged_summary(model, comp, sm) {
+        Ok(charged) => summary_refs_source(&charged),
+        Err(_) => summary_refs_source(sm),
+    }
+}
+
+/// Charged summary refs as data (batch 12a): the same
+/// encoding `charged_summary_refs` renders into the
+/// stub descriptor, exported in the wasm sidecar so a
+/// host driver elaborates from the identical tables.
+fn charged_summary_refs_vec(
+    model: &Model,
+    comp: &crate::model::ComponentDef,
+    sm: &ratchet_derive::DerivedSummary,
+) -> Vec<String> {
+    match crate::schedule::charged_summary(model, comp, sm) {
+        Ok(charged) => summary_refs_vec(&charged),
+        Err(_) => summary_refs_vec(sm),
+    }
+}
+
 fn raw_desc_source(
     layouts: &LayoutPlan,
     model: &Model,
@@ -5792,6 +5834,14 @@ fn raw_desc_source(
         }
         for a in &comp.actions {
             if a.kind == ActionKind::Latency {
+                externs.push(format!(
+                    "fn __cl_latencytramp_{}_{}_accept(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32;",
+                    comp.name, a.name
+                ));
+                externs.push(format!(
+                    "fn __cl_latencytramp_{}_{}_rdy(instance: u64, index: u64, desc: u64, entry: u64) -> i32;",
+                    comp.name, a.name
+                ));
                 for kind in ["advance", "clear"] {
                     externs.push(format!(
                         "fn __cl_latencytramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
@@ -5849,7 +5899,7 @@ fn raw_desc_source(
                 a.name,
                 if a.kind == ActionKind::Once { "once" } else { "commit" },
                 exec,
-                summary_refs_source(&a.summary),
+                charged_summary_refs(model, comp, &a.summary),
             )
         })
         .collect();
@@ -5859,7 +5909,14 @@ fn raw_desc_source(
         .filter(|a| matches!(a.kind, ActionKind::Callee | ActionKind::Latency))
         .map(|a| {
             let key = format!("{}::{}", comp.name, a.name);
-            let (call, rdy) = if cg.tramp_compiled.contains(&key) {
+            let (call, rdy) = if a.latency.is_some()
+                && cg.hook_compiled.contains(&comp.name)
+            {
+                (
+                    format!("Some(__cl_latencytramp_{}_{}_accept)", comp.name, a.name),
+                    format!("Some(__cl_latencytramp_{}_{}_rdy)", comp.name, a.name),
+                )
+            } else if cg.tramp_compiled.contains(&key) {
                 (
                     format!("Some(__cl_tramp_{}_{})", comp.name, a.name),
                     format!("Some(__cl_rdytramp_{}_{})", comp.name, a.name),
@@ -5867,9 +5924,40 @@ fn raw_desc_source(
             } else {
                 ("None".to_string(), "None".to_string())
             };
+            let (resp_size, resp_align, entry_stride, payload_off) =
+                if a.latency.is_some() {
+                    match layouts.canonical.get(&a.ret.key()) {
+                        Some(cl) => {
+                            let align = (cl.align as usize).max(1);
+                            let poff = (4 + align - 1) & !(align - 1);
+                            let ea = align.max(4);
+                            let stride =
+                                (poff + cl.size as usize + ea - 1) & !(ea - 1);
+                            (cl.size, cl.align, stride as u64, poff as u64)
+                        }
+                        None => (0, 0, 0, 0),
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
             let (lat_cycles, lat_kind) = match &a.latency {
                 Some((c, k)) => (*c as u64, format!("Some({k:?})")),
                 None => (0, "None".to_string()),
+            };
+            // Trace leaf tables (batch 10c); empty on
+            // uncovered types (typed metadata serves).
+            let arg_leaves = crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+                .map(|l| crate::trace_table::leaves_source(&l))
+                .unwrap_or_else(|_| "&[]".to_string());
+            let ret_leaves = crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+                .map(|l| crate::trace_table::leaves_source(&l))
+                .unwrap_or_else(|_| "&[]".to_string());
+            let resp_leaves = if a.latency.is_some() {
+                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                    .map(|l| crate::trace_table::leaves_source(&l))
+                    .unwrap_or_else(|_| "&[]".to_string())
+            } else {
+                "&[]".to_string()
             };
             let (advance_fn, clear_fn) =
                 if a.latency.is_some() && cg.hook_compiled.contains(&comp.name) {
@@ -5881,7 +5969,7 @@ fn raw_desc_source(
                     ("None".to_string(), "None".to_string())
                 };
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, resp_size: {}, resp_align: {}, entry_stride: {}, payload_off: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -5891,8 +5979,15 @@ fn raw_desc_source(
                 rdy,
                 advance_fn,
                 clear_fn,
-                summary_refs_source(&a.summary),
-                summary_refs_source(&a.guard_summary),
+                resp_size,
+                resp_align,
+                entry_stride,
+                payload_off,
+                arg_leaves,
+                ret_leaves,
+                resp_leaves,
+                charged_summary_refs(model, comp, &a.summary),
+                charged_summary_refs(model, comp, &a.guard_summary),
             )
         })
         .collect();
@@ -5959,13 +6054,18 @@ fn raw_desc_source(
             )
         })
         .collect();
-    let _ = model;
+    // Trace sections (batch 10c); empty table on any
+    // uncovered field (typed closures serve).
+    let trace_fields = crate::trace_table::comp_trace_sections(model, comp, &offset_of)
+        .map(|secs| crate::trace_table::sections_source(&secs))
+        .unwrap_or_default();
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    instance_size: {},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
         reg.synth,
+        canon.map(|c| c.size).unwrap_or(0),
         fields.join(", "),
         actions.join(", "),
         methods.join(", "),
@@ -5977,6 +6077,7 @@ fn raw_desc_source(
         hook_fn("auto_commit"),
         hook_fn("clear"),
         probes.join(", "),
+        trace_fields,
     ));
     Some(s)
 }
@@ -5999,40 +6100,149 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             s.push_str(&text);
         }
     }
-    for cname in &cg.sim_add_named {
-        let Some(comp) = model.components.get(cname) else { continue };
-        if comp.is_generic {
-            continue;
+    // Batch 11a descriptor completeness: everything raw
+    // registration/bind needs is in the table (exec /
+    // hook / dispatch trampolines compiled, trace
+    // sections covered, summary refs charged, caller
+    // offsets known, no probes/latency/interfaces).
+    // Complete components register/bind descriptor-only
+    // through the generic host shims; incomplete ones
+    // keep a typed arm inside the generic shim (or
+    // their per-component shim when codegen's gate
+    // already excluded them).
+    let complete = |cname: &str| -> bool {
+        if !has_desc.contains(cname) || !cg.hook_compiled.contains(cname) {
+            return false;
         }
-        let cty = comp.rust_path.clone();
-        let register = if has_desc.contains(cname) {
+        let Some(comp) = model.components.get(cname) else {
+            return false;
+        };
+        let Some(reg) = &comp.registration else {
+            return false;
+        };
+        if !reg.probes.is_empty() || !reg.implements.is_empty() {
+            return false;
+        }
+        let Some(canon) = layouts.canonical.get(&format!("s_{cname}")) else {
+            return false;
+        };
+        if canon.size == 0
+            || !reg
+                .caller_fields
+                .iter()
+                .all(|n| canon.field_offsets.iter().any(|(f, _)| f == n))
+        {
+            return false;
+        }
+        for a in &comp.actions {
+            let key = format!("{cname}::{}", a.name);
+            let ok = match a.kind {
+                ActionKind::Once | ActionKind::Commit => {
+                    cg.exec_compiled.contains(&key)
+                }
+                ActionKind::Callee => cg.tramp_compiled.contains(&key),
+                ActionKind::Latency => {
+                    cg.hook_compiled.contains(cname)
+                        && layouts.canonical.contains_key(&a.ret.key())
+                }
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+            if charged_summary_refs(model, comp, &a.summary)
+                .contains("helper_call")
+                || charged_summary_refs(model, comp, &a.guard_summary)
+                    .contains("helper_call")
+            {
+                return false;
+            }
+        }
+        let offset_of = |name: &str| -> u64 {
+            canon
+                .field_offsets
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, o)| *o)
+                .unwrap_or(u64::MAX)
+        };
+        crate::trace_table::comp_trace_sections(model, comp, &offset_of)
+            .is_ok()
+    };
+    let complete_comps: std::collections::BTreeSet<String> = desc_comps
+        .iter()
+        .filter(|c| complete(c))
+        .cloned()
+        .collect();
+    // Descriptor table (batch 11a): mangled name ->
+    // descriptor for every complete component; the
+    // generic host shims resolve names through it. This
+    // is the table a JS/C host driver resolves against
+    // the wasm sidecar descriptor list.
+    if !cg.generic_add_named.is_empty() || !cg.generic_binds.is_empty() {
+        let rows: Vec<String> = complete_comps
+            .iter()
+            .map(|c| format!("({c:?}, &__CL_RAW_DESC_{c})"))
+            .collect();
+        s.push_str(&format!(
+            "pub static __CL_DESC_TABLE: &[(&str, &::ratchet::RawCompDesc)] = &[{}];\n\n",
+            rows.join(", ")
+        ));
+    }
+    let register_raw = |cname: &str| -> String {
+        if has_desc.contains(cname) {
             format!(
                 "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
             )
         } else {
             String::new()
-        };
-        s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
-        ));
-    }
-    for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
-        let Some(comp) = model.components.get(comp_name) else { continue };
+        }
+    };
+    for cname in &cg.sim_add_named {
+        if cg.generic_add_named.contains(cname) {
+            continue;
+        }
+        let Some(comp) = model.components.get(cname) else { continue };
         if comp.is_generic {
             continue;
         }
         let cty = comp.rust_path.clone();
-        let caller_rty = rust_type(caller_ty, &model.structs);
-        let dyn_params: String = (0..*ndyn)
-            .map(|i| format!(", __cl_arg{i}: usize"))
-            .collect();
-        // Batch 9b/9c: after the typed bind, install the
-        // frontend dispatch trampolines + registration
-        // descriptor into the raw binding entry. Adapter
-        // trampolines remain when the trampoline did not
-        // compile.
+        let register = register_raw(cname);
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
+        ));
+    }
+    // Generic host add_named (batch 11a).
+    if !cg.generic_add_named.is_empty() {
+        let mut arms = String::new();
+        for cname in &cg.generic_add_named {
+            if complete_comps.contains(cname) {
+                continue;
+            }
+            let Some(comp) = model.components.get(cname) else { continue };
+            if comp.is_generic {
+                continue;
+            }
+            let cty = comp.rust_path.clone();
+            let register = register_raw(cname);
+            arms.push_str(&format!(
+                "            {cname:?} => {{\n                let comp = std::ptr::read(comp as *const {cty});\n                let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}                std::ptr::write(out as *mut CompHandle<{cty}>, h);\n            }}\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_add_named(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8, mangled_ptr: *const u8, mangled_len: u64) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let mangled = std::str::from_utf8(std::slice::from_raw_parts(mangled_ptr, mangled_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == mangled) {{\n            (*(sim as *mut Sim)).__cl_add_raw_handle(&name, comp as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, out as u64).unwrap_or_else(|e| panic!(\"__cl_host_add_named {{mangled}}: {{e}}\"));\n            return;\n        }}\n        match mangled {{\n{arms}            other => panic!(\"__cl_host_add_named: unknown component {{other}}\"),\n        }}\n    }}\n}}\n\n"
+        ));
+    }
+    // Typed-bind trampoline install (batch 9b/9c),
+    // shared by per-bind shims and generic typed arms.
+    let bind_install = |caller_ty: &crate::types::Ty,
+                        comp_name: &str,
+                        action_name: &str,
+                        cty: &str,
+                        caller_rty: &str|
+     -> String {
         let tramp_key = format!("{comp_name}::{action_name}");
-        let install = if cg.tramp_compiled.contains(&tramp_key) {
+        if cg.tramp_compiled.contains(&tramp_key) {
             let (arg_rty, ret_rty) = match caller_ty {
                 crate::types::Ty::Caller(a, r) => (
                     rust_type(a, &model.structs),
@@ -6050,10 +6260,151 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             )
         } else {
             String::new()
-        };
+        }
+    };
+    for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
+        if cg.generic_binds.contains(name) {
+            continue;
+        }
+        let Some(comp) = model.components.get(comp_name) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let caller_rty = rust_type(caller_ty, &model.structs);
+        let dyn_params: String = (0..*ndyn)
+            .map(|i| format!(", __cl_arg{i}: usize"))
+            .collect();
+        let install =
+            bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty);
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n{install}    }}\n}}\n\n"
         ));
+    }
+    // Generic host bind / bind_latency (batch
+    // 11a/11c): descriptor-table bind for complete
+    // components (identity from the handle arena
+    // entry), typed arms otherwise.
+    for (bind_kind, host_fn) in [
+        ("", "__cl_host_bind"),
+        ("latency", "__cl_host_bind_latency"),
+        ("declared", "__cl_host_bind_declared"),
+        ("contract", "__cl_host_bind_contract"),
+    ] {
+        let is_latency = bind_kind == "latency";
+        let binds: Vec<&String> = cg
+            .generic_binds
+            .iter()
+            .filter(|name| {
+                let info_kind = cg
+                    .generic_bind_info
+                    .get(*name)
+                    .map(|(k, _)| k.as_str())
+                    .unwrap_or("");
+                if bind_kind == "declared" || bind_kind == "contract" {
+                    return info_kind == bind_kind;
+                }
+                if !info_kind.is_empty() {
+                    return false;
+                }
+                cg.bind_shims.get(*name).map(|v| {
+                    matches!(v.0, crate::types::Ty::LatencyCaller(_, _))
+                        == is_latency
+                }) == Some(true)
+            })
+            .collect();
+        if binds.is_empty() {
+            continue;
+        }
+        let mut arms = String::new();
+        for name in &binds {
+            let Some((caller_ty, comp_name, ref_expr, ndyn, action_name)) =
+                cg.bind_shims.get(*name)
+            else {
+                continue;
+            };
+            if complete_comps.contains(comp_name) {
+                continue;
+            }
+            let Some(comp) = model.components.get(comp_name) else { continue };
+            if comp.is_generic {
+                continue;
+            }
+            let cty = comp.rust_path.clone();
+            let caller_rty = rust_type(caller_ty, &model.structs);
+            let install = if is_latency {
+                String::new()
+            } else {
+                bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty)
+            };
+            let bind_fn = if is_latency { "bind_latency" } else { "bind" };
+            let inner = ref_expr
+                .rsplit_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .unwrap_or("")
+                .trim();
+            let (index_pat, ref_typed) = if *ndyn > 0 {
+                (
+                    "_".to_string(),
+                    ref_expr.replace("__cl_arg0", "(index as usize)"),
+                )
+            } else if inner.is_empty() {
+                ("-1".to_string(), ref_expr.clone())
+            } else {
+                (inner.to_string(), ref_expr.clone())
+            };
+            let arm_key = cg
+                .generic_bind_info
+                .get(*name)
+                .map(|(_, info)| info.clone())
+                .unwrap_or_else(|| caller_ty.key());
+            let set_info = match bind_kind {
+                "declared" => "                ::ratchet::__cl_set_caller_declared(caller as u64, key);\n",
+                "contract" => "                ::ratchet::__cl_set_caller_contract(caller as u64, key, method);\n",
+                _ => "",
+            };
+            arms.push_str(&format!(
+                "            ({arm_key:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                {bind_fn}(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}{set_info}            }}\n"
+            ));
+        }
+        let raw_set_info = match bind_kind {
+            "declared" => "            ::ratchet::__cl_set_caller_declared(caller as u64, key);\n",
+            "contract" => "            ::ratchet::__cl_set_caller_contract(caller as u64, key, method);\n",
+            _ => "",
+        };
+        let raw_call = if is_latency {
+            "::ratchet::__cl_bind_latency_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, arg_size, ret_size)"
+        } else {
+            "::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 { None } else { Some(index as usize) }, arg_size, ret_size)"
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {host_fn}(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            {raw_call}.unwrap_or_else(|e| panic!(\"{host_fn} {{comp_name}}.{{method}}: {{e}}\"));\n{raw_set_info}            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"{host_fn}: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+        ));
+    }
+    // Generic host elaborate/trace_finish (batch 11b):
+    // fixed Result shapes, canonical ClRes out.
+    if cg.host_sim_ops.contains("elaborate") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_elaborate(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string()); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::string::String>, v); }\n}\n\n",
+        );
+    }
+    if cg.host_sim_ops.contains("trace_finish") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_finish(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).trace_finish(); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::io::Error>, v); }\n}\n\n",
+        );
+    }
+    // Generic host tick (batch 11c): plain tick with no
+    // testbench closure; tick_with keeps the ctx ABI.
+    if cg.host_sim_ops.contains("tick") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_tick(sim: *mut u8) {\n    unsafe { (*(sim as *mut Sim)).tick(); }\n}\n\n",
+        );
+    }
+    // Generic host declare_external (batch 11a).
+    if cg.host_sim_ops.contains("declare_external") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_declare_external(sim: *mut u8, caller: *const u8) {\n    unsafe { (*(sim as *mut Sim)).__cl_declare_external_raw(caller as u64); }\n}\n\n",
+        );
     }
     s
 }
@@ -6296,7 +6647,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 42;
+const STUB_SIGNATURE_VERSION: u64 = 51;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6920,8 +7271,11 @@ fn classify_import(name: &str) -> (&'static str, String) {
             suffix_op(rest, &["rdy", "call", "resp_valid", "resp"]),
         );
     }
-    if name.starts_with("__cl_bind_") {
+    if name.starts_with("__cl_bind_") || name == "__cl_host_bind" {
         return ("runtime", "bind".to_string());
+    }
+    if let Some(rest) = name.strip_prefix("__cl_host_") {
+        return ("host", rest.to_string());
     }
     if let Some(rest) = name.strip_prefix("__cl_sim_") {
         return (
@@ -7562,6 +7916,299 @@ fn runtime_abi_sidecar(
         "hook_compiled": cg.hook_compiled.len(),
         "hook_fallbacks": cg.hook_fallbacks,
     });
+    // Batch 12a: full descriptor tables for the host
+    // driver — the JSON form of the stub's
+    // `__CL_RAW_DESC_<Comp>` statics (fields, actions
+    // and methods with charged summary refs, caller
+    // fields, hook ops + trampoline symbols, probes,
+    // trace leaf sections, latency geometry), for every
+    // component wired through the generic host imports.
+    // A JS/C host driver registers, binds, elaborates
+    // and ticks from these tables alone; `complete`
+    // mirrors the stub descriptor-table completeness
+    // gate (batch 11a/11c).
+    let leaf_json = |l: &crate::trace_table::TraceLeaf| {
+        serde_json::json!({
+            "path": l.path, "width": l.width, "kind": l.kind,
+            "enum_names": l.enum_names, "offset": l.offset,
+            "byte_len": l.byte_len, "mode": l.mode,
+            "conds": l.conds.iter().map(|(o, v, k)| serde_json::json!([o, v, k])).collect::<Vec<_>>(),
+            "tag_map": l.tag_map,
+        })
+    };
+    let descriptors: Vec<serde_json::Value> = model
+        .components
+        .values()
+        .filter(|c| !c.is_generic)
+        .filter(|c| {
+            cg.generic_add_named.contains(&c.name)
+                || cg.bind_shims.values().any(|v| v.1 == c.name)
+                || cg.sim_add_named.contains(&c.name)
+        })
+        .map(|comp| {
+            let reg = comp.registration.as_ref();
+            let canon = layouts.canonical.get(&format!("s_{}", comp.name));
+            let offset_of = |name: &str| -> Option<u64> {
+                canon.and_then(|c| {
+                    c.field_offsets.iter().find(|(n, _)| n == name).map(|(_, o)| *o)
+                })
+            };
+            let hook_compiled = cg.hook_compiled.contains(&comp.name);
+            let trace_sections = crate::trace_table::comp_trace_sections(
+                model,
+                comp,
+                &|name: &str| offset_of(name).unwrap_or(u64::MAX),
+            );
+            let summary_clean = comp.actions.iter().all(|a| {
+                !charged_summary_refs_vec(model, comp, &a.summary)
+                    .iter()
+                    .any(|r| r.starts_with("helper_call:"))
+                    && !charged_summary_refs_vec(model, comp, &a.guard_summary)
+                        .iter()
+                        .any(|r| r.starts_with("helper_call:"))
+            });
+            // Batch 13d: probes/contracts are descriptor
+            // content (probe trampolines, contracts
+            // table), not completeness exclusions.
+            let complete = reg.is_some()
+                && hook_compiled
+                && canon.map(|c| c.size > 0).unwrap_or(false)
+                && reg
+                    .map(|r| r.caller_fields.iter().all(|n| offset_of(n).is_some()))
+                    .unwrap_or(false)
+                && summary_clean
+                && trace_sections.is_ok()
+                && comp.actions.iter().all(|a| {
+                    let key = format!("{}::{}", comp.name, a.name);
+                    match a.kind {
+                        crate::model::ActionKind::Once
+                        | crate::model::ActionKind::Commit => {
+                            cg.exec_compiled.contains(&key)
+                        }
+                        crate::model::ActionKind::Callee => {
+                            cg.tramp_compiled.contains(&key)
+                        }
+                        crate::model::ActionKind::Latency => {
+                            hook_compiled
+                                && layouts.canonical.contains_key(&a.ret.key())
+                        }
+                        _ => true,
+                    }
+                });
+            let hook_json = |v: &[ratchet_derive::HookOp]| -> Vec<serde_json::Value> {
+                v.iter()
+                    .map(|h| {
+                        serde_json::json!({
+                            "op": h.op, "field": h.field,
+                            "shape": h.shape, "paired": h.paired,
+                        })
+                    })
+                    .collect()
+            };
+            serde_json::json!({
+                "mangled": comp.name,
+                "name": reg.map(|r| r.name.clone()),
+                "synth": reg.map(|r| r.synth.clone()),
+                "instance_size": canon.map(|c| c.size).unwrap_or(0),
+                "instance_align": canon.map(|c| c.align).unwrap_or(0),
+                "generic_add_named": cg.generic_add_named.contains(&comp.name),
+                "hook_compiled": hook_compiled,
+                "complete": complete,
+                "fields": comp.fields.iter().map(|f| {
+                    let rf = reg.and_then(|r| r.fields.iter().find(|x| x.name == f.name));
+                    let shape_len = match &f.ty {
+                        crate::types::Ty::Array(_, n) => n.const_val().unwrap_or(0) as u64,
+                        crate::types::Ty::Vec(_) => 0,
+                        _ => 1,
+                    };
+                    serde_json::json!({
+                        "name": f.name,
+                        "class": rf.map(|x| x.class.clone()).unwrap_or_else(|| "plain".to_string()),
+                        "vis": rf.and_then(|x| x.vis.clone()),
+                        "shape": rf.map(|x| x.shape.clone()).unwrap_or_else(|| "single".to_string()),
+                        "shape_len": shape_len,
+                        "offset": offset_of(&f.name),
+                        "size": layouts.canonical.get(&f.ty.key()).map(|c| c.size).unwrap_or(0),
+                        "batch": rf.map(|x| x.batch).unwrap_or(false),
+                        "paired_state": rf.and_then(|x| x.paired_state.clone()),
+                        "ty_key": f.ty.key(),
+                    })
+                }).collect::<Vec<_>>(),
+                "caller_fields": reg.map(|r| r.caller_fields.iter().map(|name| {
+                    let f = comp.fields.iter().find(|x| &x.name == name);
+                    let elems = match f.map(|x| &x.ty) {
+                        Some(crate::types::Ty::Array(_, n)) => n.const_val().unwrap_or(0) as u64,
+                        Some(crate::types::Ty::Vec(_)) => 0,
+                        _ => 1,
+                    };
+                    serde_json::json!({
+                        "name": name, "offset": offset_of(name),
+                        "elems": elems, "stride": 16,
+                    })
+                }).collect::<Vec<_>>()).unwrap_or_default(),
+                "methods": comp.actions.iter()
+                    .filter(|a| matches!(a.kind, crate::model::ActionKind::Callee | crate::model::ActionKind::Latency))
+                    .map(|a| {
+                        let key = format!("{}::{}", comp.name, a.name);
+                        let latency = a.latency.is_some();
+                        let (resp_size, resp_align, entry_stride, payload_off) =
+                            if latency {
+                                match layouts.canonical.get(&a.ret.key()) {
+                                    Some(cl) => {
+                                        let align = (cl.align as usize).max(1);
+                                        let poff = (4 + align - 1) & !(align - 1);
+                                        let ea = align.max(4);
+                                        let stride = (poff + cl.size as usize + ea - 1) & !(ea - 1);
+                                        (cl.size, cl.align, stride as u64, poff as u64)
+                                    }
+                                    None => (0, 0, 0, 0),
+                                }
+                            } else {
+                                (0, 0, 0, 0)
+                            };
+                        serde_json::json!({
+                            "name": a.name,
+                            "family": a.family,
+                            "vis": a.callee_vis,
+                            "latency": a.latency.as_ref().map(|(c, k)| serde_json::json!({"cycles": c, "kind": k})),
+                            "call_symbol": if latency {
+                                format!("__cl_latencytramp_{}_{}_accept", comp.name, a.name)
+                            } else {
+                                format!("__cl_tramp_{}_{}", comp.name, a.name)
+                            },
+                            "rdy_symbol": if latency {
+                                format!("__cl_latencytramp_{}_{}_rdy", comp.name, a.name)
+                            } else {
+                                format!("__cl_rdytramp_{}_{}", comp.name, a.name)
+                            },
+                            "advance_symbol": latency.then(|| format!("__cl_latencytramp_{}_{}_advance", comp.name, a.name)),
+                            "clear_symbol": latency.then(|| format!("__cl_latencytramp_{}_{}_clear", comp.name, a.name)),
+                            "tramp_compiled": cg.tramp_compiled.contains(&key)
+                                || (latency && hook_compiled),
+                            "resp_size": resp_size, "resp_align": resp_align,
+                            "entry_stride": entry_stride, "payload_off": payload_off,
+                            "arg_leaves": crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+                                .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            "ret_leaves": crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+                                .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            "resp_leaves": if latency {
+                                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                                    .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            },
+                            "summary_refs": charged_summary_refs_vec(model, comp, &a.summary),
+                            "guard_summary_refs": charged_summary_refs_vec(model, comp, &a.guard_summary),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "actions": comp.actions.iter()
+                    .filter(|a| matches!(a.kind, crate::model::ActionKind::Once | crate::model::ActionKind::Commit))
+                    .map(|a| serde_json::json!({
+                        "name": a.name,
+                        "kind": if a.kind == crate::model::ActionKind::Once { "once" } else { "commit" },
+                        "exec_symbol": format!("__cl_exectramp_{}_{}", comp.name, a.name),
+                        "exec_compiled": cg.exec_compiled.contains(&format!("{}::{}", comp.name, a.name)),
+                        "summary_refs": charged_summary_refs_vec(model, comp, &a.summary),
+                    }))
+                    .collect::<Vec<_>>(),
+                "reset": reg.map(|r| hook_json(&r.reset)).unwrap_or_default(),
+                "auto_commit": reg.map(|r| hook_json(&r.auto_commit)).unwrap_or_default(),
+                "clear": reg.map(|r| hook_json(&r.clear)).unwrap_or_default(),
+                "reset_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_reset", comp.name)),
+                "auto_commit_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_auto_commit", comp.name)),
+                "clear_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_clear", comp.name)),
+                "probes": reg.map(|r| r.probes.iter().map(|pr| serde_json::json!({
+                    "name": pr.name, "layer": pr.layer, "rw": pr.rw,
+                    "apply_at_end": pr.apply_at_end,
+                    "sample_symbol": hook_compiled.then(|| format!("__cl_probetramp_{}_{}_sample", comp.name, pr.name)),
+                    "apply_symbol": (hook_compiled && pr.rw).then(|| format!("__cl_probetramp_{}_{}_apply", comp.name, pr.name)),
+                    "clear_force_symbol": hook_compiled.then(|| format!("__cl_probetramp_{}_{}_clear_force", comp.name, pr.name)),
+                })).collect::<Vec<_>>()).unwrap_or_default(),
+                "trace_fields": trace_sections.as_ref().map(|secs| secs.iter().map(|sec| serde_json::json!({
+                    "name": sec.name, "class": sec.class,
+                    "repeat_kind": sec.repeat_kind,
+                    "base_offset": sec.base_offset,
+                    "aux_offset": sec.aux_offset,
+                    // count null = vec dimension (u64::MAX
+                    // in the stub table; frozen at trace start).
+                    "repeats": sec.repeats.iter().map(|(c, st)| serde_json::json!({
+                        "count": if *c == u64::MAX { serde_json::Value::Null } else { serde_json::json!(c) },
+                        "stride": st,
+                    })).collect::<Vec<_>>(),
+                    "leaves": sec.leaves.iter().map(&leaf_json).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>()).unwrap_or_default(),
+                "trace_covered": trace_sections.is_ok(),
+                "contracts": reg.map(|r| r.implements.clone()).unwrap_or_default()
+                    .iter()
+                    .chain(impl_implements.get(&comp.name).map(|v| v.iter()).into_iter().flatten())
+                    .flat_map(|t| {
+                        let head = t
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .find(|x| !x.is_empty())
+                            .unwrap_or("")
+                            .to_string();
+                        contracts_by_iface
+                            .get(&head)
+                            .map(|cs| cs.iter().map(&contract_json).collect::<Vec<_>>())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    // Batch 12a: format shim definitions + plain-method
+    // signatures, so the host driver implements the
+    // `__cl_format_*` import and calls TB entry methods
+    // without rustc type knowledge.
+    let format_shims: Vec<serde_json::Value> = cg
+        .format_shims
+        .iter()
+        .map(|(name, (fmt, arg_tys))| {
+            serde_json::json!({
+                "name": name, "format": fmt,
+                "arg_ty_keys": arg_tys.iter().map(|t| t.key()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let plain_methods: Vec<serde_json::Value> = model
+        .plain_methods
+        .iter()
+        .filter(|((cname, mname), _)| {
+            // Generic-base and fallback plain methods are
+            // not compiled objects (mirrors
+            // method_decl_items); listing them would make
+            // the C host table reference missing symbols.
+            if let Some(comp) = model.components.get(cname) {
+                if comp.is_generic {
+                    return false;
+                }
+            }
+            !cg.fallback_plain_methods
+                .contains(&format!("{cname}::{mname}"))
+        })
+        .map(|(_, pm)| {
+            serde_json::json!({
+                "comp": pm.comp, "name": pm.name,
+                "self_kind": format!("{:?}", pm.self_kind),
+                "args": pm.args.iter().map(|(n, t)| serde_json::json!({
+                    "name": n, "ty_key": t.key(),
+                })).collect::<Vec<_>>(),
+                "ret_key": pm.ret.key(),
+                "symbol": format!("__cl_method_{}_{}", pm.comp, pm.name),
+            })
+        })
+        .collect();
+    let wiring_summary = serde_json::json!({
+        "generic_add_named": cg.generic_add_named.len(),
+        "generic_binds": cg.generic_binds.len(),
+        "per_bind_shims": cg.bind_shims.len() - cg.generic_binds.len(),
+        "host_sim_ops": cg.host_sim_ops,
+        "descriptors": descriptors.len(),
+    });
     serde_json::json!({
         "abi": {
             "desc_word_bits": 64,
@@ -7589,6 +8236,10 @@ fn runtime_abi_sidecar(
         "contracts": contracts,
         "registration_summary": registration_summary,
         "construction_summary": construction_summary,
+        "descriptors": descriptors,
+        "format_shims": format_shims,
+        "plain_methods": plain_methods,
+        "wiring_summary": wiring_summary,
     })
 }
 
@@ -10125,7 +10776,13 @@ fn emit_crate_with(
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
-    if !force_render && manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+    let no_stub = std::env::var_os("RATCHET_FRONTEND_NO_STUB").is_some();
+    let want_c_host =
+        no_stub || std::env::var_os("RATCHET_FRONTEND_C_HOST").is_some();
+    if !force_render
+        && !(want_c_host && !out_dir.join("descriptors.c").exists())
+        && manifest_fast_path(out_dir, tree, tb_mode, &path_strings)
+    {
         crate::resident::note_manifest_hit();
         if timing {
             eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
@@ -10151,10 +10808,12 @@ fn emit_crate_with(
     if timing {
         eprintln!("timing layouts: {:.3}s", t1.elapsed().as_secs_f64());
     }
-    std::fs::create_dir_all(out_dir.join("src"))
-        .map_err(|e| format!("mkdir src: {e}"))?;
-    std::fs::create_dir_all(out_dir.join("tests"))
-        .map_err(|e| format!("mkdir tests: {e}"))?;
+    if !no_stub {
+        std::fs::create_dir_all(out_dir.join("src"))
+            .map_err(|e| format!("mkdir src: {e}"))?;
+        std::fs::create_dir_all(out_dir.join("tests"))
+            .map_err(|e| format!("mkdir tests: {e}"))?;
+    }
     let t2 = Instant::now();
     let source = codegen::ModelSource {
         paths: model_paths.iter().map(|p| p.to_path_buf()).collect(),
@@ -10164,6 +10823,75 @@ fn emit_crate_with(
     let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir, Some(&source))?;
     if timing {
         eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
+    }
+    if want_c_host {
+        // Batch 13b: descriptor tables as C data next to
+        // the objects, for the C host driver
+        // (frontend/host/ratchet-host.h). Same runtime
+        // block as the wasm sidecar (batch 12a).
+        let runtime = runtime_abi_sidecar(&model, &layouts, &cg);
+        let text = crate::chost::descriptors_c(&runtime, &cg.faults);
+        write_if_changed(&out_dir.join("descriptors.c"), &text)?;
+        if no_stub {
+            // Batch 13e: objects + descriptors.c only;
+            // no stub crate render, no Cargo.toml /
+            // build.rs / tests. Link with cc/ld against
+            // frontend/host/*.c. Manifest records the
+            // C-host generated set so the fast path and
+            // mode switches stay exact.
+            let cache_dir = out_dir.join(".ratchet-cache");
+            std::fs::create_dir_all(&cache_dir)
+                .map_err(|e| format!("mkdir cache: {e}"))?;
+            let mut object_names: Vec<String> = Vec::new();
+            let mut objects: Vec<(String, u64)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(out_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("model_") && name.ends_with(".o") {
+                        if let Ok(md) = e.metadata() {
+                            objects.push((name.clone(), md.len()));
+                        }
+                        object_names.push(name);
+                    }
+                }
+            }
+            object_names.sort();
+            objects.sort();
+            let out_abs = out_dir
+                .canonicalize()
+                .unwrap_or_else(|_| out_dir.to_path_buf());
+            let rsp: String = object_names
+                .iter()
+                .map(|name| rsp_quote(&out_abs.join(name)))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + if object_names.is_empty() { "" } else { "\n" };
+            write_if_changed(&out_dir.join("objects.rsp"), &rsp)?;
+            let manifest = SourceManifest {
+                version: MANIFEST_VERSION,
+                tree,
+                tb: tb_mode,
+                paths: path_strings,
+                files: model.source_files.clone(),
+                generated: vec![
+                    (
+                        "descriptors.c".to_string(),
+                        crate::hash::fast_hash(text.as_bytes()),
+                    ),
+                    (
+                        "objects.rsp".to_string(),
+                        crate::hash::fast_hash(rsp.as_bytes()),
+                    ),
+                ],
+                objects,
+                frontend_version: frontend_version(),
+            };
+            let manifest_json = serde_json::to_string(&manifest)
+                .map_err(|e| format!("serialize source manifest: {e}"))?;
+            write_if_changed(&cache_dir.join("source_manifest.json"), &manifest_json)?;
+            crate::model::stash_resident_model(model);
+            return Ok(());
+        }
     }
     let t3 = Instant::now();
     let cache_dir = out_dir.join(".ratchet-cache");

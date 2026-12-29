@@ -1956,6 +1956,657 @@ substitution. Remaining typed tick closures: trace
 field/interface sampling, external testbench
 closures.
 
+### 10c: trace describe/sample tables + host FST I/O contract (implemented)
+
+Batch 10 step (3). First the pre-existing Nova FST
+leaf failure, root-caused: the stub canonicalizes
+field types to `ClOpt`/`ClTupleN`, but trace dispatch
+had no impls for the canonical types, while derive
+describe tokens name the written `Option<T>`/tuple —
+describe flattened, sample fell back to one opaque
+leaf per canonical value (sampled 175,253 leaves for
+198,044 described signals; plain rustc 202,654).
+`&ClOpt<T>` / `&ClTuple1..8` dispatch impls in
+`trace.rs` close it: driver FST is now byte-identical
+to plain rustc except the 5 header timestamp bytes
+(202,654 signals, 9,005,240 bytes).
+
+Trace tables proper: the frontend generates, per
+component, `RawTraceField` sections (1,230 sections /
+47,774 leaf rows over Nova's 51 descriptors, all
+non-empty) and per method arg/ret/resp
+`RawTraceLeaf` tables (463 methods; empty only where
+the side is unit/no-arg or a type is uncovered),
+from model types + canonical layouts +
+`#[derive(ClTrace)]` presence (new model flag).
+A leaf is path template (`{0}` repeat placeholders),
+width, kind, enum names, offset/byte_len, sample
+mode (LE int, BE opaque image, enum tag via
+discriminant->index map, flag byte, x, conditional)
+and presence conditions (slot valid byte, option/
+enum tag, batch written count). Sections repeat
+over fixed arrays (multi-dim), vecs (count frozen
+at trace start; shrink x-fills, growth ignored —
+the typed closures changed leaf count instead), and
+pending-batch entries. Generation mirrors derive
+describe exactly, including the enum tag leaf at the
+enum's own path, family methods excluding the index
+argument, arrays of batches, and tuple flattening
+only at arity 2..=4 (describe is the contract).
+Non-migrated layouts and uncovered types yield an
+empty table (typed closures serve).
+
+At elaborate, `Sim` differentially checks every
+field section and bound method arg/ret/resp table
+against the typed describe (path/width/kind/enum
+names; mismatch is an elaboration error), then
+`trace_layout` describes and samples fields from
+the tables and the raw trace hook captures arg/ret
+leaves from the tables (`__cl_raw_trace_count`).
+Resp describe comes from the table; resp sample
+still reads through the typed latency state (flip
+with bind_latency dispatch). Host FST I/O contract:
+describe = table expansion with vec counts frozen
+at trace start, sample = leaf interpretation over
+instance/arg/ret bytes, values ASCII bits MSB
+first — a JS/C host driver interprets the same
+tables against arena memory; FST container writing
+stays host-side (`trace_finish` import remains).
+
+Nova: imports unchanged at 437 (runtime 433, alloc
+1, host 3), 0 fallbacks, wasm defined 4,629 /
+27,464,244 bytes (tables are stub data; wasm emit
+~11.3 s), stdlib wasm 1 import / 0 fallbacks.
+Driver differential 4/4 byte-identical including
+FST (4 timestamp bytes differ). Gates green: bench
+`--verify`, oracle + `--split` (13 states each),
+wasm-differential 9/9, layout, summary (430+646),
+registration (95/61 comps), schedule 12/12;
+`crates/ratchet/tests/raw_trace.rs` pins the
+differential, frozen-vec sampling, and mismatch
+error. Caveat: an elaborate-time differential
+mismatch currently surfaces as a segfault in the
+Nova TB shim path (elaborate error not propagated
+there), not a clean error — the eprintln in
+`defs_eq` names the leaf before returning.
+
+### 10d: arena Sim layout + descriptor-only registration/bind (implemented, runtime half)
+
+Batch 10 steps (4)+(5), runtime half. `RawSimHeader`
+/ `RawArenaComp` (repr(C), all-u64 words) define the
+arena layout a host driver constructs and ticks:
+component rows (instance/descriptor/layouts/name),
+serial schedule as action indices into the
+concatenated descriptor action tables, cycle, seed.
+Elaborate runs in the frontend over the same tables
+(pure elab core); the host executes phases.
+
+`Sim::__cl_add_raw_named(name, instance, layouts,
+desc)` registers a component purely from its
+descriptor — fields, actions (exec trampolines +
+summaries decoded from the 9c refs), methods, caller
+fields (cells read from instance handle words, entry
+type-erased to `((), ())`; raw prefix + target layout
+is A/R-independent), hook trampolines, trace fields
+from leaf sections — with no derive registration
+closure. `Sim::__cl_bind_raw(caller, comp, method,
+index, arg_size, ret_size)` is the table form of
+typed `bind`: target/trampolines/descriptor/sizes
+into the binding entry, trace metadata from the leaf
+tables, cell registered for elaboration checks.
+Unsupported content is a named error, never partial:
+probes (no type/cell table), latency methods (no
+state-offset table), unresolved `helper_call`
+summary refs (frontend must charge helper ops into
+descriptor refs — the wiring-flip prerequisite),
+missing trampolines, declared/contract binds (no
+table form yet), interface contracts (descriptor
+carries none).
+
+`crates/ratchet/tests/raw_register.rs` pins it end
+to end: two components registered descriptor-only,
+bound raw, elaborated, ticked (COMMIT consumes the
+previous cycle's pending; val 41 -> 82, count 1 -> 2),
+FST trace finishes; helper-ref rejection pinned.
+Full `cargo test -p ratchet` green; Nova driver
+differential 4/4 byte-identical incl. FST (5
+timestamp bytes). Imports unchanged at 437 — the
+frontend wiring flip to two generic host imports
+(`add_named`/`bind` over descriptor tables) is the
+next batch, gated on helper charging in descriptor
+summary refs plus declared/contract/interface table
+forms. Remaining rustc share: bind 370 + add_named
+51 shims, declare_external 5, elaborate/trace_finish/
+sim facade 6, format shim 1; typed Sim tick/elaborate
+still executes the phases the arena header describes.
+
+### 10e: helper charging in descriptor summary refs (implemented)
+
+Batch 10 step (5) prerequisite. Descriptor action/
+method/guard summary refs now carry checked-helper
+ops charged in at emit time (the same
+`resolve_helper_ops` + `DerivedSummary::charge_helper`
+the frontend schedule elaboration uses; stub
+signature 47), instead of unresolved `helper_call:`
+refs. Nova descriptor: 0 `helper_call` refs remain,
+so `__cl_add_raw_named` can decode every summary
+without helper resolution. Unresolvable helpers fall
+back to uncharged refs (raw registration errors by
+name; the dual-registration differential still
+passes). Driver differential 4/4 byte-identical;
+imports unchanged at 437, 0 fallbacks, wasm defined
+4,629 / 27,464,244 bytes; summary/registration/
+schedule differentials green.
+
+### 10f prep: descriptor instance size (implemented); wiring flip blocker
+
+`RawCompDesc.instance_size` (canonical instance
+bytes) + `Sim::__cl_id` land as flip prep: generic
+`__cl_host_add_named` copies the constructed value
+into arena storage of that size and stamps the arena
+entry (instance/sim/id/descriptor/epoch).
+
+The wiring flip itself does not land in this batch,
+precisely: codegen must emit the two generic host
+imports (add_named by mangled-name string, bind by
+method-name string + family index + canonical
+arg/ret sizes) gated on descriptor completeness
+(registration metadata, no probes, no latency
+actions, migrated instance layout), the stub must
+emit the descriptor table + generic shims and drop
+per-component/per-bind shims only where the gate
+holds, and the wasm side needs descriptor tables in
+module data/sidecar for a host to resolve names —
+none of which is verified yet. Handle-entry
+allocation (Rc-count words, dummy typed tail) and
+compiled CompHandle clone/drop interaction are the
+sharp edges to pin with the driver differential.
+Until then imports stay 437 and bind/add_named shims
+remain the wiring path; everything they need
+(hooks, probe/latency, trace tables, charged
+summaries, raw registration/bind runtime, arena
+layout) is in place and differentially verified.
+
+### 11a: wiring flip — generic host add_named/bind/declare_external (implemented)
+
+Batch 11 step (1). Codegen emits two generic host
+imports gated on descriptor completeness predictors
+(registration metadata, no probes, no latency
+actions, no interface contracts, migrated instance
+layout, caller-field offsets known):
+`__cl_host_add_named(sim, name, comp, out,
+mangled_ptr, mangled_len)` and
+`__cl_host_bind(caller, handle, comp_ptr/len,
+method_ptr/len, index, arg_size, ret_size,
+caller_key_ptr/len)` (family index const or single
+dyn; canonical arg/ret sizes). `declare_external`
+flips to `__cl_host_declare_external(sim, caller)`.
+Per-component/per-bind shims remain only where the
+gate fails (probes/latency/interfaces/uncovered
+layout, multi-dyn family index).
+
+The stub emits the descriptor table
+(`__CL_DESC_TABLE`: mangled name ->
+`&'static RawCompDesc` for complete descriptors)
+plus the generic shims. Completeness the stub
+checks exactly: hook/exec/dispatch trampolines
+compiled, trace sections covered, summary refs
+charged (no `helper_call`), instance size and
+caller offsets known. Complete components register
+descriptor-only (`Sim::__cl_add_raw_handle`: copy
+the constructed canonical bytes into arena storage,
+`__cl_add_raw_named`, write the handle) and bind
+through `__cl_bind_raw_entry` (identity from the
+handle arena entry words; trace rdy sampling backed
+by the rdy trampoline, as typed bind's guard
+closure served it). An incomplete descriptor keeps
+a typed arm inside the generic shim, so synthesis
+fallbacks stay honest without per-bind imports.
+The wasm sidecar gains `runtime.descriptors`
+(mangled, instance size, method/action trampoline
+symbols) + `runtime.wiring_summary` for host
+name resolution.
+
+Sharp edge pinned: the arena instance sits behind
+a fake `Rc<RefCell<T>>` header (counters + borrow
+flag) with a pinned strong count, and the entry's
+typed tail points at it — typed
+`CompHandle<T>::borrow` returns the arena instance
+and typed drop decrements the pinned count instead
+of dropping a phantom `T` (a dummy
+`Rc<RefCell<()>>` tail segfaulted Nova TB drop).
+
+Nova: imports 437 -> 14 (51 generic add_named,
+370 generic binds, 0 per-bind/per-component shims,
+declare_external 5 -> 1 generic; remaining:
+elaborate 1, trace_finish 1, sim_new/seed/
+tick_reset/tick_with_ctx/caller_unbound 5,
+format 1, host alloc/realloc/free 3), 0 fallbacks,
+wasm defined 4,629 / 27,503,938 bytes, emit ~14 s
+release. Driver differential 4/4 byte-identical
+including FST (5 timestamp bytes). Gates green:
+bench `--verify`, oracle + `--split` (13 states
+each), wasm-differential 9/9, layout, summary
+(430+646), registration (95/61 comps), schedule
+12/12, full `cargo test -p ratchet`;
+`crates/ratchet/tests/raw_register.rs` pins generic
+handle/bind/declare + typed borrow/drop. Codegen
+cache 61, stub signature 48. Remaining rustc:
+typed Sim elaborate/tick/trace behind the 14
+imports; format shim.
+
+### 11b: generic host elaborate/trace_finish (implemented)
+
+`Sim::elaborate` / `trace_finish` flip from
+per-result-type shims to fixed-shape generic host
+imports `__cl_host_elaborate(sim, out)` /
+`__cl_host_trace_finish(sim, out)` (canonical
+`ClRes<(), String>` / `ClRes<(), io::Error>` out).
+The external closure ABI is the existing
+`ratchet_sim_tick_with_ctx(sim, ctx, fn)`: compiled
+tick closures already cross as ctx + function
+pointer, no per-closure shim. Nova imports stay 14
+(host 7: alloc/realloc/free, add_named, bind is
+runtime-classed, declare_external, elaborate,
+trace_finish; runtime 6: bind, caller_unbound,
+sim_new, set_sched_seed, tick_reset,
+tick_with_ctx; alloc 1: format), 0 fallbacks,
+wasm 27,503,852 bytes / 4,629 defined, driver
+4/4 byte-identical incl. FST (timestamp bytes).
+Codegen cache 62, stub signature 49.
+
+### 11c: LatencyCaller raw registration/bind/dispatch + host tick (implemented)
+
+Latency components join the wiring flip. Codegen
+synthesizes accept/rdy trampolines beside the batch
+10b advance/clear pair: rdy reads the raw ring
+(`len < capacity`, pipelined `cycles + 1`, multicycle
+1), accept evaluates the compute body at the accept
+cycle and enqueues `{countdown = cycles, resp}` at
+the descriptor geometry (`resp_size`/`resp_align`/
+`entry_stride`/`payload_off` on `RawMethodDesc`).
+The descriptor `call`/`rdy` slots point at
+accept/rdy when hooks compiled and the resp layout
+is canonical; that is the completeness condition
+that replaces the 11a latency exclusion in both the
+codegen gate and the stub descriptor table.
+
+Raw registration allocates the leaked ring state
+(header `info/head/len/cap/entries` + entries),
+records `LatencyInfo` on the method, pushes the
+advance/clear `LatencyRecord`, and — the sharp edge
+this batch pinned — adds the synthetic
+`__latency_<method>` queue-state field exactly as
+typed `Registrar::latency_raw` does; without it
+elaborate rejects the method summary
+(`access to unknown field __latency_<method>`),
+which compiled `expect` on the elaborate result
+surfaced only as a later drop crash in the first
+latency TB model. `bind_latency` flips to generic
+`__cl_host_bind_latency` (same argument shape as
+`__cl_host_bind`); complete components bind through
+`__cl_bind_latency_raw_entry`, which raw-binds,
+installs the ring pointer as entry `latency_ctx`
+(pre/post stay null hook words), and installs resp
+trace metadata over the ring + resp leaf table.
+Incomplete descriptors keep a typed `bind_latency`
+arm (no trampoline install: accept reads
+`latency_ctx`, which the typed path does not set).
+Compiled `LatencyCaller` dispatch is inline:
+rdy/call through the entry trampolines,
+resp_valid/resp over the raw ring when
+`latency_ctx != 0`, falling back to the per-type
+resp shims only for typed-bound callers. Typed
+`LatencyCaller::resp()` on a raw-bound caller
+remains unsupported (its resp-state cell stays
+uninstalled); compiled dispatch is the path.
+`Sim::tick` also flips to generic `__cl_host_tick`
+(plain tick, no closure; `tick_with` keeps the
+ctx ABI), so TB models without an external
+interface compile without a dummy closure.
+
+Verification: compiled latency TB model
+(pipelined div 3 + multicycle inc 2, generic
+add_named/bind_latency/elaborate/tick) returns 42
+and drops cleanly;
+`crates/ratchet/tests/raw_register.rs` pins raw
+latency registration/bind/tick timing (accept t,
+resp at t+2, committed t+3) beside the generic
+handle/bind/declare tests. Nova unchanged (0
+latency units): imports stay 14 (host 7, runtime 6,
+alloc 1), 51 generic add_named, 370 generic binds,
+0 per-bind shims, 0 fallbacks, wasm 27,503,852
+bytes / 4,629 defined, wasm emit 10.4 s release,
+native emit-tree-tb 31.1 s release; driver
+differential 4/4 byte-identical, FST identical
+except 4 timestamp bytes (9,005,240 bytes).
+Stdlib tree wasm: 1 import
+(`ratchet_caller_unbound_into`), 0 fallbacks,
+1,074 defined, accept/rdy/advance/clear
+trampolines defined for `FpuLatencyCL` div/sqrt.
+Gates green: bench `--verify`, oracle + `--split`
+(13 states each), wasm-differential 9/9, layout
+(39,564 canonical == rustc fields, 0 diverge),
+summary (430+646, 0 mismatches), registration
+(95/61 comps, 2 latencies, 0 mismatches), schedule
+12/12, full `cargo test -p ratchet`. Codegen cache
+64, stub signature 51. Remaining rustc: typed Sim
+elaborate/tick/trace behind the generic host
+imports, stub descriptor statics + generic shims,
+typed fallback arms for probes/interfaces/
+uncovered layouts, format shim. Elaborate-from-
+raw-tables in compiled code, Sim tick phase
+emission, JS/C host drivers, and stub deletion
+remain unimplemented (see final batch report for
+precise blockers).
+
+### 12a: full descriptor tables in the wasm sidecar (implemented)
+
+Batch 12 step (1) prerequisite: `runtime.descriptors`
+now carries the JSON form of the stub's
+`__CL_RAW_DESC_<Comp>` statics for every component
+wired through the generic host imports — fields
+(class/vis/shape/shape_len/offset/size/batch/
+paired_state/ty_key), once/commit actions and
+callee/latency methods with charged summary refs
+(the batch 10e encoding, helper calls folded in),
+caller fields (offset/elems/stride), reset/
+auto-commit/clear hook ops + trampoline symbols,
+probes (layer/rw/apply_at_end + sample/apply/
+clear-force symbols), trace leaf sections
+(repeat count `null` = vec dimension), latency
+geometry (resp size/align, entry stride, payload
+offset) and arg/ret/resp trace leaves, plus a
+`complete` flag mirroring the stub descriptor-table
+gate. `runtime.format_shims` exports each
+`__cl_format_*` definition (format string + arg type
+keys) and `runtime.plain_methods` the plain-method
+signatures (comp/name/self_kind/args/ret/symbol), so
+a JS/C host driver registers, binds, elaborates,
+ticks, formats and calls TB entry methods from the
+sidecar alone, with no rustc type knowledge.
+
+Nova `2a6896b`: imports stay 14, 0 fallbacks, wasm
+27,503,852 bytes / 4,629 defined (unchanged);
+descriptors 51/51 complete, 1,343 fields, 93
+actions, 463 methods, 317 caller fields, 3,317
+summary refs (0 `helper_call`), 1,230 trace
+sections / 30,763 field leaves, 17,011 method
+leaves; sidecar 26,837,575 bytes (1,765,464 gzip
+-9). The one format shim is
+`trace_finish failed: {:?}` over `io::Error`.
+
+### 12b: JS host driver — elaborate/tick from raw tables (implemented)
+
+`frontend/host/` is a JS host that runs frontend-emitted
+wasm with no rustc in the loop, implementing all 14 Nova
+imports (allocator, format shim, registration/bind,
+declare_external, elaborate, tick/tick_reset/tick_with,
+trace_finish, Sim/caller construction):
+
+- `elab.mjs`: line-for-line port of the elab core
+  (`crates/ratchet-derive/src/elab.rs`) over descriptor
+  tables + live binding entries: registration identity,
+  synth closure, declared/derived/contract checks,
+  commit discipline, schedule graph, cycle detection,
+  observable-pair ambiguity, deterministic + seeded
+  topological order, parallel plan (computed, not
+  executed). Error strings verbatim. HashMap iteration
+  order in the Rust core becomes JS insertion order;
+  this affects only which error fires first.
+- `ratchet-host.mjs`: `RatchetHost` — bump+free-list
+  allocator over exported memory (shadow stack relocated
+  to a 64 MiB region via `__cl_sp`), layout table built
+  from sidecar canonical values + host-computed canonical
+  layouts for uncovered types (`Sim` 64/8 with in-band
+  id+magic, `io::Error` 32/8; unspecialized generics stay
+  unknown/0), descriptor-only registration (instance copy
+  into arena, latency ring state, CompHandle entry raw
+  words), raw binding entries (call/rdy = internal
+  function indices: imports + sidecar `defined` order,
+  *not* the i32 export wrappers), bound-caller check,
+  serial tick phases over trampolines exactly as typed
+  `tick_inner` (commit/auto-commit/clear, probe forces,
+  once schedule with external closure at first external
+  node, latency advance, probe sample, trace sample;
+  parallel plan documented serial-only), tick_reset,
+  probe layers, and a Rust `format!` subset for the
+  remaining format shims. Incomplete descriptors are
+  rejected by name, except probes-only incompleteness
+  (host supports probe trampolines; the stub gate does
+  not). Declared/contract bind info is not in the bind
+  import, so such models cannot elaborate host-side yet
+  (Nova has none).
+- `nova-run.mjs`: Nova TB driver mirroring `nova_run`
+  standalone mode (config default + overrides, ELF load,
+  run_until_halt, cycles/insts/pc/regs).
+- `fst.mjs`: descriptor trace-leaf interpretation
+  (`raw_leaf_sample` semantics); the FST writer itself
+  is batch 12c and currently throws a named error.
+
+Wasm translator fix required to execute Nova build
+wiring: frame size is now the full sized-stack-slot
+size, not the used `stack_addr` extent + 256. A large
+struct/array local accessed through its base
+`stack_addr` extends past base+256, so the old frame let
+a callee spill into the caller's low locals (bridge/gsh
+names and early CompHandles corrupted). Known remaining
+translator issue (fixed in batch 13a below): forced
+local reuse (`RATCHET_WASM_LOCAL_REUSE=1`) failed the
+wasm differential `arith` case (8/9 pass).
+
+Verified 2026-12-29: Nova emit 27,522,910 B wasm,
+4,629 defined, 14 imports, 0 fallbacks, 51/51 complete
+descriptors. JS host vs rustc `nova_run` (debug
+baseline) on 8 riscv-tests ELFs (rv64ui-p-add/addi/sub/
+lw/sw/beq/jal/sll): exit code, cycles, and committed
+insts identical on all 8 (e.g. add: exit 1, 1,243
+cycles, 470 insts). Host timing under Node liftoff
+(`--no-wasm-tier-up --no-wasm-dynamic-tiering`;
+dynamic tiering OOMs this VM compiling 4,629
+functions): instantiate ~0.17 s, TB build ~1.5 s, run
+~5–14 s per ELF (~5–11 ms/cycle, liftoff-bound).
+Remaining rustc: FST trace writing (12c), native C/ld
+host, stub descriptor statics + generic shims for the
+rustc-linked path, typed fallback arms for
+interfaces/declared binds/uncovered layouts.
+
+### 12c: FST trace in the JS host (implemented)
+
+- Frontend always emits `__cl_trace_pre` /
+  `__cl_trace_post` synthetic functions (pure-function
+  machinery, native objects and wasm alike): dispatch
+  hook ABI `pre(ctx, entry, arg) -> state`,
+  `post(ctx, entry, state, ret)`. Capture ctx is
+  host-owned u64 words `{gate, fired, arg_buf, ret_buf}`;
+  pre copies `arg_size` (entry+72) bytes and sets fired
+  when gate is on, post copies `ret_size` (entry+80).
+  This is the wasm-side capture the typed
+  `install_trace` wrapper performs; JS cannot install
+  callbacks into `__cl_table`.
+- Host `startTrace` builds the typed trace layout from
+  descriptors (field sections with vec counts frozen at
+  trace start, vec-shrink/batch presence x-fill;
+  interfaces = distinct bound targets sorted by
+  (comp, method, index), scope = target path +
+  `method[index]`, rdy/call/arg/ret/resp_valid/resp
+  leaves), installs hooks on every cell bound to each
+  target, and mirrors the capture gate at tick/reset
+  start and on `traceEnable`/`traceSetRanges` changes.
+  Arg/ret leaves retain last captured values (x until
+  first capture); rdy guard faults dump x.
+- `fst.mjs` `FstWriter` is a faithful port of
+  fst-writer 0.3.2 as driven by
+  `trace_fst_filtered_inner`/`trace_sample`: header,
+  scope-sorted hierarchy (LZ4 via a port of lz4_flex
+  0.13.2 block compression), geometry, SignalBuffer
+  frame/dedup semantics, per-signal LZ4 value-change
+  sections, flush after 1024 samples or >8 MiB
+  buffered, header counts/end-time patched at finish.
+
+Verified 2026-12-29 on Nova rv64ui-p-jal (599 cycles,
+202,654 signals, 32,168 scopes): host FST 9,282,528 B
+vs rustc `nova_run --fst` 9,282,534 B; byte-identical
+except the header date string and the zlib time-table
+encoding (Node zlib level 3, 17 B, vs miniz_oxide
+level 3, 23 B; decompressed tables identical, section
+length differs accordingly). Header/hierarchy/geometry
+and all per-signal value-change data are byte-identical.
+Host run with trace ~69 s under Node liftoff (sampling
+202k leaves/cycle in JS dominates; typed release
+baseline 33 s). Remaining rustc: native C/ld host,
+stub statics/shims for the rustc-linked path,
+interface/declared-bind descriptor forms.
+
+### 13a: wasm local-reuse allocator fix (implemented)
+
+Root cause of the batch 12b forced-reuse `arith`
+failure: a definition with no uses has live interval
+`[p, p]`, so linear scan expired it at its own start
+point and assigned its local to a sibling definition
+at the same point. Unused definitions are still
+written — block-param parallel copy writes params in
+order, multi-result stores write every result — so
+in `__cl_u128_div` two unused exit-block params
+shared the used result param's local and clobbered
+it after it was written. Fix: every interval is
+extended to at least `[p, p+1]`, so a definition
+never shares with a same-point sibling or a value
+live through that point; reuse of a dying argument's
+local by an instruction result and of a branch
+argument's local by a block param (staged parallel
+copy) remain allowed. `RATCHET_WASM_LOCAL_REUSE`
+now also accepts a name substring to force reuse for
+matching functions only, and
+`RATCHET_WASM_REUSE_VERIFY=1` runs a brute-force
+interference check (live pairs, result vs live-after,
+param vs live-in/param) over the assignment.
+
+Verified 2026-12-29: forced reuse
+(`RATCHET_WASM_LOCAL_REUSE=1`) wasm differential
+9/9 pass (was 8/9; `arith` image diff 29 B -> 0),
+no interference conflicts on `arith`.
+
+### 13b: native C/ld host (implemented)
+
+Native twin of the 12b/12c JS host. With
+`RATCHET_FRONTEND_C_HOST=1` (or
+`RATCHET_FRONTEND_NO_STUB=1`) native emit also writes
+`descriptors.c` next to the model objects
+(`chost.rs`): the layout word table finalized in the
+frontend, descriptor tables (fields, caller fields,
+methods, actions, probes, trace sections, contracts
+when present) as C data with direct trampoline/method
+function pointers, format-shim definitions forwarding
+to the host formatter, plain-method table, type-layout
+table (key -> size/align/field offsets, for drivers),
+and the fault table. Summary refs are decoded at emit
+time into structured `ClSummaryRef` arrays. The host
+proper is plain C in `frontend/host/`
+(`ratchet-host.h/.c`, `elab.h/.c`, `fst.h/.c`):
+zeroing allocator with live-pointer set, add_named /
+bind / bind_latency / bind_declared / bind_contract /
+declare_external, elaborate (full elab.mjs port),
+tick / tick_reset / tick_with_ctx, probe forces and
+sampling, latency advance/clear, Rust `format!`
+subset, and FST trace with native capture hooks
+(same ctx ABI as the compiled wasm hooks; installed
+in binding entries, gate refreshed per tick). Plain
+methods keep the always-present self slot (NULL for
+associated functions), matching codegen and the JS
+host. `frontend/host/nova-run.c` mirrors
+`nova-run.mjs`. Link is `cc`/`ld` only plus `-lz -lm`;
+no rustc, no stub crate in the loop. The sidecar
+plain-method list now excludes generic-base and
+fallback methods (not compiled objects; mirrors
+`method_decl_items`) — previously it named 133
+symbols no object defines, invisible to the JS host
+which only calls named TB methods.
+
+Verified 2026-12-29 on Nova `2a6896b`: emit 33 s,
+3,890 objects, 4,626 defined symbols, exactly the
+14 host imports undefined, `descriptors.c` 8.3 MB;
+cc link 9.4 s, binary 26 MB. riscv-tests
+rv64ui-p-{add,addi,sub,lw,sw,beq,jal,sll} 8/8 PASS
+with exit/cycles/insts matching the rustc/JS
+baseline (add 1243 cycles/470 insts, jal 599/94),
+registers dumped. FST on jal: 9,282,528 B, exactly
+the JS host size (typed baseline 9,282,534 B;
+difference is header date + zlib time-table
+encoding, as in 12c); trace run 20.7 s vs ~69 s JS.
+Remaining rustc at 13b: stub crate still emitted by
+default, interface/declared-bind lowering, probes
+in the stub descriptor gate — addressed in 13d/13e.
+
+### 13d: interfaces/declared binds + probes gate (implemented)
+
+`bind_declared` and `bind_contract` lower to generic
+host imports `__cl_host_bind_declared` /
+`__cl_host_bind_contract`, same argument shape as
+`__cl_host_bind` with the declared/contract info
+encoded in the key-string slot (declared:
+`set=a,b;consume=c;payload=d;reads=e`, statically
+parsed from the `DeclaredSummary` builder chain;
+contract: `Interface|method|k=v,k=v`, the unique
+interface contract matching the bound method —
+ambiguous/absent is an honest fallback). All three
+hosts record it: C and JS hosts parse into the bind
+record and pass it to elaboration (caller fields and
+externals; JS previously passed nulls), the stub
+shim records it on the caller cell via
+`__cl_set_caller_declared` / `__cl_set_caller_contract`
+(method-name check at bind time; summary-bound check
+at elaboration, as typed elaboration re-checks).
+Descriptor JSON now carries per-component
+`contracts` (implements side), consumed by
+`descriptors.c` and the JS host (previously
+componentsByName only). Probes/contracts are no
+longer wiring/completeness exclusions:
+`host_wiring_comp` and descriptor `complete` accept
+them (probe trampolines + contract tables are host
+content); the stub raw-registration gate still
+excludes probes (typed arms serve there, raw
+registration has no probe table form).
+`ContractCaller<M>` dispatch resolves to
+`Caller<Arg, Ret>` from the interface trait, its
+canonical layout is 16/8, and `cl_new` constructs
+probe cells (`Probe::__cl_new` lowering: two zeroed
+Rc cells via the host allocator).
+
+Verified 2026-12-29: fixture model (interface +
+implements + probe + bind_contract + bind_declared,
+NO_STUB native + C host) elaborates, ticks, total
+42 as typed; declared-not-superset and
+contract-bound-exceeded variants are rejected at
+elaborate. Schedule differential 12/12 (contract +
+declared cases), registration differential 0
+mismatches (8 contracts), summary differential 0
+mismatches.
+
+### 13e: stub optional — NO_STUB emit (implemented)
+
+`RATCHET_FRONTEND_NO_STUB=1` native emit produces
+objects + `descriptors.c` + `objects.rsp` only: no
+stub render, no Cargo.toml/build.rs/tests, no
+src/tests dirs. The manifest records the C-host
+generated set and the frontend version stamp
+includes the C_HOST/NO_STUB mode, so manifest
+fast-path and mode switches in one out dir stay
+exact. Default emit is unchanged (stub crate for
+the rustc-linked path).
+
+Verified 2026-12-29 on Nova `2a6896b`: NO_STUB emit
+22 s (vs 33 s with stub), 3,890 objects +
+descriptors.c only; cc/ld link with the C host,
+riscv-tests add/jal PASS with baseline
+cycles/insts (full 8/8 + FST in 13b). Remaining
+rustc share: the default stub path itself (typed
+fallback arms for incomplete descriptors, per-bind
+shims when the generic gate fails), and models
+whose plain methods fall back. Complete models
+need no rustc at build or run time.
+
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

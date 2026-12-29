@@ -38,6 +38,7 @@ static DESC: RawCompDesc = RawCompDesc {
     name: "Counter",
     mangled: "Counter",
     synth: "none",
+    instance_size: 0,
     fields: &[],
     actions: &[RawActionDesc {
         name: "inc",
@@ -54,6 +55,7 @@ static DESC: RawCompDesc = RawCompDesc {
     auto_commit_fn: None,
     clear_fn: None,
     probes: &[],
+    trace_fields: &[],
     fault_panic: None,
 };
 
