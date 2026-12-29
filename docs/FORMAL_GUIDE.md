@@ -2194,6 +2194,51 @@ policy is per layer (`ProbePolicy::Strip` default,
 byte-identical SV; `Ports`/`Bind` observe), keyed on the
 same layer name this ledger records.
 
+## Signoff bundle (`crate::signoff`)
+
+One consolidated artifact instead of verdicts scattered
+across reports and prose: every obligation with class,
+verdict, engine legs and proof-cache provenance; the
+assumption / axiom / fairness / declassification /
+exclusion ledger with owners and the obligations each
+entry conditions; and the Unknown / failed / refused
+census. Adapters fold existing reports in
+(`add_ic3`/`add_cegar`/`add_parametric`/`add_info_flow`/
+`add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
+`add_fault`/`add_coverage`/`add_contract`), ledgering the
+assumptions those reports name automatically. Bounded-only
+verdicts (mutation kill, fault class, bounded
+noninterference) and axiom-assumed ensures stay distinct
+from `Proven`, never folded in.
+
+Status rollup: `Blocked` (any failed/Unknown/refused
+obligation, refused ledger entry, invalid or empty
+bundle), `Conditional` (signoff-ready modulo named ledger
+entries, exclusions, or bounded verdicts), `Clean` (all
+proven, ledger empty or fully discharged).
+`merge_signoff_bundles` consolidates runs: identical
+entries merge, a conflicting verdict for one obligation
+refuses by name. Duplicate obligations, ownerless ledger
+entries, and reasonless exclusions refuse by name at
+insertion; dangling ledger references fail `validate()`.
+
+```rust
+let mut bundle = SignoffBundle::new("release");
+bundle.add_ic3("count-safety", &ic3_report);
+bundle.add_exclusion("legacy-pair", "owner",
+    "no original-form SV authored yet");
+assert!(bundle.signoff_ready(), "{}", bundle.summary());
+let json = bundle.to_json(); // schema ratchet.signoff/1
+let render = bundle.render();
+```
+
+`render()` is the human artifact (status, census,
+obligation and ledger tables, proof-cache stats when
+`set_proof_cache` was called); `to_json()` /
+`export_json_to` is the machine artifact. The bundle is
+data: it records verdicts other routes discharged, it
+does not discharge anything itself.
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently

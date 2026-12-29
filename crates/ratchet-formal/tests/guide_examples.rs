@@ -1485,3 +1485,26 @@ fn guide_float_example() {
     let report = prove_fp(&[], &goal).unwrap();
     assert!(report.proven(), "{}", report.summary());
 }
+
+#[test]
+fn guide_signoff_example() {
+    // docs/FORMAL_GUIDE.md "Signoff bundle": fold a proven
+    // obligation plus a named exclusion into one artifact.
+    use ratchet_formal::signoff::{
+        SignoffBundle, SignoffObligation, SignoffObligationStatus, SignoffStatus,
+    };
+    let mut bundle = SignoffBundle::new("release");
+    bundle.add_obligation(SignoffObligation::new(
+        "count-safety",
+        "ic3",
+        SignoffObligationStatus::Proven,
+        "ic3 proven",
+    ));
+    bundle.add_exclusion("legacy-pair", "owner", "no original-form SV authored yet");
+    assert!(bundle.signoff_ready(), "{}", bundle.summary());
+    assert_eq!(bundle.status(), SignoffStatus::Conditional);
+    let json = bundle.to_json();
+    assert!(json.contains("ratchet.signoff/1"), "{json}");
+    let render = bundle.render();
+    assert!(render.contains("legacy-pair"), "{render}");
+}
