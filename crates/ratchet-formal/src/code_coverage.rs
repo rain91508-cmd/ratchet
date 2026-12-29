@@ -30,11 +30,25 @@
 //!     number of distinct independence pattern pairs
 //!     observed; reports carry the sampled pattern sets, so
 //!     merging runs recomputes pairs over the union and
-//!     equals a single collector exactly. Masking MC/DC is
-//!     not claimed: a
-//!     coupled condition that can only show independence
-//!     under masking stays uncovered here, as does one
-//!     whose independence pattern is unreachable;
+//!     equals a single collector exactly;
+//!   - mcdc-masking: masking MC/DC independence of every
+//!     atomic condition occurrence in a maximal boolean
+//!     decision tree (`and` / `or` / `implies` / `not`
+//!     not nested under another boolean operator). Hit
+//!     when two sampled evaluations of the decision differ
+//!     in that condition and in outcome, and the condition
+//!     is decisive in both evaluations (flipping only it
+//!     flips the outcome each time) -- other conditions
+//!     may differ where they do not decide the outcome,
+//!     which is what lets coupled conditions (e.g. `x > 0`
+//!     and `x <= 0` in one decision) show independence
+//!     that unique-cause cannot. Count, witnesses, pattern
+//!     carriage, and merge recomputation mirror `mcdc`;
+//!     reports also carry the decision-tree structure so
+//!     merge can recompute decisiveness. A condition that
+//!     is masked in every sampled evaluation, or whose
+//!     independence evaluations are unreachable, stays
+//!     uncovered;
 //!   - toggle: per-bit 0->1 and 1->0 transitions of state,
 //!     input, and output signals between consecutive
 //!     sampled ticks (Bool and bitvector signals; Int and
@@ -84,6 +98,7 @@ pub enum CodeCoverageKind {
     Branch,
     Condition,
     McDc,
+    McDcMasking,
     Toggle,
     FsmState,
     FsmTransition,
@@ -97,6 +112,7 @@ impl CodeCoverageKind {
             CodeCoverageKind::Branch => "branch",
             CodeCoverageKind::Condition => "condition",
             CodeCoverageKind::McDc => "mcdc",
+            CodeCoverageKind::McDcMasking => "mcdc-masking",
             CodeCoverageKind::Toggle => "toggle",
             CodeCoverageKind::FsmState => "fsm-state",
             CodeCoverageKind::FsmTransition => "fsm-transition",
@@ -109,6 +125,7 @@ impl CodeCoverageKind {
             CodeCoverageKind::Branch,
             CodeCoverageKind::Condition,
             CodeCoverageKind::McDc,
+            CodeCoverageKind::McDcMasking,
             CodeCoverageKind::Toggle,
             CodeCoverageKind::FsmState,
             CodeCoverageKind::FsmTransition,
@@ -197,6 +214,11 @@ pub struct CodeCoverageReport {
     /// `mcdc:{site}:{path}`. Carried so merging runs
     /// recomputes independence pairs over the union.
     pub mcdc_patterns: BTreeMap<String, McDcDecisionPatterns>,
+    /// Sampled atomic-condition patterns per masking
+    /// MC/DC decision, keyed `mcdc-masking:{site}:{path}`,
+    /// with the decision-tree structure needed to
+    /// recompute decisiveness on merge.
+    pub mcdc_masking_patterns: BTreeMap<String, McDcMaskingDecisionPatterns>,
 }
 
 /// Sampled patterns of one MC/DC decision.
@@ -204,6 +226,17 @@ pub struct CodeCoverageReport {
 pub struct McDcDecisionPatterns {
     /// `and`, `or`, or `implies`.
     pub op: String,
+    pub patterns: Vec<Vec<bool>>,
+}
+
+/// Sampled patterns of one masking MC/DC decision: the
+/// decision-tree structure over atomic conditions
+/// `c0`, `c1`, ... in occurrence order (e.g.
+/// `or(and(c0,c1),and(c2,c3))`), and the distinct sampled
+/// atomic-condition vectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McDcMaskingDecisionPatterns {
+    pub structure: String,
     pub patterns: Vec<Vec<bool>>,
 }
 
@@ -319,6 +352,37 @@ impl CodeCoverageReport {
                         });
                         break;
                     }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.point_id.cmp(&b.point_id));
+        out
+    }
+    /// First masking independence witness per hit
+    /// mcdc-masking point, in point-id order, derived
+    /// from the pattern sets and decision structures.
+    /// A malformed structure yields no witness for that
+    /// decision (merge refuses it by name instead).
+    pub fn mcdc_masking_witnesses(&self) -> Vec<McDcMaskingWitness> {
+        let mut out = Vec::new();
+        for (key, decision) in &self.mcdc_masking_patterns {
+            let Some(tree) = MaskTree::parse(&decision.structure) else {
+                continue;
+            };
+            let width = decision.patterns.first().map_or(0, |p| p.len());
+            if !tree.conditions_exact(width) {
+                continue;
+            }
+            for i in 0..width {
+                if let Some((with_true, with_false)) =
+                    masking_witness(&tree, &decision.patterns, i)
+                {
+                    out.push(McDcMaskingWitness {
+                        point_id: format!("{key}:cond{i}"),
+                        condition: i,
+                        pattern_with_true: with_true,
+                        pattern_with_false: with_false,
+                    });
                 }
             }
         }
@@ -457,6 +521,30 @@ impl CodeCoverageReport {
             }
             out.push_str("]}");
         }
+        out.push_str("},\"mcdcMaskingPatterns\":{");
+        for (i, (key, decision)) in self.mcdc_masking_patterns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_escape(key, &mut out);
+            out.push_str(":{\"structure\":");
+            json_escape(&decision.structure, &mut out);
+            out.push_str(",\"patterns\":[");
+            for (j, pattern) in decision.patterns.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                for (k, bit) in pattern.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(if *bit { "true" } else { "false" });
+                }
+                out.push(']');
+            }
+            out.push_str("]}");
+        }
         out.push_str("},\"excluded\":[");
         for (i, e) in self.excluded.iter().enumerate() {
             if i > 0 {
@@ -501,7 +589,7 @@ impl CodeCoverageReport {
             "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
             xml_attr(&self.design)
         ));
-        let sections: [(CodeCoverageKind, &str, &str); 8] = [
+        let sections: [(CodeCoverageKind, &str, &str); 9] = [
             (
                 CodeCoverageKind::Statement,
                 "statementCoverage",
@@ -517,6 +605,13 @@ impl CodeCoverageReport {
             // the ratchet_id distinguishes it from operand
             // outcome bins.
             (CodeCoverageKind::McDc, "conditionCoverage", "conditionBin"),
+            // Masking MC/DC rides conditionCoverage too;
+            // the ratchet_id distinguishes it.
+            (
+                CodeCoverageKind::McDcMasking,
+                "conditionCoverage",
+                "conditionBin",
+            ),
             (CodeCoverageKind::Toggle, "toggleCoverage", "toggleBin"),
             (CodeCoverageKind::FsmState, "fsmCoverage", "fsmState"),
             (
@@ -603,7 +698,8 @@ impl CodeCoverageReport {
 
 /// Merge runs over the identical census: counts and samples
 /// sum, `enabled` is true when any run collected. MC/DC
-/// pattern sets union and pair counts recompute over the
+/// (unique-cause and masking) pattern sets union and pair
+/// counts recompute over the
 /// union, so a merged report equals one collector that
 /// sampled every run. Design,
 /// point set, or exclusion mismatch refuses by name --
@@ -653,6 +749,29 @@ pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCo
                 }
             }
         }
+        for (key, decision) in &r.mcdc_masking_patterns {
+            match merged.mcdc_masking_patterns.get_mut(key) {
+                Some(existing) => {
+                    if existing.structure != decision.structure {
+                        return refused(format!(
+                            "code coverage merge: masking MC/DC decision `{key}` structure mismatch (`{}` vs `{}`)",
+                            existing.structure, decision.structure
+                        ));
+                    }
+                    for pattern in &decision.patterns {
+                        if !existing.patterns.contains(pattern) {
+                            existing.patterns.push(pattern.clone());
+                        }
+                    }
+                    existing.patterns.sort();
+                }
+                None => {
+                    merged
+                        .mcdc_masking_patterns
+                        .insert(key.clone(), decision.clone());
+                }
+            }
+        }
     }
     // Recompute MC/DC pair counts over the unioned patterns
     // (the summed counts above would miss pairs split
@@ -689,6 +808,46 @@ pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCo
                 }
             }
             let id = format!("{key}:op{i}");
+            if let Some(point) = merged.points.iter_mut().find(|p| p.id == id) {
+                point.count = pairs;
+            }
+        }
+    }
+    // Same recomputation for masking MC/DC over the
+    // unioned atomic-condition patterns; a malformed
+    // structure or a pattern whose width disagrees with
+    // the structure refuses by name.
+    for point in merged.points.iter_mut() {
+        if point.kind == CodeCoverageKind::McDcMasking {
+            point.count = 0;
+        }
+    }
+    let masking: Vec<(String, McDcMaskingDecisionPatterns)> = merged
+        .mcdc_masking_patterns
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (key, decision) in &masking {
+        let Some(tree) = MaskTree::parse(&decision.structure) else {
+            return refused(format!(
+                "code coverage merge: masking MC/DC decision `{key}` has malformed structure `{}`",
+                decision.structure
+            ));
+        };
+        let width = tree.condition_count();
+        if !tree.conditions_exact(width)
+            || decision.patterns.iter().any(|p| p.len() != width)
+        {
+            return refused(format!(
+                "code coverage merge: masking MC/DC decision `{key}` structure `{}` disagrees with its pattern width",
+                decision.structure
+            ));
+        }
+        for (i, pairs) in masking_pair_counts(&tree, &decision.patterns)
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("{key}:cond{i}");
             if let Some(point) = merged.points.iter_mut().find(|p| p.id == id) {
                 point.count = pairs;
             }
@@ -765,6 +924,19 @@ pub struct McDcWitness {
     pub pattern_with_false: Vec<bool>,
 }
 
+/// First masking MC/DC independence witness for one atomic
+/// condition occurrence: the two sampled condition vectors
+/// of its decision, differing in that condition (other
+/// conditions may differ where masked) with opposite
+/// decision outcomes and the condition decisive in both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McDcMaskingWitness {
+    pub point_id: String,
+    pub condition: usize,
+    pub pattern_with_true: Vec<bool>,
+    pub pattern_with_false: Vec<bool>,
+}
+
 /// Code-coverage collector bound to one transition system
 /// census.
 pub struct CodeCoverage {
@@ -783,6 +955,12 @@ pub struct CodeCoverage {
     /// is two evaluations, not a continuity claim.
     mcdc_patterns: BTreeMap<String, (DecisionOp, BTreeSet<Vec<bool>>)>,
     mcdc_witnesses: BTreeMap<String, McDcWitness>,
+    /// Distinct sampled atomic-condition vectors per
+    /// maximal decision tree, keyed
+    /// `mcdc-masking:{site}:{path}`. Same persistence as
+    /// `mcdc_patterns`.
+    mcdc_masking_patterns: BTreeMap<String, (MaskTree, BTreeSet<Vec<bool>>)>,
+    mcdc_masking_witnesses: BTreeMap<String, McDcMaskingWitness>,
     /// Previous tick's toggle signal values, keyed
     /// `category:name`. Cleared by `begin_run` and by
     /// turning collection off, so a discontinuity never
@@ -948,7 +1126,7 @@ impl CodeCoverage {
                 site.clone(),
                 *span,
             )?;
-            census_expr(site, e, "root", *span, &mut points, &mut add)?;
+            census_expr(site, e, "root", *span, false, &mut points, &mut add)?;
         }
         // Source-span attribution census, never silent.
         match source_map {
@@ -1151,6 +1329,8 @@ impl CodeCoverage {
             enabled: true,
             mcdc_patterns: BTreeMap::new(),
             mcdc_witnesses: BTreeMap::new(),
+            mcdc_masking_patterns: BTreeMap::new(),
+            mcdc_masking_witnesses: BTreeMap::new(),
             prev: BTreeMap::new(),
         })
     }
@@ -1182,6 +1362,11 @@ impl CodeCoverage {
     /// point-id order.
     pub fn mcdc_witnesses(&self) -> Vec<McDcWitness> {
         self.mcdc_witnesses.values().cloned().collect()
+    }
+    /// First masking independence witness per hit
+    /// mcdc-masking point, in point-id order.
+    pub fn mcdc_masking_witnesses(&self) -> Vec<McDcMaskingWitness> {
+        self.mcdc_masking_witnesses.values().cloned().collect()
     }
 
     /// Record one reached decision evaluation for MC/DC.
@@ -1228,6 +1413,55 @@ impl CodeCoverage {
                 });
         }
     }
+    /// Record one reached maximal-decision evaluation for
+    /// masking MC/DC. A repeated condition vector adds
+    /// nothing; a new vector pairs with each already-seen
+    /// vector that forms a masking independence pair for
+    /// some condition.
+    fn record_mcdc_masking(
+        &mut self,
+        site: &str,
+        path: &str,
+        tree: MaskTree,
+        pattern: Vec<bool>,
+    ) {
+        let key = format!("mcdc-masking:{site}:{path}");
+        let entry = self
+            .mcdc_masking_patterns
+            .entry(key.clone())
+            .or_insert_with(|| (tree.clone(), BTreeSet::new()));
+        if entry.1.contains(&pattern) {
+            return;
+        }
+        let mut hits: Vec<(usize, Vec<bool>)> = Vec::new();
+        for seen in &entry.1 {
+            for i in 0..pattern.len() {
+                if is_masking_pair(&tree, &pattern, seen, i) {
+                    hits.push((i, seen.clone()));
+                }
+            }
+        }
+        entry.1.insert(pattern.clone());
+        for (i, other) in hits {
+            let point_id = format!("{key}:cond{i}");
+            self.bump(&point_id);
+            self.mcdc_masking_witnesses
+                .entry(point_id.clone())
+                .or_insert_with(|| {
+                    let (pattern_with_true, pattern_with_false) = if pattern[i] {
+                        (pattern.clone(), other)
+                    } else {
+                        (other, pattern.clone())
+                    };
+                    McDcMaskingWitness {
+                        point_id,
+                        condition: i,
+                        pattern_with_true,
+                        pattern_with_false,
+                    }
+                });
+        }
+    }
     pub fn report(&self) -> CodeCoverageReport {
         CodeCoverageReport {
             design: self.ts.name.clone(),
@@ -1244,6 +1478,19 @@ impl CodeCoverage {
                         key.clone(),
                         McDcDecisionPatterns {
                             op: op.name().to_string(),
+                            patterns: patterns.iter().cloned().collect(),
+                        },
+                    )
+                })
+                .collect(),
+            mcdc_masking_patterns: self
+                .mcdc_masking_patterns
+                .iter()
+                .map(|(key, (tree, patterns))| {
+                    (
+                        key.clone(),
+                        McDcMaskingDecisionPatterns {
+                            structure: tree.encode(),
                             patterns: patterns.iter().cloned().collect(),
                         },
                     )
@@ -1321,7 +1568,7 @@ impl CodeCoverage {
         for (target, expr) in &step {
             if self.enabled {
                 self.bump(&format!("statement:step:{target}"));
-                self.instrument(&format!("step:{target}"), expr, "root", &env);
+                self.instrument(&format!("step:{target}"), expr, "root", &env, false);
             }
             let value = expr.eval(&env);
             env.insert(target.clone(), value);
@@ -1331,7 +1578,7 @@ impl CodeCoverage {
         for (name, expr) in &next_sites {
             if self.enabled {
                 self.bump(&format!("statement:next:{name}"));
-                self.instrument(&format!("next:{name}"), expr, "root", &env);
+                self.instrument(&format!("next:{name}"), expr, "root", &env, false);
             }
             next.insert(name.clone(), expr.eval(&env));
         }
@@ -1340,7 +1587,7 @@ impl CodeCoverage {
         for (name, expr) in &output_sites {
             if self.enabled {
                 self.bump(&format!("statement:output:{name}"));
-                self.instrument(&format!("output:{name}"), expr, "root", &env);
+                self.instrument(&format!("output:{name}"), expr, "root", &env, false);
             }
             outputs.insert(name.clone(), expr.eval(&env));
         }
@@ -1408,20 +1655,35 @@ impl CodeCoverage {
     /// one design expression under `env`. Values come from
     /// `Expr::eval` itself, so instrumentation cannot
     /// diverge from concrete semantics.
-    fn instrument(&mut self, site: &str, expr: &Expr, path: &str, env: &BTreeMap<String, u128>) {
+    /// `in_decision` is true inside a maximal boolean
+    /// decision tree already recorded for masking MC/DC;
+    /// crossing a non-boolean node (ite, comparison, ...)
+    /// resets it, so a decision nested there is its own
+    /// maximal tree.
+    fn instrument(
+        &mut self,
+        site: &str,
+        expr: &Expr,
+        path: &str,
+        env: &BTreeMap<String, u128>,
+        in_decision: bool,
+    ) {
         match expr {
             Expr::Ite(cond, then, els) => {
                 let taken = cond.eval(env) != 0;
                 let arm = if taken { "then" } else { "else" };
                 self.bump(&format!("branch:{site}:{path}:{arm}"));
-                self.instrument(site, cond, &child(path, 0), env);
+                self.instrument(site, cond, &child(path, 0), env, false);
                 if taken {
-                    self.instrument(site, then, &child(path, 1), env);
+                    self.instrument(site, then, &child(path, 1), env, false);
                 } else {
-                    self.instrument(site, els, &child(path, 2), env);
+                    self.instrument(site, els, &child(path, 2), env, false);
                 }
             }
             Expr::And(operands) | Expr::Or(operands) => {
+                if !in_decision {
+                    self.record_masking_decision(site, path, expr, env);
+                }
                 let op = if matches!(expr, Expr::And(_)) {
                     DecisionOp::And
                 } else {
@@ -1431,11 +1693,14 @@ impl CodeCoverage {
                 for (i, operand) in operands.iter().enumerate() {
                     let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
-                    self.instrument(site, operand, &child(path, i), env);
+                    self.instrument(site, operand, &child(path, i), env, true);
                 }
                 self.record_mcdc(site, path, op, pattern);
             }
             Expr::Implies(a, b) => {
+                if !in_decision {
+                    self.record_masking_decision(site, path, expr, env);
+                }
                 let pattern: Vec<bool> = [a.as_ref(), b.as_ref()]
                     .iter()
                     .map(|o| o.eval(env) != 0)
@@ -1443,16 +1708,45 @@ impl CodeCoverage {
                 for (i, operand) in [a.as_ref(), b.as_ref()].iter().enumerate() {
                     let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
-                    self.instrument(site, operand, &child(path, i), env);
+                    self.instrument(site, operand, &child(path, i), env, true);
                 }
                 self.record_mcdc(site, path, DecisionOp::Implies, pattern);
             }
+            Expr::Not(a) => {
+                let decision = !in_decision && contains_decision(expr);
+                if decision {
+                    self.record_masking_decision(site, path, expr, env);
+                }
+                self.instrument(
+                    site,
+                    a,
+                    &child(path, 0),
+                    env,
+                    in_decision || decision,
+                );
+            }
             _ => {
                 for (i, sub) in children(expr).iter().enumerate() {
-                    self.instrument(site, sub, &child(path, i), env);
+                    self.instrument(site, sub, &child(path, i), env, false);
                 }
             }
         }
+    }
+
+    /// Evaluate the atomic conditions of one maximal
+    /// decision tree and record the vector for masking
+    /// MC/DC. Values come from `Expr::eval` itself.
+    fn record_masking_decision(
+        &mut self,
+        site: &str,
+        path: &str,
+        expr: &Expr,
+        env: &BTreeMap<String, u128>,
+    ) {
+        let mut conditions: Vec<&Expr> = Vec::new();
+        let tree = masking_tree(expr, &mut conditions);
+        let pattern: Vec<bool> = conditions.iter().map(|c| c.eval(env) != 0).collect();
+        self.record_mcdc_masking(site, path, tree, pattern);
     }
 }
 
@@ -1522,6 +1816,7 @@ fn census_expr(
     expr: &Expr,
     path: &str,
     span: Option<SourceSpan>,
+    in_decision: bool,
     points: &mut Vec<CodeCoveragePoint>,
     add: &mut dyn FnMut(
         &mut Vec<CodeCoveragePoint>,
@@ -1531,6 +1826,27 @@ fn census_expr(
         Option<SourceSpan>,
     ) -> Res<()>,
 ) -> Res<()> {
+    // Masking MC/DC points: one per atomic condition
+    // occurrence of a maximal boolean decision tree.
+    let maximal = !in_decision
+        && match expr {
+            Expr::And(_) | Expr::Or(_) | Expr::Implies(_, _) => true,
+            Expr::Not(_) => contains_decision(expr),
+            _ => false,
+        };
+    if maximal {
+        let mut conditions: Vec<&Expr> = Vec::new();
+        masking_tree(expr, &mut conditions);
+        for k in 0..conditions.len() {
+            add(
+                points,
+                CodeCoverageKind::McDcMasking,
+                format!("mcdc-masking:{site}:{path}:cond{k}"),
+                format!("{site} mcdc-masking@{path} cond{k} independence"),
+                span,
+            )?;
+        }
+    }
     match expr {
         Expr::Ite(_, _, _) => {
             for arm in ["then", "else"] {
@@ -1585,10 +1901,263 @@ fn census_expr(
         }
         _ => {}
     }
+    let child_in_decision = match expr {
+        Expr::And(_) | Expr::Or(_) | Expr::Implies(_, _) => true,
+        Expr::Not(_) => in_decision || maximal,
+        _ => false,
+    };
     for (i, sub) in children(expr).iter().enumerate() {
-        census_expr(site, sub, &child(path, i), span, points, add)?;
+        census_expr(
+            site,
+            sub,
+            &child(path, i),
+            span,
+            child_in_decision,
+            points,
+            add,
+        )?;
     }
     Ok(())
+}
+
+/// Whether a boolean tree (through `not` only) contains a
+/// decision operator. An atomic condition such as a
+/// comparison stops the search: a decision inside it is
+/// its own maximal tree.
+fn contains_decision(expr: &Expr) -> bool {
+    match expr {
+        Expr::And(_) | Expr::Or(_) | Expr::Implies(_, _) => true,
+        Expr::Not(a) => contains_decision(a),
+        _ => false,
+    }
+}
+
+/// Decision-tree shape over atomic condition occurrences
+/// `c0`, `c1`, ... in traversal order, for masking MC/DC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MaskTree {
+    Cond(usize),
+    Not(Box<MaskTree>),
+    And(Vec<MaskTree>),
+    Or(Vec<MaskTree>),
+    Implies(Box<MaskTree>, Box<MaskTree>),
+}
+
+impl MaskTree {
+    fn outcome(&self, pattern: &[bool]) -> bool {
+        match self {
+            MaskTree::Cond(i) => pattern[*i],
+            MaskTree::Not(a) => !a.outcome(pattern),
+            MaskTree::And(v) => v.iter().all(|t| t.outcome(pattern)),
+            MaskTree::Or(v) => v.iter().any(|t| t.outcome(pattern)),
+            MaskTree::Implies(a, b) => !a.outcome(pattern) || b.outcome(pattern),
+        }
+    }
+    /// Condition `i` is decisive (unmasked) in `pattern`
+    /// when flipping only it flips the decision outcome:
+    /// the boolean difference at that evaluation.
+    fn decisive(&self, pattern: &[bool], i: usize) -> bool {
+        let mut flipped = pattern.to_vec();
+        flipped[i] = !flipped[i];
+        self.outcome(pattern) != self.outcome(&flipped)
+    }
+    fn condition_count(&self) -> usize {
+        match self {
+            MaskTree::Cond(_) => 1,
+            MaskTree::Not(a) => a.condition_count(),
+            MaskTree::And(v) | MaskTree::Or(v) => {
+                v.iter().map(|t| t.condition_count()).sum()
+            }
+            MaskTree::Implies(a, b) => a.condition_count() + b.condition_count(),
+        }
+    }
+    /// The condition indices are exactly `0..width`, each
+    /// once -- the shape the collector generates.
+    fn conditions_exact(&self, width: usize) -> bool {
+        fn collect(tree: &MaskTree, out: &mut Vec<usize>) {
+            match tree {
+                MaskTree::Cond(i) => out.push(*i),
+                MaskTree::Not(a) => collect(a, out),
+                MaskTree::And(v) | MaskTree::Or(v) => {
+                    for t in v {
+                        collect(t, out);
+                    }
+                }
+                MaskTree::Implies(a, b) => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        collect(self, &mut indices);
+        indices.sort_unstable();
+        indices == (0..width).collect::<Vec<_>>()
+    }
+    fn encode(&self) -> String {
+        match self {
+            MaskTree::Cond(i) => format!("c{i}"),
+            MaskTree::Not(a) => format!("not({})", a.encode()),
+            MaskTree::And(v) => format!(
+                "and({})",
+                v.iter().map(|t| t.encode()).collect::<Vec<_>>().join(",")
+            ),
+            MaskTree::Or(v) => format!(
+                "or({})",
+                v.iter().map(|t| t.encode()).collect::<Vec<_>>().join(",")
+            ),
+            MaskTree::Implies(a, b) => {
+                format!("implies({},{})", a.encode(), b.encode())
+            }
+        }
+    }
+    fn parse(text: &str) -> Option<MaskTree> {
+        fn parse_at(bytes: &[u8], pos: &mut usize) -> Option<MaskTree> {
+            let rest = &bytes[*pos..];
+            let take = |pos: &mut usize, word: &str| -> bool {
+                if bytes[*pos..].starts_with(word.as_bytes()) {
+                    *pos += word.len();
+                    true
+                } else {
+                    false
+                }
+            };
+            if take(pos, "not(") {
+                let a = parse_at(bytes, pos)?;
+                if !take(pos, ")") {
+                    return None;
+                }
+                Some(MaskTree::Not(Box::new(a)))
+            } else if take(pos, "and(") || take(pos, "or(") {
+                let is_and = rest.starts_with(b"and(");
+                let mut items = Vec::new();
+                if !take(pos, ")") {
+                    loop {
+                        items.push(parse_at(bytes, pos)?);
+                        if take(pos, ")") {
+                            break;
+                        }
+                        if !take(pos, ",") {
+                            return None;
+                        }
+                    }
+                }
+                Some(if is_and {
+                    MaskTree::And(items)
+                } else {
+                    MaskTree::Or(items)
+                })
+            } else if take(pos, "implies(") {
+                let a = parse_at(bytes, pos)?;
+                if !take(pos, ",") {
+                    return None;
+                }
+                let b = parse_at(bytes, pos)?;
+                if !take(pos, ")") {
+                    return None;
+                }
+                Some(MaskTree::Implies(Box::new(a), Box::new(b)))
+            } else if take(pos, "c") {
+                let start = *pos;
+                while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+                if start == *pos {
+                    return None;
+                }
+                let index: usize =
+                    std::str::from_utf8(&bytes[start..*pos]).ok()?.parse().ok()?;
+                Some(MaskTree::Cond(index))
+            } else {
+                None
+            }
+        }
+        let bytes = text.as_bytes();
+        let mut pos = 0;
+        let tree = parse_at(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(tree)
+    }
+}
+
+/// Split a maximal boolean decision tree into its shape
+/// and atomic condition occurrences in traversal order.
+/// Anything that is not `and` / `or` / `implies` / `not`
+/// is an atomic condition.
+fn masking_tree<'a>(expr: &'a Expr, conditions: &mut Vec<&'a Expr>) -> MaskTree {
+    match expr {
+        Expr::And(operands) => MaskTree::And(
+            operands
+                .iter()
+                .map(|o| masking_tree(o, conditions))
+                .collect(),
+        ),
+        Expr::Or(operands) => MaskTree::Or(
+            operands
+                .iter()
+                .map(|o| masking_tree(o, conditions))
+                .collect(),
+        ),
+        Expr::Implies(a, b) => MaskTree::Implies(
+            Box::new(masking_tree(a, conditions)),
+            Box::new(masking_tree(b, conditions)),
+        ),
+        Expr::Not(a) => MaskTree::Not(Box::new(masking_tree(a, conditions))),
+        _ => {
+            conditions.push(expr);
+            MaskTree::Cond(conditions.len() - 1)
+        }
+    }
+}
+
+/// Masking independence pair for condition `i`: the
+/// condition and the outcome both differ, and the
+/// condition is decisive in both evaluations. Other
+/// conditions may differ where masked.
+fn is_masking_pair(tree: &MaskTree, p: &[bool], q: &[bool], i: usize) -> bool {
+    p[i] != q[i]
+        && tree.outcome(p) != tree.outcome(q)
+        && tree.decisive(p, i)
+        && tree.decisive(q, i)
+}
+
+/// Distinct masking independence pair counts per
+/// condition over a pattern set.
+fn masking_pair_counts(tree: &MaskTree, patterns: &[Vec<bool>]) -> Vec<u64> {
+    let width = patterns.first().map_or(0, |p| p.len());
+    let mut counts = vec![0u64; width];
+    for (a, p) in patterns.iter().enumerate() {
+        for q in &patterns[a + 1..] {
+            for i in 0..width {
+                if is_masking_pair(tree, p, q, i) {
+                    counts[i] += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// First masking witness pair for condition `i`, oriented
+/// true/false, over a pattern set.
+fn masking_witness(
+    tree: &MaskTree,
+    patterns: &[Vec<bool>],
+    i: usize,
+) -> Option<(Vec<bool>, Vec<bool>)> {
+    for p in patterns {
+        if !p[i] {
+            continue;
+        }
+        for q in patterns {
+            if is_masking_pair(tree, p, q, i) {
+                return Some((p.clone(), q.clone()));
+            }
+        }
+    }
+    None
 }
 
 fn validate_expr(design: &str, site: &str, expr: &Expr, defined: &BTreeSet<String>) -> Res<()> {

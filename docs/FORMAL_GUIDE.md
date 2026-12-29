@@ -2185,8 +2185,18 @@ decision differ only in that operand and the outcome
 flips; the count is distinct independence pattern pairs
 observed, `mcdc_witnesses()` names the first pair per
 point, and reports carry the pattern sets so merging
-runs recomputes pairs over the union exactly; masking MC/DC is not
-claimed, so a coupled condition may stay uncovered); toggle = per-bit
+runs recomputes pairs over the union exactly);
+mcdc-masking = masking MC/DC independence of every
+atomic condition occurrence in a maximal boolean
+decision tree (hit when two sampled evaluations differ
+in that condition and in outcome and the condition is
+decisive in both -- flipping only it flips the outcome
+each time -- so other conditions may differ where
+masked, which covers coupled conditions such as
+`x > 0` and `x <= 0` in one decision that unique-cause
+cannot; count, `mcdc_masking_witnesses()`, pattern
+carriage with the decision-tree structure, and merge
+recomputation mirror mcdc); toggle = per-bit
 0->1 / 1->0 of state/input/output signals between
 consecutive sampled ticks; FSM = visited values and taken
 transitions of Bool / narrow-bitvector state
