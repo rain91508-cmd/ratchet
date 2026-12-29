@@ -551,7 +551,7 @@ pub fn ty_has_param(ty: &Ty) -> bool {
         Ty::StructInst(_, ts, cs) => {
             ts.iter().any(ty_has_param) || cs.iter().any(|c| matches!(c, ArrayLen::Param(_)))
         }
-        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        Ty::EnumInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(|c| matches!(c, ArrayLen::Param(_))),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => ty_has_param(a) || ty_has_param(r),
         Ty::HashMap(k, v) => ty_has_param(k) || ty_has_param(v),
         Ty::Result(a, b) => ty_has_param(a) || ty_has_param(b),
@@ -1552,9 +1552,10 @@ pub fn subst_ty(
             ts.iter().map(|t| subst_ty(t, type_map, const_map)).collect(),
             cs.iter().map(|c| subst_len(c, const_map)).collect(),
         ),
-        Ty::EnumInst(n, ts) => Ty::EnumInst(
+        Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
             n.clone(),
             ts.iter().map(|t| subst_ty(t, type_map, const_map)).collect(),
+            cs.iter().map(|c| subst_len(c, const_map)).collect(),
         ),
         Ty::Option(e) => Ty::Option(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Slice(e) => Ty::Slice(Box::new(subst_ty(e, type_map, const_map))),
@@ -1930,9 +1931,31 @@ fn struct_inst_parts(
 ) -> (String, String) {
     let mut key_parts: Vec<String> = ts.iter().map(|t| t.key()).collect();
     let mut rust_parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
-    for c in cs {
+    // Bool const params render as `true`/`false` in the
+    // rust name (a bare 0/1 is E0308 in the stub's
+    // concrete wrapper return type, Nova FrontendV2
+    // L2_ENABLE); the mangled key keeps the integer.
+    let bool_params: Vec<bool> = structs
+        .get(name)
+        .map(|sd| {
+            sd.generics
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    syn::GenericParam::Const(cp) => Some(
+                        matches!(&cp.ty, syn::Type::Path(tp) if tp.path.is_ident("bool")),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (i, c) in cs.iter().enumerate() {
         key_parts.push(c.key());
         rust_parts.push(match c {
+            ArrayLen::Const(v) if bool_params.get(i).copied().unwrap_or(false) => {
+                if *v != 0 { "true".to_string() } else { "false".to_string() }
+            }
             ArrayLen::Const(v) => v.to_string(),
             ArrayLen::Param(p) => p.clone(),
         });
@@ -2223,7 +2246,15 @@ fn specialize_generic_structs(
         for f in &fields {
             collect_struct_insts_ty(&f.ty, &mut work);
         }
-        let inst_rust_path = if let Some(orig) = structs.get(&name) {
+        // `name` may itself be module-qualified
+        // (`cl::pl2_cache::MSHREntry` for a name defined in
+        // more than one module); prefixing the defining
+        // module again duplicated the path
+        // (`crate::cl::pl2_cache::cl::pl2_cache::MSHREntry`)
+        // and broke the split stub layout crates.
+        let inst_rust_path = if rust_name.contains("::") {
+            format!("crate::{rust_name}")
+        } else if let Some(orig) = structs.get(&name) {
             if orig.rust_path.contains("::") {
                 let base = orig.rust_path.rsplit_once("::").map(|(p, _)| p.to_string()).unwrap_or_default();
                 format!("{base}::{}", rust_name)
@@ -2349,11 +2380,12 @@ fn rewrite_self_ty(ty: &Ty, original: &str, mangled: &str) -> Ty {
                 .collect(),
             cs.clone(),
         ),
-        Ty::EnumInst(n, ts) => Ty::EnumInst(
+        Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
             n.clone(),
             ts.iter()
                 .map(|t| rewrite_self_ty(t, original, mangled))
                 .collect(),
+            cs.clone(),
         ),
         Ty::Result(a, b) => Ty::Result(
             Box::new(rewrite_self_ty(a, original, mangled)),
@@ -5455,7 +5487,7 @@ fn parse_model_inner(
                     contains_handle(k) || contains_handle(v)
                 }
                 Ty::Tuple(es) => es.iter().any(contains_handle),
-                Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts, _) => {
                     ts.iter().any(contains_handle)
                 }
                 _ => false,
@@ -5559,12 +5591,13 @@ fn parse_model_inner(
                         .collect(),
                     cs.clone(),
                 ),
-                Ty::EnumInst(n, ts) => Ty::EnumInst(
+                Ty::EnumInst(n, ts, cs) => Ty::EnumInst(
                     n.clone(),
                     ts.iter()
                         .enumerate()
                         .map(|(i, t)| rewrite_handle_ty(t, arg(i), true, resolve))
                         .collect(),
+                    cs.clone(),
                 ),
                 _ => ty.clone(),
             }

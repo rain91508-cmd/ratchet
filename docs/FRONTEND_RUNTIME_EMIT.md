@@ -2698,31 +2698,46 @@ for the no-rustc hosts only (`RATCHET_FRONTEND_NO_STUB` /
 
 Verified 2026-12-29 on Nova `56d27ed` (this VM,
 ~1.5-CPU quota): core `emit-tree` 1,992 objects,
-0 fallbacks, clean 22.6 s / warm 0.03 s; TB stub
-`emit-tree-tb` 2,104 objects, 2 fallbacks (below),
-clean 15.8 s / warm 0.25 s; TB NO_STUB 4,617 objects,
-same 2 fallbacks, clean ~33 s, `cc` link ~32 s,
-38.7 MB binary, no rustc. riscv-tests sample 12/12
-PASS vs typed `nova_run --bpu-mode 1c-gshare` (the
-seeded default instantiation): exit/insts identical on
-all 12, cycles identical on the 9 `-p-` tests; the
-3 `-v-` tests run exactly +1,487 cycles vs typed
-(insts/exit identical; boot-sequence delta, root cause
-not yet isolated). FST on `rv64ui-p-jal`: NO_STUB
-9,888,473 B vs typed 9,883,083 B, same hierarchy;
-byte identity vs typed not claimed. Wasm TB:
-35,932,714 B, 5,586 defined, 21 imports, same
-2 fallbacks; JS-host execution OOMs in this VM
-(35 MB sidecar + module), unverified here.
-
-Remaining fallbacks (both unreferenced by TB entry
-methods; generic-enum inherent methods compiled
-unspecialized, `CompHandle<GshL1T<C, G, H>>` borrow
-field access): `L1CPredHandle::perf` and
-`L1CPredHandle::counter_count`. The Nova TB stub
-crate still does not compile under rustc (layout/
-lsq errors), as at 13f; NO_STUB/wasm are the verified
-execution paths for this Nova.
+0 fallbacks, clean 22.6 s / warm 0.03 s; TB NO_STUB
+4,619 objects, 0 fallbacks, no rustc. riscv-tests
+sample vs typed `nova_run --bpu-mode 1c-gshare` (the
+seeded default instantiation): `-p-` and `-v-` cycles
+and insts identical (e.g. `rv64ui-v-add` 27,983/6,667,
+`rv64uc-v-rvc` 54,041/14,296). The former +1,487-cycle
+`-v-` delta was a frontend literal-typing bug:
+`let mut pred_target = 0;` in the BPU defaulted to i32,
+truncating then sign-extending the branch target
+(0x8000_2920 -> 0xffff_ffff_8000_2920), so every taken
+prediction resteered to a sign-extended PC and
+re-squashed. Unsuffixed literal lets are now typed by
+later assignment/place evidence (deferred-let fixture).
+Alias `CompHandle<GshL1T<C, G, H>>` borrow resolves
+through the alias fixed arguments to the unique
+matching instantiation, so `L1CPredHandle::perf` /
+`counter_count` compile (alias-handle fixture); 0
+fallbacks native and wasm. Wasm TB: 35,907,403 B,
+5,588 defined, 21 imports, 0 fallbacks. JS-host
+execution still OOMs in this VM: sidecar parse + host
+construction + lazy `WebAssembly.compile` peak at
+~294 MB RSS, but execution-triggered Liftoff
+compilation of the 5,588-function module dies with
+V8 `Fatal process out of memory: Zone` even at
+`--max-cycles 10` with `--max-old-space-size=4096
+--no-wasm-tier-up --wasm-lazy-validation
+--wasm-num-compilation-tasks=1`; the JS host now drops
+sidecar sections (types/structs/enums/layout_fields/
+actions/consts, export tables) after layout-table
+construction. The Nova TB stub crate check improved
+from 77 errors across layouts/btb/pl2/l1d crates to
+51 errors confined to the TB crate itself: retained
+generic `O3CoreBareMetalTb` inherent-impl bodies mix
+canonical constructors/patterns with std-typed locals
+(E0308); layout, visibility (`pub(super)` widening),
+enum-impl, bool const-generic, duplicated module-path,
+and const-generic-enum layout-expr errors are fixed.
+NO_STUB is the verified execution path for this Nova;
+wasm execution is verified only at differential-fixture
+scale here.
 
 ## Phased plan
 
