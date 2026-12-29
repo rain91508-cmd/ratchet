@@ -992,3 +992,17 @@ fn guide_mutation_example() {
     assert!(report.summary().contains("mutation score"));
     assert_eq!(report.assumptions, vec!["no_reset".to_string()]);
 }
+
+#[test]
+fn guide_protocol_example() {
+    // docs/FORMAL_GUIDE.md protocol packs paragraph.
+    use ratchet_formal::protocol::{ready_valid, ReadyValid};
+    let pack = ready_valid(&ReadyValid {
+        prefix: "in".into(), valid: "in_valid".into(),
+        ready: "in_ready".into(), data: Some("in_data".into()),
+        reset: Some("reset".into()), ..Default::default()
+    }).unwrap();
+    assert!(pack.names().contains(&"in.data_stable_until_ready".to_string()));
+    assert_eq!(pack.covers().len(), 2);
+    assert!(pack.assumptions().is_empty(), "liveness never silently assumed");
+}

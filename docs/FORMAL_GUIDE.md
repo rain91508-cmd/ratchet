@@ -1137,6 +1137,43 @@ assert!(report.proven(), "{}", report.summary());
 let invariant = report.invariant.expect("discovered invariant");
 ```
 
+## Protocol property packs (`crate::protocol`)
+
+Ready/valid, AXI channel, credit, APB, and req/ack
+rules, plus deadlock (`eventually_progress`) and
+bounded-latency (`latency_bound`) templates, as named
+`NamedProp` bundles over census leaves. A pack is data,
+not a new discharge route: its asserts, assumptions,
+and covers feed the evaluator, SMT BMC, monitor/native
+SVA, vacuity, and mutation score exactly like
+hand-written `sva!` statements, and statement names are
+`<prefix>.<rule>` so a violation names the broken rule.
+Liveness is never silently assumed: eventual-ready /
+eventual-ack / eventual-progress enter as assumptions
+only when explicitly requested (the fairness input to
+Buchi/ranking), or as asserts when the design owes the
+response. Covers for transfer/stall, full/empty,
+read/write-complete, and handshake ship with each pack
+so vacuity has antecedents to reach.
+
+Boundaries, named: AXI "VALID must not wait for READY"
+is a combinational-dependency rule, not observable from
+cycle traces, and is not asserted; APB is the
+single-completer setup/access form; credit counts
+outstanding sends against a fixed capacity. Empty or
+duplicate role bindings, zero capacity, and latency
+bounds over the 128-cycle window cap refuse by name;
+merging packs with duplicate statement names refuses.
+
+```rust
+let pack = ready_valid(&ReadyValid {
+    prefix: "in".into(), valid: "in_valid".into(),
+    ready: "in_ready".into(), data: Some("in_data".into()),
+    reset: Some("reset".into()), ..Default::default()
+})?;
+pack.validate(&ts)?;
+```
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):
