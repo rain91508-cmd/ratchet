@@ -66,6 +66,42 @@ solver-gated verdicts. Env-gated heavy sweeps
 (`RATCHET_FORMAL_UNKNOWNS_SWEEP`, `RATCHET_FORMAL_C3_SWEEP`,
 and kin) stay opt-in and are not part of either job.
 
+### Proof cache
+
+Definite per-engine verdicts can be reused across
+discharges and runs. Opt-in only, default off:
+
+```rust
+let cfg = SolverConfig::from_env()?
+    .with_proof_cache(ProofCache::new(".proof-cache"));
+let rs = cfg.check(&query)?;
+// A later identical discharge answers from cache:
+let rs = cfg.check(&query)?;
+assert!(rs.iter().all(|r| r.cached));
+```
+
+`RATCHET_FORMAL_PROOF_CACHE=<dir>` enables it for every
+`from_env` config (`=memory` memoizes in-process only,
+`=off` disables explicitly; the CI `formal-solvers` job
+sets a directory and restores it via `actions/cache`).
+A hit requires the exact SMT-LIB query text, engine kind
+and argv, and — when the present engine reports a
+version — the recorded engine version; a version bump
+stales entries out, an absent engine may still be
+answered from cache (named `cached` on the result).
+`Unknown` is never stored, and the timeout is not in the
+key: a definite verdict is a fact about the query, not
+the budget. Pair-required counting is unchanged — legs
+cache independently, one cached leg never counts alone,
+cached disagreement is the same hard failure. Corrupt or
+query-mismatching entries are counted misses, never
+verdicts; the directory is a trusted store at solver-
+binary level (checksum detects corruption, not a writer
+who can recompute it). `ProofCache::stats/inspect/
+prune_to_bytes/clear` administer it. Scope is SMT-LIB
+discharge through `SolverConfig`; sby refinement legs
+and Lean are not cached.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock
@@ -1088,6 +1124,56 @@ let fairness = vec![("fair: GF en".to_string(), gf_en)];
 let aut = buchi_automaton(&prop, &fairness)?;
 let proof = prove_ltl_buchi(&ts, &prop, &fairness, &inv, &ranks)?;
 let lasso = find_lasso_counterexample(&ts, &prop, &fairness, 8)?;
+```
+
+Rank synthesis (`crate::rank`) removes the rank from
+the user's proof burden for the linear shape. The
+template is `rank = c0 + sum c_i * f_i` over basis
+features derived from boundary state (Int variables,
+BV variables by exact unsigned bit decomposition,
+Bool indicators, Bool-gated numeric features for
+phase-gated countdowns; user basis expressions such
+as `count * count` can be added or substituted).
+Coefficients are bounded and the bound escalates, so
+simple ranks are found before weighted
+(lexicographic-by-weight) ones. Search is
+counterexample-guided: each candidate is checked
+against the negated rank obligations, a SAT model is
+a concrete transition the candidate mishandles, and
+its feature values become a linear constraint on the
+coefficients. Samples are validated concretely
+before they constrain the search. A surviving
+candidate is minimized (constant lowered, coefficients
+stepped toward zero) and discharged by the existing
+pair-required provers, invariant legs included -- the
+search is never its own proof.
+`synthesize_buchi_rank` synthesizes a piecewise-linear
+product potential (features gated per automaton
+state, so constant-before-commitment /
+countdown-after is inside the template); only the
+invariant remains user-supplied there.
+`NoRankWithinTemplate` means the accumulated samples
+prove no coefficient vector inside the configured
+bounds works -- a statement about the template, not
+the property; widen bounds or add basis features.
+Caps and solver Unknowns report `Unknown` with the
+reason named. Boundaries: BV features are unsigned
+(signed countdowns need a user basis feature),
+datatype state and BV width over 64 contribute no
+automatic feature (noted in the report), and basis
+expressions with spec applications, quantifiers, or
+division/modulo refuse by name.
+
+```rust
+let synth = synthesize_eventually_rank(
+    &ts, &inv, &goal, &fair, Some("fair: en"),
+    &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_buchi_rank(
+    &ts, &prop, &fairness, &inv, &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
 ```
 
 ## Safety by IC3/PDR (`crate::ic3`)

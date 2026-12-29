@@ -6693,7 +6693,11 @@ fn layout_known_value(expr: &str) -> Option<u64> {
 /// the runtime without rustc, exported from the model the
 /// frontend already built. Additive to the wasm sidecar;
 /// the native emit can reuse this builder unchanged.
-fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value {
+fn runtime_abi_sidecar(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+) -> serde_json::Value {
     // Const shim symbols, mirroring wrappers_source: a
     // const gets a __cl_const_<name> shim unless it is a
     // scalar with a frontend-known value.
@@ -6864,6 +6868,303 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
             })
         })
         .collect();
+    // Batch 5b: per-action derived summary + guard +
+    // derived-rdy compilation status, the input the arena
+    // binding table / Sim emission will consume.
+    let slot_json = |v: &[ratchet_derive::SummarySlotRef]| -> Vec<serde_json::Value> {
+        v.iter()
+            .map(|r| {
+                let elem = match r.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({"field": r.field, "elem": elem})
+            })
+            .collect()
+    };
+    let summary_json = |sm: &ratchet_derive::DerivedSummary| -> serde_json::Value {
+        serde_json::json!({
+            "valid_tests": slot_json(&sm.valid_tests),
+            "peeks": slot_json(&sm.peeks),
+            "consumed_tests": slot_json(&sm.consumed_tests),
+            "control_tests": slot_json(&sm.control_tests),
+            "batch_pushes": slot_json(&sm.batch_pushes),
+            "batch_checks": sm.batch_checks.iter().map(|b| {
+                let elem = match b.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "field": b.field, "elem": elem,
+                    "initial": b.initial, "segment_max": b.segment_max,
+                })
+            }).collect::<Vec<_>>(),
+            "set_writes": slot_json(&sm.set_writes),
+            "consume_writes": slot_json(&sm.consume_writes),
+            "payload_writes": slot_json(&sm.payload_writes),
+            "takes": slot_json(&sm.takes),
+            "gets": slot_json(&sm.gets),
+            "field_reads": sm.field_reads,
+            "const_reads": sm.const_reads,
+            "field_writes": sm.field_writes,
+            "helper_mut": sm.helper_mut,
+            "helper_ref": sm.helper_ref,
+            "helper_calls": sm.helper_calls.iter().map(|h| {
+                let elem = match h.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "field": h.field, "elem": elem, "descriptor": h.descriptor,
+                })
+            }).collect::<Vec<_>>(),
+            "calls": sm.calls.iter().map(|c| {
+                let elem = match c.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "caller_field": c.caller_field, "elem": elem, "form": c.form,
+                })
+            }).collect::<Vec<_>>(),
+            "consume_before_set": slot_json(&sm.consume_before_set),
+            "ghost_updates": sm.ghost_updates,
+        })
+    };
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for a in &comp.actions {
+            let key = format!("{}::{}", comp.name, a.name);
+            actions.push(serde_json::json!({
+                "comp": comp.name,
+                "name": a.name,
+                "kind": format!("{:?}", a.kind).to_lowercase(),
+                "args": a.args.iter().map(|(n, t)| {
+                    serde_json::json!({"name": n, "ty_key": t.key()})
+                }).collect::<Vec<_>>(),
+                "ret_key": a.ret.key(),
+                "guard": a.guard.as_ref().map(|g| {
+                    quote::ToTokens::to_token_stream(g).to_string()
+                }),
+                "vis": a.callee_vis,
+                "family": a.family,
+                "latency": a.latency.as_ref().map(|(c, v)| {
+                    serde_json::json!({"cycles": c, "variant": v})
+                }),
+                "summary": summary_json(&a.summary),
+                "guard_summary": summary_json(&a.guard_summary),
+                "summary_error": a.summary_error,
+                "rdy_symbol": if a.kind == crate::model::ActionKind::Callee {
+                    Some(format!("__cl_{}___cl_rdy_{}", comp.name, a.name))
+                } else {
+                    None
+                },
+                "rdy_compiled": cg.rdy_compiled.contains(&key),
+                "rdy_fallback": cg.rdy_fallbacks.get(&key),
+            }));
+        }
+    }
+    // Batch 5b/5c: structured registration metadata per
+    // component (field table, caller fields, probes, hooks,
+    // synth, interfaces) + interface contracts — the input
+    // arena binding / Sim registration emission consumes.
+    // Field entries merge the registration record with the
+    // substituted field type key and canonical offset.
+    let contracts_by_iface: std::collections::BTreeMap<
+        String,
+        Vec<ratchet_derive::ContractRegistration>,
+    > = model
+        .interface_traits
+        .iter()
+        .filter_map(|tr| {
+            ratchet_derive::derive_interface_contracts(tr)
+                .ok()
+                .map(|cs| (tr.ident.to_string(), cs))
+        })
+        .collect();
+    let contract_json = |c: &ratchet_derive::ContractRegistration| {
+        serde_json::json!({
+            "interface": c.interface,
+            "method": c.method,
+            "bound": c.bound.iter()
+                .map(|(k, v)| serde_json::json!([k, v]))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let contracts: Vec<serde_json::Value> = contracts_by_iface
+        .values()
+        .flat_map(|cs| cs.iter().map(&contract_json))
+        .collect();
+    // cl_impl-side `implements = ..` registrations, by
+    // component name (the component-attr form is in the
+    // registration record itself).
+    let mut impl_implements: std::collections::BTreeMap<String, Vec<String>> =
+        Default::default();
+    for imp in &model.cl_impls {
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        for a in &imp.attrs {
+            if a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_impl")
+                .unwrap_or(false)
+            {
+                if let syn::Meta::List(l) = &a.meta {
+                    let toks = l.tokens.to_string();
+                    if let Some(rest) = toks.split("implements =").nth(1) {
+                        impl_implements
+                            .entry(comp_name.clone())
+                            .or_default()
+                            .push(rest.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let hook_json = |v: &[ratchet_derive::HookOp]| -> Vec<serde_json::Value> {
+        v.iter()
+            .map(|h| {
+                serde_json::json!({
+                    "op": h.op, "field": h.field, "shape": h.shape,
+                    "paired": h.paired,
+                    "default": h.default.as_ref()
+                        .map(|d| d.to_token_stream().to_string()),
+                })
+            })
+            .collect()
+    };
+    let mut components: Vec<serde_json::Value> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        let reg = comp.registration.as_ref();
+        let canon = layouts.canonical.get(&format!("s_{}", comp.name));
+        let fields: Vec<serde_json::Value> = comp
+            .fields
+            .iter()
+            .map(|f| {
+                let rf = reg.and_then(|r| r.fields.iter().find(|x| x.name == f.name));
+                serde_json::json!({
+                    "name": f.name,
+                    "class": rf.map(|x| x.class.clone()),
+                    "vis": rf.and_then(|x| x.vis.clone()),
+                    "shape": rf.map(|x| x.shape.clone()),
+                    "paired_state": rf.and_then(|x| x.paired_state.clone()),
+                    "batch": rf.map(|x| x.batch),
+                    "ty_key": f.ty.key(),
+                    "offset": canon.and_then(|c| {
+                        c.field_offsets.iter()
+                            .find(|(n, _)| n == &f.name)
+                            .map(|(_, o)| *o)
+                    }),
+                    "default": rf.and_then(|x| x.default.as_ref())
+                        .map(|d| d.to_token_stream().to_string()),
+                    "uninit": rf.map(|x| x.uninit),
+                    "const_cfg": rf.map(|x| x.const_cfg),
+                    "caller_kind": rf.and_then(|x| x.caller_kind.clone()),
+                    "trace": rf.map(|x| x.trace),
+                    "handle_types": rf.map(|x| x.handle_types.clone()),
+                })
+            })
+            .collect();
+        let implements: Vec<String> = reg.map(|r| r.implements.clone()).unwrap_or_default();
+        let impl_impl: Vec<String> = impl_implements
+            .get(&comp.name)
+            .cloned()
+            .unwrap_or_default();
+        let iface_contracts: Vec<serde_json::Value> = implements
+            .iter()
+            .chain(impl_impl.iter())
+            .flat_map(|t| {
+                let head = t
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                contracts_by_iface
+                    .get(&head)
+                    .map(|cs| cs.iter().map(&contract_json).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+            .collect();
+        components.push(serde_json::json!({
+            "name": comp.name,
+            "rust_name": comp.rust_name,
+            "synth": reg.map(|r| r.synth.clone()),
+            "registration_error": comp.registration_error,
+            "fields": fields,
+            "caller_fields": reg.map(|r| r.caller_fields.clone()),
+            "probes": reg.map(|r| r.probes.iter().map(|pr| {
+                serde_json::json!({
+                    "name": pr.name, "layer": pr.layer, "rw": pr.rw,
+                    "expr": pr.expr.as_ref()
+                        .map(|e| e.to_token_stream().to_string()),
+                    "target": pr.target,
+                    "target_field": pr.target_field,
+                    "target_index": pr.target_index,
+                    "target_kind": pr.target_kind,
+                    "apply_at_end": pr.apply_at_end,
+                    "inner_ty": pr.inner_ty,
+                })
+            }).collect::<Vec<_>>()),
+            "reset": reg.map(|r| hook_json(&r.reset)),
+            "auto_commit": reg.map(|r| hook_json(&r.auto_commit)),
+            "clear": reg.map(|r| hook_json(&r.clear)),
+            "plain_fields": reg.map(|r| r.plain_fields.clone()),
+            "latencies": comp.actions.iter()
+                .filter(|a| a.kind == crate::model::ActionKind::Latency)
+                .map(|a| {
+                    let (cycles, variant) = a.latency.clone().unwrap_or_default();
+                    serde_json::json!({
+                        "name": a.name, "cycles": cycles, "variant": variant,
+                        "state_field": format!("__latency_{}", a.name),
+                        "ret_key": a.ret.key(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "implements": implements,
+            "impl_implements": impl_impl,
+            "contracts": iface_contracts,
+        }));
+    }
+    let registration_summary = serde_json::json!({
+        "components": components.len(),
+        "registration_errors": components.iter()
+            .filter(|c| !c["registration_error"].is_null()).count(),
+        "caller_fields": components.iter()
+            .map(|c| c["caller_fields"].as_array().map(|a| a.len()).unwrap_or(0))
+            .sum::<usize>(),
+        "probes": components.iter()
+            .map(|c| c["probes"].as_array().map(|a| a.len()).unwrap_or(0))
+            .sum::<usize>(),
+        "latencies": components.iter()
+            .map(|c| c["latencies"].as_array().map(|a| a.len()).unwrap_or(0))
+            .sum::<usize>(),
+        "contracts": contracts.len(),
+    });
+    let action_summary = serde_json::json!({
+        "actions": actions.len(),
+        "callees": actions.iter().filter(|a| a["kind"] == "callee").count(),
+        "summary_errors": actions.iter().filter(|a| !a["summary_error"].is_null()).count(),
+        "rdy_compiled": cg.rdy_compiled.len(),
+        "rdy_fallbacks": cg.rdy_fallbacks.len(),
+    });
     serde_json::json!({
         "abi": {
             "desc_word_bits": 64,
@@ -6885,6 +7186,11 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
         "enums": enums,
         "structs": structs,
         "consts": consts,
+        "actions": actions,
+        "action_summary": action_summary,
+        "components": components,
+        "contracts": contracts,
+        "registration_summary": registration_summary,
     })
 }
 
@@ -6943,7 +7249,7 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Res
             serde_json::json!({"name": n, "params": p, "returns": r, "class": class, "op": op})
         }).collect::<Vec<_>>(),
         "import_classes": import_classes,
-        "runtime": runtime_abi_sidecar(&model, &layouts),
+        "runtime": runtime_abi_sidecar(&model, &layouts, &cg),
         "layouts": layout_keys,
         "faults": cg.faults.iter().map(|(c, m)| serde_json::json!([c, m])).collect::<Vec<_>>(),
         "fallbacks": fallbacks.iter().map(|(n, e)| serde_json::json!({"name": n, "error": e})).collect::<Vec<_>>(),
@@ -10706,6 +11012,890 @@ fn nested_variant_patterns_guarded_by_outer_variant() {
         );
     }
     s
+}
+
+
+/// Batch 5b differential: frontend-derived action
+/// summaries/guards (model ActionDef) vs the derive
+/// expansion's registration tokens, for every supported
+/// cl_impl in the model. Latency registrations build their
+/// summary in a variable (derived + synthetic state field),
+/// so they are counted but not token-compared here; the
+/// synthetic-field rule is unit-checked in ratchet-derive.
+pub fn summary_differential(
+    paths: &[&Path],
+    tree: bool,
+    tb: bool,
+) -> Result<String, String> {
+    let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let model = crate::model::parse_model_cached(paths, tree, tb, &cache_dir)?;
+    let model = if model.body_lookup_failed {
+        crate::model::parse_model_full_cached(paths, tree, tb, &cache_dir)?
+    } else {
+        model
+    };
+    use syn::visit::Visit;
+    struct RegCalls {
+        // (method, name, summary_tokens, guard_tokens, vis_tokens, family)
+        calls: Vec<(String, String, String, Option<String>, Option<String>, Option<bool>)>,
+        guards: std::collections::BTreeMap<String, String>,
+    }
+    impl<'ast> Visit<'ast> for RegCalls {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let method = node.method.to_string();
+            if (method == "action" || method == "method")
+                && matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident("reg"))
+            {
+                let args: Vec<&syn::Expr> = node.args.iter().collect();
+                let name = match args.get(1) {
+                    Some(syn::Expr::Lit(l)) => match &l.lit {
+                        syn::Lit::Str(s) => Some(s.value()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let tok = |e: Option<&&syn::Expr>| {
+                        e.map(|e| e.to_token_stream().to_string())
+                    };
+                    if method == "action" {
+                        self.calls.push((
+                            method,
+                            name,
+                            tok(args.get(3)).unwrap_or_default(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        let family = match args.get(5) {
+                            Some(syn::Expr::Lit(l)) => match &l.lit {
+                                syn::Lit::Bool(b) => Some(b.value),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        self.calls.push((
+                            method,
+                            name,
+                            tok(args.get(2)).unwrap_or_default(),
+                            tok(args.get(3)),
+                            tok(args.get(4)),
+                            family,
+                        ));
+                    }
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let name = node.sig.ident.to_string();
+            if let Some(action) = name.strip_prefix("__cl_guard_") {
+                // Body: descriptor/check ref stmts, then the
+                // guard expression as the tail.
+                // Guard fn body is `{ refs; guard }` (refs =
+                // descriptor/check `let _ = ...;` stmts), or
+                // the bare guard/`true`. A block guard stays
+                // a block: unwrap only the refs wrapper.
+                let stmts = &node.block.stmts;
+                let tail = match stmts.last() {
+                    Some(syn::Stmt::Expr(syn::Expr::Block(b), _))
+                        if stmts.len() == 1 =>
+                    {
+                        b.block.stmts.last().map(|s| match s {
+                            syn::Stmt::Expr(e, _) => {
+                                e.to_token_stream().to_string()
+                            }
+                            other => other.to_token_stream().to_string(),
+                        })
+                    }
+                    Some(syn::Stmt::Expr(e, _)) => {
+                        Some(e.to_token_stream().to_string())
+                    }
+                    Some(other) => Some(other.to_token_stream().to_string()),
+                    None => None,
+                };
+                if let Some(tail) = tail {
+                    self.guards.insert(action.to_string(), tail);
+                }
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+    }
+    let mut compared = 0usize;
+    let mut latency_skipped = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+    for imp in &model.cl_impls {
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        let Some(comp) = model.components.get(&comp_name) else {
+            continue;
+        };
+        // Materialize bodies for the derive expansion.
+        let mut imp2 = imp.clone();
+        imp2.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_impl")
+                .unwrap_or(false)
+        });
+        for ii in &mut imp2.items {
+            let syn::ImplItem::Fn(f) = ii else { continue };
+            if !f.block.stmts.is_empty() {
+                continue;
+            }
+            let pos = f.sig.ident.span().start();
+            let key = (f.sig.ident.to_string(), pos.line, pos.column);
+            if let Some(entries) = model.bodies.get(&key) {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.container == comp_name)
+                    .or_else(|| entries.first());
+                if let Some(entry) = entry {
+                    if let Ok(block) = entry.info.materialize() {
+                        f.block = block;
+                    }
+                }
+            }
+        }
+        let expanded = match ratchet_derive::expand_impl(&imp2) {
+            Ok(ts) => ts,
+            Err(e) => {
+                // Agreement if the frontend recorded the
+                // same derivation failure.
+                if comp.actions.iter().all(|a| a.summary_error.is_some()) {
+                    continue;
+                }
+                mismatches.push(format!("{comp_name}: derive expansion failed: {e}"));
+                continue;
+            }
+        };
+        let file: syn::File = syn::parse2(expanded)
+            .map_err(|e| format!("{comp_name}: parse expanded impl: {e}"))?;
+        let mut reg = RegCalls { calls: Vec::new(), guards: Default::default() };
+        reg.visit_file(&file);
+        for (method, name, summary_tok, guard_tok, vis_tok, family) in &reg.calls {
+            let Some(action) = comp.actions.iter().find(|a| &a.name == name) else {
+                mismatches.push(format!("{comp_name}::{name}: no frontend action"));
+                continue;
+            };
+            if action.kind == crate::model::ActionKind::Latency {
+                latency_skipped += 1;
+                continue;
+            }
+            compared += 1;
+            if let Some(e) = &action.summary_error {
+                mismatches.push(format!("{comp_name}::{name}: frontend summary_error: {e}"));
+                continue;
+            }
+            let want = action.summary.summary_tokens().to_string();
+            if &want != summary_tok {
+                mismatches.push(format!(
+                    "{comp_name}::{name}: summary mismatch\n  frontend: {want}\n  derive:   {summary_tok}"
+                ));
+            }
+            if method == "method" {
+                // No guard: derive registers Summary::new()
+                // directly instead of the block form.
+                let want_guard = if action.guard.is_none() {
+                    ":: ratchet :: Summary :: new ()".to_string()
+                } else {
+                    action.guard_summary.summary_tokens().to_string()
+                };
+                if guard_tok.as_deref() != Some(want_guard.as_str()) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: guard summary mismatch\n  frontend: {want_guard}\n  derive:   {}",
+                        guard_tok.as_deref().unwrap_or("<none>")
+                    ));
+                }
+                let want_vis = match &action.callee_vis {
+                    Some(v) if v == "bypass" => {
+                        ":: std :: option :: Option :: Some (:: ratchet :: Vis :: Bypass)"
+                            .to_string()
+                    }
+                    Some(_) => {
+                        ":: std :: option :: Option :: Some (:: ratchet :: Vis :: Pipe)"
+                            .to_string()
+                    }
+                    None => ":: std :: option :: Option :: None".to_string(),
+                };
+                if vis_tok.as_deref() != Some(want_vis.as_str()) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: vis mismatch frontend={want_vis} derive={}",
+                        vis_tok.as_deref().unwrap_or("<none>")
+                    ));
+                }
+                if *family != Some(action.family) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: family mismatch frontend={} derive={family:?}",
+                        action.family
+                    ));
+                }
+                // Guard expression vs __cl_guard_<name> tail.
+                let want_guard_expr = match &action.guard {
+                    Some(g) => g.to_token_stream().to_string(),
+                    None => "true".to_string(),
+                };
+                match reg.guards.get(name) {
+                    Some(got) if got == &want_guard_expr => {}
+                    Some(got) => mismatches.push(format!(
+                        "{comp_name}::{name}: guard expr mismatch\n  frontend: {want_guard_expr}\n  derive:   {got}"
+                    )),
+                    None => mismatches.push(format!(
+                        "{comp_name}::{name}: no derive guard fn"
+                    )),
+                }
+            }
+        }
+    }
+    let mut out = format!(
+        "summary-differential: {compared} actions compared, {latency_skipped} latency skipped, {} mismatches",
+        mismatches.len()
+    );
+    for m in mismatches.iter().take(20) {
+        out.push_str(&format!("\n{m}"));
+    }
+    if mismatches.is_empty() {
+        Ok(out)
+    } else {
+        Err(out)
+    }
+}
+
+/// Batch 5b/5c differential: frontend structured
+/// registration metadata (ratchet-derive
+/// `derive_component_registration` /
+/// `derive_interface_contracts`, attached to ComponentDef
+/// and exported in the sidecar) vs the derive expansion's
+/// registration tokens — `reg.comp` name/synth, the
+/// `FieldInfo` table, `reg.caller_field` / `reg.probe` /
+/// `reg.interfaces` calls, reset/auto-commit/clear hook
+/// bodies rendered from the structured hook ops,
+/// `reg.latency` contracts, and interface
+/// `ContractInfo::new` bounds.
+pub fn registration_differential(
+    paths: &[&Path],
+    tree: bool,
+    tb: bool,
+) -> Result<String, String> {
+    let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let model = crate::model::parse_model_cached(paths, tree, tb, &cache_dir)?;
+    let model = if model.body_lookup_failed {
+        crate::model::parse_model_full_cached(paths, tree, tb, &cache_dir)?
+    } else {
+        model
+    };
+    use syn::visit::Visit;
+    fn lit_str(e: &syn::Expr) -> Option<String> {
+        match e {
+            syn::Expr::Lit(l) => match &l.lit {
+                syn::Lit::Str(s) => Some(s.value()),
+                _ => None,
+            },
+            syn::Expr::MethodCall(m) if m.method == "to_string" => lit_str(&m.receiver),
+            _ => None,
+        }
+    }
+    fn path_last(e: &syn::Expr) -> Option<String> {
+        match e {
+            syn::Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+            syn::Expr::Call(c) => path_last(&c.func),
+            _ => None,
+        }
+    }
+    fn opt_str(e: &syn::Expr) -> Option<Option<String>> {
+        match path_last(e).as_deref() {
+            Some("None") => Some(None),
+            Some("Some") => match e {
+                syn::Expr::Call(c) => c
+                    .args
+                    .first()
+                    .and_then(|a| lit_str(a).or_else(|| path_last(a)))
+                    .map(Some),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    #[derive(Default)]
+    struct RegTokens {
+        comp: Option<(String, String)>,
+        fields: Vec<std::collections::BTreeMap<String, String>>,
+        caller_fields: Vec<String>,
+        probes: Vec<(String, String, Option<String>, bool)>,
+        interfaces: usize,
+        latencies: Vec<(String, String)>,
+        hooks: std::collections::BTreeMap<String, String>,
+        contracts: Vec<(String, String, Vec<(String, String)>)>,
+    }
+    impl<'ast> Visit<'ast> for RegTokens {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let method = node.method.to_string();
+            if matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident("reg")) {
+                let args: Vec<&syn::Expr> = node.args.iter().collect();
+                match method.as_str() {
+                    "comp" => {
+                        if let (Some(n), Some(s)) = (
+                            args.first().and_then(|a| lit_str(a)),
+                            args.get(1).and_then(|a| path_last(a)),
+                        ) {
+                            self.comp = Some((n, s.to_lowercase()));
+                        }
+                    }
+                    "caller_field" => {
+                        if let Some(n) = args.get(1).and_then(|a| lit_str(a)) {
+                            self.caller_fields.push(n);
+                        }
+                    }
+                    "probe" => {
+                        let name = args.get(1).and_then(|a| lit_str(a));
+                        let layer = args.get(2).and_then(|a| lit_str(a));
+                        let target = args.get(7).and_then(|a| opt_str(a));
+                        let at_end = match args.get(9) {
+                            Some(syn::Expr::Lit(l)) => match &l.lit {
+                                syn::Lit::Bool(b) => Some(b.value),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(n), Some(l), Some(t), Some(e)) =
+                            (name, layer, target, at_end)
+                        {
+                            self.probes.push((n, l, t, e));
+                        }
+                    }
+                    "interfaces" => self.interfaces += 1,
+                    "latency" => {
+                        if let Some(n) = args.get(1).and_then(|a| lit_str(a)) {
+                            let info = args
+                                .get(2)
+                                .map(|a| a.to_token_stream().to_string())
+                                .unwrap_or_default();
+                            self.latencies.push((n, info));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+            if node
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident == "FieldInfo")
+                .unwrap_or(false)
+            {
+                let mut m: std::collections::BTreeMap<String, String> = Default::default();
+                for f in &node.fields {
+                    let key = match &f.member {
+                        syn::Member::Named(id) => id.to_string(),
+                        _ => continue,
+                    };
+                    let val = match key.as_str() {
+                        "name" => lit_str(&f.expr).unwrap_or_default(),
+                        "class" => path_last(&f.expr)
+                            .unwrap_or_default()
+                            .to_lowercase(),
+                        "vis" => opt_str(&f.expr)
+                            .map(|o| o.map(|v| v.to_lowercase()).unwrap_or_default())
+                            .unwrap_or_else(|| "?".to_string()),
+                        "shape" => path_last(&f.expr)
+                            .unwrap_or_default()
+                            .to_lowercase(),
+                        "paired_state" | "probe_layer" | "probe_target" => {
+                            opt_str(&f.expr)
+                                .map(|o| o.unwrap_or_default())
+                                .unwrap_or_else(|| "?".to_string())
+                        }
+                        "batch" => f.expr.to_token_stream().to_string(),
+                        _ => continue,
+                    };
+                    m.insert(key, val);
+                }
+                self.fields.push(m);
+            }
+            syn::visit::visit_expr_struct(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            // ::ratchet::ContractInfo::new("I", "m", MethodBound{..})
+            let is_contract = match &*node.func {
+                syn::Expr::Path(p) => {
+                    let segs: Vec<String> =
+                        p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                    segs.len() >= 2
+                        && segs[segs.len() - 2] == "ContractInfo"
+                        && segs[segs.len() - 1] == "new"
+                }
+                _ => false,
+            };
+            if is_contract {
+                let args: Vec<&syn::Expr> = node.args.iter().collect();
+                if let (Some(i), Some(m)) = (
+                    args.first().and_then(|a| lit_str(a)),
+                    args.get(1).and_then(|a| lit_str(a)),
+                ) {
+                    let mut bound: Vec<(String, String)> = Vec::new();
+                    if let Some(syn::Expr::Struct(st)) = args.get(2) {
+                        for f in &st.fields {
+                            let key = match &f.member {
+                                syn::Member::Named(id) => id.to_string(),
+                                _ => continue,
+                            };
+                            let (k, v) = if key == "vis" {
+                                (
+                                    "vis".to_string(),
+                                    opt_str(&f.expr)
+                                        .and_then(|o| o)
+                                        .unwrap_or_default()
+                                        .to_lowercase(),
+                                )
+                            } else {
+                                let k = match key.as_str() {
+                                    "max_sets" => "sets",
+                                    "max_consumes" => "consumes",
+                                    "max_payload_writes" => "payload",
+                                    "max_valid_tests" => "valid",
+                                    "max_peeks" => "peeks",
+                                    "max_consumed_tests" => "consumed",
+                                    "max_control_tests" => "control",
+                                    "max_batch_pushes" => "pushes",
+                                    "max_gets" => "gets",
+                                    "max_takes" => "takes",
+                                    "max_field_reads" => "field_reads",
+                                    "max_field_writes" => "field_writes",
+                                    "max_calls" => "calls",
+                                    "max_reads" => "reads",
+                                    "max_writes" => "writes",
+                                    other => other,
+                                }
+                                .to_string();
+                                let v = match &f.expr {
+                                    syn::Expr::Call(c) => c
+                                        .args
+                                        .first()
+                                        .map(|a| a.to_token_stream().to_string())
+                                        .unwrap_or_default(),
+                                    e => e.to_token_stream().to_string(),
+                                };
+                                (k, v)
+                            };
+                            bound.push((k, v));
+                        }
+                    }
+                    self.contracts.push((i, m, bound));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            // Registration tables are vec![...] literals:
+            // parse the macro contents as expressions so the
+            // FieldInfo / ContractInfo literals are visited.
+            if node.mac.path.is_ident("vec") {
+                if let Ok(exprs) = node.mac.parse_body_with(
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                ) {
+                    for e in &exprs {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            syn::visit::visit_expr_macro(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let name = node.sig.ident.to_string();
+            if matches!(name.as_str(), "__cl_reset" | "__cl_auto_commit" | "__cl_clear") {
+                let toks: Vec<String> = node
+                    .block
+                    .stmts
+                    .iter()
+                    .map(|s| s.to_token_stream().to_string())
+                    .collect();
+                self.hooks.insert(name, toks.join(" "));
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+    }
+    fn render_hooks(
+        reg: &ratchet_derive::ComponentRegistration,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut out: std::collections::BTreeMap<String, String> = Default::default();
+        let mut reset: Vec<String> = reg
+            .plain_fields
+            .iter()
+            .map(|n| {
+                let id = syn::Ident::new(n, proc_macro2::Span::call_site());
+                quote::quote!(#[allow(unused_variables)] let #id = &self.#id;)
+                    .to_string()
+            })
+            .collect();
+        for h in &reg.reset {
+            let f = syn::Ident::new(&h.field, proc_macro2::Span::call_site());
+            let stmt = match h.op.as_str() {
+                "reset_default" | "ghost_default" => {
+                    let d = h.default.as_ref().unwrap();
+                    quote::quote!(self.#f = #d;)
+                }
+                "reset_uninit_clear" if h.shape == "single" => {
+                    quote::quote!(self.#f.__cl_clear();)
+                }
+                "reset_uninit_clear" => {
+                    quote::quote!(for e in self.#f.iter_mut() { e.__cl_clear(); })
+                }
+                "invalidate" if h.shape == "single" => {
+                    quote::quote!(self.#f.__cl_invalidate();)
+                }
+                _ => quote::quote!(for e in self.#f.iter_mut() { e.__cl_invalidate(); }),
+            };
+            reset.push(stmt.to_string());
+        }
+        out.insert("__cl_reset".to_string(), reset.join(" "));
+        let mut auto: Vec<String> = Vec::new();
+        for h in &reg.auto_commit {
+            let f = syn::Ident::new(&h.field, proc_macro2::Span::call_site());
+            let base = syn::Ident::new(
+                h.paired.as_deref().unwrap_or_default(),
+                proc_macro2::Span::call_site(),
+            );
+            let stmt = if h.shape == "single" {
+                quote::quote!(if self.#f.valid() { self.#base = self.#f.peek(); })
+            } else {
+                quote::quote!(
+                    for (dst, src) in self.#base.iter_mut().zip(self.#f.iter()) {
+                        if src.valid() { *dst = src.peek(); }
+                    }
+                )
+            };
+            auto.push(stmt.to_string());
+        }
+        out.insert("__cl_auto_commit".to_string(), auto.join(" "));
+        let mut clear: Vec<String> = Vec::new();
+        for h in &reg.clear {
+            let f = syn::Ident::new(&h.field, proc_macro2::Span::call_site());
+            let stmt = match (h.op.as_str(), h.shape.as_str()) {
+                ("clear_consumed", "single") => {
+                    quote::quote!(self.#f.__cl_clear_consumed();)
+                }
+                ("clear_consumed", _) => {
+                    quote::quote!(for e in self.#f.iter_mut() { e.__cl_clear_consumed(); })
+                }
+                (_, "single") => quote::quote!(self.#f.__cl_clear();),
+                _ => quote::quote!(for e in self.#f.iter_mut() { e.__cl_clear(); }),
+            };
+            clear.push(stmt.to_string());
+        }
+        out.insert("__cl_clear".to_string(), clear.join(" "));
+        out
+    }
+
+    let mut mismatches: Vec<String> = Vec::new();
+    let (mut n_comp, mut n_fields, mut n_callers, mut n_probes, mut n_hooks) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    for item in &model.component_struct_items {
+        let attr = item
+            .attrs
+            .iter()
+            .find(|a| {
+                a.path()
+                    .segments
+                    .last()
+                    .map(|s| s.ident == "cl_component")
+                    .unwrap_or(false)
+            })
+            .map(|a| match &a.meta {
+                syn::Meta::List(l) => l.tokens.clone(),
+                _ => proc_macro2::TokenStream::new(),
+            })
+            .unwrap_or_default();
+        let reg = match ratchet_derive::derive_component_registration(
+            attr.clone(),
+            item.to_token_stream(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                mismatches.push(format!("{}: registration derivation failed: {e}", item.ident));
+                continue;
+            }
+        };
+        let mut bare = item.clone();
+        bare.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_component")
+                .unwrap_or(false)
+        });
+        let expanded = match ratchet_derive::expand_component_item(
+            attr,
+            bare.to_token_stream(),
+        ) {
+            Ok(ts) => ts,
+            Err(e) => {
+                mismatches.push(format!("{}: derive expansion failed: {e}", reg.name));
+                continue;
+            }
+        };
+        let file: syn::File = match syn::parse2(expanded) {
+            Ok(f) => f,
+            Err(e) => {
+                mismatches.push(format!("{}: parse expanded component: {e}", reg.name));
+                continue;
+            }
+        };
+        let mut tok = RegTokens::default();
+        tok.visit_file(&file);
+        n_comp += 1;
+        if tok.comp.as_ref() != Some(&(reg.name.clone(), reg.synth.clone())) {
+            mismatches.push(format!(
+                "{}: reg.comp mismatch structured=({}, {}) derive={:?}",
+                reg.name, reg.name, reg.synth, tok.comp
+            ));
+        }
+        if tok.fields.len() != reg.fields.len() {
+            mismatches.push(format!(
+                "{}: field table len structured={} derive={}",
+                reg.name,
+                reg.fields.len(),
+                tok.fields.len()
+            ));
+        }
+        for (rf, tf) in reg.fields.iter().zip(tok.fields.iter()) {
+            n_fields += 1;
+            let want: Vec<(&str, String)> = vec![
+                ("name", rf.name.clone()),
+                ("class", rf.class.clone()),
+                ("vis", rf.vis.clone().unwrap_or_default()),
+                ("shape", rf.shape.clone()),
+                ("paired_state", rf.paired_state.clone().unwrap_or_default()),
+                ("batch", rf.batch.to_string()),
+                ("probe_layer", rf.probe_layer.clone().unwrap_or_default()),
+                ("probe_target", rf.probe_target.clone().unwrap_or_default()),
+            ];
+            for (k, v) in want {
+                if tf.get(k) != Some(&v) {
+                    mismatches.push(format!(
+                        "{}::{}: field {k} structured={v:?} derive={:?}",
+                        reg.name,
+                        rf.name,
+                        tf.get(k)
+                    ));
+                }
+            }
+        }
+        n_callers += reg.caller_fields.len();
+        if tok.caller_fields != reg.caller_fields {
+            mismatches.push(format!(
+                "{}: caller fields structured={:?} derive={:?}",
+                reg.name, reg.caller_fields, tok.caller_fields
+            ));
+        }
+        n_probes += reg.probes.len();
+        let want_probes: Vec<(String, String, Option<String>, bool)> = reg
+            .probes
+            .iter()
+            .map(|p| (p.name.clone(), p.layer.clone(), p.target.clone(), p.apply_at_end))
+            .collect();
+        if tok.probes != want_probes {
+            mismatches.push(format!(
+                "{}: probes structured={want_probes:?} derive={:?}",
+                reg.name, tok.probes
+            ));
+        }
+        if tok.interfaces != reg.implements.len() {
+            mismatches.push(format!(
+                "{}: interfaces structured={} derive={}",
+                reg.name,
+                reg.implements.len(),
+                tok.interfaces
+            ));
+        }
+        let want_hooks = render_hooks(&reg);
+        for (hook, want) in &want_hooks {
+            n_hooks += 1;
+            if tok.hooks.get(hook) != Some(want) {
+                mismatches.push(format!(
+                    "{}: {hook} body mismatch\n  structured: {want}\n  derive:     {}",
+                    reg.name,
+                    tok.hooks.get(hook).map(|s| s.as_str()).unwrap_or("<none>")
+                ));
+            }
+        }
+    }
+    // Latency registrations + impl-side interfaces.
+    let mut n_lat = 0usize;
+    for imp in &model.cl_impls {
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        let Some(comp) = model.components.get(&comp_name) else {
+            continue;
+        };
+        let want_lat: Vec<&crate::model::ActionDef> = comp
+            .actions
+            .iter()
+            .filter(|a| a.kind == crate::model::ActionKind::Latency)
+            .collect();
+        if want_lat.is_empty() {
+            continue;
+        }
+        let mut imp2 = imp.clone();
+        imp2.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_impl")
+                .unwrap_or(false)
+        });
+        for ii in &mut imp2.items {
+            let syn::ImplItem::Fn(f) = ii else { continue };
+            if !f.block.stmts.is_empty() {
+                continue;
+            }
+            let pos = f.sig.ident.span().start();
+            let key = (f.sig.ident.to_string(), pos.line, pos.column);
+            if let Some(entries) = model.bodies.get(&key) {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.container == comp_name)
+                    .or_else(|| entries.first());
+                if let Some(entry) = entry {
+                    if let Ok(block) = entry.info.materialize() {
+                        f.block = block;
+                    }
+                }
+            }
+        }
+        let expanded = match ratchet_derive::expand_impl(&imp2) {
+            Ok(ts) => ts,
+            Err(e) => {
+                mismatches.push(format!("{comp_name}: derive impl expansion failed: {e}"));
+                continue;
+            }
+        };
+        let file: syn::File = match syn::parse2(expanded) {
+            Ok(f) => f,
+            Err(e) => {
+                mismatches.push(format!("{comp_name}: parse expanded impl: {e}"));
+                continue;
+            }
+        };
+        let mut tok = RegTokens::default();
+        tok.visit_file(&file);
+        // reg.latency info arg is the __info variable; the
+        // cycles/kind literals live in its initializer, so
+        // compare names here and cycles/variant against the
+        // expanded text.
+        let text = file.to_token_stream().to_string();
+        for a in &want_lat {
+            n_lat += 1;
+            if !tok.latencies.iter().any(|(n, _)| n == &a.name) {
+                mismatches.push(format!(
+                    "{comp_name}::{}: no reg.latency in derive expansion",
+                    a.name
+                ));
+                continue;
+            }
+            let (cycles, variant) = a.latency.clone().unwrap_or_default();
+            let kind = if variant == "pipelined" {
+                "Pipelined"
+            } else {
+                "Multicycle"
+            };
+            // Integer literal may carry a suffix (10u32).
+            let want_cycles = format!("cycles : {cycles}");
+            let want_kind = format!("LatencyKind :: {kind}");
+            if !text.contains(&want_cycles) || !text.contains(&want_kind) {
+                mismatches.push(format!(
+                    "{comp_name}::{}: latency info structured=({cycles}, {variant}) not in derive expansion",
+                    a.name
+                ));
+            }
+        }
+        if tok.latencies.len() != want_lat.len() {
+            mismatches.push(format!(
+                "{comp_name}: reg.latency count structured={} derive={}",
+                want_lat.len(),
+                tok.latencies.len()
+            ));
+        }
+    }
+    // Interface contracts.
+    let mut n_contracts = 0usize;
+    for tr in &model.interface_traits {
+        let structured = match ratchet_derive::derive_interface_contracts(tr) {
+            Ok(cs) => cs,
+            Err(e) => {
+                mismatches.push(format!("{}: contract derivation failed: {e}", tr.ident));
+                continue;
+            }
+        };
+        n_contracts += structured.len();
+        let mut bare = tr.clone();
+        bare.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_interface")
+                .unwrap_or(false)
+        });
+        let expanded =
+            match ratchet_derive::expand_interface_item(bare.to_token_stream()) {
+                Ok(ts) => ts,
+                Err(e) => {
+                    mismatches.push(format!("{}: interface expansion failed: {e}", tr.ident));
+                    continue;
+                }
+            };
+        let file: syn::File = match syn::parse2(expanded) {
+            Ok(f) => f,
+            Err(e) => {
+                mismatches.push(format!("{}: parse expanded interface: {e}", tr.ident));
+                continue;
+            }
+        };
+        let mut tok = RegTokens::default();
+        tok.visit_file(&file);
+        let want: Vec<(String, String, Vec<(String, String)>)> = structured
+            .iter()
+            .map(|c| (c.interface.clone(), c.method.clone(), c.bound.clone()))
+            .collect();
+        if tok.contracts != want {
+            mismatches.push(format!(
+                "{}: contracts structured={want:?} derive={:?}",
+                tr.ident, tok.contracts
+            ));
+        }
+    }
+    let mut out = format!(
+        "registration-differential: {n_comp} components, {n_fields} fields, {n_callers} caller fields, {n_probes} probes, {n_hooks} hooks, {n_lat} latencies, {n_contracts} contracts compared, {} mismatches",
+        mismatches.len()
+    );
+    for m in mismatches.iter().take(20) {
+        out.push_str(&format!("\n{m}"));
+    }
+    if mismatches.is_empty() {
+        Ok(out)
+    } else {
+        Err(out)
+    }
 }
 
 #[cfg(test)]

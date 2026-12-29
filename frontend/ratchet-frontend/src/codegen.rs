@@ -578,6 +578,15 @@ pub struct CodegenOutput {
     /// docs/FRONTEND_RUNTIME_EMIT.md).
     #[serde(default)]
     pub pure_ops: BTreeSet<String>,
+    /// Derived-`rdy` functions compiled (batch 5b),
+    /// `Comp::action` names.
+    #[serde(default)]
+    pub rdy_compiled: BTreeSet<String>,
+    /// Derived-`rdy` synthesis/compilation failures by
+    /// `Comp::action` (honest: the typed rdy still serves
+    /// caller dispatch until the arena batch).
+    #[serde(default)]
+    pub rdy_fallbacks: BTreeMap<String, String>,
 }
 
 struct Shared<'a> {
@@ -14738,7 +14747,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "44";
+pub(crate) const CACHE_VERSION: &str = "45";
 
 
 
@@ -16213,6 +16222,31 @@ fn action_dep_hash(dep: &DepCtx, comp: &ComponentDef, action: &ActionDef) -> u64
     dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &tys)
 }
 
+fn rdy_dep_hash(
+    dep: &DepCtx,
+    comp: &ComponentDef,
+    action: &ActionDef,
+    rdy: &ActionDef,
+) -> u64 {
+    let mut names = body_idents(&rdy.body_info, &rdy.body);
+    names.insert(comp.name.clone());
+    names.insert(action.name.clone());
+    // Helper-op resolution reads helper bodies named only
+    // by descriptor in the summary, not in the rdy body.
+    for hc in &action.summary.helper_calls {
+        if let Some(last) = hc.descriptor.rsplit("::").next() {
+            names.insert(
+                last.trim()
+                    .strip_prefix("__cl_summary_")
+                    .unwrap_or(last.trim())
+                    .to_string(),
+            );
+        }
+    }
+    let tys: Vec<Ty> = rdy.args.iter().map(|(_, t)| t.clone()).collect();
+    dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &tys)
+}
+
 fn plain_dep_hash(dep: &DepCtx, model: &Model, pm: &PlainMethodDef) -> u64 {
     let mut names = body_idents(&pm.body_info, &pm.body);
     names.insert(pm.comp.clone());
@@ -16288,6 +16322,8 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.cl_new_comps.extend(part.cl_new_comps);
     global.plain_call_shims.extend(part.plain_call_shims);
     global.pure_ops.extend(part.pure_ops);
+    global.rdy_compiled.extend(part.rdy_compiled);
+    global.rdy_fallbacks.extend(part.rdy_fallbacks);
 }
 
 
@@ -16352,6 +16388,8 @@ pub fn capture_model(
         cl_new_comps: BTreeSet::new(),
         plain_call_shims: BTreeMap::new(),
         pure_ops: BTreeSet::new(),
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
     };
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
@@ -16386,6 +16424,36 @@ pub fn capture_model(
                 fault_salt: 0,
             };
             run(&job, format!("{}::{}", comp.name, action.name), &mut global, &mut fallbacks);
+        }
+    }
+    // Derived rdy (batch 5b): failures are recorded in
+    // rdy_fallbacks, not the action fallback list.
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if action.kind != ActionKind::Callee {
+                continue;
+            }
+            let job = Job {
+                kind: JobKind::Rdy { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let mark = crate::wasm::capture_len();
+            crate::wasm::capture_job_begin();
+            match run_job(&isa, model, layouts, &job).0 {
+                Ok((_bytes, part)) => merge_output(&mut global, part),
+                Err(e) => {
+                    crate::wasm::capture_truncate(mark);
+                    global.rdy_fallbacks.insert(
+                        format!("{}::{}", comp.name, action.name),
+                        e.lines().next().unwrap_or("").to_string(),
+                    );
+                }
+            }
         }
     }
     for ((cname, mname), pm) in &model.plain_methods {
@@ -17253,8 +17321,491 @@ fn compile_one_pure(
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
         pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
+}
+
+// ---- derived rdy (batch 5b) ----
+//
+// The frontend compiles each callee's derived `rdy` — guard
+// expression && derived slot/batch checks — as its own
+// action-shaped function `__cl_<Comp>___cl_rdy_<action>`
+// (family callees take the bind-time index), mirroring the
+// derive-generated `__cl_rdy_<action>` method exactly:
+// set-writes minus consume-before-set and batch-checked
+// fields get the all-free check, batch checks get room /
+// capacity checks, and checked-helper calls get the check
+// their resolved descriptor ops imply. Nothing calls these
+// yet (caller dispatch still goes through the typed
+// binding); they are the dispatch targets the arena
+// binding table will point at, and their compilation is
+// differentially checked against the typed rdy.
+
+/// Resolved checked-helper ops for one descriptor path:
+/// HelperOp names plus total push sites, nested descriptors
+/// folded in.
+struct ResolvedHelperOps {
+    ops: BTreeSet<String>,
+    push_count: usize,
+}
+
+fn resolve_helper_ops(
+    model: &Model,
+    comp_module: &[String],
+    descriptor: &str,
+    depth: usize,
+) -> Result<ResolvedHelperOps, String> {
+    if depth > 32 {
+        return Err(format!("helper descriptor `{descriptor}`: nesting too deep"));
+    }
+    let segs: Vec<String> = descriptor
+        .split("::")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let last = segs
+        .last()
+        .ok_or_else(|| format!("helper descriptor `{descriptor}`: empty path"))?;
+    let name = last
+        .strip_prefix("__cl_summary_")
+        .ok_or_else(|| format!("helper descriptor `{descriptor}`: not a summary descriptor"))?;
+    let type_seg = if segs.len() >= 2 {
+        let prev = &segs[segs.len() - 2];
+        if prev != "pure"
+            && prev.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+        {
+            Some(prev.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let candidates: Vec<&HelperDef> = match model.helper_overloads.get(name) {
+        Some(v) => v.iter().collect(),
+        None => model.helper_fns.get(name).into_iter().collect(),
+    };
+    let helper = if let Some(t) = &type_seg {
+        let want = format!("impl::{t}");
+        candidates
+            .iter()
+            .find(|h| h.module.as_deref() == Some(want.as_str()))
+            .copied()
+    } else {
+        let pure: Vec<&&HelperDef> = candidates.iter().filter(|h| h.is_pure).collect();
+        match pure.len() {
+            1 => Some(*pure[0]),
+            0 => candidates.first().copied(),
+            _ => {
+                // Prefer the helper whose module path ends in
+                // `pure` matching the descriptor's module
+                // segments; refuse a genuine ambiguity.
+                let mod_segs: Vec<&String> = segs[..segs.len() - 1].iter().collect();
+                let matching: Vec<&&HelperDef> = pure
+                    .iter()
+                    .filter(|h| {
+                        let m = h.module.as_deref().unwrap_or("");
+                        mod_segs.iter().all(|s| {
+                            m.split("::").any(|seg| seg == s.as_str())
+                        })
+                    })
+                    .copied()
+                    .collect();
+                if matching.len() == 1 {
+                    Some(*matching[0])
+                } else {
+                    // Descriptor paths are relative to the
+                    // component's module: prefer a helper in
+                    // that module's `pure` submodule, then
+                    // anywhere under the component module.
+                    let comp_path = comp_module.join("::");
+                    let exact = format!("{comp_path}::pure");
+                    matching
+                        .iter()
+                        .find(|h| h.module.as_deref() == Some(exact.as_str()))
+                        .map(|h| **h)
+                        .or_else(|| {
+                            let under: Vec<&&HelperDef> = matching
+                                .iter()
+                                .filter(|h| {
+                                    h.module
+                                        .as_deref()
+                                        .map(|m| {
+                                            m == comp_path
+                                                || m.starts_with(&format!("{comp_path}::"))
+                                        })
+                                        .unwrap_or(false)
+                                })
+                                .copied()
+                                .collect();
+                            if under.len() == 1 {
+                                Some(*under[0])
+                            } else {
+                                None
+                            }
+                        })
+                }
+            }
+        }
+    }
+    .ok_or_else(|| {
+        format!("helper descriptor `{descriptor}`: cannot resolve helper `{name}` uniquely")
+    })?;
+    let body = match (&helper.body_info, &helper.body) {
+        (Some(info), Some(b)) if b.stmts.is_empty() => info.materialize()?,
+        (_, Some(b)) => b.clone(),
+        (Some(info), None) => info.materialize()?,
+        (None, None) => {
+            return Err(format!(
+                "helper descriptor `{descriptor}`: helper `{name}` body unavailable"
+            ))
+        }
+    };
+    // Reconstruct the checked fn for the derive PureWalk:
+    // only the &mut/& parameter shapes and the body matter.
+    let mut inputs: Vec<syn::FnArg> = Vec::new();
+    for (aname, aty) in &helper.args {
+        let ident = syn::Ident::new(aname, proc_macro2::Span::call_site());
+        let ty_str = rust_type(aty, &model.structs);
+        let ty: syn::Type = syn::parse_str(&ty_str)
+            .map_err(|e| format!("helper `{name}` arg type `{ty_str}`: {e}"))?;
+        inputs.push(syn::parse_quote!(#ident: #ty));
+    }
+    let ret_ty_str = rust_type(&helper.ret, &model.structs);
+    let ret_ty: syn::Type = syn::parse_str(&ret_ty_str)
+        .map_err(|e| format!("helper `{name}` ret type `{ret_ty_str}`: {e}"))?;
+    let fname = syn::Ident::new(name, proc_macro2::Span::call_site());
+    let item: syn::ItemFn = syn::parse_quote! {
+        fn #fname(#(#inputs),*) -> #ret_ty #body
+    };
+    let siblings: Vec<String> = model
+        .helper_overloads
+        .values()
+        .flatten()
+        .filter(|h| h.module == helper.module)
+        .map(|h| h.name.clone())
+        .collect();
+    let (impl_types, impl_methods) = match &helper.module {
+        Some(m) if m.starts_with("impl::") => (
+            vec![m["impl::".len()..].to_string()],
+            siblings.clone(),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let info = ratchet_derive::derive_pure_fn_ops(&item, &siblings, &impl_types, &impl_methods)
+        .map_err(|e| format!("helper descriptor `{descriptor}`: {e}"))?;
+    let mut ops: BTreeSet<String> = info.ops.into_iter().collect();
+    let mut push_count = info.push_count;
+    for nested in &info.nested {
+        let sub = resolve_helper_ops(model, comp_module, nested, depth + 1)?;
+        ops.extend(sub.ops);
+        push_count += sub.push_count;
+    }
+    Ok(ResolvedHelperOps { ops, push_count })
+}
+
+/// All-free check expression for a slot/batch field value,
+/// mirroring `SlotCheck::__cl_all_free`.
+fn slot_all_free_expr(ty: &Ty, access: &syn::Expr, depth: usize) -> syn::Expr {
+    match ty {
+        Ty::Pending(_) => syn::parse_quote!((!#access.valid() || #access.consumed())),
+        Ty::PendingBatch(_, _) => syn::parse_quote!((!#access.is_full())),
+        Ty::Array(elem, len) => {
+            let n = match len {
+                ArrayLen::Const(n) => *n,
+                ArrayLen::Param(_) => return syn::parse_quote!(true),
+            };
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_all_free_expr(elem, &inner_access, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #n {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        Ty::Vec(elem) => {
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_all_free_expr(elem, &inner_access, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #access.len() {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        // Next/Poison/plain: SlotCheck is trivially true.
+        _ => syn::parse_quote!(true),
+    }
+}
+
+/// Room check mirroring `SlotCheck::__cl_has_room`.
+fn slot_has_room_expr(ty: &Ty, access: &syn::Expr, n: usize, depth: usize) -> syn::Expr {
+    match ty {
+        Ty::PendingBatch(_, cap) => {
+            let cap = match cap {
+                ArrayLen::Const(c) => *c,
+                ArrayLen::Param(_) => return syn::parse_quote!(true),
+            };
+            syn::parse_quote!((#access.len() + #n <= #cap))
+        }
+        Ty::Array(elem, len) => {
+            let count = match len {
+                ArrayLen::Const(c) => *c,
+                ArrayLen::Param(_) => return syn::parse_quote!(true),
+            };
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_has_room_expr(elem, &inner_access, n, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #count {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        Ty::Vec(elem) => {
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_has_room_expr(elem, &inner_access, n, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #access.len() {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        _ => slot_all_free_expr(ty, access, depth),
+    }
+}
+
+/// Capacity check mirroring `SlotCheck::__cl_capacity_at_least`.
+fn slot_capacity_expr(ty: &Ty, access: &syn::Expr, n: usize, depth: usize) -> syn::Expr {
+    match ty {
+        Ty::PendingBatch(_, cap) => match cap {
+            ArrayLen::Const(c) => {
+                let v = *c >= n;
+                syn::parse_quote!(#v)
+            }
+            ArrayLen::Param(_) => syn::parse_quote!(true),
+        },
+        Ty::Array(elem, len) => {
+            let count = match len {
+                ArrayLen::Const(c) => *c,
+                ArrayLen::Param(_) => return syn::parse_quote!(true),
+            };
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_capacity_expr(elem, &inner_access, n, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #count {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        Ty::Vec(elem) => {
+            let iv = syn::Ident::new(&format!("__cl_i{depth}"), proc_macro2::Span::call_site());
+            let ok = syn::Ident::new(&format!("__cl_ok{depth}"), proc_macro2::Span::call_site());
+            let inner_access: syn::Expr = syn::parse_quote!(#access[#iv]);
+            let inner = slot_capacity_expr(elem, &inner_access, n, depth + 1);
+            syn::parse_quote!({
+                let mut #ok = true;
+                let mut #iv = 0usize;
+                while #iv < #access.len() {
+                    if !#inner {
+                        #ok = false;
+                    }
+                    #iv += 1;
+                }
+                #ok
+            })
+        }
+        _ => syn::parse_quote!(true),
+    }
+}
+
+/// Synthesize the derived-`rdy` action for a callee (or
+/// latency accept, whose rdy is the queue-space check the
+/// typed `LatencyMethodRef` carries — synthesized in the
+/// Sim batch, not here).
+pub fn rdy_action(
+    model: &Model,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<ActionDef, String> {
+    if let Some(e) = &action.summary_error {
+        return Err(format!("summary derivation failed: {e}"));
+    }
+    let family_param: Option<String> = if action.family {
+        Some(
+            action
+                .args
+                .first()
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| "family callee without index argument".to_string())?,
+        )
+    } else {
+        None
+    };
+    let access = |field: &str, elem: ratchet_derive::SummaryElem| -> Result<(syn::Expr, Ty), String> {
+        let fdef = comp
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .ok_or_else(|| format!("rdy check names unknown field `{field}`"))?;
+        let fident = syn::Ident::new(field, proc_macro2::Span::call_site());
+        let (expr, ty) = match elem {
+            ratchet_derive::SummaryElem::Whole => {
+                (syn::parse_quote!(self.#fident), fdef.ty.clone())
+            }
+            ratchet_derive::SummaryElem::Index(i) => {
+                let elem_ty = match &fdef.ty {
+                    Ty::Array(e, _) | Ty::Vec(e) => (**e).clone(),
+                    _ => fdef.ty.clone(),
+                };
+                (syn::parse_quote!(self.#fident[#i]), elem_ty)
+            }
+            ratchet_derive::SummaryElem::Family => {
+                let idx = family_param
+                    .as_ref()
+                    .ok_or_else(|| "family elem in non-family callee".to_string())?;
+                let iident = syn::Ident::new(idx, proc_macro2::Span::call_site());
+                let elem_ty = match &fdef.ty {
+                    Ty::Array(e, _) | Ty::Vec(e) => (**e).clone(),
+                    _ => fdef.ty.clone(),
+                };
+                (syn::parse_quote!(self.#fident[#iident]), elem_ty)
+            }
+        };
+        Ok((expr, ty))
+    };
+    let summary = &action.summary;
+    let mut checks: Vec<syn::Expr> = Vec::new();
+    let mut seen: Vec<(String, ratchet_derive::SummaryElem)> = Vec::new();
+    for r in &summary.set_writes {
+        if summary
+            .batch_checks
+            .iter()
+            .any(|b| b.field == r.field && b.elem == r.elem)
+        {
+            continue;
+        }
+        if summary
+            .consume_before_set
+            .iter()
+            .any(|c| c.field == r.field && c.elem == r.elem)
+        {
+            continue;
+        }
+        if seen.contains(&(r.field.clone(), r.elem)) {
+            continue;
+        }
+        seen.push((r.field.clone(), r.elem));
+        let (expr, ty) = access(&r.field, r.elem)?;
+        checks.push(slot_all_free_expr(&ty, &expr, 0));
+    }
+    for b in &summary.batch_checks {
+        let (expr, ty) = access(&b.field, b.elem)?;
+        if b.initial > 0 {
+            checks.push(slot_has_room_expr(&ty, &expr, b.initial, 0));
+        }
+        if b.segment_max > 0 {
+            checks.push(slot_capacity_expr(&ty, &expr, b.segment_max, 0));
+        }
+    }
+    for hc in &summary.helper_calls {
+        let resolved = resolve_helper_ops(model, &comp.module_path, &hc.descriptor, 0)?;
+        let freed = resolved.ops.contains("ConsumeBeforeSet");
+        let (expr, ty) = access(&hc.field, hc.elem)?;
+        if resolved.push_count > 0 {
+            if freed {
+                checks.push(slot_capacity_expr(&ty, &expr, resolved.push_count, 0));
+            } else {
+                checks.push(slot_has_room_expr(&ty, &expr, resolved.push_count, 0));
+            }
+        } else if resolved.ops.contains("Set") && !freed {
+            checks.push(slot_all_free_expr(&ty, &expr, 0));
+        }
+    }
+    let guard_expr: syn::Expr = match &action.guard {
+        Some(g) => g.clone(),
+        None => syn::parse_quote!(true),
+    };
+    let body: syn::Block = if checks.is_empty() {
+        syn::parse_quote!({ #guard_expr })
+    } else {
+        syn::parse_quote!({ (#guard_expr) && #(#checks)&&* })
+    };
+    let rdy_name = format!("__cl_rdy_{}", action.name);
+    let (args, sig): (Vec<(String, Ty)>, syn::Signature) = match &family_param {
+        Some(idx) => {
+            let iident = syn::Ident::new(idx, proc_macro2::Span::call_site());
+            let nident = syn::Ident::new(&rdy_name, proc_macro2::Span::call_site());
+            (
+                vec![(idx.clone(), Ty::Int(IntTy::usize()))],
+                syn::parse_quote!(fn #nident(&self, #iident: usize) -> bool),
+            )
+        }
+        None => {
+            let nident = syn::Ident::new(&rdy_name, proc_macro2::Span::call_site());
+            (Vec::new(), syn::parse_quote!(fn #nident(&self) -> bool))
+        }
+    };
+    Ok(ActionDef {
+        name: rdy_name,
+        kind: ActionKind::Callee,
+        self_kind: SelfKind::Ref,
+        args,
+        ret: Ty::Bool,
+        body,
+        body_info: None,
+        vis: syn::Visibility::Inherited,
+        sig,
+        line: action.line,
+        col: action.col,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: action.family,
+        latency: None,
+        summary_error: None,
+    })
 }
 
 fn compile_one_action(
@@ -17332,6 +17883,8 @@ fn compile_one_action(
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
         pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -17728,6 +18281,8 @@ fn compile_one_helper(
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
         pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -17790,6 +18345,9 @@ fn compile_one_plain_method(
             const_param_types: Vec::new(),
             const_args: Vec::new(),
             type_args: Vec::new(),
+            method_kinds: Vec::new(),
+            registration: None,
+            registration_error: None,
         }
     };
     let action = ActionDef {
@@ -17807,6 +18365,13 @@ fn compile_one_plain_method(
         sig: pm.sig.clone(),
         line: pm.line,
         col: pm.col,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
     };
     let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
         .map_err(|e| format!("object builder: {e}"))?;
@@ -17877,6 +18442,8 @@ fn compile_one_plain_method(
         cl_new_comps: shared.cl_new_comps,
         plain_call_shims: shared.plain_call_shims,
         pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
     };
     Ok((bytes, out))
 }
@@ -17958,6 +18525,8 @@ fn spawn_threshold() -> usize {
 #[derive(Clone)]
 enum JobKind {
     Action { comp: String, idx: usize },
+    /// Derived `rdy` for the callee action at idx (batch 5b).
+    Rdy { comp: String, idx: usize },
     Plain { cname: String, mname: String },
     Helper {
         module: Option<String>,
@@ -18047,6 +18616,23 @@ fn run_job_once(
             compile_one_action(
                 isa, model, layouts, comp, action, &mut fctx,
             )
+        }
+        JobKind::Rdy { comp, idx } => {
+            let comp = model
+                .components
+                .get(comp)
+                .ok_or_else(|| format!("worker model: unknown component {comp}"))?;
+            let action = comp
+                .actions
+                .get(*idx)
+                .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
+            let rdy = rdy_action(model, comp, action)?;
+            let mut fctx = FunctionBuilderContext::new();
+            let (bytes, mut part) =
+                compile_one_action(isa, model, layouts, comp, &rdy, &mut fctx)?;
+            part.rdy_compiled
+                .insert(format!("{}::{}", comp.name, action.name));
+            Ok((bytes, part))
         }
         JobKind::Plain { cname, mname } => {
             let pm = model
@@ -18142,6 +18728,7 @@ fn run_job(
     if std::env::var_os("RATCHET_FRONTEND_JOB_TIMING").is_some() {
         let label = match &job.kind {
             JobKind::Action { comp, idx } => format!("action {comp}#{idx}"),
+            JobKind::Rdy { comp, idx } => format!("rdy {comp}#{idx}"),
             JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
@@ -18343,8 +18930,9 @@ struct Entry {
     /// compiled_helpers insertion on success; also the
     /// duplicate-skip identity within/across sections.
     wrapper: Option<(String, usize)>,
-    /// (is_action, name) fallback-set insertion on failure.
-    fallback: Option<(bool, String)>,
+    /// (kind, name) fallback-set insertion on failure:
+    /// 1 = action, 0 = plain method, 2 = derived rdy.
+    fallback: Option<(u8, String)>,
     warn_label: Option<String>,
     init: EntryInit,
 }
@@ -18508,11 +19096,17 @@ impl EmitCtx<'_> {
             match fin.unwrap() {
                 Final::Skip => {}
                 Final::ForceFallback => {
-                    if let Some((is_action, name)) = entry.fallback {
-                        if is_action {
-                            self.global.fallback_actions.insert(name);
-                        } else {
-                            self.global.fallback_plain_methods.insert(name);
+                    if let Some((kind, name)) = entry.fallback {
+                        match kind {
+                            1 => {
+                                self.global.fallback_actions.insert(name);
+                            }
+                            2 => {
+                                self.global.rdy_fallbacks.insert(name, "forced fallback".to_string());
+                            }
+                            _ => {
+                                self.global.fallback_plain_methods.insert(name);
+                            }
                         }
                     }
                 }
@@ -18527,11 +19121,17 @@ impl EmitCtx<'_> {
                             eprintln!("{label}: {e}");
                         }
                     }
-                    if let Some((is_action, name)) = entry.fallback {
-                        if is_action {
-                            self.global.fallback_actions.insert(name);
-                        } else {
-                            self.global.fallback_plain_methods.insert(name);
+                    if let Some((kind, name)) = entry.fallback {
+                        match kind {
+                            1 => {
+                                self.global.fallback_actions.insert(name);
+                            }
+                            2 => {
+                                self.global.rdy_fallbacks.insert(name, e.clone());
+                            }
+                            _ => {
+                                self.global.fallback_plain_methods.insert(name);
+                            }
                         }
                     }
                 }
@@ -18839,6 +19439,8 @@ pub fn emit_object(
             cl_new_comps: BTreeSet::new(),
             plain_call_shims: BTreeMap::new(),
             pure_ops: BTreeSet::new(),
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
         },
         expected_objects: FastSet::default(),
         objects_changed: false,
@@ -18870,7 +19472,7 @@ pub fn emit_object(
                     job: None,
                     fault_id: String::new(),
                     wrapper: None,
-                    fallback: Some((true, name)),
+                    fallback: Some((1, name)),
                     warn_label: None,
                     init: EntryInit::ForceFallback,
                 });
@@ -18896,7 +19498,7 @@ pub fn emit_object(
                 job: Some(job),
                 fault_id: format!("action:{}::{}", comp.name, action.name),
                 wrapper: None,
-                fallback: Some((true, name.clone())),
+                fallback: Some((1, name.clone())),
                 warn_label: Some(format!("action fallback: {name}")),
                 init,
             });
@@ -18904,6 +19506,72 @@ pub fn emit_object(
     }
     ec.process(entries, true)?;
     if timing { eprintln!("timing codegen actions: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Derived rdy (batch 5b): one object per callee,
+    // `model_rdy_<Comp>_<action>.o` defining
+    // `__cl_<Comp>___cl_rdy_<action>`. Failures land in
+    // rdy_fallbacks, never the action fallback set.
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic || skip_component_actions {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if action.kind != ActionKind::Callee {
+                continue;
+            }
+            let name = format!("{}::{}", comp.name, action.name);
+            let fname = format!(
+                "model_rdy_{}_{}.o",
+                safe_name(&comp.name),
+                safe_name(&action.name)
+            );
+            let job = Job {
+                kind: JobKind::Rdy { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let (key, init) = match rdy_action(model, comp, action) {
+                Ok(rdy) => {
+                    let key = action_cache_key(
+                        comp,
+                        &rdy,
+                        rdy_dep_hash(&dep, comp, action, &rdy),
+                    );
+                    let init = match cache_load(
+                        &mut ec.index,
+                        &cache_dir,
+                        out_dir,
+                        &key,
+                        &fname,
+                    )? {
+                        CacheLoad::Hit(bytes, part) => {
+                            EntryInit::Cached(Some(bytes), part)
+                        }
+                        CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                        CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                        CacheLoad::Miss => EntryInit::Miss(job.clone()),
+                    };
+                    (Some(key), init)
+                }
+                Err(e) => (None, EntryInit::FailedCache(e)),
+            };
+            entries.push(Entry {
+                fname: Some(fname),
+                key,
+                job: Some(job),
+                fault_id: format!("rdy:{}::{}", comp.name, action.name),
+                wrapper: None,
+                fallback: Some((2, name.clone())),
+                warn_label: Some(format!("rdy fallback: {name}")),
+                init,
+            });
+        }
+    }
+    ec.process(entries, true)?;
+    if timing { eprintln!("timing codegen rdy: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     let t_sec = std::time::Instant::now();
     let mut entries: Vec<Entry> = Vec::new();
@@ -18921,7 +19589,7 @@ pub fn emit_object(
                 job: None,
                 fault_id: String::new(),
                 wrapper: None,
-                fallback: Some((false, name)),
+                fallback: Some((0, name)),
                 warn_label: None,
                 init: EntryInit::ForceFallback,
             });
@@ -18947,7 +19615,7 @@ pub fn emit_object(
             job: Some(job),
             fault_id: format!("plain:{cname}::{mname}"),
             wrapper: None,
-            fallback: Some((false, name.clone())),
+            fallback: Some((0, name.clone())),
             warn_label: Some(format!("tb fallback: {name}")),
             init,
         });

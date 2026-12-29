@@ -18,8 +18,10 @@ pub mod lean_scanner;
 pub mod leanspec;
 pub mod ltl;
 pub mod mutation;
+pub mod proof_cache;
 pub mod prop;
 pub mod protocol;
+pub mod rank;
 pub mod refine;
 pub mod reg_equiv;
 pub mod schedule;
@@ -52,7 +54,12 @@ pub use mutation::{
     MutationBaseline, MutationKind, MutationLeg, MutationOptions, MutationReport,
     MutationSiteKind, MutationStatus,
 };
+pub use proof_cache::{ProofCache, ProofCacheInspect, ProofCacheStats};
 pub use prop::Prop;
+pub use rank::{
+    synthesize_buchi_rank, synthesize_eventually_rank, RankOptions, RankSynthesis,
+    RankVerdict,
+};
 pub use schedule::{
     check_miter, check_pair_commutativity, check_schedule_invariance, check_two_orders,
     incomparable_pairs, legal_extension, replay_divergence, ScheduleInvarianceReport,
