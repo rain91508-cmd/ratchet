@@ -147,6 +147,7 @@ fn gate_s_bitwuzla_bv_verdicts_and_lia_capability_refusal() {
         )],
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::SingleEngine,
+        proof_cache: None,
     };
     let caps = single.probe();
     assert_eq!(caps.len(), 1);
@@ -179,6 +180,7 @@ fn gate_s_bitwuzla_bv_verdicts_and_lia_capability_refusal() {
         ],
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::PairRequired,
+        proof_cache: None,
     };
     if solver_gate("gate_s_bitwuzla_pair_lia") {
         let e = pair.check(&lia_query()).unwrap_err();
@@ -222,6 +224,7 @@ fn engpair_yices_selection_and_independence() {
         ],
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::PairRequired,
+        proof_cache: None,
     };
     let e = dup.check_shape().unwrap_err();
     assert!(e.contains("independent"), "{e}");
@@ -239,6 +242,7 @@ fn engpair_agreed_verdict() {
         solver: name.to_string(),
         verdict: v,
         elapsed: Duration::ZERO,
+        cached: false,
     };
     let sat = || Verdict::Sat(BTreeMap::new());
     let unk = || Verdict::Unknown("timeout".into());
@@ -286,6 +290,7 @@ fn engpair_yices_verdicts() {
         ],
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::PairRequired,
+        proof_cache: None,
     };
     let caps = pair.probe();
     assert!(caps[0].available, "yices: {}", caps[0].detail);

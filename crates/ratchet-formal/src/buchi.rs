@@ -909,7 +909,7 @@ fn literals_expr(aut: &BuchiAutomaton, state: usize, atom_exprs: &[Expr]) -> Exp
 
 /// Product transition constraint at tick `t`:
 /// automaton state, its atom literals, and a successor.
-fn transition_expr(
+pub(crate) fn transition_expr(
     ts: &TransitionSystem,
     aut: &BuchiAutomaton,
     t: usize,
@@ -935,7 +935,7 @@ fn transition_expr(
     Ok(Expr::or(terms))
 }
 
-fn wrap_expr(aut: &BuchiAutomaton, t: usize) -> Expr {
+pub(crate) fn wrap_expr(aut: &BuchiAutomaton, t: usize) -> Expr {
     Expr::or(
         aut.wrap_edges
             .iter()

@@ -1077,6 +1077,7 @@ pub fn discharge_contract_with_sites(
             solver: "not-run".to_string(),
             verdict: Verdict::Unknown(format!("not run: {why}")),
             elapsed: std::time::Duration::ZERO,
+            cached: false,
         };
         (mk(), mk())
     };

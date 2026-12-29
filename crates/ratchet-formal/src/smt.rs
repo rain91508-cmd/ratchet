@@ -2012,6 +2012,11 @@ pub struct SolverResult {
     pub solver: String,
     pub verdict: Verdict,
     pub elapsed: Duration,
+    /// True when this leg was answered by the proof cache
+    /// (see crate::proof_cache) rather than a fresh solver
+    /// subprocess. The verdict counts exactly as a fresh
+    /// leg; the flag names its provenance.
+    pub cached: bool,
 }
 
 impl SolverResult {
@@ -2130,6 +2135,7 @@ impl Solver {
                             solver: self.name.clone(),
                             verdict: Verdict::Unknown(format!("timeout after {timeout_secs}s")),
                             elapsed: t0.elapsed(),
+                            cached: false,
                         });
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -2149,6 +2155,7 @@ impl Solver {
             solver: self.name.clone(),
             verdict,
             elapsed,
+            cached: false,
         })
     }
 }
@@ -2196,6 +2203,7 @@ fn absent_result(solver: &Solver) -> SolverResult {
             solver.program
         )),
         elapsed: Duration::ZERO,
+        cached: false,
     }
 }
 
@@ -2217,6 +2225,7 @@ pub fn check_both(q: &Query) -> (SolverResult, SolverResult) {
                 .into(),
         ),
         elapsed: Duration::ZERO,
+        cached: false,
     });
     (first, second)
 }
@@ -2290,8 +2299,8 @@ fn parse_model(s: &str) -> BTreeMap<String, u128> {
             }
             // value is toks[..j] tail: either single atom or
             // ( _ bvN W )
-            if j >= 5 && toks[j - 4] == "(" && toks[j - 3] == "_" {
-                if let Some(v) = toks[j - 2].strip_prefix("bv") {
+            if j >= 5 && toks[j - 5] == "(" && toks[j - 4] == "_" {
+                if let Some(v) = toks[j - 3].strip_prefix("bv") {
                     if let Ok(n) = v.parse::<u128>() {
                         out.insert(name, n);
                     }
