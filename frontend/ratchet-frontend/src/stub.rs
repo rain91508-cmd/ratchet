@@ -5772,6 +5772,14 @@ fn raw_desc_source(
             ));
         }
     }
+    if cg.hook_compiled.contains(&comp.name) {
+        for kind in ["reset", "auto_commit", "clear"] {
+            externs.push(format!(
+                "fn __cl_hooktramp_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                comp.name
+            ));
+        }
+    }
     if !externs.is_empty() {
         s.push_str(&format!("extern \"C\" {{\n    {}\n}}\n", externs.join("\n    ")));
     }
@@ -5887,10 +5895,17 @@ fn raw_desc_source(
             })
             .collect()
     };
+    let hook_fn = |kind: &str| -> String {
+        if cg.hook_compiled.contains(&comp.name) {
+            format!("Some(__cl_hooktramp_{}_{kind})", comp.name)
+        } else {
+            "None".to_string()
+        }
+    };
     let probes: Vec<String> = reg.probes.iter().map(|p| format!("{:?}", p.name)).collect();
     let _ = model;
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
@@ -5902,6 +5917,9 @@ fn raw_desc_source(
         hooks(&reg.reset).join(", "),
         hooks(&reg.auto_commit).join(", "),
         hooks(&reg.clear).join(", "),
+        hook_fn("reset"),
+        hook_fn("auto_commit"),
+        hook_fn("clear"),
         probes.join(", "),
     ));
     Some(s)
@@ -6222,7 +6240,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 40;
+const STUB_SIGNATURE_VERSION: u64 = 41;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -7485,6 +7503,8 @@ fn runtime_abi_sidecar(
         "tramp_fallbacks": cg.tramp_fallbacks.len(),
         "exec_compiled": cg.exec_compiled.len(),
         "exec_fallbacks": cg.exec_fallbacks.len(),
+        "hook_compiled": cg.hook_compiled.len(),
+        "hook_fallbacks": cg.hook_fallbacks,
     });
     serde_json::json!({
         "abi": {

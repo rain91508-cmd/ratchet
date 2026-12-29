@@ -1846,6 +1846,57 @@ sim_new_into/sim_set_sched_seed/sim_tick_reset/
 sim_tick_with_ctx 1 each), alloc 1 (format), host 3
 (alloc/realloc/free), driver 0.
 
+### 10a: hook trampolines from HookOps (implemented)
+
+Batch 10 step (1). The frontend synthesizes each
+component's reset/auto-commit/clear hooks from the
+registration HookOps (the structured form the
+registration differential renders against the derive
+expansion) as synthetic actions
+`__cl_<Comp>___cl_hook_<kind>`, wrapped by
+`__cl_hooktramp_<Comp>_<kind>(instance, desc) -> i32`
+(the exec-trampoline ABI); one object per component
+(`model_hooks_<Comp>.o`, cache key over fields +
+HookOps + defaults, codegen cache 59, stub signature
+41). Hook-op lowering is inline against canonical
+slot layout: `Pending::__cl_clear_consumed` /
+`__cl_invalidate`, `Next::__cl_clear` /
+`__cl_invalidate`, `Poison::__cl_clear`,
+`PendingBatch::__cl_clear_consumed` (typed no-op) /
+`__cl_invalidate` (len + written zeroed) join the
+batch-5a slot methods. Array/vec shapes loop by
+index (auto-commit stops at the shorter of the
+paired lengths, mirroring the typed zip). The
+descriptor gains `reset_fn` / `auto_commit_fn` /
+`clear_fn` words beside the HookOp lists; at
+elaborate, `Sim` replaces the typed hook closures
+with the trampolines (`__cl_raw_hook_count`), so
+COMMIT auto-commit/clear and reset-tick phases run
+the table entries in the same slots/order. A
+synthesis failure is an honest fallback (descriptor
+words null, typed closures serve), counted in the
+sidecar `hook_compiled` / `hook_fallbacks`.
+
+Nova: 52/52 components' hooks compiled, 0 hook
+fallbacks, imports unchanged at 437 (runtime 433,
+alloc 1, host 3), 0 fallbacks, wasm defined
+4,317 -> 4,629 (+312 = 52 x 6 hook functions),
+27,464,244-byte module. Driver differential vs
+plain-rustc Nova (exit-42, branch+mem, sum loop,
+FST): byte-identical rc/halted/exit/committed/pc/
+registers; FST trace_finish leaf failure unchanged
+in kind (sampled 175,253 leaves for 198,044 signals
+on this driver; plain rustc passes). Gates green:
+bench `--verify`, oracle + `--split`,
+wasm-differential 9/9, layout, summary,
+registration, schedule differentials;
+`crates/ratchet/tests/raw_hooks.rs` pins the
+substitution. Remaining typed tick closures:
+probe sample/apply/clear-force, latency advance,
+trace field/interface sampling, external
+testbench closures (Nova has 0 probes / 0 latency
+units; stdlib has 2 latency units).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

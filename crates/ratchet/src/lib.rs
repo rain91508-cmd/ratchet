@@ -948,6 +948,15 @@ pub struct RawCompDesc {
     pub reset: &'static [RawHookDesc],
     pub auto_commit: &'static [RawHookDesc],
     pub clear: &'static [RawHookDesc],
+    /// Frontend-synthesized hook trampolines (batch
+    /// 10a), same uniform ABI as exec trampolines:
+    /// `__cl_hooktramp_<Comp>_reset` / `_auto_commit` /
+    /// `_clear`, synthesized from the HookOp lists
+    /// above. `None` when synthesis did not compile
+    /// (the typed hook closure then serves).
+    pub reset_fn: Option<RawExecFn>,
+    pub auto_commit_fn: Option<RawExecFn>,
+    pub clear_fn: Option<RawExecFn>,
     pub probes: &'static [&'static str],
     /// Stub fault reporter (`__cl_fault_panic`): raw
     /// exec trampolines return fault codes; tick

@@ -616,6 +616,9 @@ pub struct Sim {
     /// Once/commit actions whose exec closure was
     /// replaced by a raw exec trampoline at elaborate.
     raw_exec_count: usize,
+    /// Reset/auto-commit/clear hooks whose typed closure
+    /// was replaced by a raw hook trampoline (batch 10a).
+    raw_hook_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -799,6 +802,7 @@ impl Sim {
             reg: Registrar::new(),
             raw_comps: Vec::new(),
             raw_exec_count: 0,
+            raw_hook_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -1260,6 +1264,53 @@ impl Sim {
         self.raw_exec_count = count;
     }
 
+    /// Hooks executing through raw hook trampolines
+    /// after elaborate (batch 10a).
+    #[doc(hidden)]
+    pub fn __cl_raw_hook_count(&self) -> usize {
+        self.raw_hook_count
+    }
+
+    /// Tick-over-tables, hook half (batch 10a): for
+    /// every dual-registered component, replace the
+    /// typed reset/auto-commit/clear closure with the
+    /// descriptor's frontend-synthesized hook
+    /// trampoline when present. Tick/reset consume the
+    /// same closure slots, so phase ordering is
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as for raw exec.
+    fn install_raw_hooks(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            let Some(comp) = self.reg.comps.get_mut(raw.comp) else {
+                continue;
+            };
+            for (slot, f) in [
+                (&mut comp.reset, raw.desc.reset_fn),
+                (&mut comp.auto_commit, raw.desc.auto_commit_fn),
+                (&mut comp.clear, raw.desc.clear_fn),
+            ] {
+                let Some(f) = f else { continue };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                *slot = Rc::new(move || {
+                    let fault = unsafe { f(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(fp) => unsafe { fp(fault) },
+                            None => {
+                                panic!("CL fault {fault} in raw hook trampoline")
+                            }
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_hook_count = count;
+    }
+
     /// Number of dual-registered raw descriptors.
     #[doc(hidden)]
     pub fn __cl_raw_comp_count(&self) -> usize {
@@ -1526,6 +1577,7 @@ impl Sim {
         }
         self.check_raw_registration()?;
         self.install_raw_exec();
+        self.install_raw_hooks();
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();

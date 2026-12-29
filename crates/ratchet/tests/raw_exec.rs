@@ -50,6 +50,9 @@ static DESC: RawCompDesc = RawCompDesc {
     reset: &[],
     auto_commit: &[],
     clear: &[],
+    reset_fn: None,
+    auto_commit_fn: None,
+    clear_fn: None,
     probes: &[],
     fault_panic: None,
 };

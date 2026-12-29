@@ -620,6 +620,17 @@ pub struct CodegenOutput {
     /// (honest: descriptor exec word stays null).
     #[serde(default)]
     pub exec_fallbacks: BTreeMap<String, String>,
+    /// Hook trampolines compiled (batch 10a), component
+    /// names: `__cl_hooktramp_<Comp>_reset` /
+    /// `_auto_commit` / `_clear` synthesized from the
+    /// registration HookOps.
+    #[serde(default)]
+    pub hook_compiled: BTreeSet<String>,
+    /// Hook synthesis failures by component (honest:
+    /// descriptor hook words stay null, typed hook
+    /// closures serve).
+    #[serde(default)]
+    pub hook_fallbacks: BTreeMap<String, String>,
     /// `__cl_const_*` keys referenced by compiled entries
     /// (batch 6): emit compiles one synthetic definition
     /// per key from the const initializer.
@@ -11091,6 +11102,35 @@ fn lower_method_call(
                     switch_block(builder, state, merge_b);
                     Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
                 }
+                // Hook ops (batch 10a), typed semantics:
+                // clear_consumed invalidates a consumed
+                // slot (stale payload retained);
+                // invalidate drops the payload (valid=2).
+                "__cl_clear_consumed" => {
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    let consumed_b = load_flag_byte(builder, ca);
+                    let consumed =
+                        builder.ins().icmp_imm_s(IntCC::NotEqual, consumed_b, 0);
+                    let clear_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(consumed, clear_b, &[], merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, clear_b);
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 0);
+                    store_flag_byte(builder, ca, 0);
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "__cl_invalidate" => {
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 2);
+                    let ca = slot_flag_addr(builder, shared, state, elem, recv_addr, 1)?;
+                    store_flag_byte(builder, ca, 0);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
                 _ => Err(format!("unsupported Pending method `{method}`")),
             }
         }
@@ -11132,6 +11172,30 @@ fn lower_method_call(
                     emit_copy(builder, state, tmp, recv_addr, size)?;
                     Ok(load_from_addr(builder, elem, tmp)?)
                 }
+                // Hook ops (batch 10a): clear drops the
+                // valid bit only when set (stale payload
+                // retained); invalidate drops the payload.
+                "__cl_clear" => {
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    let valid_b = load_flag_byte(builder, va);
+                    let is_valid =
+                        builder.ins().icmp_imm_s(IntCC::Equal, valid_b, 1);
+                    let clear_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(is_valid, clear_b, &[], merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, clear_b);
+                    store_flag_byte(builder, va, 0);
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "__cl_invalidate" => {
+                    let va = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, va, 2);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
                 _ => Err(format!("unsupported Next method `{method}`")),
             }
         }
@@ -11164,6 +11228,13 @@ fn lower_method_call(
                     let init_b = load_flag_byte(builder, ia);
                     let b = builder.ins().icmp_imm_s(IntCC::NotEqual, init_b, 0);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                // Hook op (batch 10a): reset of uninit
+                // state clears the init byte.
+                "__cl_clear" => {
+                    let ia = slot_flag_addr(builder, shared, state, elem, recv_addr, 0)?;
+                    store_flag_byte(builder, ia, 0);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 _ => Err(format!("unsupported Poison method `{method}`")),
             }
@@ -11643,6 +11714,20 @@ fn lower_method_call(
             }
             "clear" => {
                 batch_clear_inline(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            // Hook ops (batch 10a): clear_consumed is
+            // the typed no-op (batches persist until
+            // drained); invalidate zeroes len + written
+            // (stale entries trace as x).
+            "__cl_clear_consumed" => {
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            "__cl_invalidate" => {
+                let la = batch_len_addr(builder, shared, state, &recv_ty, elem, len, recv_addr)?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().store(MemFlagsData::trusted(), zero, la, 0);
+                builder.ins().store(MemFlagsData::trusted(), zero, la, 8);
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             _ => Err(format!("unsupported PendingBatch method `{method}`")),
@@ -17257,7 +17342,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "58";
+pub(crate) const CACHE_VERSION: &str = "59";
 
 
 
@@ -18875,6 +18960,39 @@ fn cl_new_cache_key(dep: &DepCtx, model: &Model, comp_name: &str) -> String {
 }
 
 
+fn hook_cache_key(dep: &DepCtx, model: &Model, comp_name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut names = FastSet::default();
+    names.insert(comp_name.to_string());
+    let mut s = String::new();
+    let _ = write!(s, "hooks|{}|{}", cache_version_tag(), comp_name);
+    if let Some(comp) = model.components.get(comp_name) {
+        for fd in &comp.fields {
+            let _ = write!(s, "|{}:{:?}:{}", fd.name, fd.class, fd.ty.key());
+            dep_text_tokens(&fd.name, &mut names);
+        }
+        if let Some(reg) = &comp.registration {
+            for ops in [&reg.reset, &reg.auto_commit, &reg.clear] {
+                for h in ops {
+                    let _ = write!(
+                        s,
+                        "|{}:{}:{}:{:?}",
+                        h.op, h.field, h.shape, h.paired
+                    );
+                    if let Some(d) = &h.default {
+                        let _ = write!(s, ":{}", quote::quote!(#d));
+                        dep_expr_refs(d, &mut names);
+                    }
+                }
+                s.push('|');
+            }
+        }
+        let ctx = dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &[]);
+        let _ = write!(s, "|{ctx}");
+    }
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
+}
+
 fn plaincall_cache_key(dep: &DepCtx, model: &Model, fname: &str, shim: &PlainCallShim) -> String {
     use std::fmt::Write as _;
     let mut names = FastSet::default();
@@ -18948,6 +19066,8 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.tramp_fallbacks.extend(part.tramp_fallbacks);
     global.exec_compiled.extend(part.exec_compiled);
     global.exec_fallbacks.extend(part.exec_fallbacks);
+    global.hook_compiled.extend(part.hook_compiled);
+    global.hook_fallbacks.extend(part.hook_fallbacks);
     global.const_used.extend(part.const_used);
     global.const_compiled.extend(part.const_compiled);
     global.const_fallbacks.extend(part.const_fallbacks);
@@ -19025,6 +19145,8 @@ pub fn capture_model(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -19155,6 +19277,31 @@ pub fn capture_model(
                         e.lines().next().unwrap_or("").to_string(),
                     );
                 }
+            }
+        }
+    }
+    // Hook trampolines (batch 10a): failures land in
+    // hook_fallbacks, not the action fallback list.
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        let job = Job {
+            kind: JobKind::Hook { comp: comp.name.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let mark = crate::wasm::capture_len();
+        crate::wasm::capture_job_begin();
+        match run_job(&isa, model, layouts, &job).0 {
+            Ok((_bytes, part)) => merge_output(&mut global, part),
+            Err(e) => {
+                crate::wasm::capture_truncate(mark);
+                global.hook_fallbacks.insert(
+                    comp.name.clone(),
+                    e.lines().next().unwrap_or("").to_string(),
+                );
             }
         }
     }
@@ -20130,6 +20277,8 @@ fn compile_one_pure(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20392,6 +20541,8 @@ fn compile_one_tramp(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20540,6 +20691,325 @@ fn compile_one_exec_tramp(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+// ---- hook trampolines (batch 10a) ----
+//
+// `__cl_hooktramp_<Comp>_reset` / `_auto_commit` /
+// `_clear(instance, desc) -> i32`, synthesized from the
+// registration HookOps (the same structured form the
+// registration differential renders against the derive
+// expansion): reset assigns state/ghost defaults and
+// invalidates pending/next; auto-commit copies valid
+// next payloads into the paired state; clear drops
+// consumed pending / valid next bits. Each hook body
+// compiles as a synthetic action
+// `__cl_<Comp>___cl_hook_<kind>`; the trampoline wraps
+// it with a dummy out slot, exactly like the exec
+// trampoline. One object per component carries all
+// six functions; any synthesis/lowering failure is an
+// honest fallback (descriptor hook words stay null,
+// typed hook closures serve).
+
+pub(crate) fn hook_tramp_symbol(comp: &str, kind: &str) -> String {
+    format!("__cl_hooktramp_{comp}_{kind}")
+}
+
+fn hook_action(
+    comp: &ComponentDef,
+    kind: &str,
+) -> Result<ActionDef, String> {
+    let reg = comp.registration.as_ref().ok_or_else(|| {
+        format!(
+            "hook {kind} {}: no registration metadata ({})",
+            comp.name,
+            comp.registration_error.as_deref().unwrap_or("none")
+        )
+    })?;
+    let ops: &[ratchet_derive::HookOp] = match kind {
+        "reset" => &reg.reset,
+        "auto_commit" => &reg.auto_commit,
+        "clear" => &reg.clear,
+        _ => return Err(format!("hook {kind}: unknown kind")),
+    };
+    let field_ty = |name: &str| -> Result<&Ty, String> {
+        comp.fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| &f.ty)
+            .ok_or_else(|| format!("hook {kind} {}: unknown field {name}", comp.name))
+    };
+    // Element-count expression for array/vec shapes.
+    let count_expr = |h: &ratchet_derive::HookOp| -> Result<syn::Expr, String> {
+        let f = syn::Ident::new(&h.field, proc_macro2::Span::call_site());
+        match field_ty(&h.field)? {
+            Ty::Array(_, ArrayLen::Const(n)) => Ok(syn::parse_quote!(#n)),
+            Ty::Array(_, ArrayLen::Param(pname)) => {
+                let pident = syn::Ident::new(pname, proc_macro2::Span::call_site());
+                Ok(syn::parse_quote!(#pident))
+            }
+            Ty::Vec(_) => Ok(syn::parse_quote!(self.#f.len())),
+            _ => Err(format!(
+                "hook {kind} {}: field {} shape {} is not array/vec",
+                comp.name, h.field, h.shape
+            )),
+        }
+    };
+    let mut stmts: Vec<syn::Stmt> = Vec::new();
+    for (n, h) in ops.iter().enumerate() {
+        let f = syn::Ident::new(&h.field, proc_macro2::Span::call_site());
+        let iv = syn::Ident::new(&format!("__cl_hi{n}"), proc_macro2::Span::call_site());
+        let stmt: syn::Stmt = match h.op.as_str() {
+            "reset_default" | "ghost_default" => {
+                let d = h.default.as_ref().ok_or_else(|| {
+                    format!("hook {kind} {}: {} has no default", comp.name, h.field)
+                })?;
+                syn::parse_quote!(self.#f = #d;)
+            }
+            "auto_commit" => {
+                let base_name = h.paired.as_deref().ok_or_else(|| {
+                    format!("hook {kind} {}: {} has no paired state", comp.name, h.field)
+                })?;
+                let base = syn::Ident::new(base_name, proc_macro2::Span::call_site());
+                if h.shape == "single" {
+                    syn::parse_quote!(
+                        if self.#f.valid() { self.#base = self.#f.peek(); }
+                    )
+                } else {
+                    // Typed form zips base/next iterators:
+                    // stop at the shorter length.
+                    let count = count_expr(h)?;
+                    let bound: syn::Expr = if h.shape == "vec" {
+                        syn::parse_quote!(
+                            if self.#base.len() < self.#f.len() {
+                                self.#base.len()
+                            } else {
+                                self.#f.len()
+                            }
+                        )
+                    } else {
+                        count
+                    };
+                    syn::parse_quote!({
+                        let mut #iv = 0usize;
+                        while #iv < #bound {
+                            if self.#f[#iv].valid() {
+                                self.#base[#iv] = self.#f[#iv].peek();
+                            }
+                            #iv += 1;
+                        }
+                    })
+                }
+            }
+            op => {
+                let method = match op {
+                    "reset_uninit_clear" | "clear_next" => "__cl_clear",
+                    "invalidate" => "__cl_invalidate",
+                    "clear_consumed" => "__cl_clear_consumed",
+                    other => {
+                        return Err(format!(
+                            "hook {kind} {}: unknown op {other}",
+                            comp.name
+                        ))
+                    }
+                };
+                let m = syn::Ident::new(method, proc_macro2::Span::call_site());
+                if h.shape == "single" {
+                    syn::parse_quote!(self.#f.#m();)
+                } else {
+                    let count = count_expr(h)?;
+                    syn::parse_quote!({
+                        let mut #iv = 0usize;
+                        while #iv < #count {
+                            self.#f[#iv].#m();
+                            #iv += 1;
+                        }
+                    })
+                }
+            }
+        };
+        stmts.push(stmt);
+    }
+    let name = format!("__cl_hook_{kind}");
+    let nident = syn::Ident::new(&name, proc_macro2::Span::call_site());
+    Ok(ActionDef {
+        name,
+        kind: ActionKind::Commit,
+        self_kind: SelfKind::MutRef,
+        args: Vec::new(),
+        ret: Ty::Unit,
+        body: syn::Block {
+            brace_token: syn::token::Brace::default(),
+            stmts,
+        },
+        body_info: None,
+        vis: syn::Visibility::Inherited,
+        sig: syn::parse_quote!(fn #nident(&mut self)),
+        line: 0,
+        col: 0,
+        guard: None,
+        summary: Default::default(),
+        guard_summary: Default::default(),
+        callee_vis: None,
+        family: false,
+        latency: None,
+        summary_error: None,
+    })
+}
+
+fn compile_one_hooks(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp_name: &str,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let comp = model
+        .components
+        .get(comp_name)
+        .ok_or_else(|| format!("worker model: unknown component {comp_name}"))?
+        .clone();
+    if comp.is_generic {
+        return Err(format!("hooks {comp_name}: generic component"));
+    }
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("hooks:{comp_name}"),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    for kind in ["reset", "auto_commit", "clear"] {
+        let action = hook_action(&comp, kind)?;
+        let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+        let mut fctx = FunctionBuilderContext::new();
+        compile_action_named(
+            &mut module,
+            &mut shared,
+            &comp,
+            &action,
+            &mut fctx,
+            &action_sym,
+            false,
+        )
+        .map_err(|e| format!("hook {kind} {comp_name}: {e}"))?;
+        // Trampoline: (instance, desc) -> i32 with a
+        // dummy out slot, as the exec trampoline.
+        let sym = hook_tramp_symbol(&comp.name, kind);
+        let sig = sysv_sig(&[types::I64; 2], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let p = builder.block_params(entry).to_vec();
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            16,
+            4,
+        ));
+        let out_addr = builder.ins().stack_addr(types::I64, slot, 0);
+        let res = call_extern(
+            &mut builder,
+            &mut module,
+            &mut shared,
+            &action_sym,
+            &[types::I64; 3],
+            &[types::I32],
+            &[p[0], out_addr, p[1]],
+        )?;
+        builder.ins().return_(&[res[0]]);
+        builder.seal_block(entry);
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, &shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21114,6 +21584,8 @@ fn compile_one_action(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21525,6 +21997,8 @@ fn compile_one_helper(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21684,6 +22158,8 @@ fn compile_one_const(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21920,6 +22396,8 @@ fn compile_one_cl_new(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -22122,6 +22600,8 @@ fn compile_one_plaincall(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -22295,6 +22775,8 @@ fn compile_one_plain_method(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -22391,6 +22873,9 @@ enum JobKind {
     /// Exec trampoline for the once/commit action at
     /// idx (batch 9c).
     ExecTramp { comp: String, idx: usize },
+    /// Hook trampolines for one component (batch 10a):
+    /// reset/auto-commit/clear synthesized from HookOps.
+    Hook { comp: String },
     Plain { cname: String, mname: String },
     Helper {
         module: Option<String>,
@@ -22541,6 +23026,11 @@ fn run_job_once(
                 .insert(format!("{}::{}", comp.name, action.name));
             Ok((bytes, part))
         }
+        JobKind::Hook { comp } => {
+            let (bytes, mut part) = compile_one_hooks(isa, model, layouts, comp)?;
+            part.hook_compiled.insert(comp.clone());
+            Ok((bytes, part))
+        }
         JobKind::Plain { cname, mname } => {
             let pm = model
                 .plain_methods
@@ -22653,6 +23143,7 @@ fn run_job(
             JobKind::Rdy { comp, idx } => format!("rdy {comp}#{idx}"),
             JobKind::Tramp { comp, idx } => format!("tramp {comp}#{idx}"),
             JobKind::ExecTramp { comp, idx } => format!("exectramp {comp}#{idx}"),
+            JobKind::Hook { comp } => format!("hooks {comp}"),
             JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
@@ -23049,6 +23540,9 @@ impl EmitCtx<'_> {
                             7 => {
                                 self.global.exec_fallbacks.insert(name, "forced fallback".to_string());
                             }
+                            8 => {
+                                self.global.hook_fallbacks.insert(name, "forced fallback".to_string());
+                            }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
                             }
@@ -23088,6 +23582,9 @@ impl EmitCtx<'_> {
                             }
                             7 => {
                                 self.global.exec_fallbacks.insert(name, e.clone());
+                            }
+                            8 => {
+                                self.global.hook_fallbacks.insert(name, e.clone());
                             }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
@@ -23405,6 +23902,8 @@ pub fn emit_object(
         tramp_fallbacks: BTreeMap::new(),
         exec_compiled: BTreeSet::new(),
         exec_fallbacks: BTreeMap::new(),
+        hook_compiled: BTreeSet::new(),
+        hook_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -23637,6 +24136,43 @@ pub fn emit_object(
     }
     ec.process(entries, true)?;
     if timing { eprintln!("timing codegen exectramp: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Hook trampolines (batch 10a): one object per
+    // component, `model_hooks_<Comp>.o` defining the
+    // reset/auto-commit/clear hook actions + trampolines.
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic || skip_component_actions {
+            continue;
+        }
+        let fname = format!("model_hooks_{}.o", safe_name(&comp.name));
+        let job = Job {
+            kind: JobKind::Hook { comp: comp.name.clone() },
+            stack: STACK_SIZE,
+            retry_stack_max: 1 << 20,
+            fault_salt: 0,
+        };
+        let key = hook_cache_key(&dep, model, &comp.name);
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        };
+        entries.push(Entry {
+            fname: Some(fname),
+            key: Some(key),
+            job: Some(job),
+            fault_id: format!("hooks:{}", comp.name),
+            wrapper: None,
+            fallback: Some((8, comp.name.clone())),
+            warn_label: Some(format!("hook fallback: {}", comp.name)),
+            init,
+        });
+    }
+    ec.process(entries, true)?;
+    if timing { eprintln!("timing codegen hooks: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     let t_sec = std::time::Instant::now();
     let mut entries: Vec<Entry> = Vec::new();
