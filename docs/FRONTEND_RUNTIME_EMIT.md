@@ -2534,10 +2534,78 @@ registers dumped. FST on jal: 9,282,528 B, exactly
 the JS host size (typed baseline 9,282,534 B;
 difference is header date + zlib time-table
 encoding, as in 12c); trace run 20.7 s vs ~69 s JS.
-Remaining rustc: stub crate still emitted by
-default, interface/declared-bind lowering in
-codegen (host imports already accept them), probes
-in the stub descriptor gate.
+Remaining rustc at 13b: stub crate still emitted by
+default, interface/declared-bind lowering, probes
+in the stub descriptor gate — addressed in 13d/13e.
+
+### 13d: interfaces/declared binds + probes gate (implemented)
+
+`bind_declared` and `bind_contract` lower to generic
+host imports `__cl_host_bind_declared` /
+`__cl_host_bind_contract`, same argument shape as
+`__cl_host_bind` with the declared/contract info
+encoded in the key-string slot (declared:
+`set=a,b;consume=c;payload=d;reads=e`, statically
+parsed from the `DeclaredSummary` builder chain;
+contract: `Interface|method|k=v,k=v`, the unique
+interface contract matching the bound method —
+ambiguous/absent is an honest fallback). All three
+hosts record it: C and JS hosts parse into the bind
+record and pass it to elaboration (caller fields and
+externals; JS previously passed nulls), the stub
+shim records it on the caller cell via
+`__cl_set_caller_declared` / `__cl_set_caller_contract`
+(method-name check at bind time; summary-bound check
+at elaboration, as typed elaboration re-checks).
+Descriptor JSON now carries per-component
+`contracts` (implements side), consumed by
+`descriptors.c` and the JS host (previously
+componentsByName only). Probes/contracts are no
+longer wiring/completeness exclusions:
+`host_wiring_comp` and descriptor `complete` accept
+them (probe trampolines + contract tables are host
+content); the stub raw-registration gate still
+excludes probes (typed arms serve there, raw
+registration has no probe table form).
+`ContractCaller<M>` dispatch resolves to
+`Caller<Arg, Ret>` from the interface trait, its
+canonical layout is 16/8, and `cl_new` constructs
+probe cells (`Probe::__cl_new` lowering: two zeroed
+Rc cells via the host allocator).
+
+Verified 2026-12-29: fixture model (interface +
+implements + probe + bind_contract + bind_declared,
+NO_STUB native + C host) elaborates, ticks, total
+42 as typed; declared-not-superset and
+contract-bound-exceeded variants are rejected at
+elaborate. Schedule differential 12/12 (contract +
+declared cases), registration differential 0
+mismatches (8 contracts), summary differential 0
+mismatches.
+
+### 13e: stub optional — NO_STUB emit (implemented)
+
+`RATCHET_FRONTEND_NO_STUB=1` native emit produces
+objects + `descriptors.c` + `objects.rsp` only: no
+stub render, no Cargo.toml/build.rs/tests, no
+src/tests dirs. The manifest records the C-host
+generated set and the frontend version stamp
+includes the C_HOST/NO_STUB mode, so manifest
+fast-path and mode switches in one out dir stay
+exact. Default emit is unchanged (stub crate for
+the rustc-linked path).
+
+Verified 2026-12-29 on Nova `2a6896b`: NO_STUB emit
+22 s (vs 33 s with stub), 3,890 objects +
+descriptors.c only; cc/ld link with the C host,
+riscv-tests add/jal PASS with baseline
+cycles/insts (full 8/8 + FST in 13b). Remaining
+rustc share: the default stub path itself (typed
+fallback arms for incomplete descriptors, per-bind
+shims when the generic gate fails), and models
+whose plain methods fall back. Complete models
+need no rustc at build or run time.
+
 
 ## Phased plan
 

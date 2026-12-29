@@ -1050,6 +1050,105 @@ pub fn __cl_bind_raw_entry(
 }
 
 
+
+/// Batch 13d: record a declared summary on a raw-bound
+/// caller cell from the frontend encoding
+/// `set=a,b;consume=c;payload=d;reads=e` (the table
+/// form of `bind_declared`; elaboration checks
+/// declared \u{2287} derived exactly as typed).
+#[doc(hidden)]
+pub fn __cl_set_caller_declared(caller: u64, info: &str) {
+    let mut declared = DeclaredSummary::default();
+    for part in info.split(';') {
+        let Some((key, list)) = part.split_once('=') else { continue };
+        let names: Vec<String> = if list.is_empty() {
+            Vec::new()
+        } else {
+            list.split(',').map(|n| n.to_string()).collect()
+        };
+        match key {
+            "set" => declared.set_writes = names,
+            "consume" => declared.consume_writes = names,
+            "payload" => declared.payload_writes = names,
+            "reads" => declared.reads = names,
+            _ => {}
+        }
+    }
+    let cell_word = read_u64(caller);
+    assert!(cell_word != 0, "bind_declared: caller cell not constructed");
+    // SAFETY: see __cl_bind_raw_entry caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    cell.borrow_mut().declared = Some(declared);
+}
+
+/// Batch 13d: record an interface contract on a
+/// raw-bound caller cell from the frontend encoding
+/// `Interface|method|k=v,k=v` (the table form of
+/// `bind_contract`). The method-name check runs here
+/// (bind time, as typed); the summary-bound check
+/// runs at elaboration against the registered
+/// summary, as typed elaboration re-checks it.
+#[doc(hidden)]
+pub fn __cl_set_caller_contract(caller: u64, info: &str, method: &str) {
+    let mut parts = info.splitn(3, '|');
+    let interface = parts.next().unwrap_or("").to_string();
+    let contract_method = parts.next().unwrap_or("").to_string();
+    let bound_str = parts.next().unwrap_or("");
+    assert_eq!(
+        contract_method, method,
+        "bind: contract caller for {interface}.{contract_method} bound to method `{method}` (contract method name must match) (\u{a7}3 API/impl)"
+    );
+    let mut bound = crate::MethodBound::default();
+    for pair in bound_str.split(',') {
+        let Some((key, value)) = pair.split_once('=') else { continue };
+        let num = value.trim().parse::<usize>().ok();
+        match key {
+            "vis" => {
+                bound.vis = match value.trim() {
+                    "pipe" => Some(crate::summary::Vis::Pipe),
+                    "bypass" => Some(crate::summary::Vis::Bypass),
+                    _ => None,
+                }
+            }
+            "sets" => bound.max_sets = num,
+            "consumes" => bound.max_consumes = num,
+            "payload" => bound.max_payload_writes = num,
+            "valid" => bound.max_valid_tests = num,
+            "peeks" => bound.max_peeks = num,
+            "consumed" => bound.max_consumed_tests = num,
+            "control" => bound.max_control_tests = num,
+            "pushes" => bound.max_batch_pushes = num,
+            "gets" => bound.max_gets = num,
+            "takes" => bound.max_takes = num,
+            "field_reads" => bound.max_field_reads = num,
+            "field_writes" => bound.max_field_writes = num,
+            "calls" => bound.max_calls = num,
+            "reads" => bound.max_reads = num,
+            "writes" => bound.max_writes = num,
+            _ => {}
+        }
+    }
+    let cell_word = read_u64(caller);
+    assert!(cell_word != 0, "bind_contract: caller cell not constructed");
+    // SAFETY: see __cl_bind_raw_entry caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    cell.borrow_mut().contract = Some(ContractInfo {
+        interface,
+        method: contract_method,
+        bound,
+    });
+}
+
 /// Generic host `bind_latency` entry (batch 11c):
 /// raw bind plus latency ring words in the entry
 /// (latency_ctx = state; pre/post stay null hook

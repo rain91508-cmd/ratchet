@@ -48,7 +48,10 @@ pub use sim::{
     parse_trace_range_spec, ExternalId, MethodRef, Sim,
 };
 #[doc(hidden)]
-pub use sim::{__cl_bind_latency_raw_entry, __cl_bind_raw_entry};
+pub use sim::{
+    __cl_bind_latency_raw_entry, __cl_bind_raw_entry, __cl_set_caller_contract,
+    __cl_set_caller_declared,
+};
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
 pub use tap::{TapQueue, TapRecorder};

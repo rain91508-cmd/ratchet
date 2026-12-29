@@ -584,6 +584,12 @@ pub struct CodegenOutput {
     /// `__cl_host_bind` import (batch 11a).
     #[serde(default)]
     pub generic_binds: BTreeSet<String>,
+    /// Declared/contract generic binds by shim name:
+    /// (kind, encoded info) (batch 13d). Encoding:
+    /// declared `set=a,b;consume=c;payload=d;reads=e`,
+    /// contract `Interface|method|k=v,k=v`.
+    #[serde(default)]
+    pub generic_bind_info: BTreeMap<String, (String, String)>,
     /// Generic host Sim ops used (`declare_external`,
     /// batch 11a).
     #[serde(default)]
@@ -709,6 +715,7 @@ struct Shared<'a> {
     sim_add_named: BTreeSet<String>,
     generic_add_named: BTreeSet<String>,
     generic_binds: BTreeSet<String>,
+    generic_bind_info: BTreeMap<String, (String, String)>,
     host_sim_ops: BTreeSet<String>,
     bind_shims: BTreeMap<String, (Ty, String, String, usize, String)>,
     cl_new_comps: BTreeSet<String>,
@@ -8892,7 +8899,10 @@ fn lower_call(
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 1 {
             let name = p.path.segments[0].ident.to_string();
-            if (name == "bind" || name == "bind_latency") && c.args.len() == 3 {
+            if ((name == "bind" || name == "bind_latency" || name == "bind_contract")
+                && c.args.len() == 3)
+                || (name == "bind_declared" && c.args.len() == 4)
+            {
                 // bind(&mut caller, &handle, Comp::action_ref(..))
                 let caller_expr = match &c.args[0] {
                     syn::Expr::Reference(r) => &*r.expr,
@@ -8955,7 +8965,17 @@ fn lower_call(
                     None => comp.rust_path.clone(),
                 };
                 let ref_expr = format!("{}::{}({})", comp_expr, ref_name, ref_args.join(", "));
-                let shim_name = format!("__cl_bind_{}_{}_{}", caller_ty.key(), comp_name, ref_name);
+                let shim_name = format!(
+                    "__cl_bind{}_{}_{}_{}",
+                    match name.as_str() {
+                        "bind_declared" => "_declared",
+                        "bind_contract" => "_contract",
+                        _ => "",
+                    },
+                    caller_ty.key(),
+                    comp_name,
+                    ref_name
+                );
                 // Family index distinguishes shims with same name.
                 let shim_name = if ref_args.is_empty() {
                     shim_name
@@ -8980,6 +9000,19 @@ fn lower_call(
                 // Batch 11a: generic host bind where the
                 // descriptor gate holds and the family
                 // index is a single const/dyn value.
+                // Batch 13d: declared/contract info rides
+                // the host import's key string slot.
+                let bind_info: Option<(String, String)> = match name.as_str() {
+                    "bind_declared" => Some((
+                        "declared".to_string(),
+                        parse_declared_summary(&c.args[3])?,
+                    )),
+                    "bind_contract" => Some((
+                        "contract".to_string(),
+                        contract_info_encoding(shared, &action_name)?,
+                    )),
+                    _ => None,
+                };
                 let generic_sizes = match &caller_ty {
                     Ty::Caller(a, r) => match (
                         canon_ty_size(shared, a),
@@ -8993,12 +9026,34 @@ fn lower_call(
                     Ty::LatencyCaller(a, _r) => {
                         canon_ty_size(shared, a).map(|x| (x, 0))
                     }
-                    _ => None,
+                    _ => {
+                        // ContractCaller<M>: marker erased;
+                        // sizes from the callee action.
+                        comp.actions
+                            .iter()
+                            .find(|a| a.name == action_name)
+                            .and_then(|a| {
+                                let arg = match a.args.len() {
+                                    0 => Some(0),
+                                    1 => canon_ty_size(shared, &a.args[0].1),
+                                    _ => None,
+                                };
+                                match (arg, canon_ty_size(shared, &a.ret)) {
+                                    (Some(x), Some(y)) => Some((x, y)),
+                                    _ => None,
+                                }
+                            })
+                    }
                 };
                 let generic = ndyn <= 1
                     && ref_args.len() <= 1
                     && generic_sizes.is_some()
                     && host_wiring_comp(shared, &comp_name);
+                if bind_info.is_some() && !generic {
+                    return Err(format!(
+                        "{name}: generic host bind unavailable for {comp_name}.{action_name} (descriptor gate)"
+                    ));
+                }
                 shared
                     .bind_shims
                     .entry(shim_name.clone())
@@ -9011,6 +9066,11 @@ fn lower_call(
                     ));
                 if generic {
                     shared.generic_binds.insert(shim_name.clone());
+                    if let Some(info) = &bind_info {
+                        shared
+                            .generic_bind_info
+                            .insert(shim_name.clone(), info.clone());
+                    }
                     let (arg_size, ret_size) = generic_sizes.unwrap();
                     let index = if let Some(d) = dyn_args.first() {
                         *d
@@ -9026,12 +9086,12 @@ fn lower_call(
                     let (meth_ptr, meth_len) = str_ptr_len(
                         builder, module, shared, state, &action_name,
                     )?;
+                    let key_string = match &bind_info {
+                        Some((_, info)) => info.clone(),
+                        None => caller_ty.key(),
+                    };
                     let (key_ptr, key_len) = str_ptr_len(
-                        builder,
-                        module,
-                        shared,
-                        state,
-                        &caller_ty.key(),
+                        builder, module, shared, state, &key_string,
                     )?;
                     let arg_size_v =
                         builder.ins().iconst(types::I64, arg_size as i64);
@@ -9051,10 +9111,11 @@ fn lower_call(
                         key_len,
                     ];
                     let params = vec![types::I64; ptrs.len()];
-                    let host_fn = if name == "bind_latency" {
-                        "__cl_host_bind_latency"
-                    } else {
-                        "__cl_host_bind"
+                    let host_fn = match name.as_str() {
+                        "bind_latency" => "__cl_host_bind_latency",
+                        "bind_declared" => "__cl_host_bind_declared",
+                        "bind_contract" => "__cl_host_bind_contract",
+                        _ => "__cl_host_bind",
                     };
                     let _ = call_extern(
                         builder,
@@ -9217,6 +9278,30 @@ fn lower_call(
                     &[],
                     &[out_addr],
                 )?;
+                return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+            }
+            if tname == "Probe" && mname == "__cl_new" {
+                // Two zeroed Rc cells (counters pinned
+                // 1/1, payload +16, valid byte after
+                // payload); host allocator zeroes.
+                let Some(ty) = expected.cloned() else {
+                    return Err("Probe::__cl_new needs an expected Probe type".to_string());
+                };
+                let Ty::Probe(elem) = &ty else {
+                    return Err("Probe::__cl_new needs an expected Probe type".to_string());
+                };
+                let elem = (**elem).clone();
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let elem_size = size_of_ty(builder, shared, state, &elem)?;
+                let cell_size = builder.ins().iadd_imm_s(elem_size, 17);
+                let align = builder.ins().iconst(types::I64, 8);
+                let one = builder.ins().iconst(types::I64, 1);
+                for off in [0i32, 8] {
+                    let cell = heap_alloc(builder, module, shared, cell_size, align)?;
+                    store_word(builder, one, cell, 0);
+                    store_word(builder, one, cell, 8);
+                    store_word(builder, cell, out_addr, off);
+                }
                 return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
             }
             if mname == "cl_new" {
@@ -10178,6 +10263,265 @@ fn lower_name_string(
 /// probes, latency methods, interface contracts,
 /// missing registration metadata, and non-migrated
 /// instance layout.
+
+/// Batch 13d: statically parse a `DeclaredSummary`
+/// builder chain (`DeclaredSummary::new()
+/// .set_writes(&["a"]).reads(&["b"])`) into the host
+/// encoding `set=a;consume=;payload=;reads=b`. Any
+/// non-literal form is an error (honest fallback).
+fn parse_declared_summary(expr: &syn::Expr) -> Result<String, String> {
+    fn str_list(expr: &syn::Expr) -> Result<Vec<String>, String> {
+        let inner = match expr {
+            syn::Expr::Reference(r) => &*r.expr,
+            e => e,
+        };
+        let syn::Expr::Array(arr) = inner else {
+            return Err("bind_declared: declared lists must be string array literals".to_string());
+        };
+        let mut out = Vec::new();
+        for e in &arr.elems {
+            let syn::Expr::Lit(lit) = e else {
+                return Err("bind_declared: declared lists must be string literals".to_string());
+            };
+            let syn::Lit::Str(ls) = &lit.lit else {
+                return Err("bind_declared: declared lists must be string literals".to_string());
+            };
+            out.push(ls.value());
+        }
+        Ok(out)
+    }
+    let mut set_writes: Vec<String> = Vec::new();
+    let mut consume_writes: Vec<String> = Vec::new();
+    let mut payload_writes: Vec<String> = Vec::new();
+    let mut reads: Vec<String> = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur {
+            syn::Expr::MethodCall(mc) => {
+                if mc.args.len() != 1 {
+                    return Err("bind_declared: builder methods take one list".to_string());
+                }
+                let list = str_list(&mc.args[0])?;
+                match mc.method.to_string().as_str() {
+                    "set_writes" => set_writes = list,
+                    "consume_writes" => consume_writes = list,
+                    "payload_writes" => payload_writes = list,
+                    "reads" => reads = list,
+                    other => {
+                        return Err(format!(
+                            "bind_declared: unknown DeclaredSummary builder {other}"
+                        ))
+                    }
+                }
+                cur = &mc.receiver;
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = &*call.func else {
+                    return Err("bind_declared: declared must be a DeclaredSummary builder chain".to_string());
+                };
+                let last = path
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if last != "new" && last != "default" {
+                    return Err("bind_declared: declared must start at DeclaredSummary::new()".to_string());
+                }
+                break;
+            }
+            syn::Expr::Struct(st) => {
+                for f in &st.fields {
+                    let syn::Member::Named(ident) = &f.member else {
+                        return Err("bind_declared: bad DeclaredSummary field".to_string());
+                    };
+                    // Vec<String> literal forms are not
+                    // statically parsed; builder only.
+                    let _ = ident;
+                    return Err("bind_declared: use the DeclaredSummary builder chain".to_string());
+                }
+                break;
+            }
+            _ => {
+                return Err("bind_declared: declared must be a DeclaredSummary builder chain".to_string())
+            }
+        }
+    }
+    Ok(format!(
+        "set={};consume={};payload={};reads={}",
+        set_writes.join(","),
+        consume_writes.join(","),
+        payload_writes.join(","),
+        reads.join(",")
+    ))
+}
+
+/// Batch 13d: contract encoding for `bind_contract`:
+/// the unique interface contract whose method matches
+/// the bound action, as `Interface|method|k=v,k=v`.
+/// Ambiguous/absent contracts are an error (honest
+/// fallback; the caller marker type is erased in Ty).
+fn contract_info_encoding(
+    shared: &Shared,
+    action_name: &str,
+) -> Result<String, String> {
+    let mut found: Vec<String> = Vec::new();
+    for tr in &shared.model.interface_traits {
+        if let Ok(contracts) = ratchet_derive::derive_interface_contracts(tr) {
+            for c in contracts {
+                if c.method == action_name {
+                    let bound = c
+                        .bound
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    found.push(format!("{}|{}|{}", c.interface, c.method, bound));
+                }
+            }
+        }
+    }
+    match found.len() {
+        1 => Ok(found.pop().unwrap()),
+        0 => Err(format!(
+            "bind_contract: no interface contract for method {action_name}"
+        )),
+        n => Err(format!(
+            "bind_contract: {n} interface contracts for method {action_name}; ambiguous"
+        )),
+    }
+}
+
+
+/// Batch 13d: resolve `ContractCaller<Marker<..>>`
+/// (opaque Ty) to `Caller<Arg, Ret>` from the
+/// interface trait method the marker names
+/// (`PutIfcPut`, or `queue_ifc::Enq<T>` module form).
+fn contract_caller_ty(shared: &Shared, state: &State, opaque: &str) -> Option<Ty> {
+    let ty: syn::Type = syn::parse_str(opaque).ok()?;
+    let syn::Type::Path(tp) = &ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != "ContractCaller" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+        return None;
+    };
+    let marker = ab.args.iter().find_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t.clone()),
+        _ => None,
+    })?;
+    let syn::Type::Path(mp) = &marker else { return None };
+    let mseg = mp.path.segments.last()?;
+    let marker_name = mseg.ident.to_string();
+    let module_hint = if mp.path.segments.len() > 1 {
+        Some(mp.path.segments[mp.path.segments.len() - 2].ident.to_string())
+    } else {
+        None
+    };
+    let mut marker_args: Vec<syn::Type> = Vec::new();
+    if let syn::PathArguments::AngleBracketed(mab) = &mseg.arguments {
+        for a in &mab.args {
+            if let syn::GenericArgument::Type(t) = a {
+                marker_args.push(t.clone());
+            }
+        }
+    }
+    for tr in &shared.model.interface_traits {
+        let iface = tr.ident.to_string();
+        // module form: queue_ifc -> QueueIfc
+        let module_matches = module_hint.as_ref().map(|m| {
+            m.split('_')
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<String>()
+                == iface
+        });
+        for item in &tr.items {
+            let syn::TraitItem::Fn(m) = item else { continue };
+            let method = m.sig.ident.to_string();
+            let mut cap = method.chars();
+            let cap_method = match cap.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + cap.as_str(),
+                None => method.clone(),
+            };
+            let matches = marker_name == format!("{iface}{cap_method}")
+                || (marker_name == cap_method && module_matches == Some(true));
+            if !matches {
+                continue;
+            }
+            // trait generic params <- marker args
+            let trait_params: Vec<String> = tr
+                .generics
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let mut subst: FastMap<String, Ty> = FastMap::default();
+            for (param, arg) in trait_params.iter().zip(marker_args.iter()) {
+                let resolved = resolve_state_ty(arg, shared, state).ok()?;
+                subst.insert(param.clone(), resolved);
+            }
+            let arg_ty = m.sig.inputs.iter().find_map(|i| match i {
+                syn::FnArg::Typed(t) => Some((*t.ty).clone()),
+                _ => None,
+            });
+            let arg_ty = match arg_ty {
+                Some(t) => {
+                    let tp: FastSet<String> = trait_params.iter().cloned().collect();
+                    let cp: FastSet<String> = FastSet::default();
+                    let consts = state_const_vals(shared, state);
+                    let (_, struct_names, enum_names) = model_consts_names(shared.model);
+                    let resolved = resolve_type_with_generics(
+                        &t,
+                        &consts,
+                        &struct_names,
+                        &enum_names,
+                        Some(&state.comp_name),
+                        &tp,
+                        &cp,
+                        &shared.model.generic_structs,
+                    )
+                    .ok()?;
+                    subst_ty(&resolved, &subst, &FastMap::default())
+                }
+                None => Ty::Unit,
+            };
+            let ret_ty = match &m.sig.output {
+                syn::ReturnType::Default => Ty::Unit,
+                syn::ReturnType::Type(_, t) => {
+                    let tp: FastSet<String> = trait_params.iter().cloned().collect();
+                    let cp: FastSet<String> = FastSet::default();
+                    let consts = state_const_vals(shared, state);
+                    let (_, struct_names, enum_names) = model_consts_names(shared.model);
+                    let resolved = resolve_type_with_generics(
+                        t,
+                        &consts,
+                        &struct_names,
+                        &enum_names,
+                        Some(&state.comp_name),
+                        &tp,
+                        &cp,
+                        &shared.model.generic_structs,
+                    )
+                    .ok()?;
+                    subst_ty(&resolved, &subst, &FastMap::default())
+                }
+            };
+            return Some(Ty::Caller(Box::new(arg_ty), Box::new(ret_ty)));
+        }
+    }
+    None
+}
+
 fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
     let Some(comp) = shared.model.components.get(comp_name) else {
         return false;
@@ -10188,12 +10532,9 @@ fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
     let Some(reg) = &comp.registration else {
         return false;
     };
-    if !reg.implements.is_empty() || !reg.probes.is_empty() {
-        return false;
-    }
-    if reg.fields.iter().any(|f| f.class == "probe") {
-        return false;
-    }
+    // Batch 13d: probes and interface contracts are
+    // host-table content now (probe trampolines +
+    // descriptor contracts), not wiring exclusions.
     let Some(canon) = shared.layouts.canonical.get(&format!("s_{comp_name}"))
     else {
         return false;
@@ -10836,6 +11177,14 @@ fn lower_method_call(
     let recv_ty = match &recv.ty {
         Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
         t => t.clone(),
+    };
+    // Batch 13d: ContractCaller dispatch is Caller
+    // dispatch over the contract signature.
+    let recv_ty = match &recv_ty {
+        Ty::Opaque(name) => {
+            contract_caller_ty(shared, state, name).unwrap_or_else(|| recv_ty.clone())
+        }
+        _ => recv_ty,
     };
     let recv_val = Val {
         ty: recv_ty.clone(),
@@ -19460,6 +19809,7 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.sim_add_named.extend(part.sim_add_named);
     global.generic_add_named.extend(part.generic_add_named);
     global.generic_binds.extend(part.generic_binds);
+    global.generic_bind_info.extend(part.generic_bind_info);
     global.host_sim_ops.extend(part.host_sim_ops);
     global.bind_shims.extend(part.bind_shims);
     global.fallback_plain_methods.extend(part.fallback_plain_methods);
@@ -19542,6 +19892,7 @@ pub fn capture_model(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         fallback_plain_methods: BTreeSet::new(),
@@ -20714,6 +21065,7 @@ fn compile_one_pure(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -20773,6 +21125,7 @@ fn compile_one_pure(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -20878,6 +21231,7 @@ fn compile_one_tramp(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -21043,6 +21397,7 @@ fn compile_one_tramp(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -21124,6 +21479,7 @@ fn compile_one_exec_tramp(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -21199,6 +21555,7 @@ fn compile_one_exec_tramp(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -21925,6 +22282,7 @@ fn compile_one_hooks(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -22051,6 +22409,7 @@ fn compile_one_hooks(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -22594,6 +22953,7 @@ fn compile_one_action(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -22633,6 +22993,7 @@ fn compile_one_action(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -23003,6 +23364,7 @@ fn compile_one_helper(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -23052,6 +23414,7 @@ fn compile_one_helper(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -23179,6 +23542,7 @@ fn compile_one_const(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -23219,6 +23583,7 @@ fn compile_one_const(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -23351,12 +23716,9 @@ fn compile_one_cl_new(
                 };
                 shaped(fd, &fr.shape, ctor)?
             }
-            FieldClass::Probe => {
-                return Err(format!(
-                    "cl_new {comp_name}: probe field {} is runtime-owned",
-                    fd.name
-                ))
-            }
+            // Batch 13d: probe fields construct their
+            // two cells in cl_new (derive does the same).
+            FieldClass::Probe => shaped(fd, &fr.shape, ctor_expr("Probe::__cl_new()"))?,
         };
         let assign = syn::Expr::Assign(syn::ExprAssign {
             attrs: Vec::new(),
@@ -23423,6 +23785,7 @@ fn compile_one_cl_new(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -23463,6 +23826,7 @@ fn compile_one_cl_new(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -23634,6 +23998,7 @@ fn compile_one_plaincall(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -23673,6 +24038,7 @@ fn compile_one_plaincall(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -23813,6 +24179,7 @@ fn compile_one_plain_method(
         sim_add_named: BTreeSet::new(),
         generic_add_named: BTreeSet::new(),
         generic_binds: BTreeSet::new(),
+        generic_bind_info: BTreeMap::new(),
         host_sim_ops: BTreeSet::new(),
         bind_shims: BTreeMap::new(),
         cl_new_comps: BTreeSet::new(),
@@ -23854,6 +24221,7 @@ fn compile_one_plain_method(
         sim_add_named: shared.sim_add_named,
         generic_add_named: shared.generic_add_named,
         generic_binds: shared.generic_binds,
+        generic_bind_info: shared.generic_bind_info,
         host_sim_ops: shared.host_sim_ops,
         bind_shims: shared.bind_shims,
         fallback_plain_methods: BTreeSet::new(),
@@ -24984,6 +25352,7 @@ pub fn emit_object(
             sim_add_named: BTreeSet::new(),
             generic_add_named: BTreeSet::new(),
             generic_binds: BTreeSet::new(),
+            generic_bind_info: BTreeMap::new(),
             host_sim_ops: BTreeSet::new(),
             bind_shims: BTreeMap::new(),
             fallback_plain_methods: BTreeSet::new(),

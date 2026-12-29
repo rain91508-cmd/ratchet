@@ -418,8 +418,7 @@ void __cl_host_add_named(void *sim_addr, void *name_addr, void *comp_addr,
   const ClCompDesc *desc = cl_find_descriptor(mangled);
   if (!desc)
     cl_host_fatal("__cl_host_add_named: unknown component %s", mangled);
-  if (!desc->complete && desc->n_probes == 0 &&
-      desc->n_contracts == 0) {
+  if (!desc->complete) {
     char missing[256] = "";
     if (!desc->hook_compiled) strcat(missing, "hook trampolines, ");
     if (!desc->trace_covered) strcat(missing, "trace sections, ");
@@ -577,25 +576,114 @@ void __cl_host_bind_latency(uint8_t *caller, uint8_t *handle,
             index, arg_size, ret_size, NULL, NULL);
 }
 /* Batch 13d: declared/contract bind imports. The
- * declared summary / contract arrive as pointers to
- * generated static tables (descriptors.c). */
+ * info rides the key string slot (encodings in
+ * codegen generic_bind_info); parse into leaked
+ * host tables the bind record points at. */
+static char **parse_name_list(char *list, uint32_t *n_out) {
+  *n_out = 0;
+  if (!list || !*list) return NULL;
+  uint32_t n = 1;
+  for (char *p = list; *p; p++)
+    if (*p == ',') n++;
+  char **names = xcalloc(n, sizeof(char *));
+  char *save = NULL;
+  for (char *tok = strtok_r(list, ",", &save); tok;
+       tok = strtok_r(NULL, ",", &save))
+    names[(*n_out)++] = xstrdup(tok);
+  return names;
+}
+static const ClDeclaredSummary *parse_declared(const char *info_ptr,
+                                               uint64_t info_len) {
+  char *info = xmalloc(info_len + 1);
+  memcpy(info, info_ptr, info_len);
+  info[info_len] = 0;
+  ClDeclaredSummary *d = xcalloc(1, sizeof(ClDeclaredSummary));
+  char *save = NULL;
+  for (char *part = strtok_r(info, ";", &save); part;
+       part = strtok_r(NULL, ";", &save)) {
+    char *eq = strchr(part, '=');
+    if (!eq) continue;
+    *eq = 0;
+    char *list = eq + 1;
+    if (strcmp(part, "set") == 0)
+      d->set_writes = (const char *const *)parse_name_list(
+          list, (uint32_t *)&d->n_set_writes);
+    else if (strcmp(part, "consume") == 0)
+      d->consume_writes = (const char *const *)parse_name_list(
+          list, (uint32_t *)&d->n_consume_writes);
+    else if (strcmp(part, "payload") == 0)
+      d->payload_writes = (const char *const *)parse_name_list(
+          list, (uint32_t *)&d->n_payload_writes);
+    else if (strcmp(part, "reads") == 0)
+      d->reads =
+          (const char *const *)parse_name_list(list, (uint32_t *)&d->n_reads);
+  }
+  free(info);
+  return d;
+}
+static const ClContract *parse_contract(const char *info_ptr,
+                                        uint64_t info_len,
+                                        const char *meth_ptr,
+                                        uint64_t meth_len) {
+  char *info = xmalloc(info_len + 1);
+  memcpy(info, info_ptr, info_len);
+  info[info_len] = 0;
+  ClContract *c = xcalloc(1, sizeof(ClContract));
+  char *bar1 = strchr(info, '|');
+  char *bar2 = bar1 ? strchr(bar1 + 1, '|') : NULL;
+  if (!bar1) cl_host_fatal("bind_contract: bad contract encoding %s", info);
+  *bar1 = 0;
+  if (bar2) *bar2 = 0;
+  c->interface_name = xstrdup(info);
+  c->method = xstrdup(bar1 + 1);
+  if (strlen(c->method) != meth_len ||
+      memcmp(c->method, meth_ptr, meth_len) != 0)
+    cl_host_fatal(
+        "bind: contract caller for %s.%s bound to method `%.*s` "
+        "(contract method name must match)",
+        c->interface_name, c->method, (int)meth_len, meth_ptr);
+  char *bound = bar2 ? bar2 + 1 : (char *)"";
+  if (*bound) {
+    uint32_t n = 1;
+    for (char *p = bound; *p; p++)
+      if (*p == ',') n++;
+    char **keys = xcalloc(n, sizeof(char *));
+    char **vals = xcalloc(n, sizeof(char *));
+    char *save = NULL;
+    for (char *tok = strtok_r(bound, ",", &save); tok;
+         tok = strtok_r(NULL, ",", &save)) {
+      char *eq = strchr(tok, '=');
+      if (!eq) continue;
+      *eq = 0;
+      keys[c->n_bound] = xstrdup(tok);
+      vals[c->n_bound] = xstrdup(eq + 1);
+      c->n_bound++;
+    }
+    c->bound_keys = (const char *const *)keys;
+    c->bound_vals = (const char *const *)vals;
+  }
+  free(info);
+  return c;
+}
 void __cl_host_bind_declared(uint8_t *caller, uint8_t *handle,
                              const char *comp_ptr, uint64_t comp_len,
                              const char *meth_ptr, uint64_t meth_len,
                              int64_t index, uint64_t arg_size,
-                             uint64_t ret_size,
-                             const ClDeclaredSummary *declared) {
+                             uint64_t ret_size, const char *info_ptr,
+                             uint64_t info_len) {
   host_bind(0, caller, handle, comp_ptr, comp_len, meth_ptr, meth_len,
-            index, arg_size, ret_size, declared, NULL);
+            index, arg_size, ret_size, parse_declared(info_ptr, info_len),
+            NULL);
 }
 void __cl_host_bind_contract(uint8_t *caller, uint8_t *handle,
                              const char *comp_ptr, uint64_t comp_len,
                              const char *meth_ptr, uint64_t meth_len,
                              int64_t index, uint64_t arg_size,
-                             uint64_t ret_size,
-                             const ClContract *contract) {
+                             uint64_t ret_size, const char *info_ptr,
+                             uint64_t info_len) {
   host_bind(0, caller, handle, comp_ptr, comp_len, meth_ptr, meth_len,
-            index, arg_size, ret_size, NULL, contract);
+            index, arg_size, ret_size, NULL,
+            parse_contract(info_ptr, info_len, meth_ptr, meth_len));
 }
 
 void __cl_host_declare_external(void *sim_addr, uint8_t *caller) {
