@@ -2607,6 +2607,53 @@ whose plain methods fall back. Complete models
 need no rustc at build or run time.
 
 
+### 13f: host env::var + Result/Option combinators + integer parse (implemented)
+
+Nova `56d27ed` `CacheHierConfig::env_latency`
+(`std::env::var(var).ok().and_then(|s|
+s.parse::<usize>().ok()).unwrap_or(default).max(1)`) was
+the last TB/wasm fallback. Three general lowerings, no
+pattern match:
+
+- `std::env::var(key)` → host import
+  `__cl_host_env_var(name_ptr, name_len, out_string) ->
+  status` (0 Ok + canonical String header, 1 NotPresent,
+  2 NotUnicode), provided by the stub shim, the C host
+  (`getenv` + UTF-8 validation; `=`/NUL in the key is a
+  host fatal, mirroring std's panic), and the JS host
+  (`opts.env` override, else `process.env`; absent
+  `process.env` reports every var NotPresent, and
+  NotUnicode cannot arise from decoded JS strings). The
+  `VarError` payload is the canonical discriminant word
+  only; the NotUnicode `OsString` contents are dropped
+  on every host.
+- `Result::ok/err/is_ok/is_err/unwrap/unwrap_err/
+  unwrap_or` and `Option::and_then` (closure applied to
+  the payload, `None` propagates).
+- `str::parse::<int>()` inline: core `FromStr`
+  semantics (optional `+`, `-` signed only, digits only,
+  overflow/underflow is an error), u128 accumulator with
+  precomputed limit/10 + limit%10 checks, all widths
+  incl. i128/u128. `ParseIntError` payload is the
+  canonical kind word (Empty/InvalidDigit/PosOverflow/
+  NegOverflow).
+
+Fixture `fixtures/env_latency.rs` (bench `--verify`:
+method objects exist; stub test drives set/unset/
+invalid env values and parse edge cases incl.
+i64::MIN/MAX and overflow) plus an `env` case in the
+wasm differential. Nova `56d27ed`: core 1,992 objects,
+TB 2,096 objects, wasm 2,181 defined — **0 fallbacks on
+all three**; wasm imports are exactly
+`__cl_host_env_var` + `ratchet_caller_unbound_into`.
+NO_STUB objects link against the C host (cc/ld, no
+rustc); the fixture wasm under the JS host returns the
+env-driven latencies for absent/set/invalid values.
+Cache version bumped (65): the new lowerings change
+compilation of previously-fallback bodies under the
+same cache keys.
+
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

@@ -1204,6 +1204,65 @@ static void tick_sim(ClSim *sim, int has_closure, uint64_t closure_ctx,
 void __cl_host_tick(void *sim_addr) {
   tick_sim(cl_sim_at(sim_addr), 0, 0, 0);
 }
+
+/* std::env::var host import: (name_ptr, name_len,
+ * out_string) -> 0 Ok (canonical String header written) /
+ * 1 NotPresent / 2 NotUnicode (contents dropped, matching
+ * the stub and JS hosts). A name containing '=' or NUL
+ * panics in std::env::var; here it is a host fatal. */
+static int valid_utf8(const uint8_t *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    uint8_t c = s[i];
+    if (c < 0x80) {
+      i++;
+      continue;
+    }
+    uint32_t cp;
+    size_t extra;
+    if ((c & 0xE0) == 0xC0) {
+      cp = c & 0x1F;
+      extra = 1;
+      if (cp < 2) return 0; /* overlong */
+    } else if ((c & 0xF0) == 0xE0) {
+      cp = c & 0x0F;
+      extra = 2;
+    } else if ((c & 0xF8) == 0xF0) {
+      cp = c & 0x07;
+      extra = 3;
+      if (cp > 4) return 0;
+    } else {
+      return 0;
+    }
+    if (i + extra >= n) return 0;
+    for (size_t k = 1; k <= extra; k++) {
+      uint8_t cc = s[i + k];
+      if ((cc & 0xC0) != 0x80) return 0;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (extra == 2 && cp < 0x800) return 0;
+    if (extra == 3 && cp < 0x10000) return 0;
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    i += extra + 1;
+  }
+  return 1;
+}
+uint64_t __cl_host_env_var(const uint8_t *name_ptr, uint64_t name_len,
+                           uint8_t *out) {
+  for (uint64_t i = 0; i < name_len; i++) {
+    if (name_ptr[i] == '=' || name_ptr[i] == 0)
+      cl_host_fatal("std::env::var: key contains '=' or NUL");
+  }
+  char *name = xmalloc(name_len + 1);
+  memcpy(name, name_ptr, name_len);
+  name[name_len] = 0;
+  const char *value = getenv(name);
+  free(name);
+  if (!value) return 1;
+  if (!valid_utf8((const uint8_t *)value, strlen(value))) return 2;
+  write_string(out, value);
+  return 0;
+}
 int32_t ratchet_sim_tick_with_ctx(void *sim_addr, uint64_t ctx,
                                   uint64_t fn) {
   tick_sim(cl_sim_at(sim_addr), 1, ctx, fn);

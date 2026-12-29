@@ -15,7 +15,7 @@
  * __cl_host_add_named/__cl_host_bind[/_latency]/
  * __cl_host_declare_external/__cl_host_elaborate/
  * __cl_host_trace_finish[/__cl_host_tick],
- * __cl_format_*, ratchet_caller_unbound_into,
+ * __cl_host_env_var, __cl_format_*, ratchet_caller_unbound_into,
  * ratchet_sim_new_into, ratchet_sim_set_sched_seed,
  * ratchet_sim_tick_reset, ratchet_sim_tick_with_ctx)
  * with no rustc in the loop: link model objects +

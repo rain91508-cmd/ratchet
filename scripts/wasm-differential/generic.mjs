@@ -78,6 +78,28 @@ function makeShim(name) {
   if (ov?.kind === 'noop_count')
     return (...args) => { dv().setBigUint64(spec.counter, dv().getBigUint64(spec.counter, true) + 1n, true); return 0; };
   let m;
+  if (name === '__cl_host_env_var') {
+    // Host env::var: (name_ptr, name_len, out_string) ->
+    // 0 Ok / 1 NotPresent (NotUnicode cannot arise from
+    // process.env strings). String header {cap, ptr, len};
+    // buffer from the bump heap above the image.
+    return (namePtr, nameLen, out) => {
+      const name = new TextDecoder().decode(
+        mem().slice(Number(namePtr), Number(namePtr) + Number(nameLen)));
+      const value = process.env[name];
+      if (value === undefined) return 1n;
+      const bytes = new TextEncoder().encode(value);
+      const ptr = bytes.length ? heapTop : 1;
+      if (bytes.length) {
+        mem().set(bytes, ptr);
+        heapTop += bytes.length;
+      }
+      dv().setBigUint64(Number(out), BigInt(bytes.length), true);
+      dv().setBigUint64(Number(out) + 8, BigInt(ptr), true);
+      dv().setBigUint64(Number(out) + 16, BigInt(bytes.length), true);
+      return 0n;
+    };
+  }
   if (name === 'ratchet_caller_unbound_into') {
     // Invented unbound caller: zeroed 16-byte handle.
     return (out) => { mem().fill(0, Number(out), Number(out) + 16); };

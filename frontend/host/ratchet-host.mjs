@@ -4,7 +4,8 @@
 // imports: __cl_alloc/__cl_realloc/__cl_free,
 // __cl_host_add_named/__cl_host_bind[/_latency]/
 // __cl_host_declare_external/__cl_host_elaborate/
-// __cl_host_trace_finish/__cl_host_tick, __cl_format_*,
+// __cl_host_trace_finish/__cl_host_tick,
+// __cl_host_env_var, __cl_format_*,
 // ratchet_caller_unbound_into, ratchet_sim_new_into,
 // ratchet_sim_set_sched_seed, ratchet_sim_tick_reset,
 // ratchet_sim_tick_with_ctx) over the sidecar descriptor
@@ -58,6 +59,7 @@ export class RatchetHost {
     // relocate __cl_sp to the top of a host-sized stack
     // region above the module data (the sidecar
     // stack_top is only the translator default).
+    this.envMap = opts.env; // __cl_host_env_var override
     this.stackSize = opts.stackSize ?? 64 * 1024 * 1024;
     this.stackTop = alignUp(
       Math.max(sidecar.stack_top ?? 1048576, sidecar.data_end ?? 0), 4096) +
@@ -433,6 +435,25 @@ export class RatchetHost {
       __cl_host_trace_finish: (sim, out) =>
         host.hostTraceFinish(Number(sim), Number(out)),
       __cl_host_tick: (sim) => host.tickSim(host.simAt(Number(sim)), null),
+      // std::env::var: (name_ptr, name_len, out_string) ->
+      // 0 Ok / 1 NotPresent / 2 NotUnicode. Node's
+      // process.env values are already decoded strings, so
+      // NotUnicode cannot arise here; a host without
+      // process.env (browser) reports every var absent.
+      // opts.env overrides the environment map.
+      __cl_host_env_var: (namePtr, nameLen, out) => {
+        const name = new TextDecoder().decode(
+          host.readBytes(Number(namePtr), Number(nameLen)));
+        if (name.includes('=') || name.includes('\0')) {
+          throw new Error('std::env::var: key contains = or NUL');
+        }
+        const envMap = host.envMap ??
+          (typeof process !== 'undefined' ? process.env : undefined);
+        const value = envMap?.[name];
+        if (value === undefined) return 1n;
+        host.writeString(Number(out), String(value));
+        return 0n;
+      },
       ratchet_caller_unbound_into: (out) => host.callerUnbound(Number(out)),
       ratchet_sim_new_into: (out) => host.simNew(Number(out)),
       ratchet_sim_set_sched_seed: (sim, seed) => {

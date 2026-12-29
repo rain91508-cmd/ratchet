@@ -6504,6 +6504,16 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             "#[no_mangle]\npub extern \"C\" fn __cl_host_tick(sim: *mut u8) {\n    unsafe { (*(sim as *mut Sim)).tick(); }\n}\n\n",
         );
     }
+    // Host env::var: (name_ptr, name_len, out_string) ->
+    // status (0 Ok / 1 NotPresent / 2 NotUnicode). The C
+    // and JS hosts provide the same import for NO_STUB /
+    // wasm; the NotUnicode OsString contents are dropped
+    // on every host (canonical discriminant only).
+    if cg.host_sim_ops.contains("env_var") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_env_var(name_ptr: *const u8, name_len: u64, out: *mut u8) -> u64 {\n    unsafe {\n        let name = std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len as usize)).unwrap_or(\"\");\n        match std::env::var(name) {\n            Ok(v) => { std::ptr::write(out as *mut String, v); 0 }\n            Err(std::env::VarError::NotPresent) => 1,\n            Err(std::env::VarError::NotUnicode(_)) => 2,\n        }\n    }\n}\n\n",
+        );
+    }
     // Generic host declare_external (batch 11a).
     if cg.host_sim_ops.contains("declare_external") {
         s.push_str(

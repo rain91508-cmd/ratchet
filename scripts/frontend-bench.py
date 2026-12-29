@@ -284,6 +284,74 @@ fn pure_dup_probe() {
             dt, _ = run(["cargo", "test", "-q"], pure_dup_out, env)
             print(f"verify pure-dup: objects+cargo test ok ({dt:.3f}s)")
 
+            # Env-latency fixture: std::env::var + ok +
+            # and_then + parse::<usize> + unwrap_or + max
+            # (Nova CacheHierConfig::env_latency) compiles
+            # through the __cl_host_env_var host import.
+            # The plain-method object must exist, and the
+            # stub test drives set/unset/invalid env values
+            # plus parse edge cases through compiled code.
+            env_out = tmp / "env-latency"
+            env_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/env_latency.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(env_fixture), str(env_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_method_Config_env_latency.o",
+                "model_method_Config_from_env.o",
+                "model_method_Config_parse_i64.o",
+            ):
+                if not (env_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: env-latency object {obj} missing "
+                        "(env/parse chain fell back to rustc body)"
+                    )
+            (env_out / "tests").mkdir(exist_ok=True)
+            (env_out / "tests" / "env_latency.rs").write_text(
+                """
+use retire_m0::{Config, ProbeCL};
+#[test]
+fn env_latency_and_parse() {
+    std::env::remove_var("RATCHET_FIXTURE_IC_LAT");
+    std::env::remove_var("RATCHET_FIXTURE_PL2_LAT");
+    let c = Config::from_env();
+    assert_eq!((c.ic_mem_latency, c.pl2_mem_latency), (20, 30));
+    std::env::set_var("RATCHET_FIXTURE_IC_LAT", "7");
+    std::env::set_var("RATCHET_FIXTURE_PL2_LAT", "0");
+    let c = Config::from_env();
+    assert_eq!((c.ic_mem_latency, c.pl2_mem_latency), (7, 1));
+    std::env::set_var("RATCHET_FIXTURE_IC_LAT", "bogus");
+    std::env::set_var("RATCHET_FIXTURE_PL2_LAT", "-3");
+    let c = Config::from_env();
+    assert_eq!((c.ic_mem_latency, c.pl2_mem_latency), (20, 30));
+    let mut p = ProbeCL::cl_new();
+    assert_eq!(p.probe(), 1);
+    std::env::remove_var("RATCHET_FIXTURE_IC_LAT");
+    std::env::remove_var("RATCHET_FIXTURE_PL2_LAT");
+    assert_eq!(Config::parse_i64("+42"), 42);
+    assert_eq!(Config::parse_i64("-9223372036854775808"), i64::MIN);
+    assert_eq!(Config::parse_i64("9223372036854775807"), i64::MAX);
+    assert_eq!(Config::parse_i64("9223372036854775808"), -999);
+    assert_eq!(Config::parse_i64("-9223372036854775809"), -999);
+    assert_eq!(Config::parse_i64(""), -999);
+    assert_eq!(Config::parse_i64("+"), -999);
+    assert_eq!(Config::parse_i64("-"), -999);
+    assert_eq!(Config::parse_i64("12x"), -999);
+    assert_eq!(Config::parse_i64(" 12"), -999);
+    assert_eq!(Config::parse_i64("0007"), 7);
+    assert_eq!(Config::parse_u8("255"), 255);
+    assert_eq!(Config::parse_u8("256"), 1000);
+    assert_eq!(Config::parse_u8("-1"), 1000);
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q"], env_out, env)
+            print(f"verify env-latency: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over

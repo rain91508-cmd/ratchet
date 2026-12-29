@@ -395,6 +395,28 @@ case("arith", "scripts/wasm-differential/helpers/arith_model.rs",
      arith_stim)
 
 
+# Env case environment: identical for the native driver
+# and node (both inherit this process's env).
+os.environ["RATCHET_WASM_DIFF_LAT"] = "41"
+os.environ.pop("RATCHET_WASM_DIFF_ABSENT", None)
+
+
+def env_stim(ctx):
+    # construct (plain method) runs the env chain + parse
+    # cases into total; the env chain cannot live in a
+    # CL/pure body under the purity whitelist.
+    for _ in range(3):
+        ctx.call(0, "__cl_method_EnvProbeCL_construct",
+                 self_addr=SCRATCH, out_addr=inst_addr(0))
+        ctx.call(0, "__cl_EnvProbeCL_probe", u64(41))
+
+
+case("env", "scripts/wasm-differential/helpers/env_model.rs",
+     None,
+     [("EnvProbeCL", [], [])],
+     env_stim)
+
+
 def inst_addr(i):
     return 0x12000 + i * 0x2000
 
@@ -436,6 +458,17 @@ def gen_shims(sidecar, L, overrides):
         elif ov and ov["kind"] == "noop_count":
             body = ("unsafe { wr64(at(COUNTER), rd64(at(COUNTER)) + 1); } "
                     + ("0" if returns else ""))
+        elif name == "__cl_host_env_var":
+            # Host env::var (mirrors generic.mjs): status
+            # 0 Ok (String header at a2) / 1 NotPresent /
+            # 2 NotUnicode.
+            body = ("unsafe { let name = std::str::from_utf8("
+                    "std::slice::from_raw_parts(a0 as usize as *const u8, "
+                    "a1 as usize)).unwrap_or(\"\"); "
+                    "match std::env::var(name) { "
+                    "Ok(v) => { std::ptr::write(a2 as usize as *mut String, v); 0 } "
+                    "Err(std::env::VarError::NotPresent) => 1, "
+                    "Err(std::env::VarError::NotUnicode(_)) => 2 } }")
         elif name == "ratchet_caller_unbound_into":
             # Invented unbound caller: zeroed 16-byte handle
             # (mirrors generic.mjs).

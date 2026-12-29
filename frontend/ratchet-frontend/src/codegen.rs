@@ -8745,6 +8745,61 @@ fn infer_closure_ret_ty(
     out
 }
 
+/// `std::env::var(..)` result type. The error payload is a
+/// canonical one-word discriminant (0 = NotPresent,
+/// 1 = NotUnicode; the OsString contents are not carried —
+/// see lower_env_var).
+fn env_var_ty() -> Ty {
+    Ty::Result(
+        Box::new(Ty::String),
+        Box::new(Ty::Opaque("::std::env::VarError".to_string())),
+    )
+}
+
+/// Is this call path `std::env::var` (or `env::var`)?
+fn is_env_var_path(p: &syn::ExprPath) -> bool {
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    segs == ["std", "env", "var"] || segs == ["env", "var"]
+}
+
+/// Integer target of a `parse::<T>()` method call: the
+/// turbofish type, else the expected `Result<T, _>` /
+/// `Option<T>` (through `.ok()`).
+fn parse_target_ty(m: &syn::ExprMethodCall, expected: Option<&Ty>) -> Option<Ty> {
+    if let Some(tf) = &m.turbofish {
+        for a in &tf.args {
+            if let syn::GenericArgument::Type(syn::Type::Path(tp)) = a {
+                if let Some(seg) = tp.path.segments.last() {
+                    if let Some(t) = int_ty_from_suffix(&seg.ident.to_string()) {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    match expected {
+        Some(Ty::Result(ok, _)) if ok.is_int() => Some((**ok).clone()),
+        Some(Ty::Option(e)) if e.is_int() => Some((**e).clone()),
+        _ => None,
+    }
+}
+
+/// `str::parse::<int>()` result type; the error payload is
+/// a canonical one-word kind (0 Empty, 1 InvalidDigit,
+/// 2 PosOverflow, 3 NegOverflow).
+fn parse_int_ty(int_ty: &Ty) -> Ty {
+    Ty::Result(
+        Box::new(int_ty.clone()),
+        Box::new(Ty::Opaque("::core::num::ParseIntError".to_string())),
+    )
+}
+
 fn infer_expr_ty(
     shared: &Shared,
     state: &State,
@@ -8956,9 +9011,14 @@ fn infer_expr_ty(
                 Ty::Result(ok, err) => match method.as_str() {
                     "unwrap" | "unwrap_or" => Some((*ok).clone()),
                     "unwrap_err" => Some((*err).clone()),
+                    "ok" => Some(Ty::Option(ok.clone())),
+                    "err" => Some(Ty::Option(err.clone())),
                     "is_ok" | "is_err" => Some(Ty::Bool),
                     _ => None,
                 },
+                Ty::String | Ty::Str if method == "parse" => {
+                    parse_target_ty(m, None).map(|t| parse_int_ty(&t))
+                }
                 t if method == "clone" => Some(t.clone()),
                 _ => None,
             }
@@ -9030,6 +9090,7 @@ fn infer_expr_ty(
                 "from_le_bytes" | "from_be_bytes" if p.path.segments.len() == 2 => {
                     int_ty_from_suffix(&p.path.segments[0].ident.to_string())
                 }
+                "var" if is_env_var_path(p) && c.args.len() == 1 => Some(env_var_ty()),
                 _ => None,
             }
         }
@@ -10624,6 +10685,114 @@ fn lower_generic_assoc_call(
     Ok(None)
 }
 
+/// (ptr, len) of a string-like value: `String`, `&str`
+/// (Ty::Str fat pair), `&String`.
+fn str_ptr_len_of_val(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    v: &Val,
+) -> Result<(Value, Value), String> {
+    match &v.ty {
+        Ty::String => {
+            let addr = val_ptr(builder, module, shared, state, v)?;
+            Ok((load_word(builder, addr, 8), load_word(builder, addr, 16)))
+        }
+        Ty::Str => {
+            let fat = val_ptr(builder, module, shared, state, v)?;
+            Ok((load_word(builder, fat, 0), load_word(builder, fat, 8)))
+        }
+        Ty::Ref(inner) | Ty::RefMut(inner) if matches!(inner.as_ref(), Ty::Str) => {
+            let fat = val_ptr(builder, module, shared, state, v)?;
+            Ok((load_word(builder, fat, 0), load_word(builder, fat, 8)))
+        }
+        Ty::Ref(inner) | Ty::RefMut(inner) if matches!(inner.as_ref(), Ty::String) => {
+            let addr = match &v.kind {
+                ValKind::Addr(a) => *a,
+                _ => return Err("env::var key reference is not an address".to_string()),
+            };
+            Ok((load_word(builder, addr, 8), load_word(builder, addr, 16)))
+        }
+        t => Err(format!("string value expected, got {}", t.key())),
+    }
+}
+
+/// `std::env::var(key)` via the `__cl_host_env_var` host
+/// import: (name_ptr, name_len, out_string) -> status
+/// (0 = Ok, String header written; 1 = NotPresent;
+/// 2 = NotUnicode). Every host provides it: the stub shim
+/// (rustc path), the C host (NO_STUB/native), and the JS
+/// host (wasm). The error payload is the canonical
+/// discriminant word only — NotUnicode's OsString contents
+/// are dropped, so matching on the variant works but
+/// formatting the error does not (same class as the
+/// io::Error payload of trace_finish).
+fn lower_env_var(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &syn::ExprCall,
+) -> Result<Val, String> {
+    if c.args.len() != 1 {
+        return Err("std::env::var expects one argument".to_string());
+    }
+    let key = lower_expr(builder, module, shared, state, &c.args[0], None)?;
+    let (name_ptr, name_len) = str_ptr_len_of_val(builder, module, shared, state, &key)
+        .map_err(|e| format!("std::env::var key: {e}"))?;
+    let ty = env_var_ty();
+    let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+    let str_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
+    shared.host_sim_ops.insert("env_var".to_string());
+    let status = call_extern(
+        builder,
+        module,
+        shared,
+        "__cl_host_env_var",
+        &[types::I64, types::I64, types::I64],
+        &[types::I64],
+        &[name_ptr, name_len, str_addr],
+    )?[0];
+    let zero = builder.ins().iconst(types::I64, 0);
+    let is_ok = builder.ins().icmp(IntCC::Equal, status, zero);
+    let ok_block = new_block(builder, state);
+    let err_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, ok_block);
+    tagged_make(
+        builder,
+        shared,
+        state,
+        &ty,
+        0,
+        Some((&Ty::String, str_addr)),
+        out_addr,
+    )?;
+    builder.ins().jump(merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, err_block);
+    let err_ty = Ty::Opaque("::std::env::VarError".to_string());
+    let err_addr = alloc_local(builder, state, &err_ty, shared.model)?;
+    let disc = builder.ins().iadd_imm_s(status, -1);
+    store_word(builder, disc, err_addr, 0);
+    tagged_make(
+        builder,
+        shared,
+        state,
+        &ty,
+        1,
+        Some((&err_ty, err_addr)),
+        out_addr,
+    )?;
+    builder.ins().jump(merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, merge_block);
+    Ok(Val { ty, kind: ValKind::Addr(out_addr) })
+}
+
 fn lower_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -10666,6 +10835,11 @@ fn lower_call(
                     return load_from_addr(builder, &inner.ret_ty, out_addr);
                 }
             }
+        }
+    }
+    if let syn::Expr::Path(p) = &*c.func {
+        if is_env_var_path(p) {
+            return lower_env_var(builder, module, shared, state, c);
         }
     }
     if let syn::Expr::Path(p) = &*c.func {
@@ -12641,6 +12815,221 @@ fn caller_raw_call(
     caller_hook_post(builder, state, e, 88, trace_slot, ret_ptr);
     caller_hook_post(builder, state, e, 112, tap_slot, ret_ptr);
     Ok(())
+}
+
+/// Inline `str::parse::<int>()` with core FromStr
+/// semantics: optional `+` (and `-` for signed), then one
+/// or more ASCII digits, nothing else; overflow/underflow
+/// is an error, never a wrap. The accumulator is u128 and
+/// the limit check uses precomputed limit/10, limit%10
+/// constants, so no division is emitted. Error payload is
+/// the canonical kind word (see parse_int_ty).
+fn lower_parse_int(
+    builder: &mut FunctionBuilder,
+    shared: &mut Shared,
+    state: &mut State,
+    ptr: Value,
+    len: Value,
+    int_ty: &Ty,
+) -> Result<Val, String> {
+    let it = int_ty.int().ok_or("parse target must be an integer")?;
+    let out_ty = parse_int_ty(int_ty);
+    let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+    let usize_ty = Ty::Int(IntTy::usize());
+    let u128_ty = Ty::Int(IntTy::new(false, 128));
+    let idx_addr = alloc_local(builder, state, &usize_ty, shared.model)?;
+    let err_addr = alloc_local(builder, state, &usize_ty, shared.model)?;
+    let neg_addr = alloc_local(builder, state, &usize_ty, shared.model)?;
+    let acc_addr = alloc_local(builder, state, &u128_ty, shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    store_word(builder, zero, idx_addr, 0);
+    store_word(builder, zero, err_addr, 0);
+    store_word(builder, zero, neg_addr, 0);
+    let zero128 = emit_iconst(builder, &u128_ty, 0)?;
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), zero128, acc_addr, 0);
+    // Defined in the entry block: used across branches.
+    let one = builder.ins().iconst(types::I64, 1);
+    let two = builder.ins().iconst(types::I64, 2);
+
+    let empty_block = new_block(builder, state);
+    let sign_block = new_block(builder, state);
+    let loop_block = new_block(builder, state);
+    let body_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    let is_empty = builder.ins().icmp(IntCC::Equal, len, zero);
+    builder.ins().brif(is_empty, empty_block, &[], sign_block, &[]);
+    state.terminated = true;
+
+    // Empty input: err = 1 (Empty).
+    switch_block(builder, state, empty_block);
+    store_word(builder, one, err_addr, 0);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+
+    // Optional sign.
+    switch_block(builder, state, sign_block);
+    let b0 = builder.ins().load(types::I8, MemFlagsData::trusted(), ptr, 0);
+    let b0 = builder.ins().uextend(types::I64, b0);
+    let is_plus = builder.ins().icmp_imm_s(IntCC::Equal, b0, b'+' as i64);
+    let is_minus = builder.ins().icmp_imm_s(IntCC::Equal, b0, b'-' as i64);
+    let has_sign = builder.ins().bor(is_plus, is_minus);
+    let idx0 = builder.ins().select(has_sign, one, zero);
+    store_word(builder, idx0, idx_addr, 0);
+    let neg_v = if it.signed {
+        builder.ins().uextend(types::I64, is_minus)
+    } else {
+        zero
+    };
+    store_word(builder, neg_v, neg_addr, 0);
+    // '-' on an unsigned target, or a sign with no digits,
+    // is InvalidDigit (err = 2).
+    let bad_sign = if it.signed {
+        builder.ins().iconst(types::I8, 0)
+    } else {
+        is_minus
+    };
+    let sign_only = builder.ins().icmp(IntCC::Equal, idx0, len);
+    let bad = builder.ins().bor(bad_sign, sign_only);
+    let err0 = builder.ins().select(bad, two, zero);
+    store_word(builder, err0, err_addr, 0);
+    builder.ins().jump(loop_block, &[]);
+    state.terminated = true;
+
+    // Digit loop (skipped once err is set).
+    switch_block(builder, state, loop_block);
+    let err = load_word(builder, err_addr, 0);
+    let has_err = builder.ins().icmp(IntCC::NotEqual, err, zero);
+    let idx = load_word(builder, idx_addr, 0);
+    let at_end = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+    let stop = builder.ins().bor(has_err, at_end);
+    builder.ins().brif(stop, done_block, &[], body_block, &[]);
+    state.terminated = true;
+
+    switch_block(builder, state, body_block);
+    let idx = load_word(builder, idx_addr, 0);
+    let byte_addr = builder.ins().iadd(ptr, idx);
+    let byte = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), byte_addr, 0);
+    let byte = builder.ins().uextend(types::I64, byte);
+    let digit = builder.ins().iadd_imm_s(byte, -(b'0' as i64));
+    let not_digit = builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, digit, 9);
+    let err_now = load_word(builder, err_addr, 0);
+    let err_next = builder.ins().select(not_digit, two, err_now);
+    store_word(builder, err_next, err_addr, 0);
+    // Overflow check against the sign-dependent limit.
+    let pos_limit: u128 = if it.signed {
+        (1u128 << (it.bits - 1)) - 1
+    } else if it.bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << it.bits) - 1
+    };
+    let neg_limit: u128 = if it.signed {
+        1u128 << (it.bits - 1)
+    } else {
+        pos_limit
+    };
+    let neg = load_word(builder, neg_addr, 0);
+    let is_neg = builder.ins().icmp(IntCC::NotEqual, neg, zero);
+    let pos_div = emit_iconst(builder, &u128_ty, (pos_limit / 10) as i128)?;
+    let neg_div = emit_iconst(builder, &u128_ty, (neg_limit / 10) as i128)?;
+    let limit_div = builder.ins().select(is_neg, neg_div, pos_div);
+    let pos_mod = emit_iconst(builder, &u128_ty, (pos_limit % 10) as i128)?;
+    let neg_mod = emit_iconst(builder, &u128_ty, (neg_limit % 10) as i128)?;
+    let limit_mod = builder.ins().select(is_neg, neg_mod, pos_mod);
+    let acc = builder
+        .ins()
+        .load(types::I128, MemFlagsData::trusted(), acc_addr, 0);
+    let digit128 = builder.ins().uextend(types::I128, digit);
+    let over_div = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThan, acc, limit_div);
+    let eq_div = builder.ins().icmp(IntCC::Equal, acc, limit_div);
+    let over_mod = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThan, digit128, limit_mod);
+    let eq_and_over = builder.ins().band(eq_div, over_mod);
+    let overflow = builder.ins().bor(over_div, eq_and_over);
+    // Only a digit can overflow; a non-digit already set
+    // InvalidDigit above and keeps it.
+    let is_digit = builder.ins().icmp_imm_s(IntCC::Equal, not_digit, 0);
+    let overflow = builder.ins().band(overflow, is_digit);
+    let three = builder.ins().iconst(types::I64, 3);
+    let four = builder.ins().iconst(types::I64, 4);
+    let ov_err = builder.ins().select(is_neg, four, three);
+    let err_now = load_word(builder, err_addr, 0);
+    let err_next = builder.ins().select(overflow, ov_err, err_now);
+    store_word(builder, err_next, err_addr, 0);
+    // acc = acc * 10 + digit (garbage on error, unread).
+    let ten128 = emit_iconst(builder, &u128_ty, 10)?;
+    let acc10 = builder.ins().imul(acc, ten128);
+    let acc_next = builder.ins().iadd(acc10, digit128);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), acc_next, acc_addr, 0);
+    let idx_next = builder.ins().iadd_imm_s(idx, 1);
+    store_word(builder, idx_next, idx_addr, 0);
+    builder.ins().jump(loop_block, &[]);
+    state.terminated = true;
+
+    // Materialize the Result.
+    switch_block(builder, state, done_block);
+    let err = load_word(builder, err_addr, 0);
+    let has_err = builder.ins().icmp(IntCC::NotEqual, err, zero);
+    let err_block = new_block(builder, state);
+    let ok_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder.ins().brif(has_err, err_block, &[], ok_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, err_block);
+    let err_ty = Ty::Opaque("::core::num::ParseIntError".to_string());
+    let err_tmp = alloc_local(builder, state, &err_ty, shared.model)?;
+    let kind = builder.ins().iadd_imm_s(err, -1);
+    store_word(builder, kind, err_tmp, 0);
+    tagged_make(
+        builder,
+        shared,
+        state,
+        &out_ty,
+        1,
+        Some((&err_ty, err_tmp)),
+        out_addr,
+    )?;
+    builder.ins().jump(merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, ok_block);
+    let acc = builder
+        .ins()
+        .load(types::I128, MemFlagsData::trusted(), acc_addr, 0);
+    let neg = load_word(builder, neg_addr, 0);
+    let is_neg = builder.ins().icmp(IntCC::NotEqual, neg, zero);
+    let negated = builder.ins().ineg(acc);
+    let value128 = builder.ins().select(is_neg, negated, acc);
+    let value = if it.bits >= 128 {
+        value128
+    } else {
+        builder.ins().ireduce(cl_type(int_ty)?, value128)
+    };
+    let tmp = alloc_local(builder, state, int_ty, shared.model)?;
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), value, tmp, 0);
+    tagged_make(
+        builder,
+        shared,
+        state,
+        &out_ty,
+        0,
+        Some((int_ty, tmp)),
+        out_addr,
+    )?;
+    builder.ins().jump(merge_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, merge_block);
+    Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
 }
 
 fn lower_method_call(
@@ -14815,6 +15204,70 @@ fn lower_method_call(
                 switch_block(builder, state, merge_block);
                 Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
+            "and_then" => {
+                if m.args.len() != 1 {
+                    return Err("Option::and_then expects one closure".to_string());
+                }
+                let syn::Expr::Closure(closure) = &m.args[0] else {
+                    return Err("Option::and_then expects a closure".to_string());
+                };
+                let out_elem = match expected {
+                    Some(Ty::Option(e)) => (**e).clone(),
+                    _ => match infer_closure_ret_ty(shared, state, closure, elem) {
+                        Some(Ty::Option(e)) => (*e).clone(),
+                        _ => {
+                            return Err(
+                                "Option::and_then needs an expected Option type"
+                                    .to_string(),
+                            )
+                        }
+                    },
+                };
+                let out_ty = Ty::Option(Box::new(out_elem.clone()));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                let tmp = alloc_local(builder, state, elem, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                )?;
+                // Same reference convention as Option::map.
+                let elem_addr = if matches!(&**elem, Ty::Ref(inner) | Ty::RefMut(inner) if !matches!(inner.as_ref(), Ty::Slice(_))) {
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), tmp, 0)
+                } else {
+                    tmp
+                };
+                let elem_val = Val { ty: (**elem).clone(), kind: ValKind::Addr(elem_addr) };
+                let mapped = apply_closure(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    closure,
+                    &[elem_val],
+                    Some(&out_ty),
+                )?;
+                let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
+                let size = size_of_ty(builder, shared, state, &out_ty)?;
+                emit_copy(builder, state, out_addr, mapped_ptr, size)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
             "copied" | "cloned" => {
                 // Option<&T> -> Option<T>. `copied` requires
                 // T: Copy, so a byte copy of the pointee is the
@@ -14886,6 +15339,134 @@ fn lower_method_call(
             }
             _ => Err(format!("unsupported Option method `{method}`")),
         },
+        Ty::Result(ok, err) => match method.as_str() {
+            "ok" | "err" => {
+                let (payload_ty, want_tag) = if method == "ok" {
+                    ((**ok).clone(), 0)
+                } else {
+                    ((**err).clone(), 1)
+                };
+                let out_ty = Ty::Option(Box::new(payload_ty.clone()));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let has_payload = if want_tag == 0 {
+                    is_ok
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::Equal, is_ok, 0)
+                };
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder
+                    .ins()
+                    .brif(has_payload, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                let tmp = alloc_local(builder, state, &payload_ty, shared.model)?;
+                tagged_payload_copy(
+                    builder,
+                    shared,
+                    state,
+                    &recv_ty,
+                    recv_addr,
+                    tmp,
+                    &payload_ty,
+                    want_tag,
+                )?;
+                tagged_make(
+                    builder,
+                    shared,
+                    state,
+                    &out_ty,
+                    1,
+                    Some((&payload_ty, tmp)),
+                    out_addr,
+                )?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
+            "is_ok" | "is_err" => {
+                let is_ok = res_is_ok(builder, recv_addr);
+                let b = if method == "is_ok" {
+                    is_ok
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::Equal, is_ok, 0)
+                };
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "unwrap" | "unwrap_err" => {
+                let (payload_ty, want_tag) = if method == "unwrap" {
+                    ((**ok).clone(), 0)
+                } else {
+                    ((**err).clone(), 1)
+                };
+                let is_ok = res_is_ok(builder, recv_addr);
+                let bad = if want_tag == 0 {
+                    builder.ins().icmp_imm_s(IntCC::Equal, is_ok, 0)
+                } else {
+                    is_ok
+                };
+                emit_cond_fault(builder, state, bad, 5001);
+                let tmp = alloc_local(builder, state, &payload_ty, shared.model)?;
+                tagged_payload_copy(
+                    builder,
+                    shared,
+                    state,
+                    &recv_ty,
+                    recv_addr,
+                    tmp,
+                    &payload_ty,
+                    want_tag,
+                )?;
+                load_from_addr(builder, &payload_ty, tmp)
+            }
+            "unwrap_or" => {
+                if m.args.len() != 1 {
+                    return Err("Result::unwrap_or expects one arg".to_string());
+                }
+                let default = lower_expr(builder, module, shared, state, &m.args[0], Some(ok))?;
+                let default_ptr = val_ptr(builder, module, shared, state, &default)?;
+                let res_addr = alloc_local(builder, state, ok, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, res_addr, ok, 0,
+                )?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                let size = size_of_ty(builder, shared, state, ok)?;
+                emit_copy(builder, state, res_addr, default_ptr, size)?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, merge_block);
+                load_from_addr(builder, ok, res_addr)
+            }
+            _ => Err(format!("unsupported Result method `{method}`")),
+        },
+        Ty::String | Ty::Str if method == "parse" => {
+            if !m.args.is_empty() {
+                return Err("str::parse expects no args".to_string());
+            }
+            let int_ty = parse_target_ty(m, expected)
+                .ok_or("str::parse needs an integer turbofish or expected type")?;
+            let (ptr, len) = match &recv_ty {
+                Ty::String => (load_word(builder, recv_addr, 8), load_word(builder, recv_addr, 16)),
+                _ => (load_word(builder, recv_addr, 0), load_word(builder, recv_addr, 8)),
+            };
+            lower_parse_int(builder, shared, state, ptr, len, &int_ty)
+        }
         _ => Err(format!(
             "unsupported method `{method}` on {}",
             recv.ty.key()
@@ -20286,7 +20867,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "64";
+pub(crate) const CACHE_VERSION: &str = "65";
 
 
 
