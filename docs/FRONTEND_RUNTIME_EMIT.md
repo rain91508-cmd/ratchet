@@ -1638,6 +1638,44 @@ through raw words, install/rebind clearing), plus
 the standard gates below at each 9x checkpoint.
 
 
+### 9b: frontend dispatch trampolines (implemented)
+
+Batch 9 step (2). One call + one rdy trampoline per
+callee action — `__cl_tramp_<Comp>_<action>` /
+`__cl_rdytramp_<Comp>_<action>`, one
+`model_tramp_<Comp>_<action>.o` object — rather than
+per-(comp, action, index): the family index arrives at
+runtime in the binding entry, so per-index objects
+would only multiply code. The call trampoline unpacks
+the caller argument (unit / single / canonical
+ClTupleN declaration-order offsets, computed on demand
+from the canonical layout computer) into the compiled
+action's per-arg pointers (family index via a stack
+slot); the rdy trampoline wraps the derived-rdy
+function, mapping fault `c` to `-c` and the bool
+out-param to 1/0. Synthetic `JobKind::Tramp` in both
+emit paths, cached by comp/action/family/arg/ret keys;
+failures land in `tramp_fallbacks` (sidecar
+`tramp_compiled`/`tramp_fallback` per action), never
+the action fallback set. The stub bind shim installs
+the trampolines into the raw entry after the typed
+bind (`__cl_install_raw`, descriptor word 0 until the
+registrar batch); a caller bound from a retained
+(rustc) wiring body keeps the typed adapter
+trampolines, which dispatch identically. Dispatch
+itself still goes through the typed caller shims
+until the flip (9e), so Nova imports are unchanged
+at 762 (runtime 758, alloc 1, host 3), 0 fallbacks;
+defined wasm functions 3,270 -> 4,222 (+952 = 476
+callees x call+rdy, 476/476 trampolines compiled,
+0 tramp fallbacks).
+
+Verification: fixture differential invoking the
+trampolines directly through the raw ABI (multi-arg
+canonical tuple offsets `(u64, u8, u32)`, family index
+2, rdy free/full transitions, tick totals equal to
+the typed path), plus the standard gates.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

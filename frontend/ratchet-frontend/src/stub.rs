@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "46";
+const STUB_MODULE_CACHE_VERSION: &str = "47";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -5713,7 +5713,7 @@ fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
             "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
         ));
     }
-    for (name, (caller_ty, comp_name, ref_expr, ndyn)) in &cg.bind_shims {
+    for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
         let Some(comp) = model.components.get(comp_name) else { continue };
         if comp.is_generic {
             continue;
@@ -5723,8 +5723,28 @@ fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
         let dyn_params: String = (0..*ndyn)
             .map(|i| format!(", __cl_arg{i}: usize"))
             .collect();
+        // Batch 9b: after the typed bind, install the
+        // frontend dispatch trampolines into the raw
+        // binding entry (descriptor word stays 0 until
+        // the registrar batch). Adapter trampolines
+        // remain when the trampoline did not compile.
+        let tramp_key = format!("{comp_name}::{action_name}");
+        let install = if cg.tramp_compiled.contains(&tramp_key) {
+            let (arg_rty, ret_rty) = match caller_ty {
+                crate::types::Ty::Caller(a, r) => (
+                    rust_type(a, &model.structs),
+                    rust_type(r, &model.structs),
+                ),
+                _ => ("()".to_string(), "()".to_string()),
+            };
+            format!(
+                "        extern \"C\" {{ fn __cl_tramp_{comp_name}_{action_name}(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32; fn __cl_rdytramp_{comp_name}_{action_name}(instance: u64, index: u64, desc: u64, entry: u64) -> i32; }}\n        (*(caller as *const {caller_rty})).__cl_install_raw((*(handle as *const CompHandle<{cty}>)).__cl_raw_ptr() as u64, __cl_tramp_{comp_name}_{action_name} as *const () as usize as u64, __cl_rdytramp_{comp_name}_{action_name} as *const () as usize as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, std::mem::size_of::<{arg_rty}>() as u64, std::mem::size_of::<{ret_rty}>() as u64, 0);\n"
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n    }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n{install}    }}\n}}\n\n"
         ));
     }
     s
@@ -5968,7 +5988,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 35;
+const STUB_SIGNATURE_VERSION: u64 = 36;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -7004,6 +7024,18 @@ fn runtime_abi_sidecar(
                 },
                 "rdy_compiled": cg.rdy_compiled.contains(&key),
                 "rdy_fallback": cg.rdy_fallbacks.get(&key),
+                "tramp_symbol": if a.kind == crate::model::ActionKind::Callee {
+                    Some(format!("__cl_tramp_{}_{}", comp.name, a.name))
+                } else {
+                    None
+                },
+                "rdytramp_symbol": if a.kind == crate::model::ActionKind::Callee {
+                    Some(format!("__cl_rdytramp_{}_{}", comp.name, a.name))
+                } else {
+                    None
+                },
+                "tramp_compiled": cg.tramp_compiled.contains(&key),
+                "tramp_fallback": cg.tramp_fallbacks.get(&key),
             }));
         }
     }
@@ -7208,6 +7240,8 @@ fn runtime_abi_sidecar(
         "summary_errors": actions.iter().filter(|a| !a["summary_error"].is_null()).count(),
         "rdy_compiled": cg.rdy_compiled.len(),
         "rdy_fallbacks": cg.rdy_fallbacks.len(),
+        "tramp_compiled": cg.tramp_compiled.len(),
+        "tramp_fallbacks": cg.tramp_fallbacks.len(),
     });
     serde_json::json!({
         "abi": {
@@ -8420,7 +8454,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 58;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 59;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

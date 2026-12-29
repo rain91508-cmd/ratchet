@@ -152,6 +152,13 @@ pub struct LayoutPlan {
     pub uncovered: BTreeMap<String, String>,
 }
 
+/// Canonical layout of one type on demand (batch 9b:
+/// trampoline tuple-arg offsets for types the plan may
+/// not cover as a whole).
+pub fn canonical_layout_of(model: &Model, ty: &Ty) -> Result<CanonicalLayout, String> {
+    Canon::new(model).layout(ty)
+}
+
 fn align_up_u64(n: u64, align: u64) -> Option<u64> {
     if align <= 1 {
         Some(n)
