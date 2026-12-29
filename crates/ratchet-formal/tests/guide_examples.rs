@@ -2,7 +2,9 @@
 //! Every Rust snippet in the guide appears here (or is a
 //! corpus contract cited by file) so guide drift fails CI.
 
-use ratchet_formal::coverage::{Bin, Covergroup, Coverpoint, Cross};
+use ratchet_formal::coverage::{
+    Bin, Covergroup, Coverpoint, Cross, SequenceBin, TemporalCoverpoint, TemporalCross,
+};
 use ratchet_formal::crg::{RandVar, Randomizer};
 use ratchet_formal::smt::{Expr, Query, Sort};
 use ratchet_formal::ts::{TransitionSystem, Var};
@@ -1484,4 +1486,45 @@ fn guide_float_example() {
         FpExpr::add(RoundingMode::Rne, FpExpr::var("y", FpFormat::F32), x));
     let report = prove_fp(&[], &goal).unwrap();
     assert!(report.proven(), "{}", report.summary());
+}
+
+
+#[test]
+fn guide_temporal_coverage_example() {
+    // docs/FORMAL_GUIDE.md temporal coverpoints snippet.
+    let row = |req: u128, grant: u128, state: u128| {
+        BTreeMap::from([
+            ("req".to_string(), req),
+            ("grant".to_string(), grant),
+            ("state".to_string(), state),
+        ])
+    };
+    let rows = vec![row(1, 0, 0), row(0, 1, 1), row(0, 0, 1)];
+    let mut g = Covergroup::new("handshake_cg");
+    g.add_point(
+        Coverpoint::new("state_cp", "state")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("busy", 1)),
+    )
+    .expect("state_cp");
+    g.add_temporal_point(
+        TemporalCoverpoint::new("handshake_tp")
+            .bin(SequenceBin::latency("grant_1", "req", "grant", 1, 1))
+            .bin(SequenceBin::latency("grant_2_3", "req", "grant", 2, 3))
+            .bin(SequenceBin::transition("state_walk", "state", &[0, 1]))
+            .illegal_bin(SequenceBin::transition("state_skip", "state", &[1, 0, 1])),
+    )
+    .expect("handshake_tp");
+    g.add_temporal_cross(TemporalCross::new(
+        "grant_x_state",
+        "handshake_tp",
+        "state_cp",
+    ))
+    .expect("grant_x_state");
+    g.sample_trace(&rows).expect("sample");
+    g.begin_run(); // next independent trace: no attempt spans
+    let report = g.report();
+    assert_eq!(report.temporal_points, vec![("handshake_tp".into(), 2, 3)]);
+    assert!(g.has_uncovered_temporal());
+    assert_eq!(g.uncovered_temporal_targets()[0].label, "handshake_tp.grant_2_3");
 }

@@ -346,6 +346,12 @@ fn closure_cross_and_precedence() {
                         ClosureKind::IllegalBin | ClosureKind::IllegalCross => {
                             sampled.is_err() && expr_true
                         }
+                        ClosureKind::TemporalBin
+                        | ClosureKind::IllegalTemporalBin
+                        | ClosureKind::TemporalCross
+                        | ClosureKind::IllegalTemporalCross => {
+                            unreachable!("no temporal legs in this fixture")
+                        }
                     };
                     if l.kind.is_illegal() {
                         // An illegal leg fires exactly when

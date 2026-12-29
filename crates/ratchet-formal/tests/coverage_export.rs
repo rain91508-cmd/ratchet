@@ -91,7 +91,8 @@ fn per_bin_counts_and_exact_json() {
         "\"combos\":[{\"id\":\"cg/x_x_y/lo/off\",\"path\":[\"cg\",\"x_x_y\",\"lo\",\"off\"],\"bins\":[\"lo\",\"off\"],\"count\":2},",
         "{\"id\":\"cg/x_x_y/hi/on\",\"path\":[\"cg\",\"x_x_y\",\"hi\",\"on\"],\"bins\":[\"hi\",\"on\"],\"count\":1}],",
         "\"ignore_combos\":[[\"hi\",\"off\"]],",
-        "\"illegal_combos\":[[\"lo\",\"on\"]]}]}"
+        "\"illegal_combos\":[[\"lo\",\"on\"]]}],",
+        "\"temporal_coverpoints\":[],\"temporal_crosses\":[]}"
     );
     assert_eq!(g.export_json(), expected);
     assert_eq!(report.to_json(), expected);
