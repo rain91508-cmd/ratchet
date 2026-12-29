@@ -1068,6 +1068,13 @@ fn guide_ic3_example() {
     let bad = Expr::ugt(Expr::int_var("count"), Expr::int(2));
     let report = prove_safety_ic3(&ts, &bad).unwrap();
     assert!(report.proven(), "{}", report.summary());
+    // Relational derivation supplied constant-bound
+    // predicates over the numeric cone (count).
+    assert!(
+        !report.relational_predicates.is_empty(),
+        "derived relational predicates expected: {:?}",
+        report.seed_notes
+    );
     let invariant = report.invariant.expect("discovered invariant");
     let excluded: BTreeMap<String, u128> =
         BTreeMap::from([("phase".into(), 0), ("count".into(), 2)]);

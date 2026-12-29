@@ -36,10 +36,23 @@
 //! - Cube literals are state-variable equalities from
 //!   the solver model plus predicate assignments:
 //!   user-supplied predicates, atoms extracted from
-//!   `bad` / seed formulas, and Bool state variables.
-//!   Predicate literals are what let a learned clause
-//!   spell `count <= 2` instead of excluding one exact
-//!   count value at a time.
+//!   `bad` / seed formulas, Bool state variables, and
+//!   (by default) auto-derived relational predicates
+//!   over the numeric state in the cone of `bad`:
+//!   pairwise order/equality, unit-offset lags
+//!   (`x + 1 <= y`), constant bounds from constants the
+//!   cone actually mentions, and pairwise sum bounds
+//!   (`x + y <= c`). Predicate literals are what let a
+//!   learned clause spell `count <= 2` or `x <= y`
+//!   instead of excluding one exact count value at a
+//!   time -- the equality-cube failure mode on Int
+//!   state. Derivation is vocabulary only: every
+//!   learned clause still discharges init-disjointness
+//!   and relative inductiveness, and the candidate
+//!   invariant is still verified independently, so a
+//!   derived predicate can cost queries but never
+//!   soundness. `relational_predicates: false` in the
+//!   options restores the equality/atom vocabulary.
 //! - When the frontier frame is bad-free, clauses are
 //!   propagated forward while they are inductive
 //!   relative to their frame. Two adjacent equal frames
@@ -78,9 +91,13 @@
 //! state flag or use BMC / `prove_safety`); datatype
 //! state, spec applications, and quantifiers in the
 //! transition or property refuse by name; Int state is
-//! supported but equality cubes over an unbounded sort
-//! may not converge -- the caps report that as
-//! `Unknown`, not as a verdict.
+//! supported and relational predicates cover the
+//! common order/offset/sum strengthenings, but a
+//! strengthening outside the derived vocabulary
+//! (nonlinear, wider coefficients, relations over
+//! state outside the cone) may still not converge --
+//! the caps report that as `Unknown`, not as a
+//! verdict. Supply `predicates` for those.
 
 use crate::smt::{Expr, Query, SolverResult, Sort};
 use crate::solver::{AgreementPolicy, SolverConfig};
@@ -100,8 +117,20 @@ pub struct Ic3Options {
     pub max_queries: usize,
     /// Extra predicate literals for cubes (Bool, state
     /// only). Relational invariants (`x <= y`) are
-    /// discovered as clauses over these when supplied.
+    /// discovered as clauses over these when supplied;
+    /// they rank above derived predicates in MIC
+    /// generalization (dropped last).
     pub predicates: Vec<Expr>,
+    /// Derive relational predicates automatically over
+    /// the numeric state in the cone of `bad`
+    /// (pairwise order/equality/offset/sum and constant
+    /// bounds). Default on; off restores the
+    /// equality/atom-only vocabulary.
+    pub relational_predicates: bool,
+    /// Cap on derived relational predicates actually
+    /// added to the vocabulary (truncation is noted in
+    /// the report, never silent). Default 32.
+    pub max_relational_predicates: usize,
     /// Candidate invariant clauses (Bool, state only).
     /// Each must discharge init + preservation relative
     /// to the whole seed, or the call refuses by name.
@@ -121,6 +150,8 @@ impl Default for Ic3Options {
             max_clauses: 1024,
             max_queries: 10_000,
             predicates: Vec::new(),
+            relational_predicates: true,
+            max_relational_predicates: 32,
             seed_clauses: Vec::new(),
             seed_invariant: None,
             use_auto_invariant: true,
@@ -198,6 +229,14 @@ pub struct Ic3Report {
     pub seed_notes: Vec<String>,
     pub final_obligations: Vec<Ic3Obligation>,
     pub solver_description: String,
+    /// Full predicate vocabulary the search used
+    /// (user, atom, Bool-state, and derived relational
+    /// predicates).
+    pub predicates: Vec<Expr>,
+    /// The auto-derived relational subset of
+    /// `predicates` (empty when derivation is off or
+    /// the cone has no numeric state).
+    pub relational_predicates: Vec<Expr>,
 }
 
 impl Ic3Report {
@@ -228,6 +267,11 @@ struct Literal {
     /// State equality literals carry the variable and
     /// value so a cube's concrete state is recoverable.
     state: Option<(String, u128)>,
+    /// MIC survival rank: state equalities drop first
+    /// (0), atom/Bool predicates next (1), derived
+    /// relational predicates next (2), user predicates
+    /// last (3).
+    rank: u8,
 }
 
 impl Literal {
@@ -379,11 +423,357 @@ fn const_expr(sort: Sort, v: u128) -> Expr {
     }
 }
 
+/// Collect literal constants by sort. Int literals are
+/// `Bv(v, 0)` with `v` the two's-complement bit pattern
+/// of the signed value; BV literals carry their width.
+fn collect_constants(e: &Expr, out: &mut Vec<(Sort, u128)>) {
+    match e {
+        Expr::Bv(v, 0) => out.push((Sort::Int, *v)),
+        Expr::Bv(v, w) => out.push((Sort::Bv(*w), normalize(Sort::Bv(*w), *v))),
+        Expr::Bool(_) | Expr::Var(..) => {}
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, ..) => collect_constants(a, out),
+        Expr::And(v) | Expr::Or(v) => {
+            for x in v {
+                collect_constants(x, out);
+            }
+        }
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::BvBin(_, a, b)
+        | Expr::BvCmp(_, a, b)
+        | Expr::Concat(a, b) => {
+            collect_constants(a, out);
+            collect_constants(b, out);
+        }
+        Expr::Ite(c, a, b) => {
+            collect_constants(c, out);
+            collect_constants(a, out);
+            collect_constants(b, out);
+        }
+        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
+            for x in args {
+                collect_constants(x, out);
+            }
+        }
+        Expr::Forall(_, body) | Expr::Exists(_, body) => collect_constants(body, out),
+    }
+}
+
+/// Constant `raw + delta` at `sort`, or `None` when the
+/// offset would wrap the sort (BV) or overflow i128
+/// (Int): a wrapped bound is a different predicate
+/// than the one intended, so it is not derived.
+fn offset_const(sort: Sort, raw: u128, delta: i128) -> Option<Expr> {
+    match sort {
+        Sort::Int => {
+            let v = (raw as i128).checked_add(delta)?;
+            Some(Expr::int(v))
+        }
+        Sort::Bv(w) => {
+            // Wide BV constants do not fit the i128
+            // offset arithmetic; skip the offset bound
+            // rather than wrap it.
+            if w >= 127 {
+                return None;
+            }
+            let v = raw as i128 + delta;
+            if v < 0 || v >= (1i128 << w) {
+                return None;
+            }
+            Some(Expr::bv(v as u128, w))
+        }
+        _ => None,
+    }
+}
+
+/// Derive relational predicates over the numeric state
+/// in the cone of `bad` (plus seed/predicate roots):
+/// pairwise order/equality/unit-offset/sum relations
+/// between same-sort variables and constant bounds
+/// from constants the cone mentions. Returns the
+/// predicates (priority-ordered, capped), whether the
+/// cap truncated derivation, and the numeric cone size.
+/// Vocabulary only -- see the module header.
+fn derive_relational(
+    ts: &TransitionSystem,
+    bad: &Expr,
+    roots: &[&Expr],
+    cap: usize,
+) -> (Vec<Expr>, bool, usize) {
+    // Cone of influence: state vars `bad`/roots read,
+    // closed under next-state dependencies (through
+    // step assignments) and guarding constraints.
+    let mut cone: BTreeSet<String> = BTreeSet::new();
+    let mut seed_exprs: Vec<&Expr> = vec![bad];
+    seed_exprs.extend(roots.iter().copied());
+    for e in &seed_exprs {
+        let mut free = BTreeMap::new();
+        e.free_vars(&mut free);
+        for name in free.keys() {
+            if ts.state_sort(name).is_some() {
+                cone.insert(name.clone());
+            }
+        }
+    }
+    let step_map: BTreeMap<&str, &Expr> = ts
+        .step
+        .iter()
+        .map(|a| (a.target.as_str(), &a.expr))
+        .collect();
+    let mut visited_step: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        let cone_now: Vec<String> = cone.iter().cloned().collect();
+        for name in &cone_now {
+            if let Some((_, next)) = ts.next_state.iter().find(|(n, _)| n == name) {
+                let mut stack: Vec<&Expr> = vec![next];
+                while let Some(e) = stack.pop() {
+                    let mut free = BTreeMap::new();
+                    e.free_vars(&mut free);
+                    for dep in free.keys() {
+                        if ts.state_sort(dep).is_some() {
+                            if cone.insert(dep.clone()) {
+                                grew = true;
+                            }
+                        } else if let Some(step_expr) = step_map.get(dep.as_str()) {
+                            if visited_step.insert(dep.clone()) {
+                                stack.push(step_expr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for constraint in &ts.constraints {
+            let mut free = BTreeMap::new();
+            constraint.free_vars(&mut free);
+            if free.keys().any(|n| cone.contains(n)) {
+                for dep in free.keys() {
+                    if ts.state_sort(dep).is_some() && cone.insert(dep.clone()) {
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let numeric: Vec<(String, Sort)> = ts
+        .state
+        .iter()
+        .filter(|v| cone.contains(&v.name))
+        .filter(|v| matches!(v.sort, Sort::Int | Sort::Bv(_)))
+        .map(|v| (v.name.clone(), v.sort))
+        .collect();
+    if numeric.is_empty() || cap == 0 {
+        return (Vec::new(), false, numeric.len());
+    }
+
+    // Constants the cone mentions, by sort.
+    let mut const_exprs: Vec<&Expr> = seed_exprs.clone();
+    for (name, next) in &ts.next_state {
+        if cone.contains(name) {
+            const_exprs.push(next);
+        }
+    }
+    for assign in &ts.step {
+        if visited_step.contains(&assign.target) {
+            const_exprs.push(&assign.expr);
+        }
+    }
+    for constraint in &ts.constraints {
+        let mut free = BTreeMap::new();
+        constraint.free_vars(&mut free);
+        if free.keys().any(|n| cone.contains(n)) {
+            const_exprs.push(constraint);
+        }
+    }
+    for (name, init) in &ts.init {
+        if cone.contains(name) {
+            const_exprs.push(init);
+        }
+    }
+    let mut constants: Vec<(Sort, Vec<u128>)> = Vec::new();
+    for e in const_exprs {
+        let mut found = Vec::new();
+        collect_constants(e, &mut found);
+        for (sort, raw) in found {
+            match constants.iter_mut().find(|(s, _)| *s == sort) {
+                Some((_, values)) => {
+                    if !values.contains(&raw) {
+                        values.push(raw);
+                    }
+                }
+                None => constants.push((sort, vec![raw])),
+            }
+        }
+    }
+    let consts_for = |sort: Sort| -> Vec<u128> {
+        constants
+            .iter()
+            .find(|(s, _)| *s == sort)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    let var = |name: &str, sort: Sort| Expr::var(name.to_string(), sort);
+    let one = |sort: Sort| match sort {
+        Sort::Int => Expr::int(1),
+        Sort::Bv(w) => Expr::bv(1, w),
+        _ => unreachable!("numeric cone only"),
+    };
+    let pairs: Vec<(&(String, Sort), &(String, Sort))> = numeric
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| numeric[i + 1..].iter().map(move |b| (a, b)))
+        .filter(|(a, b)| a.1 == b.1)
+        .collect();
+
+    // Priority rounds, so a cap truncation keeps the
+    // most useful relations for every pair/variable
+    // rather than exhausting the budget on the first.
+    let mut rounds: Vec<Vec<Expr>> = Vec::new();
+    // Round 1: pairwise order, both directions: a
+    // clause spells the negation of a cube literal, so
+    // `x <= y` as an invariant clause and `y <= x` need
+    // distinct predicates even though each literal has
+    // two values.
+    let mut round = Vec::new();
+    for (a, b) in &pairs {
+        round.push(Expr::ule(var(&a.0, a.1), var(&b.0, b.1)));
+        round.push(Expr::ule(var(&b.0, b.1), var(&a.0, a.1)));
+    }
+    rounds.push(round);
+    // Round 2: constant upper/lower bounds at mentioned
+    // constants (x <= c false is x > c; x >= c false is
+    // x < c).
+    let mut round = Vec::new();
+    for (name, sort) in &numeric {
+        for raw in consts_for(*sort) {
+            round.push(Expr::ule(var(name, *sort), const_expr(*sort, raw)));
+            round.push(Expr::uge(var(name, *sort), const_expr(*sort, raw)));
+        }
+    }
+    rounds.push(round);
+    // Round 3: pairwise equality and unit-offset lags
+    // (x + 1 <= y: x strictly behind y; x <= y + 1).
+    let mut round = Vec::new();
+    for (a, b) in &pairs {
+        round.push(Expr::eq(var(&a.0, a.1), var(&b.0, b.1)));
+    }
+    rounds.push(round);
+    let mut round = Vec::new();
+    for (a, b) in &pairs {
+        round.push(Expr::ule(
+            Expr::add(var(&a.0, a.1), one(a.1)),
+            var(&b.0, b.1),
+        ));
+        round.push(Expr::ule(
+            Expr::add(var(&b.0, b.1), one(b.1)),
+            var(&a.0, a.1),
+        ));
+        round.push(Expr::ule(
+            var(&a.0, a.1),
+            Expr::add(var(&b.0, b.1), one(b.1)),
+        ));
+        round.push(Expr::ule(
+            var(&b.0, b.1),
+            Expr::add(var(&a.0, a.1), one(a.1)),
+        ));
+    }
+    rounds.push(round);
+    // Round 4: signed order for BV pairs/bounds (the
+    // unsigned rounds above are the wrong reading for
+    // signed state).
+    let mut round = Vec::new();
+    for (a, b) in &pairs {
+        if matches!(a.1, Sort::Bv(_)) {
+            round.push(Expr::sle(var(&a.0, a.1), var(&b.0, b.1)));
+            round.push(Expr::sle(var(&b.0, b.1), var(&a.0, a.1)));
+        }
+    }
+    for (name, sort) in &numeric {
+        if matches!(sort, Sort::Bv(_)) {
+            for raw in consts_for(*sort) {
+                round.push(Expr::sle(var(name, *sort), const_expr(*sort, raw)));
+                round.push(Expr::sge(var(name, *sort), const_expr(*sort, raw)));
+            }
+        }
+    }
+    rounds.push(round);
+    // Round 5: constant bounds one step off mentioned
+    // constants (strengthenings often sit at c +/- 1).
+    let mut round = Vec::new();
+    for (name, sort) in &numeric {
+        for raw in consts_for(*sort) {
+            for delta in [-1i128, 1] {
+                if let Some(c) = offset_const(*sort, raw, delta) {
+                    round.push(Expr::ule(var(name, *sort), c.clone()));
+                    round.push(Expr::uge(var(name, *sort), c));
+                }
+            }
+        }
+    }
+    rounds.push(round);
+    // Round 6: pairwise sum bounds at mentioned
+    // constants (credit/occupancy invariants:
+    // x + y <= c).
+    let mut round = Vec::new();
+    for (a, b) in &pairs {
+        for raw in consts_for(a.1) {
+            round.push(Expr::ule(
+                Expr::add(var(&a.0, a.1), var(&b.0, b.1)),
+                const_expr(a.1, raw),
+            ));
+        }
+    }
+    rounds.push(round);
+
+    // Priority: order, exact bounds, offset, sum,
+    // equality, signed, off-by-one bounds. Sum bounds
+    // outrank equality/off-by-one: they are the
+    // strengthening per-variable bounds cannot spell.
+    let rounds = vec![
+        rounds[0].clone(),
+        rounds[1].clone(),
+        rounds[3].clone(),
+        rounds[6].clone(),
+        rounds[2].clone(),
+        rounds[4].clone(),
+        rounds[5].clone(),
+    ];
+    let mut out: Vec<Expr> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    for round in rounds {
+        for pred in round {
+            if !seen.insert(format!("{pred}")) {
+                continue;
+            }
+            if out.len() >= cap {
+                truncated = true;
+                continue;
+            }
+            out.push(pred);
+        }
+    }
+    (out, truncated, numeric.len())
+}
+
 struct Engine<'a> {
     ts: &'a TransitionSystem,
     bad: &'a Expr,
     options: &'a Ic3Options,
-    predicates: Vec<Expr>,
+    /// Predicate vocabulary with MIC survival ranks.
+    predicates: Vec<(Expr, u8)>,
+    relational_predicates: Vec<Expr>,
     /// Validated seed formula (explicit seed invariant
     /// and/or discharged auto-invariant), `true` when
     /// there is none. Asserted in every frame.
@@ -521,12 +911,13 @@ impl<'a> Engine<'a> {
 
     fn cube_from_state(&self, state: &BTreeMap<String, u128>) -> Cube {
         let mut cube = Vec::new();
-        for pred in &self.predicates {
+        for (pred, rank) in &self.predicates {
             let value = pred.eval(state) != 0;
             cube.push(Literal {
                 pred: pred.clone(),
                 value,
                 state: None,
+                rank: *rank,
             });
         }
         for v in &self.ts.state {
@@ -535,6 +926,7 @@ impl<'a> Engine<'a> {
                 pred: Expr::eq(Expr::var(v.name.clone(), v.sort), const_expr(v.sort, value)),
                 value: true,
                 state: Some((v.name.clone(), value)),
+                rank: 0,
             });
         }
         cube
@@ -592,36 +984,107 @@ impl<'a> Engine<'a> {
         Ok(matches!(self.discharge(&q)?.outcome, Some(Outcome::Unsat)))
     }
 
-    /// MIC generalization: drop literals (state
-    /// equalities first, predicate literals last, so
-    /// relational clauses survive) while the cube stays
-    /// init-disjoint and inductive relative
-    /// to `F(level-1)`. The starting cube already
-    /// satisfies both (checked by the caller), so
-    /// the result is a valid clause cube even when a
-    /// drop query is Unknown -- the literal is kept.
+    /// Is `cube` a valid clause cube at `level`:
+    /// init-disjoint and inductive relative to
+    /// `F(level-1)`, both counted UNSAT only.
+    fn cube_valid(&mut self, cube: &Cube, level: usize) -> Result<bool, String> {
+        Ok(self.init_disjoint(cube)? && self.relative_inductive(cube, level)?)
+    }
+
+    /// MIC generalization: drop literals while the cube
+    /// stays init-disjoint and inductive relative to
+    /// `F(level-1)`. Chunked (delta-debugging style):
+    /// try removing whole rank-ordered segments first --
+    /// state equalities, then atom/Bool predicates, then
+    /// derived relational, user predicates last -- so a
+    /// large relational vocabulary does not cost two
+    /// queries per irrelevant literal. The starting cube
+    /// already satisfies both properties (checked by
+    /// the caller), and a removal is accepted only on
+    /// counted UNSAT, so the result is a valid clause
+    /// cube even when a drop query is Unknown -- the
+    /// literals are kept.
     fn generalize(&mut self, cube: &Cube, level: usize) -> Result<Cube, String> {
+        // Singleton first: a relational/user literal that
+        // alone is init-disjoint and relatively inductive
+        // is the strongest clause this cube can learn
+        // (e.g. cube literal `x > y` -> clause `x <= y`),
+        // and finding it costs one validity check per
+        // candidate instead of delta-debugging the whole
+        // vocabulary down to it.
+        // Only false literals: the learned clause is the
+        // literal's negation, so a false relational
+        // literal (`x > y` in the cube) is the one whose
+        // clause (`x <= y`) can be an invariant conjunct;
+        // a true bound's clause (`y > 2`) almost never is,
+        // and checking it costs a discharge per cube.
+        let mut singles: Vec<&Literal> = cube.iter().filter(|l| l.rank >= 2 && !l.value).collect();
+        singles.sort_by_key(|l| std::cmp::Reverse(l.rank));
+        for lit in singles {
+            let candidate = vec![lit.clone()];
+            if self.cube_valid(&candidate, level)? {
+                return Ok(candidate);
+            }
+        }
+        // Bulk-drop state equalities and atom/Bool
+        // literals: predicate-only cubes are usually
+        // already valid, and this is one check.
         let mut current = cube.clone();
-        let mut order: Vec<String> = cube
-            .iter()
-            .filter(|l| l.state.is_some())
-            .map(|l| l.key())
-            .collect();
-        order.extend(cube.iter().filter(|l| l.state.is_none()).map(|l| l.key()));
-        for key in order {
-            if current.len() <= 1 {
-                break;
+        let predicate_only: Cube = cube.iter().filter(|l| l.rank >= 2).cloned().collect();
+        if !predicate_only.is_empty()
+            && predicate_only.len() < current.len()
+            && self.cube_valid(&predicate_only, level)?
+        {
+            current = predicate_only;
+        }
+        // Rank-ordered removal candidates; equal ranks
+        // keep cube order.
+        let mut order: Vec<String> = {
+            let mut ranked: Vec<(u8, usize, String)> = cube
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (l.rank, i, l.key()))
+                .collect();
+            ranked.sort();
+            ranked.into_iter().map(|(_, _, k)| k).collect()
+        };
+        order.retain(|k| current.iter().any(|l| &l.key() == k));
+        let mut chunk = (order.len() / 2).max(1);
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < order.len() {
+                if current.len() <= 1 {
+                    break;
+                }
+                let segment: Vec<String> = order[i..(i + chunk).min(order.len())].to_vec();
+                let candidate: Cube = current
+                    .iter()
+                    .filter(|l| !segment.contains(&l.key()))
+                    .cloned()
+                    .collect();
+                if !candidate.is_empty()
+                    && candidate.len() < current.len()
+                    && self.cube_valid(&candidate, level)?
+                {
+                    current = candidate;
+                    order.retain(|k| !segment.contains(k));
+                    progressed = true;
+                    // Retry at the same offset: the next
+                    // segment shifted into place.
+                } else {
+                    i += chunk;
+                }
             }
-            let Some(pos) = current.iter().position(|l| l.key() == key) else {
+            if chunk == 1 {
+                if !progressed {
+                    break;
+                }
+                // One more single-literal pass: earlier
+                // drops can enable later ones.
                 continue;
-            };
-            let mut candidate = current.clone();
-            candidate.remove(pos);
-            if self.init_disjoint(&candidate)?
-                && self.relative_inductive(&candidate, level)?
-            {
-                current = candidate;
             }
+            chunk = (chunk / 2).max(1);
         }
         Ok(current)
     }
@@ -922,6 +1385,8 @@ impl<'a> Engine<'a> {
             seed_notes: self.seed_notes.clone(),
             final_obligations,
             solver_description: self.options.solver.describe(),
+            predicates: self.predicates.iter().map(|(p, _)| p.clone()).collect(),
+            relational_predicates: self.relational_predicates.clone(),
         }
     }
 
@@ -1098,6 +1563,18 @@ pub fn prove_safety_ic3_with(
     if options.max_queries == 0 {
         return Err("IC3: max_queries 0 (refused by name)".into());
     }
+    if options.max_relational_predicates > 128 {
+        return Err(format!(
+            "IC3: max_relational_predicates {} over cap 128 (refused by name)",
+            options.max_relational_predicates
+        ));
+    }
+    if options.relational_predicates && options.max_relational_predicates == 0 {
+        return Err(
+            "IC3: relational_predicates on with max_relational_predicates 0 (refused by name; set relational_predicates false to disable derivation)"
+                .into(),
+        );
+    }
     options.solver.check_shape()?;
     if ts.state.is_empty() {
         return Err(
@@ -1195,8 +1672,12 @@ pub fn prove_safety_ic3_with(
         }
     }
 
-    // Predicate vocabulary: user predicates first, then
-    // atoms from bad/seed formulas, then Bool state.
+    // Predicate vocabulary: user predicates (rank 3),
+    // atoms from bad/seed formulas and Bool state
+    // (rank 1), derived relational predicates over the
+    // cone of bad (rank 2). Deduplicated by spelling;
+    // a derived predicate the user already supplied
+    // keeps the user rank.
     const MAX_PREDICATES: usize = 64;
     if options.predicates.len() > MAX_PREDICATES {
         return Err(format!(
@@ -1204,15 +1685,18 @@ pub fn prove_safety_ic3_with(
             options.predicates.len()
         ));
     }
-    let mut predicates: Vec<Expr> = Vec::new();
+    let mut predicates: Vec<(Expr, u8)> = Vec::new();
     let mut predicate_keys = BTreeSet::new();
-    let mut add_predicate = |pred: Expr, predicates: &mut Vec<Expr>| {
+    let mut add_predicate = |pred: Expr, rank: u8, predicates: &mut Vec<(Expr, u8)>| -> bool {
         if predicate_keys.insert(format!("{pred}")) {
-            predicates.push(pred);
+            predicates.push((pred, rank));
+            true
+        } else {
+            false
         }
     };
     for pred in &options.predicates {
-        add_predicate(pred.clone(), &mut predicates);
+        add_predicate(pred.clone(), 3, &mut predicates);
     }
     let mut atoms = Vec::new();
     collect_atoms(bad, &mut atoms);
@@ -1238,7 +1722,41 @@ pub fn prove_safety_ic3_with(
             truncated = true;
             break;
         }
-        add_predicate(atom, &mut predicates);
+        add_predicate(atom, 1, &mut predicates);
+    }
+
+    let mut relational: Vec<Expr> = Vec::new();
+    let mut relational_note: Option<String> = None;
+    if options.relational_predicates {
+        let mut roots: Vec<&Expr> = options.predicates.iter().collect();
+        if let Some(seed) = &options.seed_invariant {
+            roots.push(seed);
+        }
+        roots.extend(options.seed_clauses.iter());
+        if options.use_auto_invariant {
+            if let Some(auto) = &ts.auto_invariant {
+                roots.push(auto);
+            }
+        }
+        let (derived, rel_truncated, cone_numeric) =
+            derive_relational(ts, bad, &roots, options.max_relational_predicates);
+        for pred in derived {
+            if add_predicate(pred.clone(), 2, &mut predicates) {
+                relational.push(pred);
+            }
+        }
+        relational_note = Some(format!(
+            "derived {} relational predicate(s) over {cone_numeric} numeric cone variable(s){}",
+            relational.len(),
+            if rel_truncated {
+                format!(
+                    " (truncated at max_relational_predicates {}; completeness only)",
+                    options.max_relational_predicates
+                )
+            } else {
+                String::new()
+            }
+        ));
     }
 
     let mut engine = Engine {
@@ -1246,6 +1764,7 @@ pub fn prove_safety_ic3_with(
         bad,
         options,
         predicates,
+        relational_predicates: relational,
         seed_formula: Expr::Bool(true),
         seed_clauses: Vec::new(),
         seed_notes: Vec::new(),
@@ -1258,6 +1777,9 @@ pub fn prove_safety_ic3_with(
         engine.seed_notes.push(format!(
             "predicate vocabulary truncated at cap {MAX_PREDICATES} (completeness only; soundness unaffected)"
         ));
+    }
+    if let Some(note) = relational_note {
+        engine.seed_notes.push(note);
     }
 
     // Seed validation: explicit material refuses by

@@ -1278,9 +1278,31 @@ counts. Caps (`max_frames` / `max_clauses` /
 with the reason named.
 
 Predicate literals come from `Ic3Options::predicates`,
-atoms extracted from `bad`/seed formulas, and Bool
-state variables; supply relational predicates
-(`x <= y`) when the strengthening is relational. Seed
+atoms extracted from `bad`/seed formulas, Bool state
+variables, and -- by default -- auto-derived
+relational predicates over the numeric state in the
+cone of `bad`: pairwise order/equality in both
+directions, unit-offset lags (`x + 1 <= y`,
+`y <= x + 1`), constant bounds from constants the
+cone mentions (and one step off them), signed BV
+order, and pairwise sum bounds (`x + y <= c`).
+Derivation is vocabulary only: learned clauses still
+discharge init-disjointness and relative
+inductiveness, and the invariant is still verified
+independently, so a derived predicate costs queries
+but never soundness. MIC generalization drops
+literals in rank order (state equalities, atoms,
+derived relational, user predicates last) in chunks,
+so the larger vocabulary does not cost two queries
+per irrelevant literal. `report.relational_predicates`
+lists what was derived and `report.predicates` the
+full vocabulary; truncation at
+`max_relational_predicates` (default 32) is noted in
+`seed_notes`, and `relational_predicates: false`
+restores the equality/atom vocabulary. Supply
+`predicates` for strengthenings outside the derived
+vocabulary (nonlinear, wider coefficients, relations
+over state outside the cone). Seed
 material is never assumed: `seed_invariant` and each
 `seed_clauses` entry must discharge init + preservation
 or the call refuses by name; the encoder
@@ -1290,8 +1312,9 @@ when it does not discharge. Boundaries, named:
 input/internal-dependent `bad` has no frame meaning
 (encode a state flag or use BMC/`prove_safety`);
 datatype state, spec applications, and quantifiers
-refuse; Int state may not converge under equality
-cubes and then reports cap `Unknown`, not a verdict.
+refuse; a strengthening outside the derived
+relational vocabulary may not converge and then
+reports cap `Unknown`, not a verdict.
 
 ```rust
 let report = prove_safety_ic3(&ts, &bad)?;
