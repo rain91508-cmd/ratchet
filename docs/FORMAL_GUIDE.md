@@ -238,13 +238,20 @@ fixed history exact on every route, undecided before
 cycle `n`. `$sampled` is the identity in the cycle model
 (census leaves are sampled at the tick). The `enable`
 gating expression counts only ticks where it was true,
-strictly before the evaluation cycle — unbounded
-history search, so the evaluator and native SVA
-spelling are exact and SMT/monitor compilation refuse
-by name (attempts before `n` enabled ticks are
-undecided in the evaluator; native `$past` returns `x`
-there in a 4-state tool, and Verilator 5.055 rejects
-the enable argument, checked — native enable text is
+strictly before the evaluation cycle. SMT compilation
+over a finite unroll is exact: the search ranges over
+the unroll's cycles before the attempt (width capped
+by name at 128), and attempts before `n` enabled
+ticks — or whose scan meets an undecided enable —
+are undecided in SMT and evaluator alike, never a
+pass or a fail; boolean and arithmetic positions,
+negation, implication, and sequence operands all
+compile through the three-valued decided pair.
+Monitor RTL refuses the enable by name (streaming
+history search); native SVA spells it natively
+(native `$past` returns `x` before `n` enabled ticks
+in a 4-state tool, and Verilator 5.055 rejects the
+enable argument, checked — native enable text is
 for external formal tools). The clock argument must
 spell `@(posedge clk)` exactly; any other clock, a
 non-constant depth, and extra arguments refuse by

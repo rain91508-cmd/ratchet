@@ -1169,7 +1169,7 @@ fn arith_expr_sv(
                     })?;
                     Ok((format!("$past({x}, {n}, {en_text})"), w, signed))
                 } else {
-                    Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into())
+                    Err("monitor: $past(expr, n, enable) gating expression has unbounded history search in streaming RTL (refused by name; SMT compilation, evaluator and native SVA are exact)".into())
                 }
             }
             PropExpr::Past(inner, n) => {
@@ -1754,7 +1754,7 @@ pub fn emit_monitor(
                     format!("({})", conj.join(" && "))
                 }
             }
-            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search in streaming RTL (refused by name; SMT compilation, evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if end != d {
                     "1'b0".to_string()
@@ -2417,7 +2417,7 @@ pub fn emit_monitor(
                     )
                 }
             },
-            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search in streaming RTL (refused by name; SMT compilation, evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -2844,7 +2844,7 @@ pub fn emit_monitor(
                     )
                 }
             }
-            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search in streaming RTL (refused by name; SMT compilation, evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if end != d {
                     ("1'b0".into(), "1'b1".into())
@@ -3701,7 +3701,7 @@ pub fn emit_monitor(
                     )
                 }
             },
-            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search in streaming RTL (refused by name; SMT compilation, evaluator and native SVA are exact)".into()),
             Prop::Past(p) => prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?,
             Prop::Clocked(ev, p) if ev.is_single_tick() => {
                 prop_pair(p, d, horizon, by_leaf, leaf_at)?
