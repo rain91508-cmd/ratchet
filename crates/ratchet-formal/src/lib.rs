@@ -15,12 +15,15 @@ pub mod corpus;
 pub mod coverage;
 pub mod crg;
 pub mod encode;
+pub mod fault;
 pub mod ic3;
+pub mod info_flow;
 pub mod lean_corpus;
 pub mod lean_scanner;
 pub mod leanspec;
 pub mod ltl;
 pub mod mutation;
+pub mod parametric;
 pub mod proof_cache;
 pub mod prop;
 pub mod protocol;
@@ -52,6 +55,16 @@ pub use closure::{
     ClosureWitness,
 };
 pub use contract::Contract;
+pub use fault::{
+    check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,
+    FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport, FaultSiteKind,
+    FaultStatus,
+};
+pub use info_flow::{
+    check_info_flow, check_info_flow_with, prove_info_flow_step, prove_info_flow_step_with,
+    taint_report, Declassification, InfoFlowCounterexample, InfoFlowLeg, InfoFlowOptions,
+    InfoFlowPolicy, InfoFlowReport, InfoFlowVerdict, TaintFlow, TaintKind,
+};
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,
     Ic3Options, Ic3Report, Ic3Verdict,
@@ -69,6 +82,12 @@ pub use mutation::{
     check_mutation_score, check_mutation_score_with, generate_mutants, Mutant,
     MutationBaseline, MutationKind, MutationLeg, MutationOptions, MutationReport,
     MutationSiteKind, MutationStatus,
+};
+pub use parametric::{
+    check_parametric_bmc, check_parametric_bmc_with, prove_safety_parametric,
+    prove_safety_parametric_with, ParametricBmcReport, ParametricBmcVerdict,
+    ParametricCounterexample, ParametricObligation, ParametricOptions, ParametricReport,
+    ParametricSystem, ParametricVerdict, ParametricWitness,
 };
 pub use proof_cache::{ProofCache, ProofCacheInspect, ProofCacheStats};
 pub use prop::Prop;

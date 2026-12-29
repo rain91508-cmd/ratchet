@@ -1069,6 +1069,51 @@ assert!(report.killed() > 0);
 println!("{}", report.summary());
 ```
 
+Formal fault injection (`crate::fault`): fault-tolerance
+signoff, the runtime-fault dual of mutation score -- the
+design is correct and the fault is in the running
+hardware. `generate_faults` injects, per bit of every
+Bool/BV state register and input, transient bit-flips
+(single-event upsets: the bit reads flipped for exactly
+the injection cycle) and permanent stuck-at-zero/one
+(state forced in init and every next-state, input forced
+at every read), deterministically with stable ids
+`<site>:<name>[<bit>]:<kind>[@<cycle>]`. Int and datatype
+signals have no bit census and are listed as excluded
+with reasons, never silently skipped.
+`check_fault_campaign(ts, correctness, detection, depth)`
+discharges every fault by bounded search, pair-required,
+modulo the blocks' `assume`/`restrict` statements
+(covers named as ignored). Correctness assertions must
+hold; detection assertions are written as firing
+conditions, and encoder obligations join detection under
+`include_obligations` (default on -- they are the
+design's own checkers). Each fault classifies as
+silent-corruption (a legal trace violates correctness
+with no detection firing on it), detected (correctness
+violated only where detection fires, or detection fires
+while correctness holds), tolerated (correctness holds,
+no detection, but observable divergence from golden), or
+masked (no observable divergence within the bound, by
+equivalence miter). `coverage()` is
+(masked + tolerated + detected) / classified. A baseline
+that violates correctness or fires detection unfaulted
+refuses by name, as do no correctness criterion, an
+injection cycle outside the depth, and liveness or
+over-wide criteria. Options cap the fault count (the
+report names the generated total and truncation), filter
+kinds/sites, choose injection cycles (default every
+cycle of the depth), and can disable masked
+classification. Every verdict is bounded: masked and
+tolerated are within-depth statements, never unbounded
+fault tolerance.
+
+```rust
+let report = check_fault_campaign(&ts, &correctness, &detection, 4)?;
+assert!(report.silent() > 0);
+println!("{}", report.summary());
+```
+
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA
@@ -1268,6 +1313,62 @@ assert!(report.proven(), "{}", report.summary());
 assert!(!report.tracked.iter().any(|n| n == "noise"));
 ```
 
+## Parametric proofs, all N (`crate::parametric`)
+
+A design family proved one instantiation at a time --
+capacity 4, then 8, then 16 -- has no theorem about the
+family. A `ParametricSystem` keeps named scalar
+parameters (`Int` / `BV` / `Bool` values: capacity,
+threshold, limit) symbolic in the init, step,
+constraints, next-state, invariant, and bad
+expressions, under a domain predicate over the
+parameters alone (`1 <= N`, `N <= M`, `limit <= 200`).
+The parameter is the same value at every cycle: tick
+unrolling renames state, inputs, and step internals per
+cycle and never renames a parameter.
+`prove_safety_parametric(sys, &invariant, &bad)`
+discharges, pair-required, the induction for every
+parameter value in the domain at once: `domain`
+(satisfiable -- an empty domain reports `VacuousDomain`,
+never a vacuous proof), `base`
+(`domain /\ init(N) => invariant(N)`), `safety`
+(`domain /\ invariant(N) /\ tick(N) => !bad(N)`), and
+`step` (`domain /\ invariant(N) /\ tick(N) /\ !bad(N)
+=> invariant-next(N)`). A SAT leg is an induction
+witness at a named parameter value, replayed concretely
+against that instantiation before `NotProven` is
+reported; it is not a reachable counterexample (a weak
+invariant fails `safety` on a state no instantiation
+reaches). `check_parametric_bmc(sys, depth, &bad)` is
+the bounded companion: UNSAT proves no bad tick within
+the depth for any parameter in the domain, SAT returns
+a replayed counterexample naming the parameter values.
+`sys.instantiate(&values)` substitutes concrete values
+(refusing values outside the domain) to recover an
+ordinary transition system for differential checking
+and every existing per-instance route.
+
+Boundaries, named: parameters are values in
+expressions. A parameter that changes the shape of the
+system -- a bit width (a sort), a family length (the
+state census), a batch capacity that unrolls slots --
+is structural, not a parametric proof here; the encoder
+still specializes those from config and each such
+instantiation is proved as before. Quantifiers, spec
+applications, and datatype applications in the
+template, domain, invariant, or bad refuse by name.
+The invariant is over boundary state and parameters;
+`bad` may also read inputs and step internals.
+
+```rust
+let sys = ParametricSystem::new(ts, vec![Var {
+    name: "N".into(), sort: Sort::Int,
+}], Expr::uge(Expr::int_var("N"), Expr::int(1)))?;
+let report = prove_safety_parametric(&sys, &invariant, &bad)?;
+assert!(report.proven(), "{}", report.summary());
+let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)]))?;
+```
+
 ## Protocol property packs (`crate::protocol`)
 
 Ready/valid, AXI channel, credit, APB, and req/ack
@@ -1304,6 +1405,49 @@ let pack = ready_valid(&ReadyValid {
 })?;
 pack.validate(&ts)?;
 ```
+
+## Information flow / noninterference (`crate::info_flow`)
+
+Self-composition: two copies run in lockstep, public
+inputs equal every cycle, secret inputs and secret
+initial state may differ, and every named observable
+must agree every cycle. `check_info_flow(ts, policy,
+depth)` searches for a leak within the bound;
+`prove_info_flow_step(ts, policy)` proves the unwinding
+step (equal public state + public inputs => observables
+agree and public next-state agrees), which composes to
+all lengths. Timing leaks are in scope exactly when the
+timing signal (valid/ready/grant) is named observable.
+Classification is a census: every input/state variable
+is secret or public (explicit public lists must
+partition; omitted means complement), observables
+resolve to one output/leaf/state (`output:`/`leaf:`/
+`state:` qualify ambiguity), and declassification is
+named data -- a difference is permitted only on cycles
+where its condition holds in both copies. Assumptions
+are named in the report, a vacuous assumption set
+refuses by name, and a candidate invariant is
+discharged init+step before use. Leaks are
+replay-verified concretely on both copies (observable,
+cycle, both input traces); `taint_report` adds the
+one-tick syntactic potential-flow list, explicit vs
+implicit through `ite` conditions -- the SMT verdict
+decides, taint only points.
+
+```rust
+let policy = InfoFlowPolicy::new(
+    vec!["key_in".into()], vec!["grant".into()])
+    .with_secret_state(vec!["key_q".into()]);
+let report = prove_info_flow_step(&ts, &policy)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Boundaries, named: cycle-level observables only (no
+sub-cycle/combinational timing, power, or other side
+channels); datatype state and spec-application /
+quantified assumption expressions refuse by name;
+bounded verdicts are within-depth, only the unwinding
+step is all-lengths.
 
 ## Contracts
 

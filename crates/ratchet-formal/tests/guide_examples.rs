@@ -1176,6 +1176,63 @@ fn guide_mutation_example() {
 }
 
 #[test]
+fn guide_fault_example() {
+    // docs/FORMAL_GUIDE.md formal fault injection
+    // paragraph: bounded campaign classification.
+    use ratchet_formal::fault::check_fault_campaign;
+    if !solver_gate("guide_fault_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q")] {
+        leaves.insert(name.to_string(), Expr::bool_var(var));
+    }
+    leaves.insert("count".to_string(), Expr::bv_var("count", 3));
+    let ts = TransitionSystem {
+        name: "guide-fault".into(),
+        state: vec![
+            Var { name: "count".into(), sort: Sort::Bv(3) },
+            Var { name: "grant_q".into(), sort: Sort::Bool },
+        ],
+        inputs: vec![Var { name: "req".into(), sort: Sort::Bool }],
+        init: vec![
+            ("count".into(), Expr::bv(0, 3)),
+            ("grant_q".into(), Expr::Bool(false)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "count".into(),
+                Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3)),
+            ),
+            ("grant_q".into(), Expr::bool_var("req")),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let correctness = ratchet::sva! {
+        census(req, grant, count);
+        resp: assert property (@(posedge clk) req |=> grant);
+        bound: assert property (@(posedge clk) count <= 7);
+    };
+    let detection = ratchet::sva! {
+        census(req, grant, count);
+        over: assert property (@(posedge clk) count > 3);
+    };
+    let report = check_fault_campaign(&ts, &correctness, &detection, 4).unwrap();
+    assert!(report.silent() > 0, "{}", report.render());
+    assert!(report.detected() > 0, "{}", report.render());
+    assert!(report.summary().contains("fault campaign"));
+}
+
+#[test]
 fn guide_protocol_example() {
     // docs/FORMAL_GUIDE.md protocol packs paragraph.
     use ratchet_formal::protocol::{ready_valid, ReadyValid};
@@ -1306,4 +1363,109 @@ fn guide_coverage_closure_example() {
     assert!(report.closable());
     assert!(!report.closed());
     assert_eq!(report.proven_unreachable(), 2);
+}
+
+#[test]
+fn guide_info_flow_example() {
+    // docs/FORMAL_GUIDE.md information-flow paragraph.
+    use ratchet_formal::info_flow::{prove_info_flow_step, InfoFlowPolicy};
+    if !solver_gate("guide_info_flow_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(Expr::int_var("grant_q"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "guide-info-flow".into(),
+        state: vec![
+            Var { name: "key_q".into(), sort: Sort::Int },
+            Var { name: "grant_q".into(), sort: Sort::Int },
+        ],
+        inputs: vec![
+            Var { name: "key_in".into(), sort: Sort::Int },
+            Var { name: "en".into(), sort: Sort::Int },
+        ],
+        init: vec![
+            ("key_q".into(), Expr::int(0)),
+            ("grant_q".into(), Expr::int(0)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            ("key_q".into(), Expr::int_var("key_in")),
+            ("grant_q".into(), Expr::int_var("en")),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let policy = InfoFlowPolicy::new(vec!["key_in".into()], vec!["grant".into()])
+        .with_secret_state(vec!["key_q".into()]);
+    let report = prove_info_flow_step(&ts, &policy).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}
+
+#[test]
+fn guide_parametric_example() {
+    // docs/FORMAL_GUIDE.md "Parametric proofs, all N":
+    // capacity counter proved for every N >= 1 at once.
+    use ratchet_formal::parametric::{prove_safety_parametric, ParametricSystem};
+    if !solver_gate("guide_parametric_example") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let n = Expr::int_var("N");
+    let push = Expr::bool_var("push");
+    let pop = Expr::bool_var("pop");
+    let next = Expr::ite(
+        Expr::and(vec![push, Expr::ult(count.clone(), n.clone())]),
+        Expr::add(count.clone(), Expr::int(1)),
+        Expr::ite(
+            Expr::and(vec![pop, Expr::ugt(count.clone(), Expr::int(0))]),
+            Expr::sub(count.clone(), Expr::int(1)),
+            count,
+        ),
+    );
+    let ts = TransitionSystem {
+        name: "guide-capacity".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Int }],
+        inputs: vec![
+            Var { name: "push".into(), sort: Sort::Bool },
+            Var { name: "pop".into(), sort: Sort::Bool },
+        ],
+        init: vec![("count".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let invariant = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int_var("N")),
+    ]);
+    let bad = Expr::or(vec![
+        Expr::ult(Expr::int_var("count"), Expr::int(0)),
+        Expr::ugt(Expr::int_var("count"), Expr::int_var("N")),
+    ]);
+    let sys = ParametricSystem::new(ts, vec![Var {
+        name: "N".into(), sort: Sort::Int,
+    }], Expr::uge(Expr::int_var("N"), Expr::int(1))).unwrap();
+    let report = prove_safety_parametric(&sys, &invariant, &bad).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)])).unwrap();
+    assert_eq!(inst.name, "guide-capacity[N=4]");
 }

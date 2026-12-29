@@ -2305,6 +2305,15 @@ fn parse_model(s: &str) -> BTreeMap<String, u128> {
                         out.insert(name, n);
                     }
                 }
+            } else if j >= 4
+                && toks[j - 4] == "("
+                && toks[j - 3] == "-"
+                && toks[j - 1] == ")"
+            {
+                // Negative Int value: (- n)
+                if let Ok(n) = toks[j - 2].parse::<i128>() {
+                    out.insert(name, (-n) as u128);
+                }
             } else if j >= 1 {
                 let v = &toks[j - 1];
                 let parsed = match v.as_str() {
