@@ -852,6 +852,104 @@ pub type RawHookPre =
 pub type RawHookPost =
     unsafe extern "C" fn(ctx: u64, entry: u64, state: u64, ret: u64);
 
+/// Exec trampoline ABI for once/commit actions (batch
+/// 9c): run the action on `instance`, return its fault
+/// code. Uniform across actions so tick over descriptor
+/// tables needs no per-action signature knowledge.
+pub type RawExecFn = unsafe extern "C" fn(instance: u64, desc: u64) -> i32;
+
+/// One field in a table-driven registration descriptor
+/// (batch 9c). `offset`/`size` are canonical-layout
+/// values (`u64::MAX`/`0` when the frontend could not
+/// cover the type); `shape_len` is 0 when the length is
+/// a registration-time value (vec shapes).
+#[doc(hidden)]
+pub struct RawFieldDesc {
+    pub name: &'static str,
+    pub class: &'static str,
+    pub vis: Option<&'static str>,
+    pub shape: &'static str,
+    pub shape_len: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub batch: bool,
+    pub paired_state: Option<&'static str>,
+}
+
+/// One once/commit action in a registration descriptor.
+/// `summary` entries are encoded slot/string refs
+/// (`set_writes:field@3`, `field_reads:name`,
+/// `helper_call:field:descriptor-path`, ...), the
+/// frontend-derived summary before helper charging.
+#[doc(hidden)]
+pub struct RawActionDesc {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub exec: Option<RawExecFn>,
+    pub summary: &'static [&'static str],
+}
+
+/// One callee/latency method in a registration
+/// descriptor. Trampolines are null when the frontend
+/// trampoline did not compile (typed adapter serves).
+#[doc(hidden)]
+pub struct RawMethodDesc {
+    pub name: &'static str,
+    pub family: bool,
+    pub vis: Option<&'static str>,
+    pub latency_cycles: u64,
+    pub latency_kind: Option<&'static str>,
+    pub call: Option<RawCallTrampoline>,
+    pub rdy: Option<RawRdyTrampoline>,
+    pub summary: &'static [&'static str],
+    pub guard_summary: &'static [&'static str],
+}
+
+/// One `#[caller]` field in a registration descriptor.
+/// `elems` is 0 for vec shapes (registration-time
+/// length); `stride` is the caller handle size (16).
+#[doc(hidden)]
+pub struct RawCallerFieldDesc {
+    pub name: &'static str,
+    pub offset: u64,
+    pub elems: u64,
+    pub stride: u64,
+}
+
+/// One reset/auto-commit/clear hook operation in a
+/// registration descriptor, in registration order.
+#[doc(hidden)]
+pub struct RawHookDesc {
+    pub op: &'static str,
+    pub field: &'static str,
+    pub shape: &'static str,
+    pub paired: Option<&'static str>,
+}
+
+/// Table-driven registration descriptor for one
+/// component (batch 9c): the frontend-metadata form of
+/// what derive-generated `cl_register` /
+/// `cl_register_actions` register as typed closures.
+/// Dual-registered beside the typed registrar and
+/// differentially checked at elaboration; tick /
+/// elaborate over tables consume it in later batches.
+/// `name` is the base type name (typed registrar name);
+/// `mangled` is the frontend specialization name.
+#[doc(hidden)]
+pub struct RawCompDesc {
+    pub name: &'static str,
+    pub mangled: &'static str,
+    pub synth: &'static str,
+    pub fields: &'static [RawFieldDesc],
+    pub actions: &'static [RawActionDesc],
+    pub methods: &'static [RawMethodDesc],
+    pub caller_fields: &'static [RawCallerFieldDesc],
+    pub reset: &'static [RawHookDesc],
+    pub auto_commit: &'static [RawHookDesc],
+    pub clear: &'static [RawHookDesc],
+    pub probes: &'static [&'static str],
+}
+
 /// One binding entry: raw dispatch fields first (fixed
 /// ABI offsets), then the typed fields elaboration,
 /// tracing, taps, and latency still consume. `repr(C)`

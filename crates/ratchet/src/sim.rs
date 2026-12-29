@@ -561,6 +561,15 @@ pub struct ExternalId {
     idx: usize,
 }
 
+/// One dual-registered raw descriptor (batch 9c).
+struct RawCompRecord {
+    comp: usize,
+    /// Instance pointer for tick-over-tables (9f).
+    #[allow(dead_code)]
+    instance: u64,
+    desc: &'static crate::RawCompDesc,
+}
+
 pub struct Sim {
     /// Process-unique identity token; handles and bound targets
     /// carry it so cross-`Sim` wiring is an elaboration error.
@@ -569,6 +578,9 @@ pub struct Sim {
     /// elaboration/tick.
     bound_gen_checked: u64,
     reg: Registrar,
+    /// Dual-registered table-driven descriptors (batch
+    /// 9c); empty for purely typed registration.
+    raw_comps: Vec<RawCompRecord>,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -747,6 +759,7 @@ impl Sim {
             id: NEXT_SIM_ID.fetch_add(1, Ordering::Relaxed),
             bound_gen_checked: 0,
             reg: Registrar::new(),
+            raw_comps: Vec::new(),
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -1132,12 +1145,285 @@ impl Sim {
         &self.reg.comps[comp].name
     }
 
+    /// Dual-register a table-driven descriptor beside the
+    /// typed registrar (batch 9c, stub add_named shim).
+    /// Elaborate differentially checks it against the
+    /// typed record for `comp`.
+    #[doc(hidden)]
+    pub fn __cl_register_raw(
+        &mut self,
+        comp: usize,
+        instance: u64,
+        desc: &'static crate::RawCompDesc,
+    ) {
+        self.raw_comps.push(RawCompRecord { comp, instance, desc });
+    }
+
+    /// Number of dual-registered raw descriptors.
+    #[doc(hidden)]
+    pub fn __cl_raw_comp_count(&self) -> usize {
+        self.raw_comps.len()
+    }
+
+    /// Differential check of dual-registered descriptors
+    /// against the typed registrar (batch 9c). Structural
+    /// fields compare exactly (descriptor fields/actions/
+    /// methods are a subset of typed where the typed side
+    /// adds synthetic latency fields); summary refs
+    /// compare as subsets because the typed summary has
+    /// helper charges merged in (full equality is the
+    /// frontend summary differential's job).
+    fn check_raw_registration(&self) -> Result<(), ElabError> {
+        fn elem(e: &Elem) -> String {
+            match e {
+                Elem::Whole => String::new(),
+                Elem::Index(i) => format!("@{i}"),
+                Elem::Family => "@family".to_string(),
+            }
+        }
+        fn summary_set(s: &Summary) -> HashSet<String> {
+            let mut out = HashSet::new();
+            for (kind, v) in [
+                ("valid_tests", &s.valid_tests),
+                ("peeks", &s.peeks),
+                ("consumed_tests", &s.consumed_tests),
+                ("control_tests", &s.control_tests),
+                ("batch_pushes", &s.batch_pushes),
+                ("set_writes", &s.set_writes),
+                ("consume_writes", &s.consume_writes),
+                ("payload_writes", &s.payload_writes),
+                ("takes", &s.takes),
+                ("gets", &s.gets),
+                ("consume_before_set", &s.consume_before_set),
+                ("helper_mut_fields", &s.helper_mut_fields),
+                ("helper_writes", &s.helper_writes),
+            ] {
+                for r in v {
+                    out.insert(format!("{kind}:{}{}", r.field, elem(&r.elem)));
+                }
+            }
+            for (kind, v) in [
+                ("field_reads", &s.field_reads),
+                ("const_reads", &s.const_reads),
+                ("field_writes", &s.field_writes),
+                ("helper_mut", &s.helper_mut),
+                ("helper_ref", &s.helper_ref),
+            ] {
+                for f in v {
+                    out.insert(format!("{kind}:{f}"));
+                }
+            }
+            for c in &s.calls {
+                out.insert(format!(
+                    "call:{}{}:{:?}",
+                    c.caller_field,
+                    elem(&c.elem),
+                    c.form
+                ));
+            }
+            out
+        }
+        fn check_summary(
+            ctx: &str,
+            desc_refs: &[&str],
+            typed: &Summary,
+        ) -> Result<(), ElabError> {
+            let set = summary_set(typed);
+            for r in desc_refs {
+                if r.starts_with("batch_check:") {
+                    continue;
+                }
+                if let Some(rest) = r.strip_prefix("helper_call:") {
+                    // rest = field[@elem]:descriptor-path;
+                    // typed side charged it into
+                    // helper_mut_fields.
+                    let field_elem = rest.split(':').next().unwrap_or("");
+                    if !set.contains(&format!("helper_mut_fields:{field_elem}")) {
+                        return err(format!(
+                            "raw registrar differential: {ctx} helper call {field_elem} not charged in typed summary"
+                        ));
+                    }
+                    continue;
+                }
+                if !set.contains(*r) {
+                    return err(format!(
+                        "raw registrar differential: {ctx} summary ref {r} absent from typed summary"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        for raw in &self.raw_comps {
+            let desc = raw.desc;
+            let Some(comp) = self.reg.comps.get(raw.comp) else {
+                return err(format!(
+                    "raw registrar differential: descriptor {} for unknown comp {}",
+                    desc.mangled, raw.comp
+                ));
+            };
+            if comp.name != desc.name {
+                return err(format!(
+                    "raw registrar differential: comp {} typed name {} != descriptor {} ({})",
+                    raw.comp, comp.name, desc.name, desc.mangled
+                ));
+            }
+            let synth = match comp.synth {
+                SynthClass::None => "none",
+                SynthClass::Synth => "synth",
+                SynthClass::Blackbox => "blackbox",
+            };
+            if synth != desc.synth {
+                return err(format!(
+                    "raw registrar differential: {} synth {synth} != descriptor {}",
+                    desc.mangled, desc.synth
+                ));
+            }
+            for f in desc.fields {
+                let Some(tf) = comp.fields.iter().find(|x| x.name == f.name) else {
+                    return err(format!(
+                        "raw registrar differential: {} field {} absent from typed registrar",
+                        desc.mangled, f.name
+                    ));
+                };
+                let class = match tf.class {
+                    FieldClass::State => "state",
+                    FieldClass::Pending => "pending",
+                    FieldClass::Next => "next",
+                    FieldClass::Caller => "caller",
+                    FieldClass::Plain => "plain",
+                    FieldClass::Probe => "probe",
+                    FieldClass::Latency => "latency",
+                    FieldClass::Ghost => "ghost",
+                };
+                let (shape, shape_len) = match tf.shape {
+                    crate::summary::Shape::Single => ("single", 1u64),
+                    crate::summary::Shape::Array(n) => ("array", n as u64),
+                    crate::summary::Shape::Vec(n) => ("vec", n as u64),
+                };
+                if class != f.class
+                    || shape != f.shape
+                    || (f.shape_len != 0 && f.shape_len != shape_len)
+                    || tf.batch != f.batch
+                    || tf.vis.map(|v| v.name()) != f.vis
+                    || tf.paired_state.as_deref() != f.paired_state
+                {
+                    return err(format!(
+                        "raw registrar differential: {}.{} typed {class}/{shape}[{shape_len}] batch={} vis={:?} paired={:?} != descriptor {}/{}[{}] batch={} vis={:?} paired={:?}",
+                        desc.mangled, f.name, tf.batch, tf.vis.map(|v| v.name()),
+                        tf.paired_state, f.class, f.shape, f.shape_len, f.batch,
+                        f.vis, f.paired_state
+                    ));
+                }
+            }
+            for a in desc.actions {
+                let Some(ta) = self
+                    .reg
+                    .actions
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == a.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} action {} absent from typed registrar",
+                        desc.mangled, a.name
+                    ));
+                };
+                let kind = match ta.kind {
+                    ActionKind::Once => "once",
+                    ActionKind::Commit => "commit",
+                };
+                if kind != a.kind {
+                    return err(format!(
+                        "raw registrar differential: {}.{} kind {kind} != descriptor {}",
+                        desc.mangled, a.name, a.kind
+                    ));
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, a.name),
+                    a.summary,
+                    &ta.summary,
+                )?;
+            }
+            for m in desc.methods {
+                let Some(tm) = self
+                    .reg
+                    .methods
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == m.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} method {} absent from typed registrar",
+                        desc.mangled, m.name
+                    ));
+                };
+                if tm.family != m.family || tm.vis.map(|v| v.name()) != m.vis {
+                    return err(format!(
+                        "raw registrar differential: {}.{} family/vis mismatch",
+                        desc.mangled, m.name
+                    ));
+                }
+                match (&tm.latency, m.latency_kind) {
+                    (None, None) => {}
+                    (Some(info), Some(kind))
+                        if info.cycles as u64 == m.latency_cycles
+                            && info.kind.name() == kind => {}
+                    _ => {
+                        return err(format!(
+                            "raw registrar differential: {}.{} latency mismatch",
+                            desc.mangled, m.name
+                        ));
+                    }
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, m.name),
+                    m.summary,
+                    &tm.summary,
+                )?;
+                check_summary(
+                    &format!("{}.{} guard", desc.mangled, m.name),
+                    m.guard_summary,
+                    &tm.guard,
+                )?;
+            }
+            for cf in desc.caller_fields {
+                let count = self
+                    .reg
+                    .caller_fields
+                    .iter()
+                    .filter(|x| x.comp == raw.comp && x.name == cf.name)
+                    .count() as u64;
+                if count == 0 || (cf.elems != 0 && cf.elems != count) {
+                    return err(format!(
+                        "raw registrar differential: {}.{} caller elems typed {count} != descriptor {}",
+                        desc.mangled, cf.name, cf.elems
+                    ));
+                }
+            }
+            let typed_probes: Vec<&str> = self
+                .reg
+                .probes
+                .iter()
+                .filter(|x| x.comp == raw.comp)
+                .map(|x| x.name.as_str())
+                .collect();
+            if typed_probes.len() != desc.probes.len()
+                || !desc.probes.iter().all(|p| typed_probes.contains(p))
+            {
+                return err(format!(
+                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {:?}",
+                    desc.mangled, desc.probes
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn elaborate(&mut self) -> Result<(), ElabError> {
         if self.trace.is_some() {
             return err(
                 "elaborate() while an FST trace is active; trace_finish() first".to_string(),
             );
         }
+        self.check_raw_registration()?;
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();
@@ -2443,5 +2729,17 @@ impl Drop for Sim {
 impl Default for Sim {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod sim_size_tests {
+    #[test]
+    fn sim_size_within_frontend_approx() {
+        assert!(
+            std::mem::size_of::<super::Sim>() <= 2048,
+            "Sim size {} exceeds frontend approx_size 2048",
+            std::mem::size_of::<super::Sim>()
+        );
     }
 }

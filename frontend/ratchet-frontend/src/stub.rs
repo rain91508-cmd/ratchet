@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "47";
+const STUB_MODULE_CACHE_VERSION: &str = "48";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -4877,7 +4877,7 @@ pub fn emit_stub(
     out.push_str(&helper_wrappers_source(model, cg));
     out.push_str(&plain_method_wrappers_source(model, cg));
     out.push_str(&cl_new_wrappers_source(model, cg));
-    out.push_str(&sim_facade_source(model, cg));
+    out.push_str(&sim_facade_source(layouts, model, cg));
     out.push_str(&plain_call_shims_source(model, cg));
     out.push_str(&std_shims_source(layouts, model, cg));
     out.push_str(&format_shims_source(cg, model));
@@ -5701,16 +5701,298 @@ fn concrete_wrappers(
     (by_module, covered)
 }
 
-fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+/// Encoded summary refs for a registration descriptor
+/// (batch 9c): `kind:field[@elem]` slot refs,
+/// `kind:name` string refs, `helper_call:field[@elem]:path`,
+/// `batch_check:field[@elem]:initial:segment_max`,
+/// `call:field[@elem]:Form`. Ghost updates are omitted
+/// (no typed-summary counterpart).
+fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
+    fn elem(e: &ratchet_derive::SummaryElem) -> String {
+        match e {
+            ratchet_derive::SummaryElem::Whole => String::new(),
+            ratchet_derive::SummaryElem::Index(i) => format!("@{i}"),
+            ratchet_derive::SummaryElem::Family => "@family".to_string(),
+        }
+    }
+    let mut refs: Vec<String> = Vec::new();
+    for (kind, v) in [
+        ("valid_tests", &sm.valid_tests),
+        ("peeks", &sm.peeks),
+        ("consumed_tests", &sm.consumed_tests),
+        ("control_tests", &sm.control_tests),
+        ("batch_pushes", &sm.batch_pushes),
+        ("set_writes", &sm.set_writes),
+        ("consume_writes", &sm.consume_writes),
+        ("payload_writes", &sm.payload_writes),
+        ("takes", &sm.takes),
+        ("gets", &sm.gets),
+        ("consume_before_set", &sm.consume_before_set),
+        ("helper_mut_fields", &sm.helper_mut_fields),
+        ("helper_writes", &sm.helper_writes),
+    ] {
+        for r in v {
+            refs.push(format!("{kind}:{}{}", r.field, elem(&r.elem)));
+        }
+    }
+    for (kind, v) in [
+        ("field_reads", &sm.field_reads),
+        ("const_reads", &sm.const_reads),
+        ("field_writes", &sm.field_writes),
+        ("helper_mut", &sm.helper_mut),
+        ("helper_ref", &sm.helper_ref),
+    ] {
+        for f in v {
+            refs.push(format!("{kind}:{f}"));
+        }
+    }
+    for h in &sm.helper_calls {
+        refs.push(format!(
+            "helper_call:{}{}:{}",
+            h.field,
+            elem(&h.elem),
+            h.descriptor
+        ));
+    }
+    for b in &sm.batch_checks {
+        refs.push(format!(
+            "batch_check:{}{}:{}:{}",
+            b.field,
+            elem(&b.elem),
+            b.initial,
+            b.segment_max
+        ));
+    }
+    for c in &sm.calls {
+        refs.push(format!("call:{}{}:{}", c.caller_field, elem(&c.elem), c.form));
+    }
+    let items: Vec<String> = refs.iter().map(|r| format!("{r:?}")).collect();
+    format!("&[{}]", items.join(", "))
+}
+
+fn opt_str_source(v: &Option<String>) -> String {
+    match v {
+        Some(s) => format!("Some({s:?})"),
+        None => "None".to_string(),
+    }
+}
+
+/// Table-driven registration descriptor static for one
+/// component (batch 9c), or None when registration
+/// metadata is unavailable. The descriptor is stub
+/// data for now (rustc-compiled statics); its shape is
+/// the table frontend emission will produce, and
+/// elaboration differentially checks it against the
+/// typed registrar.
+fn raw_desc_source(
+    layouts: &LayoutPlan,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    comp: &crate::model::ComponentDef,
+) -> Option<String> {
+    let reg = comp.registration.as_ref()?;
+    let canon = layouts.canonical.get(&format!("s_{}", comp.name));
+    let offset_of = |name: &str| -> u64 {
+        canon
+            .and_then(|c| {
+                c.field_offsets
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, o)| *o)
+            })
+            .unwrap_or(u64::MAX)
+    };
     let mut s = String::new();
+    // Extern declarations for trampoline/exec symbols
+    // the descriptor points at.
+    let mut externs: Vec<String> = Vec::new();
+    for a in &comp.actions {
+        let key = format!("{}::{}", comp.name, a.name);
+        if cg.tramp_compiled.contains(&key) {
+            externs.push(format!(
+                "fn __cl_tramp_{}_{}(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32;",
+                comp.name, a.name
+            ));
+            externs.push(format!(
+                "fn __cl_rdytramp_{}_{}(instance: u64, index: u64, desc: u64, entry: u64) -> i32;",
+                comp.name, a.name
+            ));
+        }
+        if cg.exec_compiled.contains(&key) {
+            externs.push(format!(
+                "fn __cl_exectramp_{}_{}(instance: u64, desc: u64) -> i32;",
+                comp.name, a.name
+            ));
+        }
+    }
+    if !externs.is_empty() {
+        s.push_str(&format!("extern \"C\" {{\n    {}\n}}\n", externs.join("\n    ")));
+    }
+    let fields: Vec<String> = comp
+        .fields
+        .iter()
+        .map(|f| {
+            let rf = reg.fields.iter().find(|x| x.name == f.name);
+            let shape_len = match &f.ty {
+                Ty::Array(_, n) => n.const_val().unwrap_or(0) as u64,
+                Ty::Vec(_) => 0,
+                _ => 1,
+            };
+            let size = layouts
+                .canonical
+                .get(&f.ty.key())
+                .map(|c| c.size)
+                .unwrap_or(0);
+            format!(
+                "::ratchet::RawFieldDesc {{ name: {:?}, class: {:?}, vis: {}, shape: {:?}, shape_len: {}, offset: {}, size: {}, batch: {}, paired_state: {} }}",
+                f.name,
+                rf.map(|x| x.class.as_str()).unwrap_or("plain"),
+                opt_str_source(&rf.and_then(|x| x.vis.clone())),
+                rf.map(|x| x.shape.as_str()).unwrap_or("single"),
+                shape_len,
+                offset_of(&f.name),
+                size,
+                rf.map(|x| x.batch).unwrap_or(false),
+                opt_str_source(&rf.and_then(|x| x.paired_state.clone())),
+            )
+        })
+        .collect();
+    let actions: Vec<String> = comp
+        .actions
+        .iter()
+        .filter(|a| matches!(a.kind, ActionKind::Once | ActionKind::Commit))
+        .map(|a| {
+            let key = format!("{}::{}", comp.name, a.name);
+            let exec = if cg.exec_compiled.contains(&key) {
+                format!("Some(__cl_exectramp_{}_{})", comp.name, a.name)
+            } else {
+                "None".to_string()
+            };
+            format!(
+                "::ratchet::RawActionDesc {{ name: {:?}, kind: {:?}, exec: {}, summary: {} }}",
+                a.name,
+                if a.kind == ActionKind::Once { "once" } else { "commit" },
+                exec,
+                summary_refs_source(&a.summary),
+            )
+        })
+        .collect();
+    let methods: Vec<String> = comp
+        .actions
+        .iter()
+        .filter(|a| matches!(a.kind, ActionKind::Callee | ActionKind::Latency))
+        .map(|a| {
+            let key = format!("{}::{}", comp.name, a.name);
+            let (call, rdy) = if cg.tramp_compiled.contains(&key) {
+                (
+                    format!("Some(__cl_tramp_{}_{})", comp.name, a.name),
+                    format!("Some(__cl_rdytramp_{}_{})", comp.name, a.name),
+                )
+            } else {
+                ("None".to_string(), "None".to_string())
+            };
+            let (lat_cycles, lat_kind) = match &a.latency {
+                Some((c, k)) => (*c as u64, format!("Some({k:?})")),
+                None => (0, "None".to_string()),
+            };
+            format!(
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, summary: {}, guard_summary: {} }}",
+                a.name,
+                a.family,
+                opt_str_source(&a.callee_vis),
+                lat_cycles,
+                lat_kind,
+                call,
+                rdy,
+                summary_refs_source(&a.summary),
+                summary_refs_source(&a.guard_summary),
+            )
+        })
+        .collect();
+    let caller_fields: Vec<String> = reg
+        .caller_fields
+        .iter()
+        .map(|name| {
+            let f = comp.fields.iter().find(|x| &x.name == name);
+            let elems = match f.map(|x| &x.ty) {
+                Some(Ty::Array(_, n)) => n.const_val().unwrap_or(0) as u64,
+                Some(Ty::Vec(_)) => 0,
+                _ => 1,
+            };
+            format!(
+                "::ratchet::RawCallerFieldDesc {{ name: {:?}, offset: {}, elems: {}, stride: 16 }}",
+                name,
+                offset_of(name),
+                elems,
+            )
+        })
+        .collect();
+    let hooks = |v: &[ratchet_derive::HookOp]| -> Vec<String> {
+        v.iter()
+            .map(|h| {
+                format!(
+                    "::ratchet::RawHookDesc {{ op: {:?}, field: {:?}, shape: {:?}, paired: {} }}",
+                    h.op,
+                    h.field,
+                    h.shape,
+                    opt_str_source(&h.paired),
+                )
+            })
+            .collect()
+    };
+    let probes: Vec<String> = reg.probes.iter().map(|p| format!("{:?}", p.name)).collect();
+    let _ = model;
+    s.push_str(&format!(
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    probes: &[{}],\n}};\n\n",
+        comp.name,
+        reg.name,
+        comp.name,
+        reg.synth,
+        fields.join(", "),
+        actions.join(", "),
+        methods.join(", "),
+        caller_fields.join(", "),
+        hooks(&reg.reset).join(", "),
+        hooks(&reg.auto_commit).join(", "),
+        hooks(&reg.clear).join(", "),
+        probes.join(", "),
+    ));
+    Some(s)
+}
+
+fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    // Batch 9c: descriptor statics for every component
+    // added or bound through a compiled shim.
+    let mut desc_comps: std::collections::BTreeSet<String> = Default::default();
+    desc_comps.extend(cg.sim_add_named.iter().cloned());
+    desc_comps.extend(cg.bind_shims.values().map(|v| v.1.clone()));
+    let mut has_desc: std::collections::BTreeSet<String> = Default::default();
+    for cname in &desc_comps {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        if let Some(text) = raw_desc_source(layouts, model, cg, comp) {
+            has_desc.insert(cname.clone());
+            s.push_str(&text);
+        }
+    }
     for cname in &cg.sim_add_named {
         let Some(comp) = model.components.get(cname) else { continue };
         if comp.is_generic {
             continue;
         }
         let cty = comp.rust_path.clone();
+        let register = if has_desc.contains(cname) {
+            format!(
+                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &__CL_RAW_DESC_{cname});\n"
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n{register}        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
         ));
     }
     for (name, (caller_ty, comp_name, ref_expr, ndyn, action_name)) in &cg.bind_shims {
@@ -5723,11 +6005,11 @@ fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
         let dyn_params: String = (0..*ndyn)
             .map(|i| format!(", __cl_arg{i}: usize"))
             .collect();
-        // Batch 9b: after the typed bind, install the
-        // frontend dispatch trampolines into the raw
-        // binding entry (descriptor word stays 0 until
-        // the registrar batch). Adapter trampolines
-        // remain when the trampoline did not compile.
+        // Batch 9b/9c: after the typed bind, install the
+        // frontend dispatch trampolines + registration
+        // descriptor into the raw binding entry. Adapter
+        // trampolines remain when the trampoline did not
+        // compile.
         let tramp_key = format!("{comp_name}::{action_name}");
         let install = if cg.tramp_compiled.contains(&tramp_key) {
             let (arg_rty, ret_rty) = match caller_ty {
@@ -5737,8 +6019,13 @@ fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
                 ),
                 _ => ("()".to_string(), "()".to_string()),
             };
+            let descriptor = if has_desc.contains(comp_name) {
+                format!("&__CL_RAW_DESC_{comp_name} as *const ::ratchet::RawCompDesc as u64")
+            } else {
+                "0".to_string()
+            };
             format!(
-                "        extern \"C\" {{ fn __cl_tramp_{comp_name}_{action_name}(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32; fn __cl_rdytramp_{comp_name}_{action_name}(instance: u64, index: u64, desc: u64, entry: u64) -> i32; }}\n        (*(caller as *const {caller_rty})).__cl_install_raw((*(handle as *const CompHandle<{cty}>)).__cl_raw_ptr() as u64, __cl_tramp_{comp_name}_{action_name} as *const () as usize as u64, __cl_rdytramp_{comp_name}_{action_name} as *const () as usize as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, std::mem::size_of::<{arg_rty}>() as u64, std::mem::size_of::<{ret_rty}>() as u64, 0);\n"
+                "        extern \"C\" {{ fn __cl_tramp_{comp_name}_{action_name}(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32; fn __cl_rdytramp_{comp_name}_{action_name}(instance: u64, index: u64, desc: u64, entry: u64) -> i32; }}\n        (*(caller as *const {caller_rty})).__cl_install_raw((*(handle as *const CompHandle<{cty}>)).__cl_raw_ptr() as u64, __cl_tramp_{comp_name}_{action_name} as *const () as usize as u64, __cl_rdytramp_{comp_name}_{action_name} as *const () as usize as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, std::mem::size_of::<{arg_rty}>() as u64, std::mem::size_of::<{ret_rty}>() as u64, {descriptor});\n"
             )
         } else {
             String::new()
@@ -5988,7 +6275,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 36;
+const STUB_SIGNATURE_VERSION: u64 = 37;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -7036,6 +7323,13 @@ fn runtime_abi_sidecar(
                 },
                 "tramp_compiled": cg.tramp_compiled.contains(&key),
                 "tramp_fallback": cg.tramp_fallbacks.get(&key),
+                "exec_tramp_symbol": if matches!(a.kind, crate::model::ActionKind::Once | crate::model::ActionKind::Commit) {
+                    Some(format!("__cl_exectramp_{}_{}", comp.name, a.name))
+                } else {
+                    None
+                },
+                "exec_compiled": cg.exec_compiled.contains(&key),
+                "exec_fallback": cg.exec_fallbacks.get(&key),
             }));
         }
     }
@@ -7242,6 +7536,8 @@ fn runtime_abi_sidecar(
         "rdy_fallbacks": cg.rdy_fallbacks.len(),
         "tramp_compiled": cg.tramp_compiled.len(),
         "tramp_fallbacks": cg.tramp_fallbacks.len(),
+        "exec_compiled": cg.exec_compiled.len(),
+        "exec_fallbacks": cg.exec_fallbacks.len(),
     });
     serde_json::json!({
         "abi": {
@@ -8454,7 +8750,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 59;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 60;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -9573,7 +9869,7 @@ fn emit_split_crates(
     wrap_raw.push_str(&helper_wrappers_source(model, cg));
     wrap_raw.push_str(&plain_method_wrappers_source(model, cg));
     wrap_raw.push_str(&cl_new_wrappers_source(model, cg));
-    wrap_raw.push_str(&sim_facade_source(model, cg));
+    wrap_raw.push_str(&sim_facade_source(layouts, model, cg));
     wrap_raw.push_str(&plain_call_shims_source(model, cg));
     wrap_raw.push_str(&std_shims_source(layouts, model, cg));
     wrap_raw.push_str(&format_shims_source(cg, model));

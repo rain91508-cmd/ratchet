@@ -611,6 +611,15 @@ pub struct CodegenOutput {
     /// (honest: bind keeps the typed adapter trampolines).
     #[serde(default)]
     pub tramp_fallbacks: BTreeMap<String, String>,
+    /// Exec trampolines compiled (batch 9c),
+    /// `Comp::action` names for once/commit actions:
+    /// `__cl_exectramp_<Comp>_<action>`.
+    #[serde(default)]
+    pub exec_compiled: BTreeSet<String>,
+    /// Exec-trampoline failures by `Comp::action`
+    /// (honest: descriptor exec word stays null).
+    #[serde(default)]
+    pub exec_fallbacks: BTreeMap<String, String>,
     /// `__cl_const_*` keys referenced by compiled entries
     /// (batch 6): emit compiles one synthetic definition
     /// per key from the const initializer.
@@ -1236,7 +1245,9 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
             approx_size(a, model).max(approx_size(b, model)),
             approx_align(a, model).max(approx_align(b, model)),
         ),
-        Ty::Opaque(n) if n == "Sim" => 920,
+        // Opaque Sim storage in compiled wiring bodies;
+        // ratchet unit test pins size_of::<Sim>() <= 2048.
+        Ty::Opaque(n) if n == "Sim" => 2048,
         Ty::Str => 16,
         Ty::Ref(inner) | Ty::RefMut(inner)
             if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) =>
@@ -17123,7 +17134,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "54";
+pub(crate) const CACHE_VERSION: &str = "55";
 
 
 
@@ -18669,12 +18680,12 @@ fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String
 }
 
 
-fn tramp_cache_key(comp: &ComponentDef, action: &ActionDef) -> String {
+fn tramp_cache_key(tag: &str, comp: &ComponentDef, action: &ActionDef) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     let _ = write!(
         s,
-        "tramp|{}|{}|{}|{}|{}|",
+        "{tag}|{}|{}|{}|{}|{}|",
         cache_version_tag(),
         comp.name,
         action.name,
@@ -18812,6 +18823,8 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.rdy_fallbacks.extend(part.rdy_fallbacks);
     global.tramp_compiled.extend(part.tramp_compiled);
     global.tramp_fallbacks.extend(part.tramp_fallbacks);
+    global.exec_compiled.extend(part.exec_compiled);
+    global.exec_fallbacks.extend(part.exec_fallbacks);
     global.const_used.extend(part.const_used);
     global.const_compiled.extend(part.const_compiled);
     global.const_fallbacks.extend(part.const_fallbacks);
@@ -18887,6 +18900,8 @@ pub fn capture_model(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -18983,6 +18998,36 @@ pub fn capture_model(
                 Err(e) => {
                     crate::wasm::capture_truncate(mark);
                     global.tramp_fallbacks.insert(
+                        format!("{}::{}", comp.name, action.name),
+                        e.lines().next().unwrap_or("").to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // Exec trampolines (batch 9c): failures land in
+    // exec_fallbacks, not the action fallback list.
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if !matches!(action.kind, ActionKind::Once | ActionKind::Commit) {
+                continue;
+            }
+            let job = Job {
+                kind: JobKind::ExecTramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let mark = crate::wasm::capture_len();
+            crate::wasm::capture_job_begin();
+            match run_job(&isa, model, layouts, &job).0 {
+                Ok((_bytes, part)) => merge_output(&mut global, part),
+                Err(e) => {
+                    crate::wasm::capture_truncate(mark);
+                    global.exec_fallbacks.insert(
                         format!("{}::{}", comp.name, action.name),
                         e.lines().next().unwrap_or("").to_string(),
                     );
@@ -19960,6 +20005,8 @@ fn compile_one_pure(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20220,6 +20267,156 @@ fn compile_one_tramp(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
+        const_used: shared.const_used,
+        const_compiled: BTreeSet::new(),
+        const_fallbacks: BTreeMap::new(),
+        cl_new_compiled: BTreeSet::new(),
+        cl_new_fallbacks: BTreeMap::new(),
+        plaincall_compiled: BTreeSet::new(),
+        plaincall_fallbacks: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
+// ---- exec trampolines (batch 9c) ----
+//
+// `__cl_exectramp_<Comp>_<action>(instance, desc) -> i32`
+// for once/commit actions: the uniform exec ABI the
+// table-driven registrar descriptor points at, so tick
+// over tables needs no per-action signature knowledge.
+// The action's return value (unit for valid once/commit
+// actions) lands in a dummy stack slot.
+
+pub(crate) fn exec_tramp_symbol(comp: &str, action: &str) -> String {
+    format!("__cl_exectramp_{comp}_{action}")
+}
+
+fn compile_one_exec_tramp(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    if !action.args.is_empty() {
+        return Err("once/commit action with arguments".to_string());
+    }
+    let ret_size = crate::layouts::canonical_layout_of(model, &action.ret)
+        .map(|cl| cl.size)
+        .unwrap_or(8);
+    let slot_size = ((ret_size.max(8) + 15) & !15) as u32;
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: FastMap::default(),
+        faults: Vec::new(),
+        fault_identity: format!("exectramp:{}::{}", comp.name, action.name),
+        fault_salt: current_fault_salt(),
+        assert_ordinal: 0,
+        oob_codes: FastMap::default(),
+        oob_ordinal: 0,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+        std_shims: BTreeMap::new(),
+        option_helpers: BTreeMap::new(),
+        result_helpers: BTreeMap::new(),
+        format_shims: BTreeMap::new(),
+        sim_add_named: BTreeSet::new(),
+        bind_shims: BTreeMap::new(),
+        cl_new_comps: BTreeSet::new(),
+        plain_call_shims: BTreeMap::new(),
+        pure_ops: BTreeSet::new(),
+        const_used: BTreeSet::new(),
+        closure_counter: 0,
+        str_lit_counter: 0,
+        extern_sigs: FastMap::default(),
+        local_decls: Vec::new(),
+        data_decls: Vec::new(),
+    };
+    let sym = exec_tramp_symbol(&comp.name, &action.name);
+    let sig = sysv_sig(&[types::I64; 2], &[types::I32]);
+    let fid = module
+        .declare_function(&sym, Linkage::Export, &sig)
+        .map_err(|e| format!("declare {sym}: {e}"))?;
+    shared.local_decls.push((fid.as_u32(), sym.clone()));
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let p = builder.block_params(entry).to_vec();
+    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        slot_size,
+        4,
+    ));
+    let out_addr = builder.ins().stack_addr(types::I64, slot, 0);
+    let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+    let res = call_extern(
+        &mut builder,
+        &mut module,
+        &mut shared,
+        &action_sym,
+        &[types::I64; 3],
+        &[types::I32],
+        &[p[0], out_addr, p[1]],
+    )?;
+    builder.ins().return_(&[res[0]]);
+    builder.seal_block(entry);
+    builder.finalize(module.target_config());
+    if !capture_fn(&sym, &ctx.func, &shared) {
+        module
+            .define_function(fid, &mut ctx)
+            .map_err(|e| format!("define {sym}: {e:?}"))?;
+    }
+    let bytes = if crate::wasm::capture_active() {
+        Vec::new()
+    } else {
+        let product = module.finish();
+        product.emit().map_err(|e| format!("emit object: {e}"))?
+    };
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+        std_shims: shared.std_shims,
+        option_helpers: shared.option_helpers,
+        result_helpers: shared.result_helpers,
+        format_shims: shared.format_shims,
+        sim_add_named: shared.sim_add_named,
+        bind_shims: shared.bind_shims,
+        fallback_plain_methods: BTreeSet::new(),
+        fallback_actions: BTreeSet::new(),
+        cl_new_comps: shared.cl_new_comps,
+        plain_call_shims: shared.plain_call_shims,
+        pure_ops: shared.pure_ops,
+        rdy_compiled: BTreeSet::new(),
+        rdy_fallbacks: BTreeMap::new(),
+        tramp_compiled: BTreeSet::new(),
+        tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -20792,6 +20989,8 @@ fn compile_one_action(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21201,6 +21400,8 @@ fn compile_one_helper(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21358,6 +21559,8 @@ fn compile_one_const(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21592,6 +21795,8 @@ fn compile_one_cl_new(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21792,6 +21997,8 @@ fn compile_one_plaincall(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -21963,6 +22170,8 @@ fn compile_one_plain_method(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: shared.const_used,
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -22056,6 +22265,9 @@ enum JobKind {
     /// Dispatch trampolines for the callee at idx
     /// (batch 9b): call + rdy, index at runtime.
     Tramp { comp: String, idx: usize },
+    /// Exec trampoline for the once/commit action at
+    /// idx (batch 9c).
+    ExecTramp { comp: String, idx: usize },
     Plain { cname: String, mname: String },
     Helper {
         module: Option<String>,
@@ -22191,6 +22403,21 @@ fn run_job_once(
                 .insert(format!("{}::{}", comp.name, action.name));
             Ok((bytes, part))
         }
+        JobKind::ExecTramp { comp, idx } => {
+            let comp = model
+                .components
+                .get(comp)
+                .ok_or_else(|| format!("worker model: unknown component {comp}"))?;
+            let action = comp
+                .actions
+                .get(*idx)
+                .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
+            let (bytes, mut part) =
+                compile_one_exec_tramp(isa, model, layouts, comp, action)?;
+            part.exec_compiled
+                .insert(format!("{}::{}", comp.name, action.name));
+            Ok((bytes, part))
+        }
         JobKind::Plain { cname, mname } => {
             let pm = model
                 .plain_methods
@@ -22302,6 +22529,7 @@ fn run_job(
             JobKind::Action { comp, idx } => format!("action {comp}#{idx}"),
             JobKind::Rdy { comp, idx } => format!("rdy {comp}#{idx}"),
             JobKind::Tramp { comp, idx } => format!("tramp {comp}#{idx}"),
+            JobKind::ExecTramp { comp, idx } => format!("exectramp {comp}#{idx}"),
             JobKind::Plain { cname, mname } => format!("plain {cname}::{mname}"),
             JobKind::Helper { name, fname, .. } => format!("helper {name} {fname}"),
             JobKind::Instance { inst, fname } => format!("instance {} {fname}", inst.name),
@@ -22509,7 +22737,8 @@ struct Entry {
     /// (kind, name) fallback-set insertion on failure:
     /// 1 = action, 0 = plain method, 2 = derived rdy,
     /// 3 = const materialization, 4 = cl_new,
-    /// 5 = plaincall instantiation, 6 = dispatch trampoline.
+    /// 5 = plaincall instantiation, 6 = dispatch trampoline,
+    /// 7 = exec trampoline.
     fallback: Option<(u8, String)>,
     warn_label: Option<String>,
     init: EntryInit,
@@ -22694,6 +22923,9 @@ impl EmitCtx<'_> {
                             6 => {
                                 self.global.tramp_fallbacks.insert(name, "forced fallback".to_string());
                             }
+                            7 => {
+                                self.global.exec_fallbacks.insert(name, "forced fallback".to_string());
+                            }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
                             }
@@ -22730,6 +22962,9 @@ impl EmitCtx<'_> {
                             }
                             6 => {
                                 self.global.tramp_fallbacks.insert(name, e.clone());
+                            }
+                            7 => {
+                                self.global.exec_fallbacks.insert(name, e.clone());
                             }
                             _ => {
                                 self.global.fallback_plain_methods.insert(name);
@@ -23045,6 +23280,8 @@ pub fn emit_object(
         rdy_fallbacks: BTreeMap::new(),
         tramp_compiled: BTreeSet::new(),
         tramp_fallbacks: BTreeMap::new(),
+        exec_compiled: BTreeSet::new(),
+        exec_fallbacks: BTreeMap::new(),
         const_used: BTreeSet::new(),
         const_compiled: BTreeSet::new(),
         const_fallbacks: BTreeMap::new(),
@@ -23210,7 +23447,7 @@ pub fn emit_object(
                 retry_stack_max: 1 << 20,
                 fault_salt: 0,
             };
-            let key = tramp_cache_key(comp, action);
+            let key = tramp_cache_key("tramp", comp, action);
             let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
                 CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
                 CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
@@ -23231,6 +23468,52 @@ pub fn emit_object(
     }
     ec.process(entries, true)?;
     if timing { eprintln!("timing codegen tramp: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+
+    // Exec trampolines (batch 9c): one object per
+    // once/commit action, `model_exectramp_<Comp>_<action>.o`.
+    let t_sec = std::time::Instant::now();
+    let mut entries: Vec<Entry> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic || skip_component_actions {
+            continue;
+        }
+        for (idx, action) in comp.actions.iter().enumerate() {
+            if !matches!(action.kind, ActionKind::Once | ActionKind::Commit) {
+                continue;
+            }
+            let name = format!("{}::{}", comp.name, action.name);
+            let fname = format!(
+                "model_exectramp_{}_{}.o",
+                safe_name(&comp.name),
+                safe_name(&action.name)
+            );
+            let job = Job {
+                kind: JobKind::ExecTramp { comp: comp.name.clone(), idx },
+                stack: STACK_SIZE,
+                retry_stack_max: 1 << 20,
+                fault_salt: 0,
+            };
+            let key = tramp_cache_key("exectramp", comp, action);
+            let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
+            };
+            entries.push(Entry {
+                fname: Some(fname),
+                key: Some(key),
+                job: Some(job),
+                fault_id: format!("exectramp:{}::{}", comp.name, action.name),
+                wrapper: None,
+                fallback: Some((7, name.clone())),
+                warn_label: Some(format!("exectramp fallback: {name}")),
+                init,
+            });
+        }
+    }
+    ec.process(entries, true)?;
+    if timing { eprintln!("timing codegen exectramp: {:.3}s", t_sec.elapsed().as_secs_f64()); }
 
     let t_sec = std::time::Instant::now();
     let mut entries: Vec<Entry> = Vec::new();

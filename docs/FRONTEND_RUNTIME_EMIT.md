@@ -1676,6 +1676,52 @@ canonical tuple offsets `(u64, u8, u32)`, family index
 2, rdy free/full transitions, tick totals equal to
 the typed path), plus the standard gates.
 
+### 9c: table-driven registrar, dual-registered (implemented)
+
+Batch 9 step (3). `RawCompDesc` (ratchet crate) is the
+table form of derive registration: base+mangled name,
+synth class, fields (class/vis/shape/length/canonical
+offset+size/batch/paired state), once/commit actions
+(kind, exec trampoline, encoded summary refs),
+callee/latency methods (family/vis/latency, call+rdy
+trampolines, summary + guard refs), caller fields
+(offset/elems/stride 16), reset/auto-commit/clear
+hook ops, probe names. Summary refs encode as
+`kind:field[@elem]` / `kind:name` /
+`helper_call:field[@elem]:path` /
+`batch_check:field[@elem]:initial:segment_max` /
+`call:field[@elem]:Form` (ghost updates omitted: no
+typed-summary counterpart). Exec trampolines
+(`__cl_exectramp_<Comp>_<action>(instance, desc) ->
+i32`, synthetic `JobKind::ExecTramp`, dummy return
+slot) give once/commit actions the uniform exec ABI
+tick-over-tables needs; Nova 95/95 compiled, 0
+fallbacks, defined 4,222 -> 4,317.
+
+The stub generates one descriptor static per
+component added or bound through a compiled shim
+(from frontend registration metadata; the statics are
+rustc-compiled stub data for now — the shape is what
+frontend data emission will produce), the add_named
+shim dual-registers it (`Sim::__cl_register_raw`
+with comp id + instance pointer), and the bind shim
+stamps the descriptor address into the binding
+entry. `Sim::elaborate` differentially checks every
+dual-registered descriptor against the typed
+registrar before elaborating: name/synth, field
+class/shape/length/batch/vis/paired, action/method
+presence+kind/family/vis/latency, caller-field
+element counts, probe names exact; summary refs as
+subsets (typed summaries have helper charges merged
+in; helper calls check against the charged
+`helper_mut_fields`; full summary equality remains
+the summary differential gate). Components added
+only through retained typed bodies have no raw
+record yet — coverage is exactly the compiled
+add_named sites. Nova imports unchanged at 762,
+0 fallbacks. `Sim` approx size in codegen bumped
+920 -> 2048 (unit test pins `size_of::<Sim>()`).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
