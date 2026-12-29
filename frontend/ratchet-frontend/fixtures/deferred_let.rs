@@ -1,4 +1,7 @@
-//! Deferred-let fixture: unannotated `let mut x = None;`
+//! Deferred-let fixture: unannotated `let mut x = 0;`
+//! (integer literal typed by later u64 assignment —
+//! Nova BPU `pred_target` shape; defaulting to i32
+//! truncates then sign-extends), `let mut x = None;`
 //! and `let mut c = Caller::unbound();` bindings whose
 //! types Rust infers from later uses (Nova
 //! BTBTargetedClearPair::up_clear / bind_bank shape).
@@ -51,6 +54,8 @@ pub struct PairCL {
     pub check_bank: Vec<Caller<u64, bool>>,
     #[state(default = 0)]
     pub grants: u64,
+    #[state(default = 0)]
+    pub target: u64,
 }
 
 impl PairCL {
@@ -103,5 +108,14 @@ impl PairCL {
             }
         }
         self.matched_next.set(next_match);
+        // Unsuffixed literal local, typed u64 by the
+        // assignment from `grants` (bit 31 set in tests):
+        // must not truncate/sign-extend through i32.
+        let mut picked = 0;
+        if self.grants != 0 {
+            picked = self.grants;
+        }
+        self.target = picked;
     }
 }
+

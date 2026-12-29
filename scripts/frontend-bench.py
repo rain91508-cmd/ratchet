@@ -245,6 +245,33 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], generic_out, env)
             print(f"verify generic-method: objects+cargo test ok ({dt:.3f}s)")
 
+            # Alias-CompHandle fixture: generic-enum
+            # inherent methods over CompHandle<Alias<C,G,H>>
+            # (Nova L1CPredHandle::perf/counter_count)
+            # resolve borrow through the alias's fixed
+            # arguments to the unique collected
+            # instantiation.
+            alias_out = tmp / "alias-handle"
+            alias_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/alias_handle.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(alias_fixture), str(alias_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_method_PredHandle_perf.o",
+                "model_method_PredHandle_counter_count.o",
+            ):
+                if not (alias_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: alias-handle object {obj} missing "
+                        "(alias CompHandle borrow fell back to rustc body)"
+                    )
+            dt, _ = run(["cargo", "test", "-q"], alias_out, env)
+            print(f"verify alias-handle: objects+cargo test ok ({dt:.3f}s)")
+
             # Pure-duplicate fixture: a #[cl_pure] module
             # importing a duplicate-named struct (Nova
             # cl::types::TranslateReq) must resolve helper

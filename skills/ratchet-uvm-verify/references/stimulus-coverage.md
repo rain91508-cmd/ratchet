@@ -21,7 +21,13 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   within), `seq.grab().await` / `seq.lock().await` → RAII `ArbGuard`.
   Hold the guard until the item is **pulled** (response received), not
   just queued — dropping early lets foreign items pull first.
-  No weighted/random/custom arbitration (audit: partial).
+  Weighted: `seqr.set_arb_mode_weighted(seed)`, per-sequence weight
+  `SeqOptions::weighted(w)` / `seq.set_weight(w)`; seeded, FIFO within
+  sequence, zero weight never wins contention (granted if sole).
+- Kill: `ctx.start_sequence_killable(...) -> SeqHandle`; `handle.kill()`
+  withdraws queued items, drops grab/lock, body dropped at next poll,
+  objection released; `status()/wait_done()`. Plain `start_sequence`
+  has no handle. Granted item cannot be withdrawn.
 - Sequence library (`seqlib`): `items_seq(vec)`, `gen_seq(n, gen)`,
   `repeat_seq`, `choice_seq` (weighted `dyn` sub-sequence choice;
   weight 0 never picked). `items_seq::<Req, Rsp>` needs explicit types
@@ -39,6 +45,18 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   Dropping `TapReceiver` unsubscribes; rebinding a tapped caller errors.
 - One external caller per callee target: multiple masters share caller
   clones (same inner).
+- Reactive slave: `spawn_reactive_responder(ctx,name,ext,req_fifo,caller,
+  DelayPattern, respond)` — delay before consuming request (ready low,
+  bounded FIFO backpressures producer), stateful closure, no objection.
+  `DelayPattern::{fixed,pattern,range,weighted,every_n,burst}` shared
+  with sink stalls (seeded via `ctx.rng(name)`).
+- Backpressure sink: `spawn_backpressure_sink(ctx,name,fifo,stall,on_accept)`
+  stall before consume; stats accepted/stalled/stall_cycles.
+- Quiescence: `QuiescenceTracker::with_objection(ctx,name)`, named
+  `counter(name)` inc at issue / dec at observation; objection held
+  while total>0, releases at zero. `wait_quiescent(ctx,timeout)` /
+  `wait_quiescent_or_error` names blockers (`mem_rsp=3, dma=1`).
+  Attach in runtime phase, not build.
 
 ## TLM
 
@@ -65,6 +83,14 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
 - `TrLog<T>`: cycle-stamped recording, `attach` to analysis port,
   `dump()` golden text, `check_golden` names first divergence.
 - `CallbackList<T>` / `shared_callbacks`: registration-order hooks.
+- `CmpScoreboard<T>`: custom comparator closure (no PartialEq needed),
+  reason appended to mismatch; `::masked(name,mask)` /
+  `::field_masked(name,FieldMask::bits(..))` for u64 field compares.
+  Epochs: `flush_epoch` drops pending at reset, cross-epoch pair named
+  + stale dropped. Timeout: `with_timeout_cycles(n)`, `tick/advance_to`
+  expires missing expected naming age.
+- `MultiPortScoreboard`: `PortOrdering::Global` enforces cross-port
+  order (early actual named + dropped), `PerPort` in-order per port.
 
 ## Constructive stimulus
 
@@ -108,7 +134,15 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   seeds in the caller.
 - `CoverageDriven<T>`: per-bin generators by label; each draw targets
   a random unhit bin. Unknown label panics at registration.
-- No transition/wildcard bins, binsof filtering, coverage DB files.
+- `Transitions`: prev->curr bins, `*` wildcard endpoints, illegal/
+  ignore (illegal first), `sample_label/sample_pair/sample(&cp,&v)`,
+  `reset()` at boundaries; unbinned value breaks chain.
+- `NCross`: N axes (`axis/axis_from`), ignore/illegal with `*`,
+  `sample_labels/sample(indices)`, unhit list.
+- Serialization: `to_json/load_json/merge_json` on Coverpoint/Cross/
+  Transitions/NCross (versioned, shape-checked, atomic);
+  `merge_serialized_runs(&mut target,&[json..])` caller-owned merge
+  across seeds/runs returns merged report line. No binsof filtering.
 - Sampling trap: monitor between ticks sees pre-commit state; effective
   occupancy may need `count + push_req.valid()` (arbiter-queue example).
   Check bin reachability — an unhit bin may be structurally unreachable
@@ -121,6 +155,12 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   `assert_implies_within` (trigger |-> ##[0:N] response, overlapping
   triggers independent, expiry errors naming trigger cycle).
   Sample closures read captured state (e.g. `borrow()` internals).
+- Captured data: `spawn_assert_captured(ctx,name,window,antecedent,
+  consequent)` antecedent `Option<T>` captures, consequent
+  `CapturedCheck::{Pending,Pass,Fail(msg)}` per outstanding capture
+  in `##[min:max]`; overlap independent, objection while outstanding.
+  `spawn_assert_captured_disable_if` = SVA disable iff. Fail keyed on
+  tag/id; missing response caught by expiry.
 - `Event`: level-triggered trigger/wait/reset. A trigger reset in the
   same cycle before the waiter polls is never observed — wait a cycle.
 - `Barrier`: releases all parties, re-arms per generation.
