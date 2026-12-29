@@ -16,17 +16,25 @@
 //! gate, never as a silent `Unknown` mid-proof.
 //!
 //! Semantics are SMT-LIB FP, which is IEEE 754 with two
-//! named simplifications: NaN is a single value (payload and
-//! signaling/quiet distinction are not modeled -- a hardware
-//! NaN-payload contract needs the bit-level miter, not this
-//! surface), and `+0`/`-0` are distinct values that
-//! [`FpPred::Eq`] (`fp.eq`, IEEE equality) identifies while
-//! [`FpPred::SmtEq`] (`=`) distinguishes. There is no
-//! FP-to-bits operator in SMT-LIB (`fp.to_ieee_bv` is a z3
-//! extension cvc5/bitwuzla refuse), so bit patterns enter
-//! through [`FpExpr::from_bits`] and results are observed
-//! through predicates, classification, and BV conversions;
-//! that boundary is stated, not papered over.
+//! named simplifications: NaN is a single value, and
+//! `+0`/`-0` are distinct values that [`FpPred::Eq`]
+//! (`fp.eq`, IEEE equality) identifies while
+//! [`FpPred::SmtEq`] (`=`) distinguishes. The bit-level
+//! layer below (`bits_*`, [`FpPred::has_bits`],
+//! [`FpNanPolicy`]) states the hardware contracts SMT-LIB
+//! cannot: sign/exponent/fraction fields, signaling vs
+//! quiet NaN, NaN payload, quieting, canonical NaN, and
+//! payload propagation -- all as BV expressions over the
+//! pattern a unit actually carries. There is no FP-to-bits
+//! operator in SMT-LIB (`fp.to_ieee_bv` is a z3 extension
+//! cvc5/bitwuzla refuse), so [`FpPred::has_bits`] is the
+//! observation: `bv` is *a* pattern of the value, exact
+//! (unique) for non-NaN and set-valued for NaN, where every
+//! NaN pattern qualifies. A deterministic payload contract
+//! on an arithmetic result is therefore an assumption on
+//! the result pattern (named in the report), never a
+//! theorem of the FP theory -- that boundary is stated,
+//! not papered over.
 //!
 //! Concrete evaluation ([`FpExpr::eval`], [`FpPred::eval`])
 //! is exact for binary32/binary64 under round-to-nearest-even
@@ -98,21 +106,44 @@ impl FpFormat {
     fn smt_sort(self) -> String {
         format!("(_ FloatingPoint {} {})", self.eb, self.sb)
     }
-    fn sign_mask(self) -> u128 {
+    pub fn sign_mask(self) -> u128 {
         1u128 << (self.width() - 1)
     }
-    fn exp_mask(self) -> u128 {
+    pub fn exp_mask(self) -> u128 {
         ((1u128 << self.eb) - 1) << self.frac_bits()
     }
-    fn frac_mask(self) -> u128 {
+    pub fn frac_mask(self) -> u128 {
         (1u128 << self.frac_bits()) - 1
     }
-    fn width_mask(self) -> u128 {
+    pub fn width_mask(self) -> u128 {
         if self.width() >= 128 {
             u128::MAX
         } else {
             (1u128 << self.width()) - 1
         }
+    }
+    /// The quiet bit: top fraction bit. A NaN with it set is
+    /// quiet, clear is signaling (IEEE 754 interchange
+    /// formats; the one encoding choice the standard leaves
+    /// to implementations, fixed here and named).
+    pub fn quiet_bit(self) -> u128 {
+        1u128 << (self.frac_bits() - 1)
+    }
+    /// Payload bits carried below the quiet bit.
+    pub fn payload_bits(self) -> u32 {
+        self.frac_bits() - 1
+    }
+    pub fn payload_mask(self) -> u128 {
+        if self.payload_bits() == 0 {
+            0
+        } else {
+            (1u128 << self.payload_bits()) - 1
+        }
+    }
+    /// Canonical quiet NaN pattern (RISC-V form: positive
+    /// unless `negative`, quiet bit set, payload zero).
+    pub fn canonical_nan_bits(self, negative: bool) -> u128 {
+        (if negative { self.sign_mask() } else { 0 }) | self.exp_mask() | self.quiet_bit()
     }
 }
 
@@ -183,6 +214,395 @@ pub fn classify_bits(format: FpFormat, bits: u128) -> FpClass {
     } else {
         FpClass::Normal
     }
+}
+
+/// Signaling vs quiet NaN, by the quiet bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpNanKind {
+    Quiet,
+    Signaling,
+}
+
+/// NaN kind of a pattern, `None` when it is not a NaN.
+pub fn classify_nan_bits(format: FpFormat, bits: u128) -> Option<FpNanKind> {
+    if classify_bits(format, bits) != FpClass::Nan {
+        return None;
+    }
+    Some(if bits & format.quiet_bit() != 0 {
+        FpNanKind::Quiet
+    } else {
+        FpNanKind::Signaling
+    })
+}
+
+pub fn is_snan_bits(format: FpFormat, bits: u128) -> bool {
+    classify_nan_bits(format, bits) == Some(FpNanKind::Signaling)
+}
+
+pub fn is_qnan_bits(format: FpFormat, bits: u128) -> bool {
+    classify_nan_bits(format, bits) == Some(FpNanKind::Quiet)
+}
+
+/// NaN payload (fraction bits below the quiet bit), `None`
+/// when the pattern is not a NaN.
+pub fn nan_payload_bits(format: FpFormat, bits: u128) -> Option<u128> {
+    if classify_bits(format, bits) != FpClass::Nan {
+        return None;
+    }
+    Some(bits & format.payload_mask())
+}
+
+/// Quiet a pattern: a signaling NaN becomes quiet with sign
+/// and payload preserved; every other pattern (quiet NaN
+/// included) is unchanged. This is the bit-level half of
+/// IEEE invalid-operation handling; whether an operation
+/// quiets, propagates, or canonicalizes is the unit's
+/// contract, stated with [`FpNanPolicy`].
+pub fn quiet_nan_bits(format: FpFormat, bits: u128) -> u128 {
+    let bits = bits & format.width_mask();
+    if is_snan_bits(format, bits) {
+        bits | format.quiet_bit()
+    } else {
+        bits
+    }
+}
+
+// ---- Bit-level layer -------------------------------------
+//
+// BV expressions over the pattern a hardware unit carries.
+// Every builder validates the pattern width against the
+// format and refuses by name on mismatch -- a 32-bit pattern
+// read as binary64 fields is a contract bug, not a proof.
+
+fn check_pattern(format: FpFormat, bits: &Expr, what: &str) -> Result<(), String> {
+    match bits.sort() {
+        Sort::Bv(w) if w == format.width() => Ok(()),
+        Sort::Bv(w) => Err(format!(
+            "float {what}: pattern width {w} != {} width {} (named refusal)",
+            format.name(),
+            format.width()
+        )),
+        s => Err(format!(
+            "float {what}: pattern sort {s:?} is not a bitvector (named refusal)"
+        )),
+    }
+}
+
+fn field(bits: &Expr, hi: u32, lo: u32) -> Expr {
+    Expr::Extract(Box::new(bits.clone()), hi, lo)
+}
+
+fn field_eq(bits: &Expr, hi: u32, lo: u32, v: u128) -> Expr {
+    Expr::eq(field(bits, hi, lo), Expr::bv(v, hi - lo + 1))
+}
+
+/// Sign bit as a 1-bit BV.
+pub fn bits_sign(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_sign")?;
+    Ok(field(&bits, format.width() - 1, format.width() - 1))
+}
+
+/// Exponent field as an `eb`-bit BV (biased, as stored).
+pub fn bits_exponent(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_exponent")?;
+    Ok(field(&bits, format.width() - 2, format.frac_bits()))
+}
+
+/// Fraction field as a `frac_bits`-bit BV (hidden bit not
+/// included, as stored).
+pub fn bits_fraction(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_fraction")?;
+    Ok(field(&bits, format.frac_bits() - 1, 0))
+}
+
+/// NaN payload field (fraction below the quiet bit) as a
+/// `payload_bits`-bit BV. Refuses when the format carries
+/// no payload bits.
+pub fn bits_payload(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_payload")?;
+    if format.payload_bits() == 0 {
+        return Err(format!(
+            "float bits_payload: {} carries no payload bits below the quiet bit (named refusal)",
+            format.name()
+        ));
+    }
+    Ok(field(&bits, format.payload_bits() - 1, 0))
+}
+
+fn exp_all_ones(format: FpFormat, bits: &Expr) -> Expr {
+    field_eq(
+        bits,
+        format.width() - 2,
+        format.frac_bits(),
+        (1u128 << format.eb) - 1,
+    )
+}
+
+fn exp_zero(format: FpFormat, bits: &Expr) -> Expr {
+    field_eq(bits, format.width() - 2, format.frac_bits(), 0)
+}
+
+fn frac_zero(format: FpFormat, bits: &Expr) -> Expr {
+    field_eq(bits, format.frac_bits() - 1, 0, 0)
+}
+
+fn quiet_set(format: FpFormat, bits: &Expr) -> Expr {
+    field_eq(bits, format.frac_bits() - 1, format.frac_bits() - 1, 1)
+}
+
+/// Bool BV predicate: pattern is a NaN (either kind).
+pub fn bits_is_nan(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_nan")?;
+    Ok(Expr::and(vec![
+        exp_all_ones(format, &bits),
+        frac_zero(format, &bits).not(),
+    ]))
+}
+
+/// Bool BV predicate: pattern is a signaling NaN.
+pub fn bits_is_snan(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_snan")?;
+    Ok(Expr::and(vec![
+        exp_all_ones(format, &bits),
+        frac_zero(format, &bits).not(),
+        quiet_set(format, &bits).not(),
+    ]))
+}
+
+/// Bool BV predicate: pattern is a quiet NaN.
+pub fn bits_is_qnan(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_qnan")?;
+    Ok(Expr::and(vec![
+        exp_all_ones(format, &bits),
+        quiet_set(format, &bits),
+    ]))
+}
+
+pub fn bits_is_infinite(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_infinite")?;
+    Ok(Expr::and(vec![
+        exp_all_ones(format, &bits),
+        frac_zero(format, &bits),
+    ]))
+}
+
+pub fn bits_is_zero(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_zero")?;
+    Ok(Expr::and(vec![
+        exp_zero(format, &bits),
+        frac_zero(format, &bits),
+    ]))
+}
+
+pub fn bits_is_subnormal(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_subnormal")?;
+    Ok(Expr::and(vec![
+        exp_zero(format, &bits),
+        frac_zero(format, &bits).not(),
+    ]))
+}
+
+pub fn bits_is_normal(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_normal")?;
+    Ok(Expr::and(vec![
+        exp_zero(format, &bits).not(),
+        exp_all_ones(format, &bits).not(),
+    ]))
+}
+
+/// Bool BV predicate: pattern is exactly the canonical
+/// quiet NaN (either sign when `negative` is `None`).
+pub fn bits_is_canonical_nan(
+    format: FpFormat,
+    bits: Expr,
+    negative: Option<bool>,
+) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_is_canonical_nan")?;
+    Ok(match negative {
+        Some(n) => Expr::eq(bits, Expr::bv(format.canonical_nan_bits(n), format.width())),
+        None => Expr::or(vec![
+            Expr::eq(
+                bits.clone(),
+                Expr::bv(format.canonical_nan_bits(false), format.width()),
+            ),
+            Expr::eq(
+                bits,
+                Expr::bv(format.canonical_nan_bits(true), format.width()),
+            ),
+        ]),
+    })
+}
+
+/// Pack sign/exponent/fraction fields into a pattern.
+/// Field widths must match the format exactly.
+pub fn bits_pack(
+    format: FpFormat,
+    sign: Expr,
+    exponent: Expr,
+    fraction: Expr,
+) -> Result<Expr, String> {
+    for (what, e, w) in [
+        ("sign", &sign, 1),
+        ("exponent", &exponent, format.eb),
+        ("fraction", &fraction, format.frac_bits()),
+    ] {
+        match e.sort() {
+            Sort::Bv(v) if v == w => {}
+            Sort::Bv(v) => {
+                return Err(format!(
+                    "float bits_pack {what}: width {v} != {w} for {} (named refusal)",
+                    format.name()
+                ))
+            }
+            s => {
+                return Err(format!(
+                    "float bits_pack {what}: sort {s:?} is not a bitvector (named refusal)"
+                ))
+            }
+        }
+    }
+    Ok(Expr::Concat(
+        Box::new(Expr::Concat(Box::new(sign), Box::new(exponent))),
+        Box::new(fraction),
+    ))
+}
+
+/// Build a NaN pattern from sign/payload/kind fields.
+/// `sign` is 1-bit, `payload` is `payload_bits`-wide (a
+/// zero-width payload refuses; use the canonical pattern).
+/// A signaling result additionally needs the payload
+/// nonzero at discharge time -- that obligation is the
+/// caller's predicate, since the payload here is symbolic.
+pub fn bits_make_nan(
+    format: FpFormat,
+    sign: Expr,
+    payload: Expr,
+    signaling: bool,
+) -> Result<Expr, String> {
+    if format.payload_bits() == 0 {
+        return Err(format!(
+            "float bits_make_nan: {} carries no payload bits; only the canonical NaN exists (named refusal)",
+            format.name()
+        ));
+    }
+    match payload.sort() {
+        Sort::Bv(w) if w == format.payload_bits() => {}
+        Sort::Bv(w) => {
+            return Err(format!(
+                "float bits_make_nan payload: width {w} != {} payload bits of {} (named refusal)",
+                format.payload_bits(),
+                format.name()
+            ))
+        }
+        s => {
+            return Err(format!(
+                "float bits_make_nan payload: sort {s:?} is not a bitvector (named refusal)"
+            ))
+        }
+    }
+    let frac = Expr::Concat(
+        Box::new(Expr::bv(if signaling { 0 } else { 1 }, 1)),
+        Box::new(payload),
+    );
+    bits_pack(
+        format,
+        sign,
+        Expr::bv((1u128 << format.eb) - 1, format.eb),
+        frac,
+    )
+}
+
+/// Pattern with sign bit cleared (bit-level `fp.abs`,
+/// payload preserved -- unlike the FP value, where NaN
+/// sign is unobservable).
+pub fn bits_abs(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_abs")?;
+    Ok(Expr::bvand(
+        bits,
+        Expr::bv(!format.sign_mask() & format.width_mask(), format.width()),
+    ))
+}
+
+/// Pattern with sign bit flipped (bit-level `fp.neg`).
+pub fn bits_neg(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_neg")?;
+    Ok(Expr::bvxor(
+        bits,
+        Expr::bv(format.sign_mask(), format.width()),
+    ))
+}
+
+/// Pattern of `bits` with the sign of `sign_source`
+/// (IEEE `copysign`, payload preserved).
+pub fn bits_copysign(format: FpFormat, bits: Expr, sign_source: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_copysign")?;
+    check_pattern(format, &sign_source, "bits_copysign sign source")?;
+    Ok(Expr::bvor(
+        Expr::bvand(
+            bits,
+            Expr::bv(!format.sign_mask() & format.width_mask(), format.width()),
+        ),
+        Expr::bvand(sign_source, Expr::bv(format.sign_mask(), format.width())),
+    ))
+}
+
+/// Quiet a symbolic pattern: signaling NaN gains the quiet
+/// bit, sign/payload preserved; anything else unchanged.
+/// Concrete twin: [`quiet_nan_bits`].
+pub fn bits_quiet_nan(format: FpFormat, bits: Expr) -> Result<Expr, String> {
+    check_pattern(format, &bits, "bits_quiet_nan")?;
+    Ok(Expr::ite(
+        bits_is_snan(format, bits.clone())?,
+        Expr::bvor(bits.clone(), Expr::bv(format.quiet_bit(), format.width())),
+        bits,
+    ))
+}
+
+/// How a unit produces a NaN result pattern -- the contract
+/// IEEE 754 leaves to implementations and SMT-LIB cannot
+/// state. Stated here so a proof names its policy instead
+/// of assuming one silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpNanPolicy {
+    /// Always the canonical quiet NaN (RISC-V).
+    Canonical,
+    /// Propagate the first NaN operand, quieted; canonical
+    /// when neither operand is NaN (x86-style source order).
+    PropagateFirst,
+    /// Propagate the second NaN operand, quieted;
+    /// canonical when neither operand is NaN.
+    PropagateSecond,
+}
+
+/// Result NaN pattern under `policy` for operand patterns
+/// `a`/`b`: the pattern the unit must produce when the
+/// operation's result is NaN. Pair with
+/// [`FpPred::has_bits`] on the arithmetic result plus this
+/// equality on the carried pattern to state a full
+/// payload contract.
+pub fn nan_result_bits(
+    format: FpFormat,
+    policy: FpNanPolicy,
+    a: Expr,
+    b: Expr,
+) -> Result<Expr, String> {
+    check_pattern(format, &a, "nan_result_bits first operand")?;
+    check_pattern(format, &b, "nan_result_bits second operand")?;
+    let canonical = Expr::bv(format.canonical_nan_bits(false), format.width());
+    let (first, second) = match policy {
+        FpNanPolicy::Canonical => return Ok(canonical),
+        FpNanPolicy::PropagateFirst => (a, b),
+        FpNanPolicy::PropagateSecond => (b, a),
+    };
+    Ok(Expr::ite(
+        bits_is_nan(format, first.clone())?,
+        bits_quiet_nan(format, first)?,
+        Expr::ite(
+            bits_is_nan(format, second.clone())?,
+            bits_quiet_nan(format, second)?,
+            canonical,
+        ),
+    ))
 }
 
 /// Special values (`NaN`, infinities, signed zeros).
@@ -282,6 +702,42 @@ impl FpExpr {
     }
     pub fn nan(format: FpFormat) -> FpExpr {
         FpExpr::Special(FpSpecial::Nan, format)
+    }
+    /// Canonical quiet NaN as a literal pattern. As an
+    /// `FpExpr` it is the single SMT NaN value; the pattern
+    /// matters through [`FpPred::has_bits`] and the `bits_*`
+    /// layer.
+    pub fn canonical_nan(format: FpFormat, negative: bool) -> FpExpr {
+        FpExpr::lit_bits(format.canonical_nan_bits(negative), format)
+    }
+    /// NaN literal with an explicit payload. A signaling
+    /// NaN needs a nonzero payload (payload zero with the
+    /// quiet bit clear is infinity); a payload that does not
+    /// fit below the quiet bit refuses by name.
+    pub fn nan_with_payload(
+        format: FpFormat,
+        negative: bool,
+        payload: u128,
+        signaling: bool,
+    ) -> Result<FpExpr, String> {
+        if payload > format.payload_mask() {
+            return Err(format!(
+                "float NaN payload {payload:#x} does not fit {} payload bits of {} (named refusal)",
+                format.payload_bits(),
+                format.name()
+            ));
+        }
+        if signaling && payload == 0 {
+            return Err(
+                "float signaling NaN with zero payload is infinity, not a NaN (named refusal)"
+                    .into(),
+            );
+        }
+        let bits = (if negative { format.sign_mask() } else { 0 })
+            | format.exp_mask()
+            | if signaling { 0 } else { format.quiet_bit() }
+            | payload;
+        Ok(FpExpr::lit_bits(bits, format))
     }
     pub fn abs(self) -> FpExpr {
         FpExpr::Abs(Box::new(self))
@@ -668,6 +1124,57 @@ fn sign_extend(v: u64, w: u32) -> i64 {
 /// system, this covers conversion operands).
 fn eval_bv(e: &Expr, env: &BTreeMap<String, u128>) -> Result<u128, String> {
     match e {
+        Expr::Bool(v) => Ok(*v as u128),
+        Expr::Var(name, Sort::Bool) => env.get(name).map(|v| (*v != 0) as u128).ok_or_else(|| {
+            format!("float eval: no value for Bool variable `{name}` (named refusal)")
+        }),
+        Expr::Not(a) => Ok((eval_bv(a, env)? == 0) as u128),
+        Expr::And(v) => {
+            for a in v {
+                if eval_bv(a, env)? == 0 {
+                    return Ok(0);
+                }
+            }
+            Ok(1)
+        }
+        Expr::Or(v) => {
+            for a in v {
+                if eval_bv(a, env)? != 0 {
+                    return Ok(1);
+                }
+            }
+            Ok(0)
+        }
+        Expr::Implies(a, b) => Ok((eval_bv(a, env)? == 0 || eval_bv(b, env)? != 0) as u128),
+        Expr::Eq(a, b) => Ok((eval_bv(a, env)? == eval_bv(b, env)?) as u128),
+        Expr::BvCmp(op, a, b) => {
+            let (x, y) = (eval_bv(a, env)?, eval_bv(b, env)?);
+            let w = match a.sort() {
+                Sort::Bv(w) => w,
+                _ => {
+                    return Err(
+                        "float eval: BV comparison on a non-BV operand (named refusal)".into(),
+                    )
+                }
+            };
+            let sign = |v: u128| w > 0 && w < 128 && (v >> (w - 1)) & 1 == 1;
+            let lt_signed = sign(x) != sign(y) && sign(x) || sign(x) == sign(y) && x < y;
+            Ok(match *op {
+                "bvult" => x < y,
+                "bvule" => x <= y,
+                "bvugt" => x > y,
+                "bvuge" => x >= y,
+                "bvslt" => lt_signed,
+                "bvsle" => lt_signed || x == y,
+                "bvsgt" => !lt_signed && x != y,
+                "bvsge" => !lt_signed,
+                other => {
+                    return Err(format!(
+                        "float eval: BV comparison `{other}` outside the evaluator fragment (named refusal)"
+                    ))
+                }
+            } as u128)
+        }
         Expr::Bv(v, w) => Ok(if *w >= 128 {
             *v
         } else {
@@ -780,16 +1287,7 @@ fn eval_bv(e: &Expr, env: &BTreeMap<String, u128>) -> Result<u128, String> {
             Ok(ext & mask)
         }
         Expr::Ite(c, a, b) => {
-            let cv = match &**c {
-                Expr::Bool(v) => *v,
-                Expr::Var(name, Sort::Bool) => env.get(name).map(|v| *v != 0).ok_or_else(|| {
-                    format!("float eval: no value for Bool variable `{name}` (named refusal)")
-                })?,
-                _ => return Err(
-                    "float eval: BV ite condition outside the evaluator fragment (named refusal)"
-                        .into(),
-                ),
-            };
+            let cv = eval_bv(c, env)? != 0;
             if cv {
                 eval_bv(a, env)
             } else {
@@ -990,6 +1488,24 @@ pub enum FpPred {
         a: FpExpr,
         bv: Expr,
     },
+    /// Bit-pattern observation: `bv` is *a* pattern of the
+    /// value `a`, spelled `(= ((_ to_fp eb sb) bv) a)`.
+    /// Exact and unique for non-NaN; set-valued for NaN,
+    /// where every NaN pattern (any sign/payload/kind)
+    /// satisfies it -- SMT-LIB has one NaN value and no
+    /// FP-to-bits operator, so this is the strongest
+    /// observation the theory supports. A deterministic
+    /// payload contract is this predicate plus a `bits_*`
+    /// equality on `bv`, assumed for a unit's result
+    /// pattern and named in the report.
+    HasBits {
+        a: FpExpr,
+        bv: Expr,
+    },
+    /// Embedded BV/Bool predicate over carried patterns
+    /// (the `bits_*` layer), so field/payload contracts
+    /// compose with FP predicates in one query.
+    Bv(Expr),
     And(Vec<FpPred>),
     Or(Vec<FpPred>),
     Not(Box<FpPred>),
@@ -1054,6 +1570,12 @@ impl FpPred {
             bv,
         }
     }
+    pub fn has_bits(a: FpExpr, bv: Expr) -> FpPred {
+        FpPred::HasBits { a, bv }
+    }
+    pub fn bv(e: Expr) -> FpPred {
+        FpPred::Bv(e)
+    }
     pub fn and(v: Vec<FpPred>) -> FpPred {
         FpPred::And(v)
     }
@@ -1099,6 +1621,16 @@ impl FpPred {
                     )),
                 }
             }
+            FpPred::HasBits { a, bv } => {
+                let f = a.format()?;
+                check_pattern(f, bv, "has_bits pattern")
+            }
+            FpPred::Bv(e) => match e.sort() {
+                Sort::Bool => Ok(()),
+                s => Err(format!(
+                    "float embedded BV predicate: sort {s:?} is not Bool (named refusal)"
+                )),
+            },
             FpPred::And(v) | FpPred::Or(v) => {
                 for p in v {
                     p.validate()?;
@@ -1120,7 +1652,7 @@ impl FpPred {
                 a.uses_bv() || b.uses_bv()
             }
             FpPred::Classify(_, a) => a.uses_bv(),
-            FpPred::ToBvEq { .. } => true,
+            FpPred::ToBvEq { .. } | FpPred::HasBits { .. } | FpPred::Bv(_) => true,
             FpPred::And(v) | FpPred::Or(v) => v.iter().any(|p| p.uses_bv()),
             FpPred::Not(p) => p.uses_bv(),
             FpPred::Implies(a, b) => a.uses_bv() || b.uses_bv(),
@@ -1141,6 +1673,15 @@ impl FpPred {
             FpPred::Classify(_, a) => a.free_vars(fp, bv),
             FpPred::ToBvEq { a, bv: e, .. } => {
                 a.free_vars(fp, bv)?;
+                e.free_vars(bv);
+                Ok(())
+            }
+            FpPred::HasBits { a, bv: e } => {
+                a.free_vars(fp, bv)?;
+                e.free_vars(bv);
+                Ok(())
+            }
+            FpPred::Bv(e) => {
                 e.free_vars(bv);
                 Ok(())
             }
@@ -1184,6 +1725,17 @@ impl FpPred {
                 a.emit(),
                 bv.to_smt()
             ),
+            FpPred::HasBits { a, bv } => {
+                let f = a.format().expect("validated before emit");
+                format!(
+                    "(= ((_ to_fp {} {}) {}) {})",
+                    f.eb,
+                    f.sb,
+                    bv.to_smt(),
+                    a.emit()
+                )
+            }
+            FpPred::Bv(e) => e.to_smt(),
             FpPred::And(v) => {
                 if v.is_empty() {
                     "true".into()
@@ -1298,6 +1850,16 @@ impl FpPred {
                 })?;
                 Ok(got == want)
             }
+            FpPred::HasBits { a, bv } => {
+                let f = a.format()?;
+                let (x, pat) = (a.eval(env)?, eval_bv(bv, env)?);
+                // A pattern of the value: identical, or both
+                // NaN (any sign/payload/kind).
+                Ok(x == pat
+                    || (classify_bits(f, x) == FpClass::Nan
+                        && classify_bits(f, pat) == FpClass::Nan))
+            }
+            FpPred::Bv(e) => Ok(eval_bv(e, env)? != 0),
             FpPred::And(v) => {
                 for p in v {
                     if !p.eval(env)? {
