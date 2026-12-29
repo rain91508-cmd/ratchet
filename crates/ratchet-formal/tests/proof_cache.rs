@@ -109,6 +109,7 @@ fn single_cfg(program: &PathBuf, cache: ProofCache) -> SolverConfig {
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::SingleEngine,
         proof_cache: Some(cache),
+        portfolio_workers: 1,
     }
 }
 
@@ -259,6 +260,7 @@ fn proof_cache_absent_engine_restore_and_pair_discipline() {
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::PairRequired,
         proof_cache: Some(ProofCache::new(&cache_dir)),
+        portfolio_workers: 1,
     };
     // Definite disagreement is a hard failure, fresh...
     let e = pair.check(&bv_query(3)).unwrap_err();
@@ -268,6 +270,7 @@ fn proof_cache_absent_engine_restore_and_pair_discipline() {
     // ...and from cache, without re-invoking either engine.
     let pair2 = SolverConfig {
         proof_cache: Some(ProofCache::new(&cache_dir)),
+        portfolio_workers: 1,
         ..pair.clone()
     };
     let e = pair2.check(&bv_query(3)).unwrap_err();
@@ -285,6 +288,7 @@ fn proof_cache_absent_engine_restore_and_pair_discipline() {
         timeout: Duration::from_secs(30),
         policy: AgreementPolicy::SingleEngine,
         proof_cache: Some(ProofCache::new(&cache_dir)),
+        portfolio_workers: 1,
     };
     let rs = absent.check(&bv_query(3)).expect("absent restore");
     assert!(rs[0].is_sat() && rs[0].cached, "{rs:?}");
@@ -292,6 +296,7 @@ fn proof_cache_absent_engine_restore_and_pair_discipline() {
     // Absent engine, cold cache: skip discipline unchanged.
     let cold = SolverConfig {
         proof_cache: Some(ProofCache::new(dir.join("cold"))),
+        portfolio_workers: 1,
         ..absent.clone()
     };
     let rs = cold.check(&bv_query(3)).expect("absent cold");

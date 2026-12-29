@@ -337,6 +337,25 @@ fn guide_proof_cache_example() {
 }
 
 #[test]
+fn guide_portfolio_example() {
+    if !solver_gate("guide_portfolio_example") {
+        return;
+    }
+    // Guide snippet: bounded concurrent legs + batch,
+    // verdicts identical to sequential discharge.
+    let cfg = SolverConfig::from_env()
+        .expect("config")
+        .with_portfolio_workers(4);
+    let mut query = Query::new();
+    query.assert(Expr::eq(Expr::bv_var("x", 8), Expr::bv(3, 8)));
+    let rs = cfg.check(&query).expect("portfolio discharge");
+    assert!(rs.iter().all(|r| r.is_sat()), "{rs:?}");
+    let batch = cfg.check_many(&[query]).expect("portfolio batch");
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].iter().all(|r| r.is_sat()), "{batch:?}");
+}
+
+#[test]
 fn guide_counterexample_fst_example() -> std::io::Result<()> {
     // Counter reaching 3 at cycle 3 under inc@0..2.
     let count = Expr::bv_var("count", 8);

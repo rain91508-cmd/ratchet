@@ -102,6 +102,37 @@ prune_to_bytes/clear` administer it. Scope is SMT-LIB
 discharge through `SolverConfig`; sby refinement legs
 and Lean are not cached.
 
+### Portfolio parallelism
+
+Engine legs and batch queries can discharge concurrently
+under a bounded subprocess budget. Opt-in, default
+sequential:
+
+```rust
+let cfg = SolverConfig::from_env()?
+    .with_portfolio_workers(4);
+let rs = cfg.check(&query)?;          // legs concurrent
+let batch = cfg.check_many(&queries)?; // queries concurrent
+```
+
+`RATCHET_FORMAL_PORTFOLIO_WORKERS=<n>` (1..=64) enables it
+for every `from_env` config. The budget is total solver
+subprocesses in flight: a batch splits it across
+concurrent queries, so nested leg parallelism never
+exceeds it. Portfolio is scheduling only, never verdict
+policy: every configured leg is awaited — no early cancel
+when an agreeing pair lands first, because an unseen leg
+could still disagree and definite disagreement is a hard
+failure — result order is configuration/input order, a
+batch error is the lowest-index one, and pair-required
+counting, capability gate, proof cache, and absent-solver
+skip discipline are unchanged. Speedup is therefore
+slowest-leg instead of sum-of-legs for one discharge, and
+budget-wide for batches; it composes with the proof cache
+(cached legs spawn nothing). Scope is SMT-LIB discharge
+through `SolverConfig`; sby refinement legs and Lean run
+as before.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock

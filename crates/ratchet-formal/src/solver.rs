@@ -33,7 +33,18 @@
 //!   (default off; see [`crate::proof_cache`]). Definite
 //!   per-engine verdicts are reused for the exact query
 //!   text; Unknown is never cached and pair-required
-//!   counting is unchanged.
+//!   counting is unchanged;
+//! - portfolio: `RATCHET_FORMAL_PORTFOLIO_WORKERS=<n>`
+//!   (default 1 = sequential). With `n > 1`, the fresh
+//!   engine legs of one discharge -- and the queries of a
+//!   [`SolverConfig::check_many`] batch -- run concurrently
+//!   under a total budget of `n` solver subprocesses.
+//!   Portfolio changes scheduling only, never verdicts:
+//!   every configured leg is awaited (no early cancel on
+//!   an agreeing pair, because an unseen leg could still
+//!   disagree, and definite disagreement is a hard
+//!   failure), result order is configuration order, and
+//!   pair-required counting is unchanged.
 //!
 //! Capability discipline: before discharge, each configured
 //! engine is probed on representative queries for the logics
@@ -374,6 +385,12 @@ pub struct SolverConfig {
     /// Opt-in proof cache (default `None` = uncached).
     /// Clones share the cache and its counters.
     pub proof_cache: Option<ProofCache>,
+    /// Portfolio concurrency budget: maximum solver
+    /// subprocesses in flight across one discharge's fresh
+    /// legs (or one `check_many` batch). `1` (default) is
+    /// the standing sequential discharge. Scheduling only;
+    /// see the module docs for the await-all-legs rule.
+    pub portfolio_workers: usize,
 }
 
 impl Default for SolverConfig {
@@ -394,6 +411,7 @@ impl SolverConfig {
             timeout: Duration::from_secs(120),
             policy: AgreementPolicy::PairRequired,
             proof_cache: None,
+            portfolio_workers: 1,
         }
     }
 
@@ -403,6 +421,7 @@ impl SolverConfig {
             timeout: Duration::from_secs(120),
             policy: AgreementPolicy::SingleEngine,
             proof_cache: None,
+            portfolio_workers: 1,
         }
     }
 
@@ -415,6 +434,15 @@ impl SolverConfig {
     /// config (see [`crate::proof_cache`]).
     pub fn with_proof_cache(mut self, cache: ProofCache) -> SolverConfig {
         self.proof_cache = Some(cache);
+        self
+    }
+
+    /// Enable portfolio parallelism with a budget of
+    /// `workers` concurrent solver subprocesses (default
+    /// 1 = sequential). `0` and absurd budgets refuse by
+    /// name at [`SolverConfig::check_shape`].
+    pub fn with_portfolio_workers(mut self, workers: usize) -> SolverConfig {
+        self.portfolio_workers = workers;
         self
     }
 
@@ -482,6 +510,14 @@ impl SolverConfig {
                 dir => Some(ProofCache::new(dir)),
             };
         }
+        if let Some(w) = get("RATCHET_FORMAL_PORTFOLIO_WORKERS") {
+            let workers: usize = w.trim().parse().map_err(|_| {
+                format!(
+                    "RATCHET_FORMAL_PORTFOLIO_WORKERS=`{w}` is not a worker count (named refusal)"
+                )
+            })?;
+            cfg.portfolio_workers = workers;
+        }
         if let Some(t) = get("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS") {
             let secs: u64 = t.trim().parse().map_err(|_| {
                 format!(
@@ -498,6 +534,12 @@ impl SolverConfig {
     /// construction-from-env and again at discharge, so a
     /// hand-built config cannot smuggle a policy violation.
     pub fn check_shape(&self) -> Result<(), String> {
+        if self.portfolio_workers == 0 || self.portfolio_workers > 64 {
+            return Err(format!(
+                "portfolio workers {} out of range 1..=64 (named refusal)",
+                self.portfolio_workers
+            ));
+        }
         // Independence: the same engine kind twice is one
         // engine, however it is configured -- it cannot
         // satisfy pair-required by agreeing with itself.
@@ -541,8 +583,13 @@ impl SolverConfig {
             Some(c) => format!(", {}", c.describe()),
             None => String::new(),
         };
+        let portfolio = if self.portfolio_workers > 1 {
+            format!(", portfolio {} workers", self.portfolio_workers)
+        } else {
+            String::new()
+        };
         format!(
-            "solvers [{}], agreement {}, timeout {}s{cache}",
+            "solvers [{}], agreement {}, timeout {}s{cache}{portfolio}",
             self.engine_names(),
             self.policy.name(),
             self.timeout.as_secs()
@@ -593,18 +640,21 @@ impl SolverConfig {
         use std::sync::{Mutex, OnceLock};
         static CACHE: OnceLock<Mutex<Vec<EngineCapabilities>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(c) = guard
-                .iter()
-                .find(|c| c.kind == e.kind && c.program == e.program)
-            {
-                return c.clone();
-            }
+        // Hold the cache lock across the probe: under
+        // portfolio discharge many threads miss the cache at
+        // once, and check-then-probe would stampede the same
+        // engine with duplicate probe sets. Probing is
+        // one-time per engine+program, so serializing it
+        // costs nothing steady-state.
+        let mut guard = cache.lock().expect("probe cache");
+        if let Some(c) = guard
+            .iter()
+            .find(|c| c.kind == e.kind && c.program == e.program)
+        {
+            return c.clone();
         }
         let caps = self.probe_engine_uncached(e);
-        if let Ok(mut guard) = cache.lock() {
-            guard.push(caps.clone());
-        }
+        guard.push(caps.clone());
         caps
     }
 
@@ -819,10 +869,73 @@ impl SolverConfig {
         self.discharge(needs, text)
     }
 
+    /// Discharge a batch of queries, one result vector per
+    /// query in input order. With portfolio workers > 1 the
+    /// queries run concurrently under the same total
+    /// subprocess budget (split across concurrent queries,
+    /// so a batch never exceeds the budget however the
+    /// legs nest); with 1 worker this is exactly sequential
+    /// `check` per query. Every query is discharged even if
+    /// another errors (capability refusal, definite
+    /// disagreement); the returned error is the lowest-index
+    /// one, so the outcome is deterministic regardless of
+    /// completion order. Pair-required counting per query
+    /// is unchanged.
+    pub fn check_many(
+        &self,
+        queries: &[Query],
+    ) -> Result<Vec<Vec<SolverResult>>, String> {
+        let texts: Vec<(QueryNeeds, String)> = queries
+            .iter()
+            .map(|q| (QueryNeeds::of_query(q), q.to_smtlib()))
+            .collect();
+        self.discharge_many(&texts)
+    }
+
+    /// [`SolverConfig::check_many`] over pre-emitted
+    /// SMT-LIB texts with their capability needs.
+    pub fn check_smtlib_many(
+        &self,
+        queries: &[(String, QueryNeeds)],
+    ) -> Result<Vec<Vec<SolverResult>>, String> {
+        let texts: Vec<(QueryNeeds, String)> =
+            queries.iter().map(|(t, n)| (*n, t.clone())).collect();
+        self.discharge_many(&texts)
+    }
+
+    fn discharge_many(
+        &self,
+        queries: &[(QueryNeeds, String)],
+    ) -> Result<Vec<Vec<SolverResult>>, String> {
+        self.check_shape()?;
+        // Split the budget: `concurrent` queries in flight,
+        // each allowed `leg_workers` concurrent legs, with
+        // concurrent * leg_workers <= portfolio_workers.
+        let concurrent = self.portfolio_workers.min(queries.len().max(1));
+        let leg_workers = (self.portfolio_workers / concurrent).max(1);
+        let results = run_bounded(queries, concurrent, |&(needs, ref text)| {
+            self.discharge_with_leg_workers(needs, text, leg_workers)
+        });
+        let mut out = Vec::with_capacity(results.len());
+        for r in results {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     fn discharge(
         &self,
         needs: QueryNeeds,
         text: &str,
+    ) -> Result<Vec<SolverResult>, String> {
+        self.discharge_with_leg_workers(needs, text, self.portfolio_workers)
+    }
+
+    fn discharge_with_leg_workers(
+        &self,
+        needs: QueryNeeds,
+        text: &str,
+        leg_workers: usize,
     ) -> Result<Vec<SolverResult>, String> {
         self.check_shape()?;
         // Phase 1: proof-cache lookup per leg. A hit is a
@@ -865,16 +978,22 @@ impl SolverConfig {
                 }
             }
         }
-        // Phase 3: fresh discharge of misses; store
-        // definite legs only (the cache refuses Unknown
-        // itself; a store failure is named, the cache was
-        // explicitly enabled).
-        let mut results = Vec::new();
-        for (e, slot) in self.engines.iter().zip(slots) {
-            if let Some(r) = slot {
-                results.push(r);
-                continue;
-            }
+        // Phase 3: fresh discharge of misses, concurrently
+        // under the leg budget when portfolio is enabled;
+        // store definite legs only (the cache refuses
+        // Unknown itself; a store failure is named, the
+        // cache was explicitly enabled). Every leg is
+        // awaited -- no early cancel on an agreeing pair,
+        // an unseen leg could still disagree -- and results
+        // reassemble in configuration order.
+        let misses: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        let fresh = run_bounded(&misses, leg_workers, |&i| {
+            let e = &self.engines[i];
             let solver = e.solver(self.timeout);
             let r = if solver.available() {
                 solver
@@ -902,7 +1021,15 @@ impl SolverConfig {
                     cache.store(e, &version, text, &r.verdict)?;
                 }
             }
-            results.push(r);
+            Ok::<SolverResult, String>(r)
+        });
+        let mut fresh = fresh.into_iter();
+        let mut results = Vec::new();
+        for slot in slots {
+            match slot {
+                Some(r) => results.push(r),
+                None => results.push(fresh.next().expect("one fresh leg per miss")?),
+            }
         }
         if self.policy == AgreementPolicy::PairRequired {
             let definite: Vec<&SolverResult> = results
@@ -939,6 +1066,46 @@ impl SolverConfig {
         }
         all
     }
+}
+
+/// Run `f` over `items` with at most `workers` concurrent
+/// executions, returning results in input order. Work is
+/// claimed through a shared index (no chunk barrier: a slow
+/// item never stalls finished workers), and every item runs
+/// even if another panics-free errors -- error selection is
+/// the caller's, by index, deterministic. `workers == 1`
+/// (or a single item) runs inline with no threads spawned,
+/// which is the standing sequential discharge exactly.
+fn run_bounded<T, R, F>(items: &[T], workers: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let workers = workers.min(items.len()).max(1);
+    if workers == 1 {
+        return items.iter().map(&f).collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let r = f(&items[i]);
+                *slots[i].lock().expect("portfolio slot") = Some(r);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("portfolio slot").expect("every item ran"))
+        .collect()
 }
 
 /// Present engine's version string (`<program> --version`,
