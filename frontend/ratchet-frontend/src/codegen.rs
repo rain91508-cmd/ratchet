@@ -12750,6 +12750,635 @@ fn eval_const_expr(
     }
 }
 
+
+// ---- format! inline (batch 8c) ----
+//
+// Supported: literal text ({{ }} escapes), positional
+// {} / {n} with specs [[fill]align][+][#][0][width][type],
+// type in Display (empty), x/X/o/b, ? (Debug for
+// str/String/int/bool). Args: &str, String, &String, int
+// (<=64-bit), bool. Anything else (Debug of io::Error,
+// floats, precision, named args already rejected above)
+// keeps the format shim — the precise remainder.
+// The result String is built by appends through the host
+// allocator; capacity growth is doubling from the needed
+// size, so cap may differ from std format! (observable
+// only through capacity()).
+
+#[derive(Clone, Default)]
+struct FmtSpec {
+    fill: Option<char>,
+    align: Option<char>,
+    plus: bool,
+    alt: bool,
+    zero: bool,
+    width: usize,
+    ty: char, // '\0' Display, 'x','X','o','b','?'
+}
+
+enum FmtPiece {
+    Lit(String),
+    Arg(usize, FmtSpec),
+}
+
+fn parse_format(fmt: &str, nargs: usize) -> Option<Vec<FmtPiece>> {
+    let mut pieces = Vec::new();
+    let mut lit = String::new();
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    let mut next_arg = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    lit.push('{');
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    inner.push(chars[j]);
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return None;
+                }
+                i = j + 1;
+                let (idx_part, spec_part) = match inner.split_once(':') {
+                    Some((a, b)) => (a, b),
+                    None => (inner.as_str(), ""),
+                };
+                let idx = if idx_part.is_empty() {
+                    let v = next_arg;
+                    next_arg += 1;
+                    v
+                } else if idx_part.chars().all(|c| c.is_ascii_digit()) {
+                    idx_part.parse().ok()?
+                } else {
+                    return None;
+                };
+                if idx >= nargs {
+                    return None;
+                }
+                let spec = parse_fmt_spec(spec_part)?;
+                if !lit.is_empty() {
+                    pieces.push(FmtPiece::Lit(std::mem::take(&mut lit)));
+                }
+                pieces.push(FmtPiece::Arg(idx, spec));
+            }
+            '}' => {
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    lit.push('}');
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                lit.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !lit.is_empty() {
+        pieces.push(FmtPiece::Lit(lit));
+    }
+    Some(pieces)
+}
+
+fn parse_fmt_spec(s: &str) -> Option<FmtSpec> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut spec = FmtSpec::default();
+    // [[fill]align]
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^') {
+        spec.fill = Some(chars[0]);
+        spec.align = Some(chars[1]);
+        i = 2;
+    } else if !chars.is_empty() && matches!(chars[0], '<' | '>' | '^') {
+        spec.align = Some(chars[0]);
+        i = 1;
+    }
+    if i < chars.len() && chars[i] == '+' {
+        spec.plus = true;
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '#' {
+        spec.alt = true;
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        spec.zero = true;
+        i += 1;
+    }
+    let mut width = String::new();
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        width.push(chars[i]);
+        i += 1;
+    }
+    if !width.is_empty() {
+        spec.width = width.parse().ok()?;
+    }
+    if i < chars.len() {
+        spec.ty = chars[i];
+        i += 1;
+        if !matches!(spec.ty, 'x' | 'X' | 'o' | 'b' | '?') {
+            return None;
+        }
+    }
+    if i != chars.len() {
+        return None;
+    }
+    Some(spec)
+}
+
+/// Append `len` bytes at `src` to the String header at `out`.
+fn str_append(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    out: Value,
+    src: Value,
+    len: Value,
+) -> Result<(), String> {
+    let cap = load_word(builder, out, 0);
+    let cur_len = load_word(builder, out, 16);
+    let need = builder.ins().iadd(cur_len, len);
+    let fits = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, need, cap);
+    let grow_b = new_block(builder, state);
+    let copy_b = new_block(builder, state);
+    builder.ins().brif(fits, copy_b, &[], grow_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, grow_b);
+    let doubled = builder.ins().iadd(cap, cap);
+    let eight = builder.ins().iconst(types::I64, 8);
+    let cap2 = builder.ins().icmp(IntCC::UnsignedGreaterThan, doubled, need);
+    let new_cap = builder.ins().select(cap2, doubled, need);
+    let small = builder.ins().icmp(IntCC::UnsignedLessThan, new_cap, eight);
+    let new_cap = builder.ins().select(small, eight, new_cap);
+    let old_ptr = load_word(builder, out, 8);
+    let one = builder.ins().iconst(types::I64, 1);
+    let new_ptr = heap_realloc(builder, module, shared, old_ptr, cap, new_cap, one)?;
+    store_word(builder, new_cap, out, 0);
+    store_word(builder, new_ptr, out, 8);
+    builder.ins().jump(copy_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, copy_b);
+    let ptr = load_word(builder, out, 8);
+    let dst = builder.ins().iadd(ptr, cur_len);
+    emit_copy(builder, state, dst, src, len)?;
+    store_word(builder, need, out, 16);
+    Ok(())
+}
+
+fn str_append_lit(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    out: Value,
+    text: &str,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let fat = str_lit_fat(builder, module, shared, state, text)?;
+    let src = load_word(builder, fat, 0);
+    let len = load_word(builder, fat, 8);
+    str_append(builder, module, shared, state, out, src, len)
+}
+
+/// Append `count` copies of byte `ch` (padding).
+fn str_append_pad(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    out: Value,
+    ch: u8,
+    count: Value,
+) -> Result<(), String> {
+    let idx_ty = Ty::Int(IntTy::usize());
+    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    store_word(builder, zero, idx_addr, 0);
+    let byte_addr = alloc_local(builder, state, &Ty::Int(IntTy::new(false, 8)), shared.model)?;
+    let b = builder.ins().iconst(types::I8, ch as i64);
+    builder.ins().store(MemFlagsData::trusted(), b, byte_addr, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let loop_b = new_block(builder, state);
+    let body_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, loop_b);
+    let idx = load_word(builder, idx_addr, 0);
+    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, count);
+    builder.ins().brif(cond, body_b, &[], done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body_b);
+    str_append(builder, module, shared, state, out, byte_addr, one)?;
+    let idx1 = builder.ins().iadd_imm_s(idx, 1);
+    store_word(builder, idx1, idx_addr, 0);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    Ok(())
+}
+
+/// Render an unsigned magnitude in `base` into a scratch
+/// buffer (digits only, lowercase unless `upper`), return
+/// (ptr, len). Scratch is 72 bytes (binary u64 + slack).
+fn render_digits(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    mag: Value,
+    base: u64,
+    upper: bool,
+) -> Result<(Value, Value), String> {
+    let scratch_ty = Ty::Array(Box::new(Ty::Int(IntTy::new(false, 8))), crate::types::ArrayLen::Const(72));
+    let scratch = alloc_local(builder, state, &scratch_ty, shared.model)?;
+    let end = builder.ins().iadd_imm_s(scratch, 72);
+    let idx_ty = Ty::Int(IntTy::usize());
+    let pos_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let val_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    store_word(builder, end, pos_addr, 0);
+    store_word(builder, mag, val_addr, 0);
+    let loop_b = new_block(builder, state);
+    let body_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, loop_b);
+    let val = load_word(builder, val_addr, 0);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let pos = load_word(builder, pos_addr, 0);
+    let at_end = builder.ins().icmp(IntCC::Equal, pos, end);
+    let nonzero = builder.ins().icmp(IntCC::NotEqual, val, zero);
+    let cont = builder.ins().bor(at_end, nonzero);
+    builder.ins().brif(cont, body_b, &[], done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body_b);
+    let base_v = builder.ins().iconst(types::I64, base as i64);
+    let digit = builder.ins().urem(val, base_v);
+    let next = builder.ins().udiv(val, base_v);
+    store_word(builder, next, val_addr, 0);
+    let ten = builder.ins().iconst(types::I64, 10);
+    let is_alpha = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, digit, ten);
+    let digit_lo = builder.ins().iadd_imm_s(digit, b'0' as i64);
+    let alpha_base = if upper { b'A' as i64 - 10 } else { b'a' as i64 - 10 };
+    let digit_hi = builder.ins().iadd_imm_s(digit, alpha_base);
+    let ch = builder.ins().select(is_alpha, digit_hi, digit_lo);
+    let pos1 = builder.ins().iadd_imm_s(pos, -1);
+    store_word(builder, pos1, pos_addr, 0);
+    let ch8 = builder.ins().ireduce(types::I8, ch);
+    builder.ins().store(MemFlagsData::trusted(), ch8, pos1, 0);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    let pos = load_word(builder, pos_addr, 0);
+    let len = builder.ins().isub(end, pos);
+    let _ = shared;
+    Ok((pos, len))
+}
+
+/// Width/align padding around a rendered body: `body_len`
+/// known, prefix (sign/0x) already counted in `prefix_len`
+/// and appended separately by caller between pad phases.
+/// Returns (left_pad, right_pad) counts as values.
+fn fmt_pads(
+    builder: &mut FunctionBuilder,
+    spec: &FmtSpec,
+    total_len: Value,
+    numeric: bool,
+) -> (Value, Value, u8) {
+    let zero = builder.ins().iconst(types::I64, 0);
+    if spec.width == 0 {
+        return (zero, zero, b' ');
+    }
+    let width = builder.ins().iconst(types::I64, spec.width as i64);
+    let short = builder.ins().icmp(IntCC::UnsignedLessThan, total_len, width);
+    let pad = builder.ins().isub(width, total_len);
+    let pad = builder.ins().select(short, pad, zero);
+    let align = spec.align.unwrap_or(if numeric { '>' } else { '<' });
+    let fill = spec.fill.map(|c| c as u8).unwrap_or(b' ');
+    match align {
+        '<' => (zero, pad, fill),
+        '^' => {
+            let half = builder.ins().ushr_imm_s(pad, 1);
+            let right = builder.ins().isub(pad, half);
+            (half, right, fill)
+        }
+        _ => (pad, zero, fill),
+    }
+}
+
+fn format_arg_supported(ty: &Ty, spec: &FmtSpec) -> bool {
+    match ty {
+        Ty::Str | Ty::String => matches!(spec.ty, '\0' | '?'),
+        Ty::Ref(inner) | Ty::RefMut(inner) => match &**inner {
+            Ty::Str | Ty::String => matches!(spec.ty, '\0' | '?'),
+            Ty::Int(i) => i.bits <= 64,
+            Ty::Bool => matches!(spec.ty, '\0' | '?'),
+            _ => false,
+        },
+        Ty::Int(i) => i.bits <= 64,
+        Ty::Bool => matches!(spec.ty, '\0' | '?'),
+        _ => false,
+    }
+}
+
+/// Inline format! into String at `out`. Returns false
+/// (emitting nothing) when any piece/arg is unsupported.
+fn lower_format_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    fmt: &str,
+    arg_tys: &[Ty],
+    arg_ptrs: &[Value],
+    out: Value,
+) -> Result<bool, String> {
+    let Some(pieces) = parse_format(fmt, arg_tys.len()) else {
+        return Ok(false);
+    };
+    for piece in &pieces {
+        if let FmtPiece::Arg(idx, spec) = piece {
+            if !format_arg_supported(&arg_tys[*idx], spec) {
+                return Ok(false);
+            }
+        }
+    }
+    // Empty String header {cap 0, ptr 1, len 0}.
+    let zero = builder.ins().iconst(types::I64, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    store_word(builder, zero, out, 0);
+    store_word(builder, one, out, 8);
+    store_word(builder, zero, out, 16);
+    for piece in &pieces {
+        match piece {
+            FmtPiece::Lit(text) => {
+                str_append_lit(builder, module, shared, state, out, text)?;
+            }
+            FmtPiece::Arg(idx, spec) => {
+                format_arg_inline(
+                    builder, module, shared, state, out, &arg_tys[*idx], arg_ptrs[*idx], spec,
+                )?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn format_arg_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    out: Value,
+    ty: &Ty,
+    ptr: Value,
+    spec: &FmtSpec,
+) -> Result<(), String> {
+    // Unwrap one reference level for value types; Str/String
+    // keep their header/fat representation.
+    let (ty, ptr) = match ty {
+        Ty::Ref(inner) | Ty::RefMut(inner) if matches!(&**inner, Ty::Int(_) | Ty::Bool) => {
+            // ptr is the pointee address for thin refs.
+            ((**inner).clone(), ptr)
+        }
+        t => (t.clone(), ptr),
+    };
+    match &ty {
+        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::String => {
+            // (ptr, len) of the text.
+            let (src, len) = match &ty {
+                Ty::String => (load_word(builder, ptr, 8), load_word(builder, ptr, 16)),
+                Ty::Ref(inner) | Ty::RefMut(inner) if matches!(&**inner, Ty::String) => {
+                    (load_word(builder, ptr, 8), load_word(builder, ptr, 16))
+                }
+                _ => (load_word(builder, ptr, 0), load_word(builder, ptr, 8)),
+            };
+            if spec.ty == '?' {
+                // Debug: quoted with basic escapes. Escaping
+                // is bytewise; non-ASCII/control beyond the
+                // common escapes pass through (documented
+                // divergence from std Debug for exotic text).
+                str_append_lit(builder, module, shared, state, out, "\"")?;
+                let idx_ty = Ty::Int(IntTy::usize());
+                let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                store_word(builder, zero, idx_addr, 0);
+                let loop_b = new_block(builder, state);
+                let body_b = new_block(builder, state);
+                let esc_b = new_block(builder, state);
+                let plain_b = new_block(builder, state);
+                let next_b = new_block(builder, state);
+                let done_b = new_block(builder, state);
+                builder.ins().jump(loop_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, loop_b);
+                let idx = load_word(builder, idx_addr, 0);
+                let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                builder.ins().brif(cond, body_b, &[], done_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, body_b);
+                let at = builder.ins().iadd(src, idx);
+                let byte = builder.ins().load(types::I8, MemFlagsData::trusted(), at, 0);
+                let byte64 = builder.ins().uextend(types::I64, byte);
+                let is_quote = builder.ins().icmp_imm_s(IntCC::Equal, byte64, b'"' as i64);
+                let is_back = builder.ins().icmp_imm_s(IntCC::Equal, byte64, b'\\' as i64);
+                let is_nl = builder.ins().icmp_imm_s(IntCC::Equal, byte64, b'\n' as i64);
+                let is_cr = builder.ins().icmp_imm_s(IntCC::Equal, byte64, b'\r' as i64);
+                let is_tab = builder.ins().icmp_imm_s(IntCC::Equal, byte64, b'\t' as i64);
+                let needs = builder.ins().bor(is_quote, is_back);
+                let needs = builder.ins().bor(needs, is_nl);
+                let needs = builder.ins().bor(needs, is_cr);
+                let needs = builder.ins().bor(needs, is_tab);
+                builder.ins().brif(needs, esc_b, &[], plain_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, esc_b);
+                str_append_lit(builder, module, shared, state, out, "\\")?;
+                let ch_n = builder.ins().iconst(types::I64, b'n' as i64);
+                let ch_r = builder.ins().iconst(types::I64, b'r' as i64);
+                let ch_t = builder.ins().iconst(types::I64, b't' as i64);
+                let esc_ch = builder.ins().select(is_nl, ch_n, byte64);
+                let esc_ch = builder.ins().select(is_cr, ch_r, esc_ch);
+                let esc_ch = builder.ins().select(is_tab, ch_t, esc_ch);
+                let esc_addr = alloc_local(builder, state, &Ty::Int(IntTy::new(false, 8)), shared.model)?;
+                let esc8 = builder.ins().ireduce(types::I8, esc_ch);
+                builder.ins().store(MemFlagsData::trusted(), esc8, esc_addr, 0);
+                let one = builder.ins().iconst(types::I64, 1);
+                str_append(builder, module, shared, state, out, esc_addr, one)?;
+                builder.ins().jump(next_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, plain_b);
+                let one = builder.ins().iconst(types::I64, 1);
+                str_append(builder, module, shared, state, out, at, one)?;
+                builder.ins().jump(next_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, next_b);
+                let idx = load_word(builder, idx_addr, 0);
+                let idx1 = builder.ins().iadd_imm_s(idx, 1);
+                store_word(builder, idx1, idx_addr, 0);
+                builder.ins().jump(loop_b, &[]);
+                state.terminated = true;
+                switch_block(builder, state, done_b);
+                str_append_lit(builder, module, shared, state, out, "\"")?;
+            } else {
+                let (left, right, fill) = fmt_pads(builder, spec, len, false);
+                str_append_pad(builder, module, shared, state, out, fill, left)?;
+                str_append(builder, module, shared, state, out, src, len)?;
+                str_append_pad(builder, module, shared, state, out, fill, right)?;
+            }
+            Ok(())
+        }
+        Ty::Bool => {
+            let v = builder.ins().load(types::I8, MemFlagsData::trusted(), ptr, 0);
+            let is_true = builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+            let true_b = new_block(builder, state);
+            let false_b = new_block(builder, state);
+            let done_b = new_block(builder, state);
+            builder.ins().brif(is_true, true_b, &[], false_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, true_b);
+            str_append_lit(builder, module, shared, state, out, "true")?;
+            builder.ins().jump(done_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, false_b);
+            str_append_lit(builder, module, shared, state, out, "false")?;
+            builder.ins().jump(done_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, done_b);
+            Ok(())
+        }
+        Ty::Int(it) => {
+            // Load and normalize to (negative, magnitude).
+            let raw = if it.bits >= 64 {
+                builder.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0)
+            } else {
+                let lty = match it.bits {
+                    8 => types::I8,
+                    16 => types::I16,
+                    _ => types::I32,
+                };
+                let v = builder.ins().load(lty, MemFlagsData::trusted(), ptr, 0);
+                if it.signed {
+                    builder.ins().sextend(types::I64, v)
+                } else {
+                    builder.ins().uextend(types::I64, v)
+                }
+            };
+            let zero = builder.ins().iconst(types::I64, 0);
+            let (negative, mag) = if it.signed && matches!(spec.ty, '\0' | '?') {
+                let neg = builder.ins().icmp(IntCC::SignedLessThan, raw, zero);
+                let negated = builder.ins().ineg(raw);
+                let mag = builder.ins().select(neg, negated, raw);
+                (neg, mag)
+            } else if it.signed {
+                // Hex/oct/bin of signed: std renders the
+                // two's-complement bit pattern at the type
+                // width. Mask raw to width.
+                let mag = if it.bits >= 64 {
+                    raw
+                } else {
+                    let mask = builder.ins().iconst(types::I64, (1i64 << it.bits) - 1);
+                    builder.ins().band(raw, mask)
+                };
+                let one = builder.ins().iconst(types::I64, 1);
+                let neg = builder.ins().icmp(IntCC::Equal, zero, one);
+                (neg, mag)
+            } else {
+                let one = builder.ins().iconst(types::I64, 1);
+                let neg = builder.ins().icmp(IntCC::Equal, zero, one);
+                (neg, raw)
+            };
+            let (base, upper, prefix) = match spec.ty {
+                'x' => (16, false, if spec.alt { "0x" } else { "" }),
+                'X' => (16, true, if spec.alt { "0X" } else { "" }),
+                'o' => (8, false, if spec.alt { "0o" } else { "" }),
+                'b' => (2, false, if spec.alt { "0b" } else { "" }),
+                _ => (10, false, ""),
+            };
+            let (digits, dlen) = render_digits(builder, shared, state, mag, base, upper)?;
+            // Sign: '-' when negative, '+' when requested.
+            let sign_len = {
+                let one = builder.ins().iconst(types::I64, 1);
+                if spec.plus {
+                    one
+                } else {
+                    builder.ins().select(negative, one, zero)
+                }
+            };
+            let prefix_len = builder.ins().iconst(types::I64, prefix.len() as i64);
+            let total = builder.ins().iadd(dlen, sign_len);
+            let total = builder.ins().iadd(total, prefix_len);
+            let (left, right, fill) = fmt_pads(builder, spec, total, true);
+            if spec.zero && spec.align.is_none() {
+                // Zero pad goes after sign/prefix.
+                str_append_sign(builder, module, shared, state, out, spec, negative)?;
+                if !prefix.is_empty() {
+                    str_append_lit(builder, module, shared, state, out, prefix)?;
+                }
+                str_append_pad(builder, module, shared, state, out, b'0', left)?;
+                str_append(builder, module, shared, state, out, digits, dlen)?;
+            } else {
+                str_append_pad(builder, module, shared, state, out, fill, left)?;
+                str_append_sign(builder, module, shared, state, out, spec, negative)?;
+                if !prefix.is_empty() {
+                    str_append_lit(builder, module, shared, state, out, prefix)?;
+                }
+                str_append(builder, module, shared, state, out, digits, dlen)?;
+                str_append_pad(builder, module, shared, state, out, fill, right)?;
+            }
+            Ok(())
+        }
+        _ => Err("format_arg_inline: unsupported arg".to_string()),
+    }
+}
+
+fn str_append_sign(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    out: Value,
+    spec: &FmtSpec,
+    negative: Value,
+) -> Result<(), String> {
+    if spec.plus {
+        let neg_b = new_block(builder, state);
+        let pos_b = new_block(builder, state);
+        let done_b = new_block(builder, state);
+        builder.ins().brif(negative, neg_b, &[], pos_b, &[]);
+        state.terminated = true;
+        switch_block(builder, state, neg_b);
+        str_append_lit(builder, module, shared, state, out, "-")?;
+        builder.ins().jump(done_b, &[]);
+        state.terminated = true;
+        switch_block(builder, state, pos_b);
+        str_append_lit(builder, module, shared, state, out, "+")?;
+        builder.ins().jump(done_b, &[]);
+        state.terminated = true;
+        switch_block(builder, state, done_b);
+    } else {
+        let neg_b = new_block(builder, state);
+        let done_b = new_block(builder, state);
+        builder.ins().brif(negative, neg_b, &[], done_b, &[]);
+        state.terminated = true;
+        switch_block(builder, state, neg_b);
+        str_append_lit(builder, module, shared, state, out, "-")?;
+        builder.ins().jump(done_b, &[]);
+        state.terminated = true;
+        switch_block(builder, state, done_b);
+    }
+    Ok(())
+}
+
 fn lower_macro(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -12842,6 +13471,16 @@ fn lower_macro(
                 let v = lower_expr(builder, module, shared, state, &a, None)?;
                 arg_tys.push(v.ty.clone());
                 arg_ptrs.push(val_ptr(builder, module, shared, state, &v)?);
+            }
+            // Inline format emission (batch 8c) when every
+            // piece/arg is supported; else the shim below.
+            {
+                let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
+                if lower_format_inline(
+                    builder, module, shared, state, &fmt, &arg_tys, &arg_ptrs, out_addr,
+                )? {
+                    return Ok(Val { ty: Ty::String, kind: ValKind::Addr(out_addr) });
+                }
             }
             // Deterministic shim name from fmt + arg types.
             let mut hasher = crate::hash::FastHasher::new();
@@ -16466,7 +17105,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "52";
+pub(crate) const CACHE_VERSION: &str = "53";
 
 
 

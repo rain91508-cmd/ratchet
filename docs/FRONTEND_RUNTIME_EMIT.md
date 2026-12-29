@@ -1482,6 +1482,36 @@ rehash/remove/entry/clone), bench `--verify`, oracle
 failure unchanged. Remaining alloc: format 54 (8c);
 arena flip blocker (7a) unchanged.
 
+### 8c: format! emission (implemented)
+
+Nova imports 815 -> 762 (alloc 54 -> 1; host 3, runtime
+758 unchanged), 0 fallbacks. `format!` lowers inline
+when every piece/arg is supported: literal text with
+`{{`/`}}` escapes, positional `{}`/`{n}`, specs
+`[[fill]align][+][#][0][width][type]` with type Display,
+`x`/`X`/`o`/`b`, or `?` for str/String/int/bool; args
+`&str`, `String`, `&String`, int (<= 64-bit, signed
+decimal with sign, signed hex/oct/bin as the
+two's-complement pattern at type width), bool. The
+result String is built by appends through the host
+allocator (doubling growth; capacity may differ from
+std `format!`, observable only via `capacity()`).
+Debug for strings is quoted with the common escapes
+(`\"`, `\\`, `\n`, `\r`, `\t`); other control/non-ASCII
+bytes pass through, a documented divergence from std
+Debug for exotic text. Unsupported pieces (floats,
+precision, Debug of other types) keep the format shim:
+Nova's precise alloc remainder is 1,
+`format!("trace_finish failed: {:?}", io::Error)`.
+
+Verification: bench `--verify`, wasm differential 9/9,
+Nova driver 3/4 with the pre-existing FST
+trace_finish leaf-count failure unchanged (instance
+names now built by inline format through wiring).
+Alloc family is done modulo that one Debug shim;
+remaining surface is runtime 758 (arena flip, 7a
+blocker) + host 3.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
