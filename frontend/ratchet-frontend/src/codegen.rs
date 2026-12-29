@@ -4402,16 +4402,855 @@ fn register_inner_items(
     Ok(())
 }
 
+
+/// Deferred type inference for unannotated lets whose
+/// initializer does not determine the type:
+/// `let mut x = None; x = Some(v); ... x.field`,
+/// `let mut c = Caller::unbound(); bind(&mut c, ..);
+/// self.callers.push(c)`, and `let x; x = v;`.
+/// Rust infers these from later uses; the frontend used to
+/// default `None` to `Option<usize>` (field access on the
+/// payload then failed) and reject `Caller::unbound`
+/// outright. The scan walks the block once with scratch
+/// bindings (so `matched` in `Some(matched)` is typed by
+/// the enclosing `if let Some(matched) = self.matched`)
+/// and records type evidence from assignments, typed
+/// places the candidate is stored into, `push`/`set`/
+/// `insert` receivers, `bind` action references, struct
+/// literal fields, annotated lets, and equality against a
+/// typed value. Evidence must agree exactly and match the
+/// initializer kind; any conflict (or a shadowed binding
+/// of the same name) yields no inference and the previous
+/// honest fallback, never a guessed type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeferredKind {
+    NoneInit,
+    UnboundCaller,
+    UnboundLatencyCaller,
+    UnboundContractCaller,
+    NoInit,
+}
+
+fn deferred_let_kind(local: &syn::Local) -> Option<DeferredKind> {
+    // Only unannotated identifier lets are candidates.
+    let syn::Pat::Ident(_) = &local.pat else {
+        return None;
+    };
+    let Some(init) = &local.init else {
+        return Some(DeferredKind::NoInit);
+    };
+    if init.diverge.is_some() {
+        return None;
+    }
+    match &*init.expr {
+        syn::Expr::Path(p)
+            if p.path.segments.len() == 1 && p.path.segments[0].ident == "None" =>
+        {
+            Some(DeferredKind::NoneInit)
+        }
+        syn::Expr::Call(c) => {
+            let syn::Expr::Path(p) = &*c.func else {
+                return None;
+            };
+            if p.path.segments.len() != 2 || p.path.segments[1].ident != "unbound" {
+                return None;
+            }
+            match p.path.segments[0].ident.to_string().as_str() {
+                "Caller" => Some(DeferredKind::UnboundCaller),
+                "LatencyCaller" => Some(DeferredKind::UnboundLatencyCaller),
+                "ContractCaller" => Some(DeferredKind::UnboundContractCaller),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ty_is_concrete(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown | Ty::Param(_) => false,
+        Ty::Array(e, n) | Ty::PendingBatch(e, n) => {
+            matches!(n, ArrayLen::Const(_)) && ty_is_concrete(e)
+        }
+        Ty::Bits(n) => matches!(n, ArrayLen::Const(_)),
+        Ty::Slice(e)
+        | Ty::Vec(e)
+        | Ty::Option(e)
+        | Ty::Pending(e)
+        | Ty::Next(e)
+        | Ty::Poison(e)
+        | Ty::Probe(e)
+        | Ty::Box(e)
+        | Ty::VecDeque(e)
+        | Ty::Ref(e)
+        | Ty::RefMut(e) => ty_is_concrete(e),
+        Ty::Tuple(es) => es.iter().all(ty_is_concrete),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_is_concrete(a) && ty_is_concrete(r)
+        }
+        Ty::StructInst(_, ts, cs) => {
+            ts.iter().all(ty_is_concrete)
+                && cs.iter().all(|c| matches!(c, ArrayLen::Const(_)))
+        }
+        Ty::EnumInst(_, ts) => ts.iter().all(ty_is_concrete),
+        _ => true,
+    }
+}
+
+fn deferred_evidence_ok(kind: DeferredKind, ty: &Ty) -> bool {
+    if !ty_is_concrete(ty) {
+        return false;
+    }
+    match kind {
+        DeferredKind::NoneInit => matches!(ty, Ty::Option(_)),
+        DeferredKind::UnboundCaller => matches!(ty, Ty::Caller(_, _)),
+        DeferredKind::UnboundLatencyCaller => matches!(ty, Ty::LatencyCaller(_, _)),
+        // ContractCaller<M> is an opaque marker type in the
+        // model; any concrete evidence type is the caller's
+        // to validate at lowering (unbound accepts it).
+        DeferredKind::UnboundContractCaller => true,
+        DeferredKind::NoInit => true,
+    }
+}
+
+/// An unsuffixed integer literal's inferred type (i32) is a
+/// default, not evidence: Rust would infer it from the
+/// candidate's real type, so recording it could fix the
+/// wrong width. Such right-hand sides give no evidence.
+fn expr_ty_is_literal_defaulted(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i.suffix().is_empty(),
+            syn::Lit::Float(f) => f.suffix().is_empty(),
+            _ => false,
+        },
+        syn::Expr::Paren(p) => expr_ty_is_literal_defaulted(&p.expr),
+        syn::Expr::Group(g) => expr_ty_is_literal_defaulted(&g.expr),
+        syn::Expr::Unary(u) => expr_ty_is_literal_defaulted(&u.expr),
+        syn::Expr::Call(c) => {
+            let is_some = matches!(&*c.func, syn::Expr::Path(p)
+                if p.path.segments.len() == 1 && p.path.segments[0].ident == "Some");
+            is_some && c.args.iter().any(expr_ty_is_literal_defaulted)
+        }
+        syn::Expr::Tuple(t) => t.elems.iter().any(expr_ty_is_literal_defaulted),
+        syn::Expr::Array(a) => a.elems.iter().any(expr_ty_is_literal_defaulted),
+        syn::Expr::Repeat(r) => expr_ty_is_literal_defaulted(&r.expr),
+        _ => false,
+    }
+}
+
+struct DeferredEvidence {
+    kinds: FastMap<String, DeferredKind>,
+    /// Agreed type per candidate; `None` value = conflict.
+    agreed: FastMap<String, Option<Ty>>,
+}
+
+impl DeferredEvidence {
+    fn record(&mut self, active: &FastSet<String>, name: &str, ty: Ty) {
+        if !active.contains(name) {
+            return;
+        }
+        let Some(kind) = self.kinds.get(name).copied() else {
+            return;
+        };
+        if !deferred_evidence_ok(kind, &ty) {
+            // Evidence of the wrong shape means our reading
+            // of the use is not the candidate's type (or the
+            // program is ill-typed); poison the candidate so
+            // no other evidence fixes a type either.
+            self.agreed.insert(name.to_string(), None);
+            return;
+        }
+        match self.agreed.get(name) {
+            None => {
+                self.agreed.insert(name.to_string(), Some(ty));
+            }
+            Some(Some(prev)) if *prev == ty => {}
+            Some(_) => {
+                self.agreed.insert(name.to_string(), None);
+            }
+        }
+    }
+}
+
+fn pat_ident_names(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            out.push(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                pat_ident_names(sub, out);
+            }
+        }
+        syn::Pat::Tuple(tp) => {
+            for e in &tp.elems {
+                pat_ident_names(e, out);
+            }
+        }
+        syn::Pat::TupleStruct(ts) => {
+            for e in &ts.elems {
+                pat_ident_names(e, out);
+            }
+        }
+        syn::Pat::Struct(ps) => {
+            for f in &ps.fields {
+                pat_ident_names(&f.pat, out);
+            }
+        }
+        syn::Pat::Reference(pr) => pat_ident_names(&pr.pat, out),
+        syn::Pat::Type(pt) => pat_ident_names(&pt.pat, out),
+        syn::Pat::Or(po) => {
+            for e in &po.cases {
+                pat_ident_names(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bind pattern names to types for the evidence scan,
+/// covering struct/enum-variant payloads beyond the
+/// Some/Ok/Err forms `bind_pat_ty_for_infer` handles.
+fn bind_pat_ty_deferred(shared: &Shared, state: &mut State, pat: &syn::Pat, ty: &Ty) {
+    match pat {
+        syn::Pat::Struct(ps) => {
+            let segs: Vec<String> = ps
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            // Enum variant with named fields: Enum::Variant { .. }
+            let variant_fields: Option<(Vec<String>, Vec<Ty>)> = if segs.len() >= 2 {
+                let ename = crate::types::resolve_name(&segs[segs.len() - 2]);
+                shared.model.enums.get(&ename).and_then(|ed| {
+                    let v = &segs[segs.len() - 1];
+                    Some((
+                        ed.variant_field_names.get(v)?.clone(),
+                        ed.variant_fields.get(v)?.clone(),
+                    ))
+                })
+            } else {
+                None
+            };
+            for f in &ps.fields {
+                let fname = match &f.member {
+                    syn::Member::Named(id) => id.to_string(),
+                    syn::Member::Unnamed(i) => i.index.to_string(),
+                };
+                let fty = if let Some((names, tys)) = &variant_fields {
+                    names
+                        .iter()
+                        .position(|n| *n == fname)
+                        .and_then(|i| tys.get(i).cloned())
+                } else {
+                    let sname = match ty {
+                        Ty::Struct(n) => Some(n.clone()),
+                        Ty::StructInst(_, _, _) => {
+                            let key = ty.key();
+                            Some(key.strip_prefix("s_").unwrap_or(&key).to_string())
+                        }
+                        _ => segs.last().map(|n| crate::types::resolve_name(n)),
+                    };
+                    sname.and_then(|n| {
+                        shared
+                            .model
+                            .structs
+                            .get(&n)
+                            .and_then(|sd| sd.fields.iter().find(|x| x.name == fname))
+                            .map(|x| x.ty.clone())
+                    })
+                };
+                if let Some(fty) = fty {
+                    bind_pat_ty_deferred(shared, state, &f.pat, &fty);
+                } else {
+                    bind_pat_ty_deferred(shared, state, &f.pat, &Ty::Unknown);
+                }
+            }
+        }
+        syn::Pat::TupleStruct(ts) => {
+            let vname = ts
+                .path
+                .segments
+                .last()
+                .map(|x| x.ident.to_string())
+                .unwrap_or_default();
+            let payloads: Option<Vec<Ty>> = match (ty, vname.as_str()) {
+                (Ty::Option(e), "Some") => Some(vec![(**e).clone()]),
+                (Ty::Result(ok, _), "Ok") => Some(vec![(**ok).clone()]),
+                (Ty::Result(_, err), "Err") => Some(vec![(**err).clone()]),
+                (Ty::Enum(n), _) | (Ty::EnumInst(n, _), _) => shared
+                    .model
+                    .enums
+                    .get(n)
+                    .and_then(|ed| ed.variant_fields.get(&vname).cloned()),
+                (Ty::Struct(n), _) => shared.model.structs.get(n).map(|sd| {
+                    sd.fields.iter().map(|f| f.ty.clone()).collect()
+                }),
+                _ => None,
+            };
+            for (i, ep) in ts.elems.iter().enumerate() {
+                let ety = payloads
+                    .as_ref()
+                    .and_then(|ps| ps.get(i).cloned())
+                    .unwrap_or(Ty::Unknown);
+                bind_pat_ty_deferred(shared, state, ep, &ety);
+            }
+        }
+        syn::Pat::Or(po) => {
+            if let Some(first) = po.cases.first() {
+                bind_pat_ty_deferred(shared, state, first, ty);
+            }
+        }
+        _ => bind_pat_ty_for_infer(state, pat, ty),
+    }
+}
+
+fn deferred_path_name(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Paren(p) => deferred_path_name(&p.expr),
+        syn::Expr::Group(g) => deferred_path_name(&g.expr),
+        _ => None,
+    }
+}
+
+/// Element type of a `for pat in expr` iteration, for
+/// scratch bindings in the evidence scan.
+fn deferred_iter_elem_ty(shared: &Shared, state: &State, e: &syn::Expr) -> Option<Ty> {
+    match e {
+        syn::Expr::Paren(p) => deferred_iter_elem_ty(shared, state, &p.expr),
+        syn::Expr::Group(g) => deferred_iter_elem_ty(shared, state, &g.expr),
+        syn::Expr::Reference(r) => {
+            let inner = infer_expr_ty(shared, state, &r.expr)?;
+            let elem = deferred_collection_elem(&inner)?;
+            Some(Ty::Ref(Box::new(elem)))
+        }
+        syn::Expr::Range(r) => {
+            let start = r.start.as_ref().and_then(|s| infer_expr_ty(shared, state, s));
+            match start {
+                Some(t) if !expr_ty_is_literal_defaulted(r.start.as_deref().unwrap()) => {
+                    Some(t)
+                }
+                _ => Some(Ty::Int(IntTy::usize())),
+            }
+        }
+        syn::Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            match method.as_str() {
+                "iter" => {
+                    let recv = infer_expr_ty(shared, state, &m.receiver)?;
+                    let elem = deferred_collection_elem(&recv)?;
+                    Some(Ty::Ref(Box::new(elem)))
+                }
+                "into_iter" | "drain" => {
+                    let recv = infer_expr_ty(shared, state, &m.receiver)?;
+                    deferred_collection_elem(&recv)
+                }
+                "copied" | "cloned" => {
+                    let elem = deferred_iter_elem_ty(shared, state, &m.receiver)?;
+                    match elem {
+                        Ty::Ref(i) | Ty::RefMut(i) => Some(*i),
+                        t => Some(t),
+                    }
+                }
+                "enumerate" => {
+                    let elem = deferred_iter_elem_ty(shared, state, &m.receiver)?;
+                    Some(Ty::Tuple(vec![Ty::Int(IntTy::usize()), elem]))
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            let ty = infer_expr_ty(shared, state, e)?;
+            // Iterating a reference to a collection yields
+            // references; iterating the collection yields
+            // values. A fat slice reference is the former.
+            match &ty {
+                Ty::Ref(inner) | Ty::RefMut(inner) => {
+                    deferred_collection_elem(inner).map(|el| Ty::Ref(Box::new(el)))
+                }
+                _ => deferred_collection_elem(&ty),
+            }
+        }
+    }
+}
+
+fn deferred_collection_elem(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Vec(e) | Ty::VecDeque(e) | Ty::Slice(e) | Ty::Array(e, _) | Ty::PendingBatch(e, _) => {
+            Some((**e).clone())
+        }
+        Ty::HashMap(k, v) => Some(Ty::Tuple(vec![
+            Ty::Ref(k.clone()),
+            Ty::Ref(v.clone()),
+        ])),
+        Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Box(inner) => deferred_collection_elem(inner),
+        _ => None,
+    }
+}
+
+fn scan_deferred_block(
+    shared: &Shared,
+    state: &mut State,
+    block: &syn::Block,
+    active: &FastSet<String>,
+    ev: &mut DeferredEvidence,
+    top: bool,
+) {
+    state.push_scope();
+    let mut active = active.clone();
+    for stmt in &block.stmts {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                let ann_ty = match &local.pat {
+                    syn::Pat::Type(pt) => resolve_state_ty(&pt.ty, shared, state).ok(),
+                    _ => None,
+                };
+                if let Some(init) = &local.init {
+                    // `let y: T = candidate;` is exact evidence.
+                    if let (Some(aty), Some(name)) =
+                        (&ann_ty, deferred_path_name(&init.expr))
+                    {
+                        ev.record(&active, &name, aty.clone());
+                    }
+                    scan_deferred_expr(shared, state, &init.expr, &active, ev);
+                    if let Some((_, diverge)) = &init.diverge {
+                        scan_deferred_expr(shared, state, diverge, &active, ev);
+                    }
+                }
+                // Bind for later inference; a binding of a
+                // candidate name shadows the candidate unless
+                // it is the candidate declaration itself.
+                let pat = match &local.pat {
+                    syn::Pat::Type(pt) => &*pt.pat,
+                    p => p,
+                };
+                let is_candidate_decl = top && deferred_let_kind(local).is_some();
+                let mut names = Vec::new();
+                pat_ident_names(pat, &mut names);
+                if !is_candidate_decl {
+                    for n in &names {
+                        active.remove(n);
+                    }
+                }
+                let bind_ty = if is_candidate_decl {
+                    Ty::Unknown
+                } else if let Some(t) = ann_ty {
+                    t
+                } else if let Some(init) = &local.init {
+                    infer_expr_ty(shared, state, &init.expr).unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
+                };
+                bind_pat_ty_deferred(shared, state, pat, &bind_ty);
+            }
+            syn::Stmt::Expr(e, _) => {
+                scan_deferred_expr(shared, state, e, &active, ev);
+            }
+            syn::Stmt::Macro(m) => {
+                // Macro token streams are not walked; the
+                // common assert!/format! forms carry no
+                // candidate-typing evidence.
+                let _ = m;
+            }
+            syn::Stmt::Item(_) => {}
+        }
+    }
+    state.pop_scope();
+}
+
+fn scan_deferred_expr(
+    shared: &Shared,
+    state: &mut State,
+    e: &syn::Expr,
+    active: &FastSet<String>,
+    ev: &mut DeferredEvidence,
+) {
+    match e {
+        syn::Expr::Block(b) => {
+            scan_deferred_block(shared, state, &b.block, active, ev, false);
+        }
+        syn::Expr::Unsafe(u) => {
+            scan_deferred_block(shared, state, &u.block, active, ev, false);
+        }
+        syn::Expr::If(i) => {
+            if let syn::Expr::Let(le) = &*i.cond {
+                scan_deferred_expr(shared, state, &le.expr, active, ev);
+                let scrut_ty =
+                    infer_expr_ty(shared, state, &le.expr).unwrap_or(Ty::Unknown);
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&le.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &le.pat, &scrut_ty);
+                scan_deferred_block(shared, state, &i.then_branch, &inner_active, ev, false);
+                state.pop_scope();
+            } else {
+                scan_deferred_expr(shared, state, &i.cond, active, ev);
+                scan_deferred_block(shared, state, &i.then_branch, active, ev, false);
+            }
+            if let Some((_, else_e)) = &i.else_branch {
+                scan_deferred_expr(shared, state, else_e, active, ev);
+            }
+        }
+        syn::Expr::While(w) => {
+            if let syn::Expr::Let(le) = &*w.cond {
+                scan_deferred_expr(shared, state, &le.expr, active, ev);
+                let scrut_ty =
+                    infer_expr_ty(shared, state, &le.expr).unwrap_or(Ty::Unknown);
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&le.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &le.pat, &scrut_ty);
+                scan_deferred_block(shared, state, &w.body, &inner_active, ev, false);
+                state.pop_scope();
+            } else {
+                scan_deferred_expr(shared, state, &w.cond, active, ev);
+                scan_deferred_block(shared, state, &w.body, active, ev, false);
+            }
+        }
+        syn::Expr::Loop(l) => {
+            scan_deferred_block(shared, state, &l.body, active, ev, false);
+        }
+        syn::Expr::ForLoop(f) => {
+            scan_deferred_expr(shared, state, &f.expr, active, ev);
+            let elem_ty =
+                deferred_iter_elem_ty(shared, state, &f.expr).unwrap_or(Ty::Unknown);
+            let mut inner_active = active.clone();
+            let mut names = Vec::new();
+            pat_ident_names(&f.pat, &mut names);
+            for n in &names {
+                inner_active.remove(n);
+            }
+            state.push_scope();
+            bind_pat_ty_deferred(shared, state, &f.pat, &elem_ty);
+            scan_deferred_block(shared, state, &f.body, &inner_active, ev, false);
+            state.pop_scope();
+        }
+        syn::Expr::Match(m) => {
+            scan_deferred_expr(shared, state, &m.expr, active, ev);
+            let scrut_ty = infer_expr_ty(shared, state, &m.expr).unwrap_or(Ty::Unknown);
+            for arm in &m.arms {
+                let mut inner_active = active.clone();
+                let mut names = Vec::new();
+                pat_ident_names(&arm.pat, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                state.push_scope();
+                bind_pat_ty_deferred(shared, state, &arm.pat, &scrut_ty);
+                if let Some((_, guard)) = &arm.guard {
+                    scan_deferred_expr(shared, state, guard, &inner_active, ev);
+                }
+                scan_deferred_expr(shared, state, &arm.body, &inner_active, ev);
+                state.pop_scope();
+            }
+        }
+        syn::Expr::Closure(c) => {
+            let mut inner_active = active.clone();
+            state.push_scope();
+            for input in &c.inputs {
+                let mut names = Vec::new();
+                pat_ident_names(input, &mut names);
+                for n in &names {
+                    inner_active.remove(n);
+                }
+                let pty = match input {
+                    syn::Pat::Type(pt) => {
+                        resolve_state_ty(&pt.ty, shared, state).unwrap_or(Ty::Unknown)
+                    }
+                    _ => Ty::Unknown,
+                };
+                bind_pat_ty_deferred(shared, state, input, &pty);
+            }
+            scan_deferred_expr(shared, state, &c.body, &inner_active, ev);
+            state.pop_scope();
+        }
+        syn::Expr::Assign(a) => {
+            // `candidate = rhs` types the candidate by rhs;
+            // `typed_place = candidate` types it by the place.
+            if let Some(name) = deferred_path_name(&a.left) {
+                if active.contains(&name) && ev.kinds.contains_key(&name) {
+                    if !expr_ty_is_literal_defaulted(&a.right) {
+                        if let Some(t) = infer_expr_ty(shared, state, &a.right) {
+                            ev.record(active, &name, t);
+                        }
+                    }
+                }
+            }
+            if let Some(name) = deferred_path_name(&a.right) {
+                if active.contains(&name) && ev.kinds.contains_key(&name) {
+                    if let Some(t) = infer_expr_ty(shared, state, &a.left) {
+                        ev.record(active, &name, t);
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &a.left, active, ev);
+            scan_deferred_expr(shared, state, &a.right, active, ev);
+        }
+        syn::Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            // Receiver-typed evidence: push/set/insert of
+            // the candidate into a typed container/slot.
+            let arg_idx = match method.as_str() {
+                "push" | "push_back" | "push_front" | "set" => Some(0),
+                "insert" => Some(1),
+                _ => None,
+            };
+            if let Some(idx) = arg_idx {
+                if let Some(arg) = m.args.get(idx) {
+                    if let Some(name) = deferred_path_name(arg) {
+                        if active.contains(&name) && ev.kinds.contains_key(&name) {
+                            if let Some(recv_ty) =
+                                infer_expr_ty(shared, state, &m.receiver)
+                            {
+                                let recv_ty = match recv_ty {
+                                    Ty::Ref(i) | Ty::RefMut(i) | Ty::Box(i) => *i,
+                                    t => t,
+                                };
+                                let elem = match (&recv_ty, method.as_str()) {
+                                    (Ty::Vec(e), "push")
+                                    | (Ty::Vec(e), "insert")
+                                    | (Ty::VecDeque(e), "push_back")
+                                    | (Ty::VecDeque(e), "push_front")
+                                    | (Ty::VecDeque(e), "insert")
+                                    | (Ty::PendingBatch(e, _), "push")
+                                    | (Ty::Pending(e), "set")
+                                    | (Ty::Next(e), "set")
+                                    | (Ty::Poison(e), "set") => Some((**e).clone()),
+                                    (Ty::HashMap(_, v), "insert") => {
+                                        Some((**v).clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(elem) = elem {
+                                    ev.record(active, &name, elem);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &m.receiver, active, ev);
+            for arg in &m.args {
+                scan_deferred_expr(shared, state, arg, active, ev);
+            }
+        }
+        syn::Expr::Call(c) => {
+            // bind(&mut candidate, &handle, Comp::action_ref(..))
+            // types the candidate as Caller<action arg, ret>.
+            if let syn::Expr::Path(p) = &*c.func {
+                if p.path.segments.len() == 1 {
+                    let fname = p.path.segments[0].ident.to_string();
+                    if (fname == "bind" || fname == "bind_latency")
+                        && c.args.len() == 3
+                    {
+                        let caller_expr = match &c.args[0] {
+                            syn::Expr::Reference(r) => &*r.expr,
+                            e => e,
+                        };
+                        if let Some(name) = deferred_path_name(caller_expr) {
+                            if active.contains(&name) && ev.kinds.contains_key(&name) {
+                                if let Some(ty) =
+                                    deferred_bind_caller_ty(shared, state, c, &fname)
+                                {
+                                    ev.record(active, &name, ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &c.func, active, ev);
+            for arg in &c.args {
+                scan_deferred_expr(shared, state, arg, active, ev);
+            }
+        }
+        syn::Expr::Struct(s) => {
+            // Struct literal field types are exact evidence.
+            let segs: Vec<String> = s
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            let sname = segs
+                .last()
+                .map(|n| crate::types::resolve_name(n))
+                .unwrap_or_default();
+            for fv in &s.fields {
+                if let Some(name) = deferred_path_name(&fv.expr) {
+                    if active.contains(&name) && ev.kinds.contains_key(&name) {
+                        let fname = match &fv.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        if let Some(fd) = shared
+                            .model
+                            .structs
+                            .get(&sname)
+                            .and_then(|sd| sd.fields.iter().find(|x| x.name == fname))
+                        {
+                            ev.record(active, &name, fd.ty.clone());
+                        }
+                    }
+                }
+                scan_deferred_expr(shared, state, &fv.expr, active, ev);
+            }
+            if let Some(rest) = &s.rest {
+                scan_deferred_expr(shared, state, rest, active, ev);
+            }
+        }
+        syn::Expr::Binary(b) => {
+            if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+                for (cand_side, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                    if let Some(name) = deferred_path_name(cand_side) {
+                        if active.contains(&name)
+                            && ev.kinds.contains_key(&name)
+                            && !expr_ty_is_literal_defaulted(other)
+                        {
+                            if let Some(t) = infer_expr_ty(shared, state, other) {
+                                ev.record(active, &name, t);
+                            }
+                        }
+                    }
+                }
+            }
+            scan_deferred_expr(shared, state, &b.left, active, ev);
+            scan_deferred_expr(shared, state, &b.right, active, ev);
+        }
+        syn::Expr::Tuple(t) => {
+            for e in &t.elems {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Array(a) => {
+            for e in &a.elems {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Repeat(r) => {
+            scan_deferred_expr(shared, state, &r.expr, active, ev);
+        }
+        syn::Expr::Reference(r) => {
+            scan_deferred_expr(shared, state, &r.expr, active, ev);
+        }
+        syn::Expr::Unary(u) => {
+            scan_deferred_expr(shared, state, &u.expr, active, ev);
+        }
+        syn::Expr::Paren(p) => {
+            scan_deferred_expr(shared, state, &p.expr, active, ev);
+        }
+        syn::Expr::Group(g) => {
+            scan_deferred_expr(shared, state, &g.expr, active, ev);
+        }
+        syn::Expr::Field(f) => {
+            scan_deferred_expr(shared, state, &f.base, active, ev);
+        }
+        syn::Expr::Index(ix) => {
+            scan_deferred_expr(shared, state, &ix.expr, active, ev);
+            scan_deferred_expr(shared, state, &ix.index, active, ev);
+        }
+        syn::Expr::Cast(c) => {
+            scan_deferred_expr(shared, state, &c.expr, active, ev);
+        }
+        syn::Expr::Try(t) => {
+            scan_deferred_expr(shared, state, &t.expr, active, ev);
+        }
+        syn::Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Break(b) => {
+            if let Some(e) = &b.expr {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Range(r) => {
+            if let Some(e) = &r.start {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+            if let Some(e) = &r.end {
+                scan_deferred_expr(shared, state, e, active, ev);
+            }
+        }
+        syn::Expr::Let(le) => {
+            scan_deferred_expr(shared, state, &le.expr, active, ev);
+        }
+        _ => {}
+    }
+}
+
+/// Caller type implied by `bind(&mut c, &handle,
+/// Comp::action_ref(..))`: the handle's component and the
+/// named action fix `Caller<arg, ret>` exactly.
+fn deferred_bind_caller_ty(
+    shared: &Shared,
+    state: &State,
+    c: &syn::ExprCall,
+    fname: &str,
+) -> Option<Ty> {
+    let handle_expr = match &c.args[1] {
+        syn::Expr::Reference(r) => &*r.expr,
+        e => e,
+    };
+    let handle_ty = infer_expr_ty(shared, state, handle_expr)?;
+    let comp_name = match &handle_ty {
+        Ty::CompHandle(n) => resolve_comp_name(shared, n)?,
+        Ty::Ref(i) | Ty::RefMut(i) => match &**i {
+            Ty::CompHandle(n) => resolve_comp_name(shared, n)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let syn::Expr::Call(ref_call) = &c.args[2] else {
+        return None;
+    };
+    let syn::Expr::Path(ref_path) = &*ref_call.func else {
+        return None;
+    };
+    let ref_name = ref_path.path.segments.last()?.ident.to_string();
+    let action_name = ref_name.strip_suffix("_ref")?;
+    let comp = shared.model.components.get(&comp_name)?;
+    let action = comp.actions.iter().find(|a| a.name == action_name)?;
+    let arg_ty = match action.args.len() {
+        0 => Ty::Unit,
+        1 => action.args[0].1.clone(),
+        _ => Ty::Tuple(action.args.iter().map(|(_, t)| t.clone()).collect()),
+    };
+    if fname == "bind_latency" {
+        Some(Ty::LatencyCaller(
+            Box::new(arg_ty),
+            Box::new(action.ret.clone()),
+        ))
+    } else {
+        Some(Ty::Caller(Box::new(arg_ty), Box::new(action.ret.clone())))
+    }
+}
+
 /// Types for unannotated `let` bindings that the initializer
 /// alone cannot determine:
 /// - sail-style `let __ret = { ... Ok(x) ... }; (__ret, __ctx)`
 ///   where the block's expected tuple type fixes `__ret`
 ///   (Ok/Err otherwise have no expected Result type);
 /// - `let opc;` assigned on all paths before use, typed by
-///   the (agreeing) assignment right-hand sides.
+///   the (agreeing) assignment right-hand sides;
+/// - deferred lets (`let mut x = None;`, `let mut c =
+///   Caller::unbound();`) typed by later-use evidence
+///   (see DeferredEvidence).
 fn scan_inferred_lets(
     shared: &Shared,
-    state: &State,
+    state: &mut State,
     block: &syn::Block,
     expected: Option<&Ty>,
 ) -> FastMap<String, Ty> {
@@ -4531,55 +5370,42 @@ fn scan_inferred_lets(
             }
         }
     }
-    // `let x;` with no annotation: collect assignment RHS types.
-    let mut no_init: Vec<String> = Vec::new();
-    for stmt in &block.stmts {
-        if let syn::Stmt::Local(local) = stmt {
-            if local.init.is_none() {
-                if let syn::Pat::Ident(pi) = &local.pat {
-                    no_init.push(pi.ident.to_string());
+    // Deferred lets: `let mut x = None;`, `let mut c =
+    // Caller::unbound();`, `let x;` typed by later uses.
+    {
+        let mut kinds: FastMap<String, DeferredKind> = FastMap::default();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Local(local) = stmt {
+                if let (syn::Pat::Ident(pi), Some(kind)) =
+                    (&local.pat, deferred_let_kind(local))
+                {
+                    kinds.insert(pi.ident.to_string(), kind);
                 }
             }
         }
-    }
-    if !no_init.is_empty() {
-        struct AssignScan<'a> {
-            names: &'a [String],
-            found: Vec<(String, syn::Expr)>,
-        }
-        impl<'ast> syn::visit::Visit<'ast> for AssignScan<'_> {
-            fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-                if let syn::Expr::Path(p) = &*node.left {
-                    if p.path.segments.len() == 1 {
-                        let name = p.path.segments[0].ident.to_string();
-                        if self.names.contains(&name) {
-                            self.found.push((name, (*node.right).clone()));
+        if !kinds.is_empty() {
+            let active: FastSet<String> = kinds.keys().cloned().collect();
+            let mut ev = DeferredEvidence {
+                kinds,
+                agreed: FastMap::default(),
+            };
+            scan_deferred_block(shared, state, block, &active, &mut ev, true);
+            for (name, agreed) in ev.agreed {
+                if let Some(t) = agreed {
+                    // Deferred evidence is exact (typed
+                    // places/receivers); it wins over a
+                    // tail/return-derived guess, and a
+                    // conflict with that guess drops both.
+                    match out.get(&name) {
+                        Some(prev) if *prev != t => {
+                            out.remove(&name);
+                        }
+                        _ => {
+                            out.insert(name, t);
                         }
                     }
-                }
-                syn::visit::visit_expr_assign(self, node);
-            }
-        }
-        let mut scan = AssignScan { names: &no_init, found: Vec::new() };
-        scan.visit_block(block);
-        for name in &no_init {
-            let mut agreed: Option<Ty> = None;
-            let mut conflict = false;
-            for (n, rhs) in &scan.found {
-                if n != name {
-                    continue;
-                }
-                if let Some(t) = infer_expr_ty(shared, state, rhs) {
-                    match &agreed {
-                        None => agreed = Some(t),
-                        Some(prev) if *prev == t => {}
-                        Some(_) => conflict = true,
-                    }
-                }
-            }
-            if !conflict {
-                if let Some(t) = agreed {
-                    out.entry(name.clone()).or_insert(t);
+                } else {
+                    out.remove(&name);
                 }
             }
         }
@@ -4682,7 +5508,12 @@ fn lower_block(
         state.pop_scope();
         m
     };
-    let inferred_lets = scan_inferred_lets(shared, state, block, expected);
+    let inferred_lets = {
+        state.push_scope();
+        let m = scan_inferred_lets(shared, state, block, expected);
+        state.pop_scope();
+        m
+    };
     let mut tail: Option<Val> = None;
     let n = block.stmts.len();
     for (i, stmt) in block.stmts.iter().enumerate() {
@@ -26512,4 +27343,102 @@ fn compile_action_named(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod deferred_let_tests {
+    use super::*;
+
+    fn local(src: &str) -> syn::Local {
+        let stmt: syn::Stmt = syn::parse_str(src).unwrap();
+        match stmt {
+            syn::Stmt::Local(l) => l,
+            _ => panic!("not a local"),
+        }
+    }
+
+    #[test]
+    fn deferred_kinds() {
+        assert_eq!(
+            deferred_let_kind(&local("let mut x = None;")),
+            Some(DeferredKind::NoneInit)
+        );
+        assert_eq!(
+            deferred_let_kind(&local("let mut c = Caller::unbound();")),
+            Some(DeferredKind::UnboundCaller)
+        );
+        assert_eq!(
+            deferred_let_kind(&local("let mut c = LatencyCaller::unbound();")),
+            Some(DeferredKind::UnboundLatencyCaller)
+        );
+        assert_eq!(deferred_let_kind(&local("let x;")), Some(DeferredKind::NoInit));
+        // Annotated and typed-initializer lets are not deferred.
+        assert_eq!(deferred_let_kind(&local("let mut x: Option<u64> = None;")), None);
+        assert_eq!(deferred_let_kind(&local("let mut x = Some(1u64);")), None);
+        assert_eq!(deferred_let_kind(&local("let (a, b) = (1, 2);")), None);
+    }
+
+    #[test]
+    fn evidence_must_match_kind_and_agree() {
+        let mut kinds = FastMap::default();
+        kinds.insert("x".to_string(), DeferredKind::NoneInit);
+        kinds.insert("c".to_string(), DeferredKind::UnboundCaller);
+        let active: FastSet<String> = kinds.keys().cloned().collect();
+        let mut ev = DeferredEvidence {
+            kinds,
+            agreed: FastMap::default(),
+        };
+        let opt_u64 = Ty::Option(Box::new(Ty::Int(IntTy::new(false, 64))));
+        ev.record(&active, "x", opt_u64.clone());
+        ev.record(&active, "x", opt_u64.clone());
+        assert_eq!(ev.agreed["x"], Some(opt_u64));
+        // Conflicting evidence drops the inference.
+        ev.record(
+            &active,
+            "x",
+            Ty::Option(Box::new(Ty::Int(IntTy::new(false, 32)))),
+        );
+        assert_eq!(ev.agreed["x"], None);
+        // Wrong-shaped evidence poisons the candidate.
+        ev.record(&active, "c", Ty::Int(IntTy::usize()));
+        assert_eq!(ev.agreed["c"], None);
+        // Shadowed (inactive) names record nothing.
+        let inactive: FastSet<String> = FastSet::default();
+        let mut kinds2 = FastMap::default();
+        kinds2.insert("y".to_string(), DeferredKind::NoneInit);
+        let mut ev2 = DeferredEvidence {
+            kinds: kinds2,
+            agreed: FastMap::default(),
+        };
+        ev2.record(
+            &inactive,
+            "y",
+            Ty::Option(Box::new(Ty::Int(IntTy::usize()))),
+        );
+        assert!(ev2.agreed.is_empty());
+    }
+
+    #[test]
+    fn literal_defaults_are_not_evidence() {
+        let e: syn::Expr = syn::parse_str("Some(1)").unwrap();
+        assert!(expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("Some(1u64)").unwrap();
+        assert!(!expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("Some(v)").unwrap();
+        assert!(!expr_ty_is_literal_defaulted(&e));
+        let e: syn::Expr = syn::parse_str("-1").unwrap();
+        assert!(expr_ty_is_literal_defaulted(&e));
+    }
+
+    #[test]
+    fn concrete_check_rejects_params_and_unknown() {
+        assert!(ty_is_concrete(&Ty::Option(Box::new(Ty::Struct(
+            "S".to_string()
+        )))));
+        assert!(!ty_is_concrete(&Ty::Option(Box::new(Ty::Unknown))));
+        assert!(!ty_is_concrete(&Ty::Array(
+            Box::new(Ty::Bool),
+            ArrayLen::Param("N".to_string())
+        )));
+    }
 }
