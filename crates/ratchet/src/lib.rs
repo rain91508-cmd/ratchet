@@ -48,7 +48,7 @@ pub use sim::{
     parse_trace_range_spec, ExternalId, MethodRef, Sim,
 };
 #[doc(hidden)]
-pub use sim::__cl_bind_raw_entry;
+pub use sim::{__cl_bind_latency_raw_entry, __cl_bind_raw_entry};
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
 pub use tap::{TapQueue, TapRecorder};
@@ -910,6 +910,14 @@ pub struct RawMethodDesc {
     /// methods and when synthesis did not compile.
     pub advance_fn: Option<RawExecFn>,
     pub clear_fn: Option<RawExecFn>,
+    /// Latency response geometry (batch 11c): canonical
+    /// resp size/align, ring entry stride, payload
+    /// offset within an entry. Zero for non-latency
+    /// methods / uncovered resp layout.
+    pub resp_size: u64,
+    pub resp_align: u64,
+    pub entry_stride: u64,
+    pub payload_off: u64,
     /// Trace leaf tables (batch 10c): argument leaves
     /// (path relative to the method scope, offsets
     /// relative to the argument tuple), return leaves

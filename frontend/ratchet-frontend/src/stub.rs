@@ -5809,6 +5809,14 @@ fn raw_desc_source(
         }
         for a in &comp.actions {
             if a.kind == ActionKind::Latency {
+                externs.push(format!(
+                    "fn __cl_latencytramp_{}_{}_accept(instance: u64, index: u64, args: u64, out: u64, desc: u64, entry: u64) -> i32;",
+                    comp.name, a.name
+                ));
+                externs.push(format!(
+                    "fn __cl_latencytramp_{}_{}_rdy(instance: u64, index: u64, desc: u64, entry: u64) -> i32;",
+                    comp.name, a.name
+                ));
                 for kind in ["advance", "clear"] {
                     externs.push(format!(
                         "fn __cl_latencytramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
@@ -5876,7 +5884,14 @@ fn raw_desc_source(
         .filter(|a| matches!(a.kind, ActionKind::Callee | ActionKind::Latency))
         .map(|a| {
             let key = format!("{}::{}", comp.name, a.name);
-            let (call, rdy) = if cg.tramp_compiled.contains(&key) {
+            let (call, rdy) = if a.latency.is_some()
+                && cg.hook_compiled.contains(&comp.name)
+            {
+                (
+                    format!("Some(__cl_latencytramp_{}_{}_accept)", comp.name, a.name),
+                    format!("Some(__cl_latencytramp_{}_{}_rdy)", comp.name, a.name),
+                )
+            } else if cg.tramp_compiled.contains(&key) {
                 (
                     format!("Some(__cl_tramp_{}_{})", comp.name, a.name),
                     format!("Some(__cl_rdytramp_{}_{})", comp.name, a.name),
@@ -5884,6 +5899,22 @@ fn raw_desc_source(
             } else {
                 ("None".to_string(), "None".to_string())
             };
+            let (resp_size, resp_align, entry_stride, payload_off) =
+                if a.latency.is_some() {
+                    match layouts.canonical.get(&a.ret.key()) {
+                        Some(cl) => {
+                            let align = (cl.align as usize).max(1);
+                            let poff = (4 + align - 1) & !(align - 1);
+                            let ea = align.max(4);
+                            let stride =
+                                (poff + cl.size as usize + ea - 1) & !(ea - 1);
+                            (cl.size, cl.align, stride as u64, poff as u64)
+                        }
+                        None => (0, 0, 0, 0),
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
             let (lat_cycles, lat_kind) = match &a.latency {
                 Some((c, k)) => (*c as u64, format!("Some({k:?})")),
                 None => (0, "None".to_string()),
@@ -5913,7 +5944,7 @@ fn raw_desc_source(
                     ("None".to_string(), "None".to_string())
                 };
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, resp_size: {}, resp_align: {}, entry_stride: {}, payload_off: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -5923,6 +5954,10 @@ fn raw_desc_source(
                 rdy,
                 advance_fn,
                 clear_fn,
+                resp_size,
+                resp_align,
+                entry_stride,
+                payload_off,
                 arg_leaves,
                 ret_leaves,
                 resp_leaves,
@@ -6081,7 +6116,10 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
                     cg.exec_compiled.contains(&key)
                 }
                 ActionKind::Callee => cg.tramp_compiled.contains(&key),
-                ActionKind::Latency => false,
+                ActionKind::Latency => {
+                    cg.hook_compiled.contains(cname)
+                        && layouts.canonical.contains_key(&a.ret.key())
+                }
                 _ => true,
             };
             if !ok {
@@ -6218,14 +6256,30 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n{install}    }}\n}}\n\n"
         ));
     }
-    // Generic host bind (batch 11a): descriptor-table
-    // bind for complete components (identity from the
-    // handle arena entry), typed arms otherwise.
-    if !cg.generic_binds.is_empty() {
+    // Generic host bind / bind_latency (batch
+    // 11a/11c): descriptor-table bind for complete
+    // components (identity from the handle arena
+    // entry), typed arms otherwise.
+    for (is_latency, host_fn) in
+        [(false, "__cl_host_bind"), (true, "__cl_host_bind_latency")]
+    {
+        let binds: Vec<&String> = cg
+            .generic_binds
+            .iter()
+            .filter(|name| {
+                cg.bind_shims.get(*name).map(|v| {
+                    matches!(v.0, crate::types::Ty::LatencyCaller(_, _))
+                        == is_latency
+                }) == Some(true)
+            })
+            .collect();
+        if binds.is_empty() {
+            continue;
+        }
         let mut arms = String::new();
-        for name in &cg.generic_binds {
+        for name in &binds {
             let Some((caller_ty, comp_name, ref_expr, ndyn, action_name)) =
-                cg.bind_shims.get(name)
+                cg.bind_shims.get(*name)
             else {
                 continue;
             };
@@ -6238,10 +6292,12 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             }
             let cty = comp.rust_path.clone();
             let caller_rty = rust_type(caller_ty, &model.structs);
-            let install =
-                bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty);
-            // Family index baked in the ref expr: const,
-            // dyn placeholder, or none.
+            let install = if is_latency {
+                String::new()
+            } else {
+                bind_install(caller_ty, comp_name, action_name, &cty, &caller_rty)
+            };
+            let bind_fn = if is_latency { "bind_latency" } else { "bind" };
             let inner = ref_expr
                 .rsplit_once('(')
                 .and_then(|(_, rest)| rest.strip_suffix(')'))
@@ -6258,12 +6314,17 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
                 (inner.to_string(), ref_expr.clone())
             };
             arms.push_str(&format!(
-                "            ({:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}            }}\n",
+                "            ({:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                {bind_fn}(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}            }}\n",
                 caller_ty.key()
             ));
         }
+        let raw_call = if is_latency {
+            "::ratchet::__cl_bind_latency_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, arg_size, ret_size)"
+        } else {
+            "::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 { None } else { Some(index as usize) }, arg_size, ret_size)"
+        };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_host_bind(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            ::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 {{ None }} else {{ Some(index as usize) }}, arg_size, ret_size).unwrap_or_else(|e| panic!(\"__cl_host_bind {{comp_name}}.{{method}}: {{e}}\"));\n            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"__cl_host_bind: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn {host_fn}(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            {raw_call}.unwrap_or_else(|e| panic!(\"{host_fn} {{comp_name}}.{{method}}: {{e}}\"));\n            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"{host_fn}: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
         ));
     }
     // Generic host elaborate/trace_finish (batch 11b):
@@ -6276,6 +6337,13 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
     if cg.host_sim_ops.contains("trace_finish") {
         s.push_str(
             "#[no_mangle]\npub extern \"C\" fn __cl_host_trace_finish(sim: *mut u8, out: *mut u8) {\n    unsafe { let v = (*(sim as *mut Sim)).trace_finish(); let v = match v { Ok(v) => ::ratchet::ClRes::Ok(v), Err(v) => ::ratchet::ClRes::Err(v) }; std::ptr::write(out as *mut ::ratchet::ClRes<(), ::std::io::Error>, v); }\n}\n\n",
+        );
+    }
+    // Generic host tick (batch 11c): plain tick with no
+    // testbench closure; tick_with keeps the ctx ABI.
+    if cg.host_sim_ops.contains("tick") {
+        s.push_str(
+            "#[no_mangle]\npub extern \"C\" fn __cl_host_tick(sim: *mut u8) {\n    unsafe { (*(sim as *mut Sim)).tick(); }\n}\n\n",
         );
     }
     // Generic host declare_external (batch 11a).
@@ -6525,7 +6593,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 49;
+const STUB_SIGNATURE_VERSION: u64 = 51;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {

@@ -8892,7 +8892,7 @@ fn lower_call(
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 1 {
             let name = p.path.segments[0].ident.to_string();
-            if name == "bind" && c.args.len() == 3 {
+            if (name == "bind" || name == "bind_latency") && c.args.len() == 3 {
                 // bind(&mut caller, &handle, Comp::action_ref(..))
                 let caller_expr = match &c.args[0] {
                     syn::Expr::Reference(r) => &*r.expr,
@@ -8988,6 +8988,11 @@ fn lower_call(
                         (Some(x), Some(y)) => Some((x, y)),
                         _ => None,
                     },
+                    // Latency accept: arg tuple in, unit
+                    // out (resp rides the ring).
+                    Ty::LatencyCaller(a, _r) => {
+                        canon_ty_size(shared, a).map(|x| (x, 0))
+                    }
                     _ => None,
                 };
                 let generic = ndyn <= 1
@@ -9046,11 +9051,16 @@ fn lower_call(
                         key_len,
                     ];
                     let params = vec![types::I64; ptrs.len()];
+                    let host_fn = if name == "bind_latency" {
+                        "__cl_host_bind_latency"
+                    } else {
+                        "__cl_host_bind"
+                    };
                     let _ = call_extern(
                         builder,
                         module,
                         shared,
-                        "__cl_host_bind",
+                        host_fn,
                         &params,
                         &[],
                         &ptrs,
@@ -10181,14 +10191,7 @@ fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
     if !reg.implements.is_empty() || !reg.probes.is_empty() {
         return false;
     }
-    if comp.actions.iter().any(|a| a.kind == ActionKind::Latency) {
-        return false;
-    }
-    if reg
-        .fields
-        .iter()
-        .any(|f| f.class == "probe" || f.class == "latency")
-    {
+    if reg.fields.iter().any(|f| f.class == "probe") {
         return false;
     }
     let Some(canon) = shared.layouts.canonical.get(&format!("s_{comp_name}"))
@@ -11057,6 +11060,11 @@ fn lower_method_call(
                     let _ = call_extern(builder, module, shared, "__cl_host_trace_finish", &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
                     return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                 }
+                "tick" => {
+                    shared.host_sim_ops.insert("tick".to_string());
+                    let _ = call_extern(builder, module, shared, "__cl_host_tick", &[types::I64], &[], &[recv_addr])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
                 "tick_reset" => {
                     let _ = call_extern(builder, module, shared, "ratchet_sim_tick_reset", &[types::I64], &[], &[recv_addr])?;
                     return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
@@ -11517,70 +11525,170 @@ fn lower_method_call(
             }
         }
         Ty::LatencyCaller(arg_ty, ret_ty) => {
+            // Inline dispatch (batch 11c): rdy/call go
+            // through the binding entry trampolines
+            // (frontend accept/rdy for raw bind, typed
+            // adapter for typed bind_latency);
+            // resp_valid/resp read the raw ring from
+            // entry latency_ctx, falling back to the
+            // per-type shim when no raw state is
+            // installed (typed bind).
             let key = recv_ty.key();
             match method.as_str() {
                 "rdy" => {
-                    let fname = format!("__cl_latcaller_{key}_rdy");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let b = caller_raw_rdy(builder, state, &e);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
-                "call" => {
+                "call" | "try_call" => {
                     if m.args.len() != 1 {
                         return Err("LatencyCaller::call expects one arg".to_string());
                     }
                     let v = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
                     let v = coerce_val_state(builder, module, shared, state, &v, arg_ty)?;
                     let ap = val_ptr(builder, module, shared, state, &v)?;
-                    let fname = format!("__cl_latcaller_{key}_call");
-                    let _ = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[recv_addr, ap],
-                    )?;
-                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                    let dummy = alloc_local(builder, state, &Ty::Unit, shared.model)?;
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let is_rdy = caller_raw_rdy(builder, state, &e);
+                    if method == "call" {
+                        let not_rdy = builder.ins().icmp_imm_s(IntCC::Equal, is_rdy, 0);
+                        emit_cond_fault(builder, state, not_rdy, FAULT_CALLER_CALL_NOT_RDY);
+                        caller_raw_call(builder, shared, state, &e, ap, dummy)?;
+                        Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                    } else {
+                        let opt_ty = Ty::Option(Box::new(Ty::Unit));
+                        let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
+                        let some_b = new_block(builder, state);
+                        let none_b = new_block(builder, state);
+                        let merge_b = new_block(builder, state);
+                        builder.ins().brif(is_rdy, some_b, &[], none_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, some_b);
+                        caller_raw_call(builder, shared, state, &e, ap, dummy)?;
+                        tagged_make(builder, shared, state, &opt_ty, 1, None, opt_addr)?;
+                        builder.ins().jump(merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, none_b);
+                        tagged_make(builder, shared, state, &opt_ty, 0, None, opt_addr)?;
+                        builder.ins().jump(merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, merge_b);
+                        Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
+                    }
                 }
-                "resp_valid" => {
-                    let fname = format!("__cl_latcaller_{key}_resp_valid");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
-                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
-                }
-                "resp" => {
+                "resp_valid" | "resp" => {
+                    let cl = shared
+                        .layouts
+                        .canonical
+                        .get(&ret_ty.key())
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("latency resp type {} uncovered", ret_ty.key())
+                        })?;
+                    let align = (cl.align as usize).max(1);
+                    let payload_off = (4 + align - 1) & !(align - 1);
+                    let entry_align = align.max(4);
+                    let stride = (payload_off + cl.size as usize
+                        + entry_align - 1)
+                        & !(entry_align - 1);
                     let out_addr = alloc_local(builder, state, ret_ty, shared.model)?;
-                    let fname = format!("__cl_latcaller_{key}_resp");
-                    let _ = call_extern(
+                    let result_slot = alloc_local(
                         builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64],
-                        &[],
-                        &[recv_addr, out_addr],
+                        state,
+                        &Ty::Int(IntTy::usize()),
+                        shared.model,
                     )?;
-                    if ret_ty.is_scalar() {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    store_word(builder, zero, result_slot, 0);
+                    let cell = load_word(builder, recv_addr, 0);
+                    let entry = builder.ins().iadd_imm_s(cell, 24);
+                    let lat_state = load_word(builder, entry, 136);
+                    let has_raw = builder.ins().icmp(IntCC::NotEqual, lat_state, zero);
+                    let raw_b = new_block(builder, state);
+                    let shim_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(has_raw, raw_b, &[], shim_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, raw_b);
+                    let head = load_word(builder, lat_state, 8);
+                    let len = load_word(builder, lat_state, 16);
+                    let cap = load_word(builder, lat_state, 24);
+                    let entries = load_word(builder, lat_state, 32);
+                    let stride_v = builder.ins().iconst(types::I64, stride as i64);
+                    let eoff = builder.ins().imul(head, stride_v);
+                    let eaddr = builder.ins().iadd(entries, eoff);
+                    let countdown = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        eaddr,
+                        0,
+                    );
+                    let len_pos = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
+                    let cd_zero = builder.ins().icmp_imm_s(IntCC::Equal, countdown, 0);
+                    let valid = builder.ins().band(len_pos, cd_zero);
+                    if method == "resp_valid" {
+                        let valid64 = builder.ins().uextend(types::I64, valid);
+                        store_word(builder, valid64, result_slot, 0);
+                    } else {
+                        let not_valid =
+                            builder.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                        emit_cond_fault(
+                            builder,
+                            state,
+                            not_valid,
+                            FAULT_CALLER_CALL_NOT_RDY,
+                        );
+                        let payload = builder
+                            .ins()
+                            .iadd_imm_s(eaddr, payload_off as i64);
+                        let size_v = builder.ins().iconst(types::I64, cl.size as i64);
+                        emit_copy(builder, state, out_addr, payload, size_v)?;
+                        let head1 = builder.ins().iadd_imm_s(head, 1);
+                        let over = builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, head1, cap);
+                        let head_wrapped = builder.ins().isub(head1, cap);
+                        let new_head = builder.ins().select(over, head_wrapped, head1);
+                        store_word(builder, new_head, lat_state, 8);
+                        let len1 = builder.ins().iadd_imm_s(len, -1);
+                        store_word(builder, len1, lat_state, 16);
+                    }
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, shim_b);
+                    if method == "resp_valid" {
+                        let fname = format!("__cl_latcaller_{key}_resp_valid");
+                        let res = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64],
+                            &[types::I32],
+                            &[recv_addr],
+                        )?;
+                        let r64 = builder.ins().uextend(types::I64, res[0]);
+                        store_word(builder, r64, result_slot, 0);
+                    } else {
+                        let fname = format!("__cl_latcaller_{key}_resp");
+                        let _ = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64, types::I64],
+                            &[],
+                            &[recv_addr, out_addr],
+                        )?;
+                    }
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    if method == "resp_valid" {
+                        let r = load_word(builder, result_slot, 0);
+                        let b = builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                        Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                    } else if ret_ty.is_scalar() {
                         let v = builder
                             .ins()
                             .load(cl_type(ret_ty)?, MemFlagsData::trusted(), out_addr, 0);
@@ -17619,7 +17727,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "62";
+pub(crate) const CACHE_VERSION: &str = "64";
 
 
 
@@ -21449,6 +21557,239 @@ fn emit_latency_trampolines(
     Ok(())
 }
 
+
+/// Latency accept/rdy trampolines (batch 11c), same
+/// binding-entry ABI as callee trampolines: rdy reads
+/// the raw ring state pointer from entry latency_ctx
+/// (+136) and reports len < capacity; accept evaluates
+/// the compute body and enqueues the result with
+/// countdown = cycles. Descriptor call/rdy words for
+/// latency methods point here.
+fn emit_latency_accept_rdy(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    comp: &ComponentDef,
+    action: &ActionDef,
+) -> Result<(), String> {
+    let (cycles, kind) = action
+        .latency
+        .clone()
+        .ok_or_else(|| format!("latency {}::{}: no contract", comp.name, action.name))?;
+    let capacity: i64 = if kind == "pipelined" {
+        cycles as i64 + 1
+    } else {
+        1
+    };
+    let cl = shared
+        .layouts
+        .canonical
+        .get(&action.ret.key())
+        .ok_or_else(|| {
+            format!(
+                "latency {}::{}: return type {} has no canonical layout",
+                comp.name,
+                action.name,
+                action.ret.key()
+            )
+        })?
+        .clone();
+    let align = (cl.align as usize).max(1);
+    let payload_off = (4 + align - 1) & !(align - 1);
+    let entry_align = align.max(4);
+    let stride = (payload_off + cl.size as usize + entry_align - 1)
+        & !(entry_align - 1);
+    // Arg tuple offsets, as the callee trampoline.
+    let offsets: Vec<u64> = if action.args.len() > 1 {
+        let tuple_ty =
+            Ty::Tuple(action.args.iter().map(|(_, t)| t.clone()).collect());
+        let tcl = crate::layouts::canonical_layout_of(shared.model, &tuple_ty)
+            .map_err(|e| format!("latency arg tuple layout: {e}"))?;
+        tcl.field_offsets.iter().map(|(_, o)| *o).collect()
+    } else {
+        vec![0; action.args.len()]
+    };
+    // --- rdy: (instance, index, desc, entry) -> i32
+    {
+        let sym = latency_tramp_symbol(&comp.name, &action.name, "rdy");
+        let sig = sysv_sig(&[types::I64; 4], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry_b = builder.create_block();
+        builder.append_block_params_for_function_params(entry_b);
+        builder.switch_to_block(entry_b);
+        let p = builder.block_params(entry_b).to_vec();
+        let state = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), p[3], 136);
+        let len = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 16);
+        let ready = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, len, capacity);
+        let r = builder.ins().uextend(types::I32, ready);
+        builder.ins().return_(&[r]);
+        builder.seal_block(entry_b);
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    // --- accept: (instance, index, args, out, desc, entry) -> i32
+    {
+        let sym = latency_tramp_symbol(&comp.name, &action.name, "accept");
+        let sig = sysv_sig(&[types::I64; 6], &[types::I32]);
+        let fid = module
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        shared.local_decls.push((fid.as_u32(), sym.clone()));
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry_b = builder.create_block();
+        builder.append_block_params_for_function_params(entry_b);
+        builder.switch_to_block(entry_b);
+        let p = builder.block_params(entry_b).to_vec();
+        let state = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), p[5], 136);
+        let len = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 16);
+        let full = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, capacity);
+        let full_b = builder.create_block();
+        let go_b = builder.create_block();
+        builder.ins().brif(full, full_b, &[], go_b, &[]);
+        builder.seal_block(entry_b);
+        builder.switch_to_block(full_b);
+        let eleven = builder.ins().iconst(types::I32, 11);
+        builder.ins().return_(&[eleven]);
+        builder.seal_block(full_b);
+        builder.switch_to_block(go_b);
+        // Compute body into a ret slot.
+        let slot_size = (cl.size as u32).max(8);
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            slot_size,
+            3,
+        ));
+        let ret_addr = builder.ins().stack_addr(types::I64, slot, 0);
+        let mut call_ptrs: Vec<Value> = vec![p[0]];
+        for off in &offsets {
+            if *off == 0 {
+                call_ptrs.push(p[2]);
+            } else {
+                call_ptrs.push(builder.ins().iadd_imm_s(p[2], *off as i64));
+            }
+        }
+        call_ptrs.push(ret_addr);
+        call_ptrs.push(p[4]);
+        let params = vec![types::I64; call_ptrs.len()];
+        let action_sym = format!("__cl_{}_{}", comp.name, action.name);
+        let res = call_extern(
+            &mut builder,
+            module,
+            shared,
+            &action_sym,
+            &params,
+            &[types::I32],
+            &call_ptrs,
+        )?;
+        let code = res[0];
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        let is_err = builder.ins().icmp(IntCC::NotEqual, code, zero32);
+        let err_b = builder.create_block();
+        let ok_b = builder.create_block();
+        builder.ins().brif(is_err, err_b, &[], ok_b, &[]);
+        builder.seal_block(go_b);
+        builder.switch_to_block(err_b);
+        builder.ins().return_(&[code]);
+        builder.seal_block(err_b);
+        builder.switch_to_block(ok_b);
+        // Enqueue at (head + len) % cap.
+        let head = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 8);
+        let cap = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 24);
+        let entries = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), state, 32);
+        let idx0 = builder.ins().iadd(head, len);
+        let over = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx0, cap);
+        let idx1 = builder.ins().isub(idx0, cap);
+        let idx = builder.ins().select(over, idx1, idx0);
+        let stride_v = builder.ins().iconst(types::I64, stride as i64);
+        let off = builder.ins().imul(idx, stride_v);
+        let eaddr = builder.ins().iadd(entries, off);
+        let cd = builder.ins().iconst(types::I32, cycles as i64);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), cd, eaddr, 0);
+        // Copy resp bytes to payload.
+        let mut o = 0usize;
+        while o + 8 <= cl.size as usize {
+            let v = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ret_addr,
+                o as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                v,
+                eaddr,
+                (payload_off + o) as i32,
+            );
+            o += 8;
+        }
+        while o < cl.size as usize {
+            let v = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                ret_addr,
+                o as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                v,
+                eaddr,
+                (payload_off + o) as i32,
+            );
+            o += 1;
+        }
+        let len1 = builder.ins().iadd_imm_s(len, 1);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), len1, state, 16);
+        builder.ins().return_(&[zero32]);
+        builder.seal_block(ok_b);
+        builder.finalize(module.target_config());
+        if !capture_fn(&sym, &ctx.func, shared) {
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("define {sym}: {e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_one_hooks(
     isa: &cranelift_codegen::isa::OwnedTargetIsa,
     model: &Model,
@@ -21590,6 +21931,7 @@ fn compile_one_hooks(
     for action in &comp.actions {
         if action.kind == ActionKind::Latency {
             emit_latency_trampolines(&mut module, &mut shared, &comp, action)?;
+            emit_latency_accept_rdy(&mut module, &mut shared, &comp, action)?;
         }
     }
     let bytes = if crate::wasm::capture_active() {

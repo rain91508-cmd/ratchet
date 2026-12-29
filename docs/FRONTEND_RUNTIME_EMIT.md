@@ -2215,6 +2215,91 @@ wasm 27,503,852 bytes / 4,629 defined, driver
 4/4 byte-identical incl. FST (timestamp bytes).
 Codegen cache 62, stub signature 49.
 
+### 11c: LatencyCaller raw registration/bind/dispatch + host tick (implemented)
+
+Latency components join the wiring flip. Codegen
+synthesizes accept/rdy trampolines beside the batch
+10b advance/clear pair: rdy reads the raw ring
+(`len < capacity`, pipelined `cycles + 1`, multicycle
+1), accept evaluates the compute body at the accept
+cycle and enqueues `{countdown = cycles, resp}` at
+the descriptor geometry (`resp_size`/`resp_align`/
+`entry_stride`/`payload_off` on `RawMethodDesc`).
+The descriptor `call`/`rdy` slots point at
+accept/rdy when hooks compiled and the resp layout
+is canonical; that is the completeness condition
+that replaces the 11a latency exclusion in both the
+codegen gate and the stub descriptor table.
+
+Raw registration allocates the leaked ring state
+(header `info/head/len/cap/entries` + entries),
+records `LatencyInfo` on the method, pushes the
+advance/clear `LatencyRecord`, and — the sharp edge
+this batch pinned — adds the synthetic
+`__latency_<method>` queue-state field exactly as
+typed `Registrar::latency_raw` does; without it
+elaborate rejects the method summary
+(`access to unknown field __latency_<method>`),
+which compiled `expect` on the elaborate result
+surfaced only as a later drop crash in the first
+latency TB model. `bind_latency` flips to generic
+`__cl_host_bind_latency` (same argument shape as
+`__cl_host_bind`); complete components bind through
+`__cl_bind_latency_raw_entry`, which raw-binds,
+installs the ring pointer as entry `latency_ctx`
+(pre/post stay null hook words), and installs resp
+trace metadata over the ring + resp leaf table.
+Incomplete descriptors keep a typed `bind_latency`
+arm (no trampoline install: accept reads
+`latency_ctx`, which the typed path does not set).
+Compiled `LatencyCaller` dispatch is inline:
+rdy/call through the entry trampolines,
+resp_valid/resp over the raw ring when
+`latency_ctx != 0`, falling back to the per-type
+resp shims only for typed-bound callers. Typed
+`LatencyCaller::resp()` on a raw-bound caller
+remains unsupported (its resp-state cell stays
+uninstalled); compiled dispatch is the path.
+`Sim::tick` also flips to generic `__cl_host_tick`
+(plain tick, no closure; `tick_with` keeps the
+ctx ABI), so TB models without an external
+interface compile without a dummy closure.
+
+Verification: compiled latency TB model
+(pipelined div 3 + multicycle inc 2, generic
+add_named/bind_latency/elaborate/tick) returns 42
+and drops cleanly;
+`crates/ratchet/tests/raw_register.rs` pins raw
+latency registration/bind/tick timing (accept t,
+resp at t+2, committed t+3) beside the generic
+handle/bind/declare tests. Nova unchanged (0
+latency units): imports stay 14 (host 7, runtime 6,
+alloc 1), 51 generic add_named, 370 generic binds,
+0 per-bind shims, 0 fallbacks, wasm 27,503,852
+bytes / 4,629 defined, wasm emit 10.4 s release,
+native emit-tree-tb 31.1 s release; driver
+differential 4/4 byte-identical, FST identical
+except 4 timestamp bytes (9,005,240 bytes).
+Stdlib tree wasm: 1 import
+(`ratchet_caller_unbound_into`), 0 fallbacks,
+1,074 defined, accept/rdy/advance/clear
+trampolines defined for `FpuLatencyCL` div/sqrt.
+Gates green: bench `--verify`, oracle + `--split`
+(13 states each), wasm-differential 9/9, layout
+(39,564 canonical == rustc fields, 0 diverge),
+summary (430+646, 0 mismatches), registration
+(95/61 comps, 2 latencies, 0 mismatches), schedule
+12/12, full `cargo test -p ratchet`. Codegen cache
+64, stub signature 51. Remaining rustc: typed Sim
+elaborate/tick/trace behind the generic host
+imports, stub descriptor statics + generic shims,
+typed fallback arms for probes/interfaces/
+uncovered layouts, format shim. Elaborate-from-
+raw-tables in compiled code, Sim tick phase
+emission, JS/C host drivers, and stub deletion
+remain unimplemented (see final batch report for
+precise blockers).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

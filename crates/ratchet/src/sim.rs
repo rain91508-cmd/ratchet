@@ -7,7 +7,8 @@ use crate::design::{
 };
 use crate::summary::{
     ActionKind, ActionRecord, CallForm, CallSite, CallerFieldRecord, CallerState,
-    CompRecord, Elem, EmbeddedRef, FieldClass, FieldInfo, MethodRecord, Registrar, Shape,
+    CompRecord, Elem, EmbeddedRef, FieldClass, FieldInfo, LatencyRecord, MethodRecord,
+    Registrar, Shape,
     SlotRef, Summary, Vis,
 };
 use crate::trace::FieldTrace;
@@ -264,6 +265,14 @@ thread_local! {
     /// silently absent from tick.
     static BOUND_CALLERS: RefCell<(u64, Vec<Weak<dyn CallerState>>)> =
         const { RefCell::new((0, Vec::new())) };
+}
+
+thread_local! {
+    /// Raw latency ring states by (instance, method)
+    /// (batch 11c): created at descriptor-only
+    /// registration, looked up by raw bind_latency.
+    static RAW_LATENCY_STATES: RefCell<std::collections::HashMap<(u64, String), u64>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 fn register_bound_caller(cell: &Rc<dyn CallerState>) {
@@ -1040,6 +1049,117 @@ pub fn __cl_bind_raw_entry(
     Ok(())
 }
 
+
+/// Generic host `bind_latency` entry (batch 11c):
+/// raw bind plus latency ring words in the entry
+/// (latency_ctx = state; pre/post stay null hook
+/// words) and resp trace
+/// metadata from the leaf table + ring. Compiled
+/// LatencyCaller dispatch reads these words; typed
+/// `resp()` on a raw-bound caller is unsupported
+/// (its resp state cell stays uninstalled).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn __cl_bind_latency_raw_entry(
+    caller: u64,
+    instance: u64,
+    layouts: u64,
+    desc: &'static crate::RawCompDesc,
+    sim_id: u64,
+    comp: usize,
+    method: &str,
+    arg_size: u64,
+    ret_size: u64,
+) -> Result<(), String> {
+    let md = desc
+        .methods
+        .iter()
+        .find(|m| m.name == method)
+        .ok_or_else(|| {
+            format!("bind_latency_raw: {}.{method} not in descriptor", desc.mangled)
+        })?;
+    if md.latency_kind.is_none() {
+        return Err(format!(
+            "bind_latency_raw: {}.{method} is not a latency method",
+            desc.mangled
+        ));
+    }
+    let state = RAW_LATENCY_STATES.with(|reg| {
+        reg.borrow().get(&(instance, method.to_string())).copied()
+    });
+    let Some(state) = state else {
+        return Err(format!(
+            "bind_latency_raw: {}.{method} has no raw latency state (component not raw-registered)",
+            desc.mangled
+        ));
+    };
+    __cl_bind_raw_entry(
+        caller, instance, layouts, desc, sim_id, comp, method, None,
+        arg_size, ret_size,
+    )?;
+    let cell_word = read_u64(caller);
+    // SAFETY: see __cl_add_raw_named caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    let resp_leaves = md.resp_leaves;
+    let stride = md.entry_stride;
+    let payload_off = md.payload_off;
+    let mut inner = cell.borrow_mut();
+    // latency_pre/post stay null: compiled dispatch
+    // treats them as hook function words. Stride and
+    // payload offset are derived from the resp type
+    // layout in compiled code / captured here.
+    inner.raw.latency_ctx = state;
+    inner.latency_trace = Some(crate::LatencyTraceMeta {
+        resp_valid_describe: Rc::new(|path, out| {
+            let mut p = path.clone();
+            p.push("resp_valid".to_string());
+            out.push(crate::TraceSignalDef {
+                path: p,
+                width: 1,
+                kind: crate::TraceKind::Bit,
+                enum_names: None,
+            });
+        }),
+        resp_describe: Rc::new(move |path, out| {
+            crate::trace::raw_leaves_describe(resp_leaves, path, &[], out)
+        }),
+        resp_valid_sample: Rc::new(move || {
+            let len = read_u64(state + 16);
+            if len == 0 {
+                return false;
+            }
+            let head = read_u64(state + 8);
+            let entries = read_u64(state + 32);
+            let countdown =
+                unsafe { *((entries + head * stride) as *const u32) };
+            countdown == 0
+        }),
+        resp_sample: Rc::new(move |out| {
+            let len = read_u64(state + 16);
+            let head = read_u64(state + 8);
+            let entries = read_u64(state + 32);
+            let valid = len > 0
+                && unsafe { *((entries + head * stride) as *const u32) } == 0;
+            if valid {
+                let base = entries + head * stride + payload_off;
+                for leaf in resp_leaves {
+                    crate::trace::raw_leaf_sample(leaf, base, out);
+                }
+            } else {
+                for leaf in resp_leaves {
+                    out.push(crate::trace::leaf_x(leaf.width));
+                }
+            }
+        }),
+    });
+    Ok(())
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -1482,7 +1602,6 @@ impl Sim {
     /// runs. Returns the component id. Unsupported
     /// descriptor content is a named error, never a
     /// partial registration: probes (no type/cell
-    /// table yet), latency methods (no state-offset
     /// table yet), unresolved helper-call summary
     /// refs (frontend must charge helpers into the
     /// refs before the wiring flip), missing exec/hook
@@ -1504,11 +1623,19 @@ impl Sim {
                 desc.mangled
             ));
         }
-        if desc.methods.iter().any(|m| m.latency_kind.is_some()) {
-            return Err(format!(
-                "{}: latency registration has no descriptor state-offset table yet",
-                desc.mangled
-            ));
+        for m in desc.methods {
+            if m.latency_kind.is_some()
+                && (m.advance_fn.is_none()
+                    || m.clear_fn.is_none()
+                    || m.call.is_none()
+                    || m.rdy.is_none()
+                    || m.entry_stride == 0)
+            {
+                return Err(format!(
+                    "{}.{}: latency trampolines/geometry missing",
+                    desc.mangled, m.name
+                ));
+            }
         }
         let comp_id = self.reg.comps.len();
         let wrap_exec = |f: crate::RawExecFn| {
@@ -1646,10 +1773,21 @@ impl Sim {
             });
         }
         for m in desc.methods {
+            let latency = match m.latency_kind {
+                Some(kind) => Some(crate::LatencyInfo {
+                    cycles: m.latency_cycles as u32,
+                    kind: if kind == "pipelined" {
+                        crate::LatencyKind::Pipelined
+                    } else {
+                        crate::LatencyKind::Multicycle
+                    },
+                }),
+                None => None,
+            };
             self.reg.methods.push(MethodRecord {
                 comp: comp_id,
                 name: m.name.to_string(),
-                latency: None,
+                latency,
                 summary: decode_summary(m.summary)?,
                 guard: decode_summary(m.guard_summary)?,
                 vis: parse_vis(m.vis)?,
@@ -1657,6 +1795,75 @@ impl Sim {
                 divmod: Vec::new(),
                 sv_notes: Vec::new(),
             });
+            if let Some(info) = latency {
+                // Synthetic queue-state field, mirroring
+                // Registrar::latency_raw: method summaries
+                // write/read `__latency_<method>`, and the
+                // elaborator rejects summaries touching a
+                // field the component does not declare.
+                let field = crate::latency::LatencyInfo::state_field(m.name);
+                if !self.reg.comps[comp_id]
+                    .fields
+                    .iter()
+                    .any(|f| f.name == field)
+                {
+                    self.reg.comps[comp_id].fields.push(FieldInfo {
+                        name: field,
+                        class: FieldClass::Latency,
+                        vis: None,
+                        shape: Shape::Single,
+                        paired_state: None,
+                        batch: false,
+                        embedded: Vec::new(),
+                        handle: false,
+                        layout: None,
+                        probe_layer: None,
+                        probe_target: None,
+                    });
+                }
+                // Raw ring state (batch 11c): header
+                // words info/head/len/cap/entries +
+                // cap entries at the descriptor stride,
+                // leaked arena storage like instances.
+                let cap = info.capacity();
+                let entries: &'static mut [u64] = Box::leak(
+                    vec![0u64; (cap as u64 * m.entry_stride).div_ceil(8) as usize]
+                        .into_boxed_slice(),
+                );
+                let header: &'static mut [u64; 5] =
+                    Box::leak(Box::new([0u64; 5]));
+                header[0] = (info.cycles as u64)
+                    | ((info.kind as u32 as u64) << 32);
+                header[3] = cap as u64;
+                header[4] = entries.as_mut_ptr() as u64;
+                let state = header.as_mut_ptr() as u64;
+                RAW_LATENCY_STATES.with(|reg| {
+                    reg.borrow_mut()
+                        .insert((instance, m.name.to_string()), state);
+                });
+                let wrap_state = |f: crate::RawExecFn| {
+                    let fault_panic = desc.fault_panic;
+                    Rc::new(move || {
+                        let fault = unsafe { f(state, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw latency trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                self.reg.latencies.push(LatencyRecord {
+                    comp: comp_id,
+                    name: m.name.to_string(),
+                    info,
+                    advance: wrap_state(m.advance_fn.unwrap()),
+                    clear: wrap_state(m.clear_fn.unwrap()),
+                    state_ptr: state,
+                });
+            }
         }
         // Caller fields: cells already allocated by
         // construction (cl_new); read the handle words

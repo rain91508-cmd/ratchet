@@ -4,8 +4,8 @@
 //! closures at elaborate.
 
 use ratchet::{
-    cl_component, cl_impl, LatencyCaller, LatencyState, Probe, RawCompDesc,
-    RawMethodDesc, RawProbeDesc, Sim,
+    cl_component, cl_impl, LatencyCaller, LatencyState, Probe, RawCompDesc, RawMethodDesc,
+    RawProbeDesc, Sim,
 };
 
 #[cl_component]
@@ -116,6 +116,10 @@ static DESC: RawCompDesc = RawCompDesc {
         latency_kind: Some("pipelined"),
         call: None,
         rdy: None,
+        resp_size: 8,
+        resp_align: 8,
+        entry_stride: 16,
+        payload_off: 8,
         advance_fn: Some(raw_advance),
         clear_fn: Some(raw_clear),
         arg_leaves: &[],
@@ -160,11 +164,7 @@ fn tick_runs_raw_probe_and_latency_trampolines() {
     let mut sim = Sim::new();
     let unit = sim.add_named("unit", Unit::construct());
     let driver = sim.add_named("driver", Driver::construct());
-    ratchet::bind_latency(
-        &mut driver.borrow_mut().unit,
-        &unit,
-        Unit::compute_ref(),
-    );
+    ratchet::bind_latency(&mut driver.borrow_mut().unit, &unit, Unit::compute_ref());
     sim.__cl_register_raw(unit.id(), unit.__cl_raw_ptr() as u64, 0, &DESC);
     sim.elaborate().unwrap();
     // sample x2 + apply + clear_force x2; advance + clear.
