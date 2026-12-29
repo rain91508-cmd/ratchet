@@ -52,7 +52,11 @@ def sat():
     print(")")
 def unsat():
     print("unsat")
-if "probe_is_" in text:
+if "FloatingPoint" in text:
+    # FP capability probe (crate::float): SAT commutativity
+    # leg, UNSAT signed-zero leg.
+    unsat() if "+zero" in text else sat()
+elif "probe_is_" in text:
     unsat()
 elif "ProbeList" in text:
     unsat() if "bv8" in text else sat()
