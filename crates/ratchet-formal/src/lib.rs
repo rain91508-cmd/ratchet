@@ -6,6 +6,7 @@
 
 pub mod buchi;
 pub mod cegar;
+pub mod code_coverage;
 pub mod cex;
 pub mod compose_gate;
 pub mod contract;
@@ -38,6 +39,10 @@ pub mod vcgen;
 pub use cegar::{
     cone_of_influence, prove_safety_cegar, prove_safety_cegar_with,
     slice_transition_system, CegarIteration, CegarOptions, CegarReport, CegarVerdict,
+};
+pub use code_coverage::{
+    merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
+    CodeCoveragePoint, CodeCoverageReport,
 };
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;

@@ -111,7 +111,12 @@ def main():
                 stdlib_out: [
                     "pub struct UpConverterCL",
                     "pub struct DownConverterCL",
-                    "BypassQueueCL::<",
+                    # Batch 6: cl_new is frontend-compiled,
+                    # so the stub no longer carries the
+                    # `BypassQueueCL::<..>::cl_new` shim call;
+                    # the generic definition itself is the
+                    # specialization needle now.
+                    "pub struct BypassQueueCL",
                 ],
             }
             for out, needles in checks.items():

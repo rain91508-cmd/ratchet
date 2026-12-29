@@ -3,9 +3,14 @@
 //! advance) and declare the contract a synth substitution
 //! (pipelined / iterative FP unit) must meet. E-class ready:
 //! accept ready is registered queue state, resp held until
-//! consumed. Float compute is non-synth: SV emission of this
-//! component refuses by name until an FP substitution source
-//! is supplied; the latency queue/countdown itself emits.
+//! consumed. Float compute is non-synth: div 10 pipelined / sqrt 20
+//! multicycle matches no stdlib unit contract (FpDivSqrtCL
+//! is f32 28 / f64 57 multicycle, substituted through the
+//! autosynth registry on exact match), so SV emission
+//! refuses by default and emits a NON-SYNTHESIZABLE
+//! simulation model (same cycle contract/function, real
+//! arithmetic at accept, packed 64-bit f64 ports) only
+//! under EmitConfig::latency_sim_model(true).
 
 use ratchet::{cl_component, cl_impl};
 
