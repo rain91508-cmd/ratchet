@@ -14,6 +14,8 @@
 //! the checks, and the code generation. `ratchet-macros` is only the
 //! thin proc-macro shell that feeds token streams in and out.
 
+pub mod elab;
+
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, ToTokens};
 use syn::parse::Parser as _;
@@ -263,6 +265,8 @@ impl Derived {
             field_writes: self.field_writes.clone(),
             helper_mut: self.helper_mut.clone(),
             helper_ref: self.helper_ref.clone(),
+            helper_mut_fields: Vec::new(),
+            helper_writes: Vec::new(),
             helper_calls: self
                 .helper_calls
                 .iter()
@@ -402,6 +406,13 @@ pub struct DerivedSummary {
     pub field_writes: Vec<String>,
     pub helper_mut: Vec<String>,
     pub helper_ref: Vec<String>,
+    /// Fields named by a checked-helper call, charged at
+    /// registration (empty in a freshly derived summary,
+    /// where `helper_calls` is unresolved instead).
+    pub helper_mut_fields: Vec<SummarySlotRef>,
+    /// Whole-value writes through a helper's `&mut`
+    /// parameter, charged at registration.
+    pub helper_writes: Vec<SummarySlotRef>,
     pub helper_calls: Vec<SummaryHelperCall>,
     pub calls: Vec<SummaryCallSite>,
     pub consume_before_set: Vec<SummarySlotRef>,
@@ -436,6 +447,8 @@ impl DerivedSummary {
         parts.extend(slot_vec("takes", &self.takes));
         parts.extend(slot_vec("gets", &self.gets));
         parts.extend(slot_vec("consume_before_set", &self.consume_before_set));
+        parts.extend(slot_vec("helper_mut_fields", &self.helper_mut_fields));
+        parts.extend(slot_vec("helper_writes", &self.helper_writes));
         for (name, v) in [
             ("const_reads", &self.const_reads),
             ("field_reads", &self.field_reads),
@@ -474,6 +487,69 @@ impl DerivedSummary {
             #(#parts)*
             s
         })
+    }
+}
+
+impl DerivedSummary {
+    /// Charge a checked helper's derived ops to this summary
+    /// for the field named at the call site — the structured
+    /// form of registration-time `Summary::charge_helper`
+    /// (ops are `HelperOp` variant names; `push_count` is
+    /// the number of `push()` sites, charged as that many
+    /// `Push` ops). After charging every `helper_calls`
+    /// entry and clearing the list, the summary is the
+    /// charged summary elaboration consumes.
+    pub fn charge_helper(
+        &mut self,
+        field: &str,
+        elem: SummaryElem,
+        ops: &[String],
+        push_count: usize,
+    ) {
+        let r = SummarySlotRef {
+            field: field.to_string(),
+            elem,
+        };
+        if !self.helper_mut_fields.contains(&r) {
+            self.helper_mut_fields.push(r.clone());
+        }
+        let mut all: Vec<&str> = ops.iter().map(|o| o.as_str()).collect();
+        for _ in 0..push_count {
+            all.push("Push");
+        }
+        for op in all {
+            match op {
+                "ValidTest" => self.valid_tests.push(r.clone()),
+                "Peek" => self.peeks.push(r.clone()),
+                "ConsumedTest" => self.consumed_tests.push(r.clone()),
+                "Set" => self.set_writes.push(r.clone()),
+                "Consume" => self.consume_writes.push(r.clone()),
+                "PayloadWrite" => self.payload_writes.push(r.clone()),
+                "Take" => self.takes.push(r.clone()),
+                "Get" => self.gets.push(r.clone()),
+                "Read" => self.field_reads.push(field.to_string()),
+                "Write" => self.helper_writes.push(r.clone()),
+                "ConsumeBeforeSet" => self.consume_before_set.push(r.clone()),
+                "Push" => {
+                    if !self.set_writes.contains(&r) {
+                        self.set_writes.push(r.clone());
+                    }
+                    self.batch_pushes.push(r.clone());
+                }
+                "Drain" => {
+                    if !self.consume_writes.contains(&r) {
+                        self.consume_writes.push(r.clone());
+                    }
+                }
+                "ControlTest" => {
+                    if !self.control_tests.contains(&r) {
+                        self.control_tests.push(r.clone());
+                    }
+                }
+                "All" => self.helper_mut.push(field.to_string()),
+                _ => {}
+            }
+        }
     }
 }
 

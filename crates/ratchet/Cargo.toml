@@ -7,6 +7,7 @@ description = "CL (cycle-level) hardware modeling library: Pending/Next slots, d
 
 [dependencies]
 ratchet-macros = { path = "../ratchet-macros" }
+ratchet-derive = { path = "../ratchet-derive" }
 # FST waveform writing (spec §9.1): same ecosystem as Surfer
 # (wellen/fst-reader lineage, same author). BSD-3-Clause.
 fst-writer = "=0.3.2"

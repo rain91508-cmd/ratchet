@@ -17346,12 +17346,12 @@ fn compile_one_pure(
 /// Resolved checked-helper ops for one descriptor path:
 /// HelperOp names plus total push sites, nested descriptors
 /// folded in.
-struct ResolvedHelperOps {
-    ops: BTreeSet<String>,
-    push_count: usize,
+pub(crate) struct ResolvedHelperOps {
+    pub(crate) ops: BTreeSet<String>,
+    pub(crate) push_count: usize,
 }
 
-fn resolve_helper_ops(
+pub(crate) fn resolve_helper_ops(
     model: &Model,
     comp_module: &[String],
     descriptor: &str,

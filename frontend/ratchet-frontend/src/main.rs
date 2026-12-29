@@ -5,6 +5,7 @@ mod layouts;
 mod model;
 mod parse_cache;
 mod resident;
+mod schedule;
 mod stub;
 mod wasm;
 mod types;
@@ -41,6 +42,7 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend emit-tree-tb-wasm <lib.rs> <out.wasm>");
     eprintln!("       ratchet-frontend summary-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend registration-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
+    eprintln!("       ratchet-frontend schedule[-tree|-tb] <model.rs> <graph.json>");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -415,6 +417,24 @@ fn main() {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
                     eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "elaborate-json" => match schedule::elaborate_json(&model) {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                println!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        "schedule" | "schedule-tree" | "schedule-tb" | "schedule-tree-tb" => {
+            let tree = cmd.contains("-tree");
+            let tb = cmd.ends_with("-tb");
+            match schedule::schedule_listing(&[model.as_path()], tree, tb, &out_dir) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    println!("error: {e}");
                     std::process::exit(1);
                 }
             }

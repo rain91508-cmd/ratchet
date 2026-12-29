@@ -997,7 +997,63 @@ byte-identical vs the rustc baseline. `ratchet-derive`
 unit tests 68 pass + the pre-existing
 `divmod_sites_and_assert_note_collected` failure.
 
-Next scope is 5b step 3 / 5c proper (arena binding table
+### 5b step 3: pure elaboration core + frontend schedule (implemented)
+
+Preparatory again: imports stay 767. Elaboration
+(schedule ordering + every elaboration check) is now a
+pure function over summaries + registration metadata +
+an explicit instance/binding graph, shared by the typed
+runtime and the frontend:
+
+1. **`ratchet_derive::elab`** (new): `elaborate(&ElabInput)
+   -> Result<ElabOutput, String>` — registration identity,
+   synth closure, binding completeness, summary
+   resolution, guard purity, phase, declared-superset,
+   interface contracts, call resolution, unique call
+   site/consumer, single next writer, commit discipline,
+   vis resolution, schedule graph + cycle path,
+   reachability/ambiguity, lifecycle, deterministic (or
+   seeded) topological order, parallel plan. Ported from
+   `Sim::elaborate` with error strings preserved.
+   `DerivedSummary` gained charged-summary support
+   (`helper_mut_fields`/`helper_writes` + `charge_helper`,
+   mirroring registration-time charging).
+2. **`Sim::elaborate` delegates**: it converts registrar/
+   bindings to `ElabInput` and maps the output back
+   (`BOUND_CALLERS` cell-identity checks stay runtime-side;
+   error precedence among simultaneous faults can differ
+   from the pre-port order). `ratchet` now depends on
+   `ratchet-derive` directly. Full `ratchet` +
+   `ratchet-stdlib` suites green.
+3. **Frontend `schedule[-tree|-tb] <model> <graph.json>`**:
+   builds the same input from model summaries (charged
+   via helper-op resolution) + registration metadata
+   (step 2) + graph JSON (instances, bindings, externals,
+   witnesses, seed, vec lengths, handle targets) and
+   prints the numbered listing or the elaboration error.
+   `elaborate-json <input.json>` elaborates a serialized
+   input (sidecar summary format).
+
+Differential (`scripts/frontend-schedule-differential.py`,
+fixture `fixtures/schedule.rs`): 12/12 cases match the
+typed `Sim` exactly — pipeline, seeded, witness, batch,
+family, latency, stdlib IncrStage listings; unbound,
+unique-consumer, ambiguous-ordering, contract, and
+declared-superset errors. Phase/cycle errors are covered
+by `elab` unit tests (the macro rejects the phase shape
+in source). Nova: a scratch TB build against local
+ratchet dumped its elaboration input (51 comps, 93
+actions, 463 methods, 386 caller fields, 5 externals,
+seed 42); frontend `elaborate-json` reproduces the
+49-node schedule listing identical. That round-trip
+validates input conversion/serialization completeness —
+both sides run the same core by design; the fixture/
+stdlib differential is the metadata/summary check.
+Frontend-built Nova graph input still needs construct-
+time wiring extraction (hierarchical generic `build()`
+code), which lands with construction emission.
+
+Next scope is 5c proper (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the
@@ -1007,8 +1063,9 @@ target/declared/contract + `BOUND_CALLERS` elaboration
 checks, trace/tap wrapping on the call path, latency
 response state, CompHandle 24/8 -> 16/8, Registrar
 records (comp fields/trace fields/reset/auto-commit/
-clear hooks, probes, latencies), Sim elaborate schedule
-ordering + tick phases, trace describe/sample.
+clear hooks, probes, latencies), Sim tick phases
+(elaborate/schedule ordering ported in 5b step 3),
+trace describe/sample.
 
 ## Phased plan
 

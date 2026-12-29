@@ -193,6 +193,7 @@ name = "ratchet"
 version = "0.1.0"
 dependencies = [
  "fst-writer",
+ "ratchet-derive",
  "ratchet-macros",
 ]
 
