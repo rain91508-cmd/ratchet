@@ -4,9 +4,9 @@
 
 use ratchet_formal::coverage::{Bin, Covergroup, Coverpoint, Cross};
 use ratchet_formal::crg::{RandVar, Randomizer};
-use ratchet_formal::smt::{Expr, Sort};
+use ratchet_formal::smt::{Expr, Query, Sort};
 use ratchet_formal::ts::{TransitionSystem, Var};
-use ratchet_formal::{solver_gate, SolverConfig};
+use ratchet_formal::{solver_gate, ProofCache, SolverConfig};
 use std::collections::BTreeMap;
 
 #[test]
@@ -316,6 +316,24 @@ fn guide_solver_config_example() {
     .collect();
     let cfg = SolverConfig::from_env_map(&|k| map.get(k).cloned()).expect("config");
     assert_eq!(cfg.engine_names(), "bitwuzla, z3");
+}
+
+#[test]
+fn guide_proof_cache_example() {
+    if !solver_gate("guide_proof_cache_example") {
+        return;
+    }
+    // Guide snippet with a memory cache: second identical
+    // discharge answers from cache, named on the results.
+    let cfg = SolverConfig::from_env()
+        .expect("config")
+        .with_proof_cache(ProofCache::memory_only());
+    let mut query = Query::new();
+    query.assert(Expr::eq(Expr::bv_var("x", 8), Expr::bv(3, 8)));
+    let rs = cfg.check(&query).expect("fresh discharge");
+    assert!(rs.iter().all(|r| r.is_sat() && !r.cached), "{rs:?}");
+    let rs = cfg.check(&query).expect("cached discharge");
+    assert!(rs.iter().all(|r| r.is_sat() && r.cached), "{rs:?}");
 }
 
 #[test]

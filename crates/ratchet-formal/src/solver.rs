@@ -28,7 +28,12 @@
 //!   setting a path alone does not select the engine);
 //! - timeout: `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS` (as before);
 //! - agreement: `RATCHET_FORMAL_AGREEMENT=pair|single`
-//!   (default `pair`).
+//!   (default `pair`);
+//! - proof cache: `RATCHET_FORMAL_PROOF_CACHE=<dir>|memory|off`
+//!   (default off; see [`crate::proof_cache`]). Definite
+//!   per-engine verdicts are reused for the exact query
+//!   text; Unknown is never cached and pair-required
+//!   counting is unchanged.
 //!
 //! Capability discipline: before discharge, each configured
 //! engine is probed on representative queries for the logics
@@ -43,6 +48,7 @@
 //! pairing it for Int-sorted discharge is a named
 //! configuration error, ledgered in docs/FORMAL_C2.md.
 
+use crate::proof_cache::ProofCache;
 use crate::smt::{Expr, Query, Solver, SolverResult, Sort, Verdict};
 use std::time::Duration;
 
@@ -326,6 +332,9 @@ pub struct SolverConfig {
     pub engines: Vec<EngineConfig>,
     pub timeout: Duration,
     pub policy: AgreementPolicy,
+    /// Opt-in proof cache (default `None` = uncached).
+    /// Clones share the cache and its counters.
+    pub proof_cache: Option<ProofCache>,
 }
 
 impl Default for SolverConfig {
@@ -345,6 +354,7 @@ impl SolverConfig {
             ],
             timeout: Duration::from_secs(120),
             policy: AgreementPolicy::PairRequired,
+            proof_cache: None,
         }
     }
 
@@ -353,11 +363,19 @@ impl SolverConfig {
             engines: vec![EngineConfig::new(kind)],
             timeout: Duration::from_secs(120),
             policy: AgreementPolicy::SingleEngine,
+            proof_cache: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> SolverConfig {
         self.timeout = timeout;
+        self
+    }
+
+    /// Enable the proof cache for discharges under this
+    /// config (see [`crate::proof_cache`]).
+    pub fn with_proof_cache(mut self, cache: ProofCache) -> SolverConfig {
+        self.proof_cache = Some(cache);
         self
     }
 
@@ -411,6 +429,19 @@ impl SolverConfig {
         }
         if let Some(p) = get("RATCHET_FORMAL_AGREEMENT") {
             cfg.policy = AgreementPolicy::parse(&p)?;
+        }
+        if let Some(c) = get("RATCHET_FORMAL_PROOF_CACHE") {
+            cfg.proof_cache = match c.trim() {
+                "off" => None,
+                "memory" => Some(ProofCache::memory_only()),
+                "" => {
+                    return Err(
+                        "RATCHET_FORMAL_PROOF_CACHE is empty (expected a directory, `memory`, or `off`; named refusal)"
+                            .into(),
+                    )
+                }
+                dir => Some(ProofCache::new(dir)),
+            };
         }
         if let Some(t) = get("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS") {
             let secs: u64 = t.trim().parse().map_err(|_| {
@@ -467,8 +498,12 @@ impl SolverConfig {
     /// One-line summary naming engines + policy, for verdict
     /// tables (a single-engine verdict must read as one).
     pub fn describe(&self) -> String {
+        let cache = match &self.proof_cache {
+            Some(c) => format!(", {}", c.describe()),
+            None => String::new(),
+        };
         format!(
-            "solvers [{}], agreement {}, timeout {}s",
+            "solvers [{}], agreement {}, timeout {}s{cache}",
             self.engine_names(),
             self.policy.name(),
             self.timeout.as_secs()
@@ -675,7 +710,7 @@ impl SolverConfig {
     /// as before). Definite disagreement under pair-required
     /// is a named `Err` carrying both verdicts.
     pub fn check(&self, q: &Query) -> Result<Vec<SolverResult>, String> {
-        self.discharge(QueryNeeds::of_query(q), |solver| solver.check(q))
+        self.discharge(QueryNeeds::of_query(q), &q.to_smtlib())
     }
 
     /// Discharge a pre-emitted SMT-LIB query text under this
@@ -687,19 +722,42 @@ impl SolverConfig {
     /// (translator queries are `lean+smt`: Lean-stated spec,
     /// SMT-trusted discharge, no reconstruction claimed).
     pub fn check_smtlib(&self, text: &str, needs: QueryNeeds) -> Result<Vec<SolverResult>, String> {
-        self.discharge(needs, |solver| solver.check_smtlib(text))
+        self.discharge(needs, text)
     }
 
     fn discharge(
         &self,
         needs: QueryNeeds,
-        run: impl Fn(&Solver) -> Result<SolverResult, String>,
+        text: &str,
     ) -> Result<Vec<SolverResult>, String> {
         self.check_shape()?;
-        // Capability gate for present engines. Absent engines
-        // keep the skip discipline (Unknown result below);
-        // present-but-incapable is the loud failure.
+        // Phase 1: proof-cache lookup per leg. A hit is a
+        // definite verdict for this exact query text from
+        // this engine kind + argv (+ version, when the
+        // present engine reports one). It discharges even
+        // if the engine is now absent, named `cached` on
+        // the result; pair counting below is unchanged.
+        let mut slots: Vec<Option<SolverResult>> = Vec::new();
         for e in &self.engines {
+            let hit = self.proof_cache.as_ref().and_then(|cache| {
+                let version = engine_version(e);
+                cache.lookup(e, version.as_deref(), text)
+            });
+            slots.push(hit.map(|verdict| SolverResult {
+                solver: e.kind.name().to_string(),
+                verdict,
+                elapsed: Duration::ZERO,
+                cached: true,
+            }));
+        }
+        // Phase 2: capability gate for present engines that
+        // missed, before any fresh discharge (absent engines
+        // keep the skip discipline; present-but-incapable
+        // is the loud failure).
+        for (e, slot) in self.engines.iter().zip(slots.iter()) {
+            if slot.is_some() {
+                continue;
+            }
             let solver = e.solver(self.timeout);
             if solver.available() {
                 let caps = self.probe_engine(e);
@@ -713,15 +771,26 @@ impl SolverConfig {
                 }
             }
         }
+        // Phase 3: fresh discharge of misses; store
+        // definite legs only (the cache refuses Unknown
+        // itself; a store failure is named, the cache was
+        // explicitly enabled).
         let mut results = Vec::new();
-        for e in &self.engines {
+        for (e, slot) in self.engines.iter().zip(slots) {
+            if let Some(r) = slot {
+                results.push(r);
+                continue;
+            }
             let solver = e.solver(self.timeout);
             let r = if solver.available() {
-                run(&solver).unwrap_or_else(|msg| SolverResult {
-                    solver: e.kind.name().to_string(),
-                    verdict: Verdict::Unknown(msg),
-                    elapsed: Duration::ZERO,
-                })
+                solver
+                    .check_smtlib(text)
+                    .unwrap_or_else(|msg| SolverResult {
+                        solver: e.kind.name().to_string(),
+                        verdict: Verdict::Unknown(msg),
+                        elapsed: Duration::ZERO,
+                        cached: false,
+                    })
             } else {
                 SolverResult {
                     solver: e.kind.name().to_string(),
@@ -730,8 +799,15 @@ impl SolverConfig {
                         e.program
                     )),
                     elapsed: Duration::ZERO,
+                    cached: false,
                 }
             };
+            if let Some(cache) = &self.proof_cache {
+                if r.is_sat() || r.is_unsat() {
+                    let version = engine_version(e).unwrap_or_default();
+                    cache.store(e, &version, text, &r.verdict)?;
+                }
+            }
             results.push(r);
         }
         if self.policy == AgreementPolicy::PairRequired {
@@ -769,6 +845,56 @@ impl SolverConfig {
         }
         all
     }
+}
+
+/// Present engine's version string (`<program> --version`,
+/// stdout+stderr trimmed), memoized per program file
+/// (path + mtime + size, so a binary replaced mid-process
+/// is re-probed and its cached legs stale out). `None`
+/// when the program cannot be run or
+/// reports nothing: the proof cache then accepts the
+/// recorded version (absent-engine restore), and a fresh
+/// definite leg is stored under the empty version, which
+/// any later present engine's version stales out.
+fn engine_version(e: &EngineConfig) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(String, Option<String>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let stamp = std::fs::metadata(&e.program)
+        .map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}@{mtime}/{}", e.program, m.len())
+        })
+        .unwrap_or_else(|_| e.program.clone());
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, v)) = guard.iter().find(|(p, _)| p == &stamp) {
+            return v.clone();
+        }
+    }
+    let version = std::process::Command::new(&e.program)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|out| {
+            let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() {
+                s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.push((stamp, version.clone()));
+    }
+    version
 }
 
 /// Representative SAT + UNSAT queries per logic, emitted
