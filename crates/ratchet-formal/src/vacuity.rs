@@ -759,7 +759,12 @@ pub(crate) fn history_need(p: &Prop) -> usize {
         | Prop::NonConsecutiveUnbounded(q, ..)
         | Prop::Clocked(_, q)
         | Prop::InChecker(_, q) => history_need(q),
-        Prop::PastEnabled(q, _, en) => history_need(q).max(history_need(en)),
+        Prop::PastEnabled(q, n, en) => {
+            // At least n cycles before the attempt for
+            // n enabled ticks to exist, plus operand
+            // history at the selected tick.
+            *n as usize + history_need(q).max(history_need(en))
+        }
         Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
         | Prop::FollowedBy(_, a, b)

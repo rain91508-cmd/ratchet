@@ -325,8 +325,13 @@ pub enum PropExpr {
     /// n-th tick strictly before the evaluation cycle
     /// at which `enable` was true (IEEE 1800 16.9.3
     /// gating expression: only enabled ticks count).
-    /// Unbounded history search: evaluator and native
-    /// SVA exact; SMT/monitor refuse by name.
+    /// History search is unbounded in general, but SMT
+    /// compilation over a finite unroll is exact: the
+    /// search ranges over the unroll's cycles before
+    /// the attempt, and fewer than n enabled ticks (or
+    /// an undecided enable in the scan) is undecided,
+    /// matching the evaluator. Monitor RTL refuses by
+    /// name; native SVA spells it natively.
     PastEnabled(Box<PropExpr>, u32, Box<Prop>),
     /// Concatenation `{a, b, ..}` (replication
     /// `{n{a}}` expands to n copies at parse): operand
@@ -909,6 +914,37 @@ impl PropExpr {
 }
 
 impl PropExpr {
+    /// True when the expression contains a
+    /// `$past(expr, n, enable)` anywhere.
+    pub fn contains_past_enabled(&self) -> bool {
+        match self {
+            PropExpr::PastEnabled(..) => true,
+            PropExpr::Leaf(_)
+            | PropExpr::Const(_)
+            | PropExpr::SizedConst(..) => false,
+            PropExpr::Neg(e)
+            | PropExpr::Typed(e, ..)
+            | PropExpr::BitNot(e)
+            | PropExpr::Reduce(_, e)
+            | PropExpr::CountOnes(e)
+            | PropExpr::Past(e, _) => e.contains_past_enabled(),
+            PropExpr::Ternary(c, a, b) => {
+                c.contains_past_enabled()
+                    || a.contains_past_enabled()
+                    || b.contains_past_enabled()
+            }
+            PropExpr::Select(base, lo, _) => {
+                base.contains_past_enabled()
+                    || lo.contains_past_enabled()
+            }
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
+                v.iter().any(|e| e.contains_past_enabled())
+            }
+            PropExpr::Bin(_, a, b) => {
+                a.contains_past_enabled() || b.contains_past_enabled()
+            }
+        }
+    }
     /// Concrete evaluation with trace history at cycle
     /// t: `Past(e, n)` evaluates e at t-n (undecided
     /// before the trace start, like `$past`).
@@ -1129,7 +1165,10 @@ impl PropExpr {
         match self {
             PropExpr::Past(e, n) => n + e.past_depth(),
             PropExpr::PastEnabled(e, n, _) => {
-                129 + n + e.past_depth()
+                // At least n cycles before the attempt
+                // (n enabled ticks), plus the operand's
+                // own history at the selected tick.
+                n + e.past_depth()
             }
             PropExpr::Neg(e)
             | PropExpr::Typed(e, ..)
@@ -1385,8 +1424,11 @@ pub enum Prop {
     /// `enable` was true (IEEE 1800 16.9.3 gating
     /// expression; only enabled ticks count). Fixed
     /// depth without enable desugars to nested `Past`.
-    /// Unbounded history search: evaluator/native
-    /// exact, SMT/monitor refuse by name.
+    /// SMT compilation over a finite unroll is exact
+    /// (search over pre-attempt unroll cycles;
+    /// insufficient enabled ticks is undecided);
+    /// monitor RTL refuses by name, native SVA spells
+    /// it natively.
     PastEnabled(Box<Prop>, u32, Box<Prop>),
     /// Sampled-value system function over an expression:
     /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`,
@@ -2909,6 +2951,91 @@ impl Prop {
             Prop::Case(_, items, default) => {
                 items.iter().any(|(_, p)| p.contains_always())
                     || default.as_ref().is_some_and(|q| q.contains_always())
+            }
+        }
+    }
+
+    /// True when the property contains a
+    /// `$past(expr, n, enable)` anywhere, boolean or
+    /// arithmetic position. Such properties compile to
+    /// SMT through the three-valued decided pair: an
+    /// attempt with fewer than n enabled ticks before
+    /// it (or an undecided enable in the scan) is
+    /// undecided, never a pass or a fail.
+    pub fn contains_past_enabled(&self) -> bool {
+        match self {
+            Prop::PastEnabled(..) => true,
+            Prop::Leaf { .. } => false,
+            Prop::ArithCmp { lhs, rhs, .. } => {
+                lhs.contains_past_enabled()
+                    || rhs.contains_past_enabled()
+            }
+            Prop::SysFn(_, e) => e.contains_past_enabled(),
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
+            | Prop::Repeat(p, ..)
+            | Prop::NonConsecutiveUnbounded(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p)
+            | Prop::Matched(p)
+            | Prop::Clocked(_, p)
+            | Prop::InChecker(_, p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
+            | Prop::NextTime(_, _, p) => p.contains_past_enabled(),
+            Prop::And(v) | Prop::Or(v) => {
+                v.iter().any(|p| p.contains_past_enabled())
+            }
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
+            | Prop::Abort(_, a, b)
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b)
+            | Prop::SeqAnd(a, b)
+            | Prop::SeqOr(a, b)
+            | Prop::Concat(a, _, _, b) => {
+                a.contains_past_enabled() || b.contains_past_enabled()
+            }
+            Prop::If(c, p, q) => {
+                c.contains_past_enabled()
+                    || p.contains_past_enabled()
+                    || q.as_ref()
+                        .is_some_and(|q| q.contains_past_enabled())
+            }
+            Prop::Case(e, items, default) => {
+                e.contains_past_enabled()
+                    || items.iter().any(|(values, p)| {
+                        values
+                            .iter()
+                            .any(|v| v.contains_past_enabled())
+                            || p.contains_past_enabled()
+                    })
+                    || default
+                        .as_ref()
+                        .is_some_and(|q| q.contains_past_enabled())
             }
         }
     }
@@ -5094,8 +5221,25 @@ impl Prop {
             return Err(format!("SMT compilation: {e}"));
         }
         self.validate(ts)?;
-        self.bind_leaf_widths(&Self::ts_leaf_widths(ts))
-            .compile_inner(ts, t, depth)
+        let bound = self.bind_leaf_widths(&Self::ts_leaf_widths(ts));
+        // A top-level arithmetic/system-function form
+        // containing $past(expr, n, enable) compiles
+        // through the decided pair: compile_inner alone
+        // would substitute a default value on attempts
+        // with insufficient enabled history, where the
+        // evaluator is undecided. Other forms route
+        // inside compile_inner.
+        if bound.contains_past_enabled()
+            && matches!(bound, Prop::ArithCmp { .. } | Prop::SysFn(..))
+        {
+            if let Some(e) = bound.breadth_error() {
+                return Err(e);
+            }
+            let (_, false_e) =
+                bound.compile_decided(ts, t, t, depth)?;
+            return Ok(false_e.not());
+        }
+        bound.compile_inner(ts, t, depth)
     }
 
     /// SMT expression meaning "the attempt starting at cycle
@@ -5144,6 +5288,133 @@ impl Prop {
         Ok(bound.compile_decided(ts, t, t + w as usize, depth)?.0)
     }
 
+    /// Selection expressions for `$past(_, n, enable)`
+    /// evaluated at cycle `t`: entry `k` (for `k < t`)
+    /// holds exactly when `k` is the n-th enabled tick
+    /// strictly before `t` under the evaluator's scan
+    /// -- enable decided-true at `k`, exactly `n - 1`
+    /// decided-true enable ticks in `(k, t)`, and the
+    /// enable decided at every tick in `(k, t)` (an
+    /// undecided enable encountered before the n-th
+    /// enabled tick makes the attempt undecided).
+    /// At most one entry holds; none holding is the
+    /// undecided case. The search width is the attempt
+    /// cycle itself, capped by name at 128 like the
+    /// other SMT expansions.
+    fn past_enabled_selection(
+        en: &Prop,
+        n: u32,
+        ts: &TransitionSystem,
+        t: usize,
+        depth: usize,
+    ) -> Result<Vec<Expr>, String> {
+        if t > 128 {
+            return Err(format!(
+                "$past(expr, {n}, enable) history search width {t} exceeds the named cap 128 (refused by name; evaluator/native SVA have no cap)"
+            ));
+        }
+        let mut pairs = Vec::with_capacity(t);
+        for k in 0..t {
+            pairs.push(en.compile_decided(ts, k, k, depth)?);
+        }
+        let mut out = Vec::with_capacity(t);
+        for k in 0..t {
+            let mut conj = vec![pairs[k].0.clone()];
+            let mut count = Expr::int(0);
+            for j in k + 1..t {
+                count = Expr::add(
+                    count,
+                    Expr::ite(
+                        pairs[j].0.clone(),
+                        Expr::int(1),
+                        Expr::int(0),
+                    ),
+                );
+                conj.push(Expr::or(vec![
+                    pairs[j].0.clone(),
+                    pairs[j].1.clone(),
+                ]));
+            }
+            conj.push(Expr::eq(
+                count,
+                Expr::int(n as i128 - 1),
+            ));
+            out.push(Expr::and(conj));
+        }
+        Ok(out)
+    }
+
+    /// Definedness of an arithmetic expression at cycle
+    /// `t` with respect to `$past(expr, n, enable)`
+    /// subexpressions: every enabled-past occurrence
+    /// selects a tick in the unroll and its operand is
+    /// defined there. Other history forms keep their
+    /// existing compile-time refusals (the raw
+    /// compilation runs first and refuses by name).
+    fn expr_defined(
+        e: &PropExpr,
+        ts: &TransitionSystem,
+        t: usize,
+        depth: usize,
+    ) -> Result<Expr, String> {
+        Ok(match e {
+            PropExpr::PastEnabled(x, n, en) => {
+                let sel =
+                    Self::past_enabled_selection(en, *n, ts, t, depth)?;
+                let mut terms = Vec::new();
+                for (k, sel_k) in sel.into_iter().enumerate() {
+                    terms.push(Expr::and(vec![
+                        sel_k,
+                        Self::expr_defined(x, ts, k, depth)?,
+                    ]));
+                }
+                Expr::or(terms)
+            }
+            PropExpr::Past(x, n) => match t.checked_sub(*n as usize) {
+                Some(back) => Self::expr_defined(x, ts, back, depth)?,
+                None => Expr::Bool(false),
+            },
+            PropExpr::Ternary(c, a, b) => {
+                let (ct, cf) = c.compile_decided(ts, t, t, depth)?;
+                Expr::or(vec![
+                    Expr::and(vec![
+                        ct,
+                        Self::expr_defined(a, ts, t, depth)?,
+                    ]),
+                    Expr::and(vec![
+                        cf,
+                        Self::expr_defined(b, ts, t, depth)?,
+                    ]),
+                ])
+            }
+            PropExpr::Neg(x)
+            | PropExpr::Typed(x, ..)
+            | PropExpr::BitNot(x)
+            | PropExpr::Reduce(_, x)
+            | PropExpr::CountOnes(x) => {
+                Self::expr_defined(x, ts, t, depth)?
+            }
+            PropExpr::Select(base, lo, _) => Expr::and(vec![
+                Self::expr_defined(base, ts, t, depth)?,
+                Self::expr_defined(lo, ts, t, depth)?,
+            ]),
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
+                Expr::and(
+                    v.iter()
+                        .map(|x| Self::expr_defined(x, ts, t, depth))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            PropExpr::Bin(_, a, b) => Expr::and(vec![
+                Self::expr_defined(a, ts, t, depth)?,
+                Self::expr_defined(b, ts, t, depth)?,
+            ]),
+            PropExpr::Leaf(_)
+            | PropExpr::Const(_)
+            | PropExpr::SizedConst(..) => Expr::Bool(true),
+        })
+    }
+
     /// Three-valued decided pair at attempt cycle `t` as of
     /// `horizon`: (decided-true-by-horizon,
     /// decided-false-by-horizon) SMT expressions. Both
@@ -5176,12 +5447,110 @@ impl Prop {
             )
         };
         Ok(match self {
-            Prop::Leaf { .. }
-            | Prop::ArithCmp { .. }
-            | Prop::SysFn(..)
-            | Prop::Triggered(_) => {
+            Prop::Leaf { .. } => {
                 let e = self.compile_inner(ts, t, depth)?;
                 (e.clone(), e.not())
+            }
+            Prop::ArithCmp { lhs, rhs, .. } => {
+                let e = match self.compile_inner(ts, t, depth) {
+                    Ok(e) => e,
+                    // $past deeper than the attempt cycle
+                    // is undecided in decided-pair
+                    // contexts (evaluator); the plain
+                    // compile_at route still refuses by
+                    // name in compile_inner.
+                    Err(e) if e.contains("has no history") => {
+                        return Ok((
+                            Expr::Bool(false),
+                            Expr::Bool(false),
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                };
+                if self.contains_past_enabled() {
+                    // Undefined on attempts whose enabled
+                    // history is insufficient: neither
+                    // decided true nor decided false.
+                    let defined = Expr::and(vec![
+                        Self::expr_defined(lhs, ts, t, depth)?,
+                        Self::expr_defined(rhs, ts, t, depth)?,
+                    ]);
+                    (
+                        Expr::and(vec![defined.clone(), e.clone()]),
+                        Expr::and(vec![defined, e.not()]),
+                    )
+                } else {
+                    (e.clone(), e.not())
+                }
+            }
+            Prop::SysFn(kind, operand) => {
+                if kind.needs_history() && t == 0 {
+                    // Undecided at cycle 0 in decided-pair
+                    // contexts (evaluator); plain
+                    // compile_at still refuses by name.
+                    return Ok((Expr::Bool(false), Expr::Bool(false)));
+                }
+                let e = match self.compile_inner(ts, t, depth) {
+                    Ok(e) => e,
+                    Err(e) if e.contains("has no history") => {
+                        return Ok((
+                            Expr::Bool(false),
+                            Expr::Bool(false),
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                };
+                if self.contains_past_enabled() {
+                    let mut defined =
+                        Self::expr_defined(operand, ts, t, depth)?;
+                    if kind.needs_history() && t > 0 {
+                        defined = Expr::and(vec![
+                            defined,
+                            Self::expr_defined(
+                                operand,
+                                ts,
+                                t - 1,
+                                depth,
+                            )?,
+                        ]);
+                    }
+                    (
+                        Expr::and(vec![defined.clone(), e.clone()]),
+                        Expr::and(vec![defined, e.not()]),
+                    )
+                } else {
+                    (e.clone(), e.not())
+                }
+            }
+            Prop::Triggered(seq) => {
+                if let Some(e) = self.breadth_error() {
+                    return Err(e);
+                }
+                let w = seq.window().unwrap() as usize;
+                if w > 128 {
+                    return Err(format!(
+                        ".triggered sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                if t < w {
+                    return Err(format!(
+                        ".triggered at attempt cycle {t} before sequence window {w} has pre-trace match starts (named refusal; attempts start at cycle {w})"
+                    ));
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in 0..=w {
+                    let (a, b) = seq.compile_match_end_decided(
+                        ts,
+                        t - k,
+                        t,
+                        horizon,
+                        depth,
+                    )?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
             }
             Prop::Clocked(ev, p) if ev.is_single_tick() => {
                 p.compile_decided(ts, t, horizon, depth)?
@@ -5270,7 +5639,7 @@ impl Prop {
                             depth,
                         )?;
                         terms.push((
-                            Expr::or(vec![ef, Expr::and(vec![et.clone(), bt])]),
+                            Expr::or(vec![ef, bt]), // Kleene: true consequent decides offset
                             Expr::and(vec![et, bf]),
                         ));
                     }
@@ -5280,7 +5649,7 @@ impl Prop {
                     let (bt, bf) =
                         b.compile_decided(ts, t + shift, horizon, depth)?;
                     (
-                        Expr::or(vec![af, Expr::and(vec![at.clone(), bt])]),
+                        Expr::or(vec![af, bt]), // Kleene implication
                         Expr::and(vec![at, bf]),
                     )
                 }
@@ -5329,7 +5698,7 @@ impl Prop {
                 let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
                 let (bt, bf) = b.compile_decided(ts, t, horizon, depth)?;
                 (
-                    Expr::or(vec![af, Expr::and(vec![at.clone(), bt])]),
+                    Expr::or(vec![af, bt]), // Kleene implication
                     Expr::and(vec![at, bf]),
                 )
             }
@@ -5356,12 +5725,14 @@ impl Prop {
                 };
                 (
                     Expr::or(vec![
-                        Expr::and(vec![ct.clone(), pt]),
-                        Expr::and(vec![cf.clone(), qt]),
+                        Expr::and(vec![ct.clone(), pt.clone()]),
+                        Expr::and(vec![cf.clone(), qt.clone()]),
+                        Expr::and(vec![pt, qt]),
                     ]),
                     Expr::or(vec![
-                        Expr::and(vec![ct, pf]),
-                        Expr::and(vec![cf, qf]),
+                        Expr::and(vec![ct, pf.clone()]),
+                        Expr::and(vec![cf, qf.clone()]),
+                        Expr::and(vec![pf, qf]),
                     ]),
                 )
             }
@@ -5577,11 +5948,31 @@ impl Prop {
             },
             Prop::Past(p) => {
                 if t == 0 {
-                    return Err("$past at attempt cycle 0 has no history".into());
+                    // Undecided in decided-pair contexts
+                    // (evaluator); plain compile_at still
+                    // refuses by name in compile_inner.
+                    (Expr::Bool(false), Expr::Bool(false))
+                } else {
+                    p.compile_decided(ts, t - 1, horizon, depth)?
                 }
-                p.compile_decided(ts, t - 1, horizon, depth)?
             }
-            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
+            Prop::PastEnabled(p, n, en) => {
+                // Exact over the unroll: the n-th enabled
+                // tick strictly before t, if the scan
+                // finds it; otherwise undecided.
+                let sel =
+                    Self::past_enabled_selection(en, *n, ts, t, depth)?;
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for (k, sel_k) in sel.into_iter().enumerate() {
+                    let (pt, pf) =
+                        p.compile_decided(ts, k, k, depth)?;
+                    true_terms
+                        .push(Expr::and(vec![sel_k.clone(), pt]));
+                    false_terms.push(Expr::and(vec![sel_k, pf]));
+                }
+                (Expr::or(true_terms), Expr::or(false_terms))
+            }
             Prop::Always(p) => {
                 let w = p.window().ok_or_else(|| {
                     "liveness property inside always has no finite monitor/SMT window (refused by name)"
@@ -5920,12 +6311,27 @@ impl Prop {
                     )
                 }
             }
-            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
+                        Prop::PastEnabled(..) => {
+                if end != start {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    let (a, b) =
+                        self.compile_decided(ts, start, horizon, depth)?;
+                    (
+                        if end <= horizon {
+                            a
+                        } else {
+                            Expr::Bool(false)
+                        },
+                        b,
+                    )
+                }
+            }
             Prop::Past(p) => {
                 if end != start {
                     (Expr::Bool(false), Expr::Bool(true))
                 } else if start == 0 {
-                    return Err("$past at attempt cycle 0 has no history".into());
+                    (Expr::Bool(false), Expr::Bool(false))
                 } else if p.window() == Some(0) && !p.admits_empty() {
                     let (a, b) =
                         p.compile_decided(ts, start - 1, horizon, depth)?;
@@ -6433,7 +6839,15 @@ impl Prop {
         Ok(match self {
             Prop::Leaf { .. } | Prop::ArithCmp { .. } => {
                 if offset == 0 {
-                    self.compile_inner(ts, t, depth)?
+                    if self.contains_past_enabled() {
+                        // A match exists only on a decided
+                        // attempt; insufficient enabled
+                        // history is no match, not a
+                        // default-valued one.
+                        self.compile_decided(ts, t, t, depth)?.0
+                    } else {
+                        self.compile_inner(ts, t, depth)?
+                    }
                 } else {
                     Expr::Bool(false)
                 }
@@ -6550,7 +6964,13 @@ impl Prop {
                     Expr::and(conj)
                 }
             }
-            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
+                        Prop::PastEnabled(..) => {
+                if offset != 0 {
+                    Expr::Bool(false)
+                } else {
+                    self.compile_decided(ts, t, t, depth)?.0
+                }
+            }
             Prop::Past(p) => {
                 if offset != 0 {
                     Expr::Bool(false)
@@ -6938,13 +7358,23 @@ impl Prop {
         t: usize,
         depth: usize,
     ) -> Result<Expr, String> {
-        // Disable-containing forms compile through the
-        // three-valued decided pair: compile_at is the
+        // Disable/abort/$past-enable-containing forms
+        // compile through the three-valued decided
+        // pair: compile_at is the
         // not-false arm (aborted attempts do not fail
         // assert/assume), which stays exact under
         // Not/And/Or/temporal nesting where a boolean
         // `c or p` spelling would not.
-        if self.contains_disable() || self.contains_abort() {
+        if self.contains_disable()
+            || self.contains_abort()
+            || (self.contains_past_enabled()
+                && !matches!(
+                    self,
+                    Prop::ArithCmp { .. }
+                        | Prop::SysFn(..)
+                        | Prop::Triggered(_)
+                ))
+        {
             match self {
                 // Top-level always unwraps per attempt in
                 // the match below.
@@ -7477,7 +7907,48 @@ impl Prop {
                     };
                     Ok((expr, ctx.or(Some((false, *width)))))
                 }
-                PropExpr::PastEnabled(..) => Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
+                PropExpr::PastEnabled(inner, n, en) => {
+                    // Value at the selected enabled tick;
+                    // the default (no selection: undecided
+                    // attempt) is an arbitrary placeholder
+                    // the decided pair's definedness gate
+                    // excludes from both verdicts.
+                    let sel = Prop::past_enabled_selection(
+                        en, *n, ts, t, depth,
+                    )?;
+                    if sel.is_empty() {
+                        return compile_arith(inner, ts, t, ctx, depth);
+                    }
+                    let mut acc: Option<(Expr, Option<(bool, u32)>)> =
+                        None;
+                    for (k, sel_k) in sel.into_iter().enumerate() {
+                        let (value, c) =
+                            compile_arith(inner, ts, k, ctx, depth)?;
+                        acc = Some(match acc {
+                            None => {
+                                let default = match value.sort() {
+                                    Sort::Bool => Expr::Bool(false),
+                                    Sort::Int => Expr::int(0),
+                                    Sort::Bv(w) => Expr::bv(0, w),
+                                    Sort::Data(name) => {
+                                        return Err(format!(
+                                            "$past on datatype `{name}` operand (named refusal; property leaves are scalar)"
+                                        ))
+                                    }
+                                };
+                                (
+                                    Expr::ite(sel_k, value, default),
+                                    c,
+                                )
+                            }
+                            Some((prev, pc)) => (
+                                Expr::ite(sel_k, value, prev),
+                                pc,
+                            ),
+                        });
+                    }
+                    Ok(acc.unwrap())
+                }
                 PropExpr::Past(inner, n) => {
                     let back = t.checked_sub(*n as usize).ok_or_else(|| {
                         format!(
@@ -8085,7 +8556,13 @@ impl Prop {
                     )
                 }
             },
-            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
+                        Prop::PastEnabled(..) => {
+                // Routed through compile_decided above;
+                // kept exact if reached directly.
+                let (_, false_e) =
+                    self.compile_decided(ts, t, t, depth)?;
+                false_e.not()
+            }
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -8260,6 +8737,14 @@ impl Prop {
                 Expr::or(terms)
             }
             Prop::Triggered(seq) => {
+                if self.contains_past_enabled() {
+                    // Match-end single expressions cannot
+                    // represent an undecided operand; the
+                    // decided pair is exact.
+                    let (_, false_e) =
+                        self.compile_decided(ts, t, t, depth)?;
+                    return Ok(false_e.not());
+                }
                 if let Some(e) = self.breadth_error() {
                     return Err(e);
                 }
