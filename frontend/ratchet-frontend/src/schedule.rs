@@ -38,7 +38,7 @@ use ratchet_derive::elab::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn charged(
+pub(crate) fn charged_summary(
     model: &Model,
     comp: &crate::model::ComponentDef,
     summary: &ratchet_derive::DerivedSummary,
@@ -281,15 +281,15 @@ pub fn elab_input(model: &Model, graph: &serde_json::Value) -> Result<ElabInput,
                         } else {
                             "commit".to_string()
                         },
-                        summary: charged(model, comp, &a.summary)?,
+                        summary: charged_summary(model, comp, &a.summary)?,
                     });
                 }
                 ActionKind::Callee | ActionKind::Latency => {
                     input.methods.push(ElabMethod {
                         comp: i,
                         name: a.name.clone(),
-                        summary: charged(model, comp, &a.summary)?,
-                        guard: charged(model, comp, &a.guard_summary)?,
+                        summary: charged_summary(model, comp, &a.summary)?,
+                        guard: charged_summary(model, comp, &a.guard_summary)?,
                         vis: a.callee_vis.clone(),
                         family: a.family,
                         latency: a.latency.clone(),

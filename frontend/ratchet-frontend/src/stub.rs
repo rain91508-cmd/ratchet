@@ -5731,6 +5731,23 @@ fn opt_str_source(v: &Option<String>) -> String {
 /// the table frontend emission will produce, and
 /// elaboration differentially checks it against the
 /// typed registrar.
+/// Descriptor summary refs with checked-helper calls
+/// charged in (batch 10e), so raw registration can
+/// decode them without helper resolution. Falls back
+/// to uncharged refs when a helper cannot resolve
+/// (raw registration then errors by name; dual
+/// registration differential still passes).
+fn charged_summary_refs(
+    model: &Model,
+    comp: &crate::model::ComponentDef,
+    sm: &ratchet_derive::DerivedSummary,
+) -> String {
+    match crate::schedule::charged_summary(model, comp, sm) {
+        Ok(charged) => summary_refs_source(&charged),
+        Err(_) => summary_refs_source(sm),
+    }
+}
+
 fn raw_desc_source(
     layouts: &LayoutPlan,
     model: &Model,
@@ -5849,7 +5866,7 @@ fn raw_desc_source(
                 a.name,
                 if a.kind == ActionKind::Once { "once" } else { "commit" },
                 exec,
-                summary_refs_source(&a.summary),
+                charged_summary_refs(model, comp, &a.summary),
             )
         })
         .collect();
@@ -5909,8 +5926,8 @@ fn raw_desc_source(
                 arg_leaves,
                 ret_leaves,
                 resp_leaves,
-                summary_refs_source(&a.summary),
-                summary_refs_source(&a.guard_summary),
+                charged_summary_refs(model, comp, &a.summary),
+                charged_summary_refs(model, comp, &a.guard_summary),
             )
         })
         .collect();
@@ -6319,7 +6336,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 46;
+const STUB_SIGNATURE_VERSION: u64 = 47;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {

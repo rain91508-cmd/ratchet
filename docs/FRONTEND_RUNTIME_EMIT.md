@@ -2080,6 +2080,24 @@ forms. Remaining rustc share: bind 370 + add_named
 sim facade 6, format shim 1; typed Sim tick/elaborate
 still executes the phases the arena header describes.
 
+### 10e: helper charging in descriptor summary refs (implemented)
+
+Batch 10 step (5) prerequisite. Descriptor action/
+method/guard summary refs now carry checked-helper
+ops charged in at emit time (the same
+`resolve_helper_ops` + `DerivedSummary::charge_helper`
+the frontend schedule elaboration uses; stub
+signature 47), instead of unresolved `helper_call:`
+refs. Nova descriptor: 0 `helper_call` refs remain,
+so `__cl_add_raw_named` can decode every summary
+without helper resolution. Unresolvable helpers fall
+back to uncharged refs (raw registration errors by
+name; the dual-registration differential still
+passes). Driver differential 4/4 byte-identical;
+imports unchanged at 437, 0 fallbacks, wasm defined
+4,629 / 27,464,244 bytes; summary/registration/
+schedule differentials green.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
