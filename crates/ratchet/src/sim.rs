@@ -109,44 +109,74 @@ impl<T, A, R> MethodRef<T, A, R> {
     }
 }
 
+/// Arena instance-storage entry behind a `CompHandle`
+/// (batch 9d): raw prefix at fixed offsets (instance,
+/// sim token, comp id, registration descriptor, epoch),
+/// typed tail after. The entry value sits at
+/// allocation+16 (RcInner counters; no RefCell
+/// wrapper), so compiled borrow is
+/// `load(load(handle) + 16)` for the instance pointer,
+/// independent of the component's alignment.
+#[repr(C)]
+#[doc(hidden)]
+pub struct CompEntry<T> {
+    pub instance: u64,
+    pub sim: u64,
+    pub id: u64,
+    pub descriptor: Cell<u64>,
+    pub epoch: u64,
+    pub rc: Rc<RefCell<T>>,
+}
+
 /// Handle to a registered component instance. Carries the identity
 /// of the `Sim` that registered it: binding a caller to a handle
 /// from another `Sim` is an elaboration error, not a silent
-/// absence from tick.
+/// absence from tick. 16/8 `{entry, epoch}` (batch 9d),
+/// the same handle shape as `Caller`.
 #[repr(C)]
 pub struct CompHandle<T> {
-    sim: u64,
-    id: usize,
-    rc: Rc<RefCell<T>>,
+    entry: Rc<CompEntry<T>>,
+    epoch: u64,
 }
 
 impl<T> Clone for CompHandle<T> {
     fn clone(&self) -> Self {
-        CompHandle { sim: self.sim, id: self.id, rc: self.rc.clone() }
+        CompHandle { entry: self.entry.clone(), epoch: self.epoch }
     }
 }
 
 impl<T> CompHandle<T> {
     pub fn id(&self) -> usize {
-        self.id
+        self.entry.id as usize
     }
     #[doc(hidden)]
     pub fn __cl_sim_token(&self) -> u64 {
-        self.sim
+        self.entry.sim
     }
     #[doc(hidden)]
     pub fn __cl_raw_ptr(&self) -> *mut u8 {
-        unsafe { (*std::rc::Rc::as_ptr(&self.rc)).as_ptr() as *mut u8 }
+        self.entry.instance as *mut u8
+    }
+    /// Stamp the table-driven registration descriptor
+    /// address into the arena entry (stub add_named
+    /// shim, batch 9c/9d).
+    #[doc(hidden)]
+    pub fn __cl_set_descriptor(&self, descriptor: u64) {
+        self.entry.descriptor.set(descriptor);
+    }
+    #[doc(hidden)]
+    pub fn __cl_descriptor(&self) -> u64 {
+        self.entry.descriptor.get()
     }
     pub fn borrow(&self) -> Ref<'_, T> {
-        self.rc.borrow()
+        self.entry.rc.borrow()
     }
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
-        self.rc.borrow_mut()
+        self.entry.rc.borrow_mut()
     }
     #[doc(hidden)]
     pub fn rc(&self) -> Rc<RefCell<T>> {
-        self.rc.clone()
+        self.entry.rc.clone()
     }
 }
 
@@ -259,8 +289,8 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     register_bound_caller(
         &(caller.inner.clone() as Rc<dyn CallerState>),
     );
-    let rc1 = comp.rc.clone();
-    let rc2 = comp.rc.clone();
+    let rc1 = comp.rc();
+    let rc2 = comp.rc();
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
@@ -273,11 +303,11 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     // generation, typed adapter trampolines. The stub
     // bind shim replaces the adapters with frontend
     // trampolines via `__cl_install_raw`.
-    inner.__cl_raw_bind(comp.sim, comp.id, m.index);
+    inner.__cl_raw_bind(comp.__cl_sim_token(), comp.id(), m.index);
     inner.raw.instance = comp.__cl_raw_ptr() as u64;
     inner.target = Some(Target {
-        sim: comp.sim,
-        comp: comp.id,
+        sim: comp.__cl_sim_token(),
+        comp: comp.id(),
         method: m.name.clone(),
         index: m.index,
     });
@@ -797,7 +827,18 @@ impl Sim {
         let rc = Rc::new(RefCell::new(comp));
         let id = T::cl_register(rc.clone(), &mut self.reg);
         T::cl_register_actions(rc.clone(), &mut self.reg, id);
-        CompHandle { sim: self.id, id, rc }
+        let instance = unsafe { (*Rc::as_ptr(&rc)).as_ptr() as u64 };
+        CompHandle {
+            entry: Rc::new(CompEntry {
+                instance,
+                sim: self.id,
+                id: id as u64,
+                descriptor: Cell::new(0),
+                epoch: 0,
+                rc,
+            }),
+            epoch: 0,
+        }
     }
 
     /// Register a component instance under an instance name. The
@@ -2903,6 +2944,17 @@ impl Default for Sim {
 
 #[cfg(test)]
 mod sim_size_tests {
+    #[test]
+    fn comp_handle_16_8_arena_entry() {
+        assert_eq!(std::mem::size_of::<super::CompHandle<u64>>(), 16);
+        assert_eq!(std::mem::align_of::<super::CompHandle<u64>>(), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, instance), 0);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, sim), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, id), 16);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, descriptor), 24);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, epoch), 32);
+    }
+
     #[test]
     fn sim_size_within_frontend_approx() {
         assert!(

@@ -1236,7 +1236,7 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         // 16-byte handle, CompHandle the 24-byte transition
         // blob {sim, id, rc}.
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 16,
-        Ty::CompHandle(_) => 24,
+        Ty::CompHandle(_) => 16,
         Ty::String => 24,
         Ty::Box(_) => 8,
         Ty::HashMap(_, _) => 32,
@@ -2891,9 +2891,9 @@ fn clone_inline(
             Ok(true)
         }
         Ty::CompHandle(_) => {
-            let n = builder.ins().iconst(types::I64, 24);
+            let n = builder.ins().iconst(types::I64, 16);
             emit_copy(builder, state, out, src, n)?;
-            let cell = load_word(builder, src, 16);
+            let cell = load_word(builder, src, 0);
             refcount_bump(builder, state, cell);
             Ok(true)
         }
@@ -10620,35 +10620,18 @@ fn lower_method_call(
     if let Ty::CompHandle(cname) = &recv_ty {
         match method.as_str() {
             "borrow" | "borrow_mut" => {
-                // Inline borrow (batch 5b prep): the
-                // transition CompHandle is {sim, id, rc}
-                // (24/8), so the Rc<RefCell<T>> pointer is
-                // at +16 and the value sits at
-                // align_up(16, align(T)) + max(8, align(T))
-                // inside the Rc allocation -- exactly what
-                // ratchet_comp_borrow_typed_aligned computed,
-                // minus the boxed guard (Guard::Raw carried
-                // no RefCell borrow check to preserve).
-                // When CompHandle flips to the 16-byte
-                // {id, epoch} arena handle this becomes an
-                // arena lookup instead.
-                let align = align_of_ty(builder, shared, state, &Ty::Struct(cname.clone()))?;
-                let rc_ptr = builder
+                // Inline borrow (batch 9d): CompHandle is
+                // 16/8 {entry, epoch}; the arena entry
+                // value sits at entry_alloc+16 and its
+                // first raw word is the instance pointer,
+                // so borrow is load(load(handle)+16),
+                // independent of component alignment.
+                let entry_alloc = builder
                     .ins()
-                    .load(types::I64, MemFlagsData::trusted(), recv_addr, 16);
-                let one = builder.ins().iconst(types::I64, 1);
-                let gt1 = builder.ins().icmp(IntCC::UnsignedGreaterThan, align, one);
-                let a = builder.ins().select(gt1, align, one);
-                let a_m1 = builder.ins().isub(a, one);
-                let sixteen = builder.ins().iconst(types::I64, 16);
-                let sum = builder.ins().iadd(sixteen, a_m1);
-                let neg_a = builder.ins().ineg(a);
-                let aligned16 = builder.ins().band(sum, neg_a);
-                let eight = builder.ins().iconst(types::I64, 8);
-                let gt8 = builder.ins().icmp(IntCC::UnsignedGreaterThan, a, eight);
-                let cell = builder.ins().select(gt8, a, eight);
-                let off = builder.ins().iadd(aligned16, cell);
-                let data = builder.ins().iadd(rc_ptr, off);
+                    .load(types::I64, MemFlagsData::trusted(), recv_addr, 0);
+                let data = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), entry_alloc, 16);
                 let inner = Ty::Struct(cname.clone());
                 let ty = if method == "borrow" {
                     Ty::Ref(Box::new(inner))
@@ -17134,7 +17117,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "55";
+pub(crate) const CACHE_VERSION: &str = "57";
 
 
 

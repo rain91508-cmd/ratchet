@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "48";
+const STUB_MODULE_CACHE_VERSION: &str = "49";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -5986,7 +5986,7 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
         let cty = comp.rust_path.clone();
         let register = if has_desc.contains(cname) {
             format!(
-                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &__CL_RAW_DESC_{cname});\n"
+                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
             )
         } else {
             String::new()
@@ -6275,7 +6275,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 37;
+const STUB_SIGNATURE_VERSION: u64 = 38;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8750,7 +8750,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 60;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 61;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

@@ -1722,6 +1722,30 @@ add_named sites. Nova imports unchanged at 762,
 0 fallbacks. `Sim` approx size in codegen bumped
 920 -> 2048 (unit test pins `size_of::<Sim>()`).
 
+### 9d: CompHandle 16/8 flip + arena instance storage (implemented)
+
+Batch 9 step (4). `CompHandle<T>` is now 16/8
+`{entry, epoch}`, the same handle shape as `Caller`;
+the arena entry `CompEntry<T>` is `repr(C)` with a
+raw prefix (instance +0, sim token +8, comp id +16,
+descriptor cell +24, epoch +32) and the typed
+`Rc<RefCell<T>>` tail. `Sim::add` builds the entry
+after typed registration; the add_named shim stamps
+the descriptor address into the entry. Compiled
+clone copies 16 bytes and bumps the entry Rc at
+handle+0 (was 24 bytes, bump at +16); compiled
+borrow is `load(load(handle) + 16)` — entry value at
+allocation+16 (RcInner counters, no RefCell
+wrapper), instance pointer its first word —
+replacing the alignment-dependent Rc<RefCell<T>>
+offset computation. Canonical layout, codegen
+approx size, and the ratchet-abi typed borrow flip
+with it (layout differential checks typed ==
+canonical at 16/8; abi borrow test fabricates the
+new layout). Nova imports unchanged at 762,
+0 fallbacks; handle-bearing layouts shrink by
+8 bytes per handle.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
