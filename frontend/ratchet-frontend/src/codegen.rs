@@ -19911,7 +19911,19 @@ pub fn capture_model(
     // Synthetic pure definitions for every recorded use.
     // A failure here is a frontend bug, not an honest
     // fallback: the name would become a shim import.
-    let pure_names: Vec<String> = global.pure_ops.iter().cloned().collect();
+    let mut pure_names: Vec<String> = global.pure_ops.iter().cloned().collect();
+    // Trace capture hooks (batch 12c): always emitted so a
+    // host driver can install them into binding entries
+    // (trace ctx/pre/post words) at trace start; the
+    // compiled dispatch call_indirects through the table,
+    // so the hooks must be compiled functions, not host
+    // callbacks. Capture ctx layout (host-owned):
+    // {gate, fired, arg_buf, ret_buf} u64 words.
+    for name in ["__cl_trace_pre", "__cl_trace_post"] {
+        if !pure_names.iter().any(|n| n == name) {
+            pure_names.push(name.to_string());
+        }
+    }
     for name in pure_names {
         let job = Job {
             kind: JobKind::Pure { name: name.clone() },
@@ -19964,6 +19976,11 @@ fn pure_sig(name: &str) -> Result<(Vec<Type>, Vec<Type>), String> {
         "__cl_i128_div" | "__cl_i128_rem" | "__cl_u128_div" | "__cl_u128_rem" => {
             return Ok((i64s(5), Vec::new()));
         }
+        // Trace capture hooks (batch 12c): dispatch hook
+        // ABI pre(ctx, entry, arg) -> state,
+        // post(ctx, entry, state, ret).
+        "__cl_trace_pre" => return Ok((i64s(3), i64s(1))),
+        "__cl_trace_post" => return Ok((i64s(4), Vec::new())),
         _ => {}
     }
     let (_, op) = parse_bits_name(name).ok_or_else(|| format!("unknown pure function {name}"))?;
@@ -20264,12 +20281,88 @@ fn emit_divmod128(
     (p[0], p[1], p[2], p[3])
 }
 
+
+/// Trace capture hook body (batch 12c). Capture ctx
+/// (host-owned, u64 words): gate at +0, fired at +8,
+/// arg_buf at +16, ret_buf at +24. Pre: if gate, copy
+/// arg_size (entry+72) bytes from arg to arg_buf and set
+/// fired; returns state 0. Post: if gate, copy ret_size
+/// (entry+80) bytes from ret to ret_buf. Mirrors the
+/// typed CallCapture install_trace semantics (capture
+/// only in gate-effective cycles; arg/ret retain last
+/// captured values, host clears fired per sample).
+fn emit_trace_hook_body(
+    builder: &mut FunctionBuilder,
+    pre: bool,
+    params: &[Value],
+) -> Result<(), String> {
+    let ctx = params[0];
+    let entry = params[1];
+    let src = if pre { params[2] } else { params[3] };
+    let zero = iconst64(builder, 0);
+    let gate = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ctx, 0);
+    let gated = builder.ins().icmp(IntCC::NotEqual, gate, zero);
+    let gated_block = builder.create_block();
+    let head = builder.create_block();
+    builder.append_block_param(head, types::I64);
+    let body = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(gated, gated_block, &[], done, &[]);
+    builder.switch_to_block(gated_block);
+    if pre {
+        let one = iconst64(builder, 1);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), one, ctx, 8);
+    }
+    builder.ins().jump(head, &[BlockArg::Value(zero)]);
+    builder.switch_to_block(head);
+    let pos = builder.block_params(head)[0];
+    let size = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry,
+        if pre { 72 } else { 80 },
+    );
+    let more = builder.ins().icmp(IntCC::UnsignedLessThan, pos, size);
+    builder.ins().brif(more, body, &[], done, &[]);
+    builder.switch_to_block(body);
+    let dst_base = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        ctx,
+        if pre { 16 } else { 24 },
+    );
+    let saddr = builder.ins().iadd(src, pos);
+    let daddr = builder.ins().iadd(dst_base, pos);
+    let b = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), saddr, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), b, daddr, 0);
+    let next = builder.ins().iadd_imm_s(pos, 1);
+    builder.ins().jump(head, &[BlockArg::Value(next)]);
+    builder.switch_to_block(done);
+    if pre {
+        builder.ins().return_(&[zero]);
+    } else {
+        builder.ins().return_(&[]);
+    }
+    Ok(())
+}
+
 fn emit_pure_body(
     builder: &mut FunctionBuilder,
     name: &str,
     params: &[Value],
 ) -> Result<(), String> {
     let zero = iconst64(builder, 0);
+    if name == "__cl_trace_pre" || name == "__cl_trace_post" {
+        return emit_trace_hook_body(builder, name == "__cl_trace_pre", params);
+    }
     // i128/u128 div/rem: (a_lo, a_hi, b_lo, b_hi, out).
     if let Some(rest) = name
         .strip_prefix("__cl_u128_")
@@ -20649,7 +20742,7 @@ fn compile_one_pure(
     builder.switch_to_block(entry);
     let entry_params = builder.block_params(entry).to_vec();
     emit_pure_body(&mut builder, name, &entry_params)?;
-    builder.seal_block(entry);
+    builder.seal_all_blocks();
     builder.finalize(module.target_config());
     if !capture_fn(name, &ctx.func, &shared) {
         if let Err(e) = module.define_function(fid, &mut ctx) {

@@ -91,8 +91,18 @@ export class RatchetHost {
   }
 
   // ---- memory helpers ----
-  u8() { return new Uint8Array(this.memory.buffer); }
-  dv() { return new DataView(this.memory.buffer); }
+  u8() {
+    if (this._u8buf !== this.memory.buffer) {
+      this._u8buf = this.memory.buffer;
+      this._u8 = new Uint8Array(this._u8buf);
+      this._dv = new DataView(this._u8buf);
+    }
+    return this._u8;
+  }
+  dv() {
+    this.u8();
+    return this._dv;
+  }
   ensureCapacity(end) {
     const have = this.memory.buffer.byteLength;
     if (end <= have) return;
@@ -918,6 +928,7 @@ export class RatchetHost {
         'CL hard error: testbench closure but no external interface declared; call declare_external() for each testbench-called interface');
     }
     this.checkBindingsUnchanged(sim);
+    this.refreshTraceGate(sim);
     // COMMIT
     for (const comp of sim.comps) {
       if (comp.desc.auto_commit_symbol) {
@@ -977,6 +988,7 @@ export class RatchetHost {
   tickReset(sim) {
     if (!sim.schedule) throw new Error('Sim::tick_reset before elaborate()');
     this.checkBindingsUnchanged(sim);
+    this.refreshTraceGate(sim);
     for (const comp of sim.comps) {
       for (const pr of comp.desc.probes) {
         if (pr.clear_force_symbol) {
@@ -1017,7 +1029,10 @@ export class RatchetHost {
     if (sim.trace) {
       throw new Error('trace_fst: a trace is already active; trace_finish() first');
     }
-    if (!sim.schedule) throw new Error('trace_fst before elaborate()');
+    if (!sim.schedule) {
+      throw new Error(
+        'trace_fst before elaborate(); elaborate first so bindings are known');
+    }
     const layout = this.traceLayout(sim);
     const writer = new FstWriter(path, layout.defs, {
       ...opts, startTime: sim.cycle, scopeComponent: layout.scopeComponent,
@@ -1129,23 +1144,91 @@ export class RatchetHost {
   }
 
   installTraceHooks(sim, layout) {
-    // Raw trace hook words are table indices of host
-    // functions — but compiled dispatch call_indirects
-    // through __cl_table, which only holds wasm
-    // functions. The host therefore cannot install JS
-    // hooks; interface call/arg/ret capture is done by
-    // sampling rdy + last-call state the host records
-    // in bind records... (see traceSample: call strobe
-    // and arg/ret leaves need the capture the typed
-    // wrapper performs).
-    //
-    // Instead the frontend emits trace hook trampolines
-    // as wasm functions when available; until then the
-    // host records captures through a wasm-side hook
-    // buffer if the module exports one.
-    this.traceHookBuffer = this.exports?.__cl_trace_hook_buffer ?? null;
+    // Install the compiled trace capture hooks
+    // (__cl_trace_pre/post, batch 12c) into every cell
+    // bound to each interface target. Capture ctx
+    // (host-owned u64 words): gate, fired, arg_buf,
+    // ret_buf. Arg/ret buffers sized from the binding
+    // entry arg_size/ret_size words.
+    const pre = this.fnIndex('__cl_trace_pre');
+    const post = this.fnIndex('__cl_trace_post');
+    for (const iface of layout.interfaces) {
+      const entry0 = iface.cells[0] + ENTRY_OFFSET;
+      const argSize = this.readU64(entry0 + 72);
+      const retSize = this.readU64(entry0 + 80);
+      const ctx = this.alloc(32, 8);
+      const argBuf = this.alloc(Math.max(argSize, 1), 8);
+      const retBuf = this.alloc(Math.max(retSize, 1), 8);
+      this.writeU64(ctx + 16, argBuf);
+      this.writeU64(ctx + 24, retBuf);
+      iface.capture.ctx = ctx;
+      iface.capture.arg = argSize > 0 ? argBuf : null;
+      iface.capture.ret = retSize > 0 ? retBuf : null;
+      iface.capture.fired = false;
+      // x-fill until first capture (typed capture starts
+      // as x leaves; leaf sampling over 0x78 bytes would
+      // not read as x, so track captured-ness separately).
+      iface.capture.captured = false;
+      for (const cell of iface.cells) {
+        const entry = cell + ENTRY_OFFSET;
+        this.writeU64(entry + 88, ctx);
+        this.writeU64(entry + 96, pre);
+        this.writeU64(entry + 104, post);
+      }
+    }
+    this.refreshTraceGate(sim);
+  }
+
+  uninstallTraceHooks(sim, layout) {
+    for (const iface of layout.interfaces) {
+      if (iface.capture.ctx) this.writeU64(iface.capture.ctx, 0);
+      for (const cell of iface.cells) {
+        const entry = cell + ENTRY_OFFSET;
+        // Only clear words still pointing at our ctx (a
+        // rebind during trace would have rewritten the
+        // whole entry; checkBindingsUnchanged faults on
+        // that at the next tick).
+        if (this.readU64(entry + 88) === iface.capture.ctx) {
+          this.writeU64(entry + 88, 0);
+          this.writeU64(entry + 96, 0);
+          this.writeU64(entry + 104, 0);
+        }
+      }
+    }
     void sim;
-    void layout;
+  }
+
+  refreshTraceGate(sim) {
+    if (!sim.trace) return;
+    const on = !sim.trace.error && this.traceEffective(sim, sim.cycle);
+    for (const iface of sim.trace.layout.interfaces) {
+      if (iface.capture.ctx) {
+        this.writeU64(iface.capture.ctx, on ? 1 : 0);
+      }
+    }
+  }
+
+  traceEnable(sim, on) {
+    sim.traceGate = !!on;
+    this.refreshTraceGate(sim);
+  }
+
+  traceSetRanges(sim, ranges) {
+    const rs = ranges.map(([a, b]) => {
+      if (!(a < b)) {
+        throw new Error(
+          `trace_range: start_cycle ${a} must be < stop_cycle ${b} (window is [start, stop); use trace_range_clear() for unrestricted)`);
+      }
+      return [a, b];
+    }).sort((x, y) => x[0] - y[0]);
+    const merged = [];
+    for (const [a, b] of rs) {
+      const last = merged[merged.length - 1];
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+      else merged.push([a, b]);
+    }
+    sim.traceRanges = merged;
+    this.refreshTraceGate(sim);
   }
 
   traceSample(sim, cycle) {
@@ -1170,6 +1253,7 @@ export class RatchetHost {
       trace.samples += 1;
     } catch (e) {
       trace.error = e.message;
+      this.refreshTraceGate(sim);
     }
   }
 
@@ -1194,11 +1278,11 @@ export class RatchetHost {
     // Arg/ret leaves retain the last captured values
     // (x until the first captured call).
     for (const leaf of md.arg_leaves) {
-      values.push(cap.arg !== null
+      values.push(cap.captured && cap.arg !== null
         ? leafValue(this, leaf, cap.arg) : leafX(leaf.width));
     }
     for (const leaf of md.ret_leaves) {
-      values.push(cap.ret !== null
+      values.push(cap.captured && cap.ret !== null
         ? leafValue(this, leaf, cap.ret) : leafX(leaf.width));
     }
     if (md.latency) {
@@ -1225,6 +1309,7 @@ export class RatchetHost {
     const cap = iface.capture;
     if (!cap.ctx) return;
     cap.fired = this.readU64(cap.ctx + 8) !== 0;
+    if (cap.fired) cap.captured = true;
   }
 
   traceEffective(sim, cycle) {
@@ -1237,6 +1322,7 @@ export class RatchetHost {
     if (!sim.trace) return;
     const trace = sim.trace;
     sim.trace = null;
+    this.uninstallTraceHooks(sim, trace.layout);
     trace.writer.finish();
     if (trace.error) throw new Error(trace.error);
   }
@@ -1304,10 +1390,22 @@ function expandSectionDefs(sec, counts, compPath, defs) {
 function sampleSection(host, comp, sec, counts, values) {
   const dims = sec.repeats.length;
   const indices = new Array(dims).fill(0);
+  // Presence (raw_section_sample): vec shrink x-fills
+  // the tail past the live length; batch entries past
+  // the written word are x.
+  let presentLimit = Infinity;
+  if (sec.repeat_kind === 2) {
+    presentLimit = host.readU64(comp.instance + sec.base_offset + 16);
+  } else if (sec.repeat_kind === 3) {
+    presentLimit = host.readU64(comp.instance + sec.aux_offset);
+  }
   const walk = (d, base) => {
     if (d === dims) {
+      const present = (indices[0] ?? 0) < presentLimit;
       for (const leaf of sec.leaves) {
-        values.push(leafValue(host, leaf, base, sec, indices));
+        values.push(present
+          ? leafValue(host, leaf, base)
+          : leafX(leaf.width));
       }
       return;
     }

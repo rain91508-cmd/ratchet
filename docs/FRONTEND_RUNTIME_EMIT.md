@@ -2414,6 +2414,53 @@ host, stub descriptor statics + generic shims for the
 rustc-linked path, typed fallback arms for
 interfaces/declared binds/uncovered layouts.
 
+### 12c: FST trace in the JS host (implemented)
+
+- Frontend always emits `__cl_trace_pre` /
+  `__cl_trace_post` synthetic functions (pure-function
+  machinery, native objects and wasm alike): dispatch
+  hook ABI `pre(ctx, entry, arg) -> state`,
+  `post(ctx, entry, state, ret)`. Capture ctx is
+  host-owned u64 words `{gate, fired, arg_buf, ret_buf}`;
+  pre copies `arg_size` (entry+72) bytes and sets fired
+  when gate is on, post copies `ret_size` (entry+80).
+  This is the wasm-side capture the typed
+  `install_trace` wrapper performs; JS cannot install
+  callbacks into `__cl_table`.
+- Host `startTrace` builds the typed trace layout from
+  descriptors (field sections with vec counts frozen at
+  trace start, vec-shrink/batch presence x-fill;
+  interfaces = distinct bound targets sorted by
+  (comp, method, index), scope = target path +
+  `method[index]`, rdy/call/arg/ret/resp_valid/resp
+  leaves), installs hooks on every cell bound to each
+  target, and mirrors the capture gate at tick/reset
+  start and on `traceEnable`/`traceSetRanges` changes.
+  Arg/ret leaves retain last captured values (x until
+  first capture); rdy guard faults dump x.
+- `fst.mjs` `FstWriter` is a faithful port of
+  fst-writer 0.3.2 as driven by
+  `trace_fst_filtered_inner`/`trace_sample`: header,
+  scope-sorted hierarchy (LZ4 via a port of lz4_flex
+  0.13.2 block compression), geometry, SignalBuffer
+  frame/dedup semantics, per-signal LZ4 value-change
+  sections, flush after 1024 samples or >8 MiB
+  buffered, header counts/end-time patched at finish.
+
+Verified 2026-12-29 on Nova rv64ui-p-jal (599 cycles,
+202,654 signals, 32,168 scopes): host FST 9,282,528 B
+vs rustc `nova_run --fst` 9,282,534 B; byte-identical
+except the header date string and the zlib time-table
+encoding (Node zlib level 3, 17 B, vs miniz_oxide
+level 3, 23 B; decompressed tables identical, section
+length differs accordingly). Header/hierarchy/geometry
+and all per-signal value-change data are byte-identical.
+Host run with trace ~69 s under Node liftoff (sampling
+202k leaves/cycle in JS dominates; typed release
+baseline 33 s). Remaining rustc: native C/ld host,
+stub statics/shims for the rustc-linked path,
+interface/declared-bind descriptor forms.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
