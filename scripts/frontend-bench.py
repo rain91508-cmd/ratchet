@@ -187,6 +187,100 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], nested_pat_out, env)
             print(f"verify nested-pat: check+objects+cargo test ok ({dt:.3f}s)")
 
+            # Derived-rdy fixture (batch 5b): compiled
+            # __cl_RdyCL___cl_rdy_* must agree with the
+            # derive-generated typed __cl_rdy_* over
+            # slot/batch/family/helper states. Objects must
+            # exist (compiled, not rdy_fallbacks).
+            rdy_out = tmp / "rdy"
+            rdy_fixture = root / "frontend/ratchet-frontend/fixtures/rdy.rs"
+            run([str(binary), "emit", str(rdy_fixture), str(rdy_out)], root, env)
+            for obj in (
+                "model_rdy_RdyCL_enq.o",
+                "model_rdy_RdyCL_enq_batch.o",
+                "model_rdy_RdyCL_enq_lane.o",
+                "model_rdy_RdyCL_enq_aux.o",
+            ):
+                if not (rdy_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: rdy object {obj} missing "
+                        "(derived rdy fell back)"
+                    )
+            (rdy_out / "tests").mkdir(exist_ok=True)
+            (rdy_out / "tests" / "rdy_diff.rs").write_text(
+                """
+use retire_m0::RdyCL;
+extern "C" {
+    fn __cl_RdyCL___cl_rdy_enq(s: *const u8, out: *mut u8, desc: *const u8) -> i32;
+    fn __cl_RdyCL___cl_rdy_enq_batch(s: *const u8, out: *mut u8, desc: *const u8) -> i32;
+    fn __cl_RdyCL___cl_rdy_enq_lane(s: *const u8, idx: *const u8, out: *mut u8, desc: *const u8) -> i32;
+    fn __cl_RdyCL___cl_rdy_enq_aux(s: *const u8, out: *mut u8, desc: *const u8) -> i32;
+}
+fn desc() -> *const u8 {
+    &retire_m0::__CL_LAYOUTS as *const retire_m0::Layouts as *const u8
+}
+fn call(f: unsafe extern "C" fn(*const u8, *mut u8, *const u8) -> i32, c: &RdyCL) -> bool {
+    let mut out = false;
+    let code = unsafe { f(c as *const RdyCL as *const u8, &mut out as *mut bool as *mut u8, desc()) };
+    assert_eq!(code, 0);
+    out
+}
+#[test]
+fn compiled_rdy_matches_typed() {
+    let mut c = RdyCL::cl_new();
+    for count in [0u32, 9, 10, 11] {
+        c.count = count;
+        assert_eq!(call(__cl_RdyCL___cl_rdy_enq, &c), c.__cl_rdy_enq(), "enq count={count}");
+    }
+    c.count = 0;
+    c.req.set(1);
+    assert_eq!(call(__cl_RdyCL___cl_rdy_enq, &c), c.__cl_rdy_enq());
+    assert!(!c.__cl_rdy_enq());
+    let _ = c.req.consume();
+    assert_eq!(call(__cl_RdyCL___cl_rdy_enq, &c), c.__cl_rdy_enq());
+    assert!(c.__cl_rdy_enq());
+    for n in 0..=4u32 {
+        assert_eq!(call(__cl_RdyCL___cl_rdy_enq_batch, &c), c.__cl_rdy_enq_batch(), "batch len={n}");
+        if n < 4 { c.batch.push(n); }
+    }
+    assert!(!c.__cl_rdy_enq_batch());
+    for idx in 0..3usize {
+        let mut out = false;
+        let code = unsafe {
+            __cl_RdyCL___cl_rdy_enq_lane(
+                &c as *const RdyCL as *const u8,
+                &idx as *const usize as *const u8,
+                &mut out as *mut bool as *mut u8,
+                desc(),
+            )
+        };
+        assert_eq!(code, 0);
+        assert_eq!(out, c.__cl_rdy_enq_lane(idx), "lane {idx}");
+    }
+    c.lanes[1].set(7);
+    let idx = 1usize;
+    let mut out = true;
+    let code = unsafe {
+        __cl_RdyCL___cl_rdy_enq_lane(
+            &c as *const RdyCL as *const u8,
+            &idx as *const usize as *const u8,
+            &mut out as *mut bool as *mut u8,
+            desc(),
+        )
+    };
+    assert_eq!(code, 0);
+    assert_eq!(out, c.__cl_rdy_enq_lane(1));
+    assert!(!out);
+    assert_eq!(call(__cl_RdyCL___cl_rdy_enq_aux, &c), c.__cl_rdy_enq_aux());
+    c.aux.set(3);
+    assert_eq!(call(__cl_RdyCL___cl_rdy_enq_aux, &c), c.__cl_rdy_enq_aux());
+    assert!(!c.__cl_rdy_enq_aux());
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q", "--test", "rdy_diff"], rdy_out, env)
+            print(f"verify rdy: compiled vs typed rdy differential ok ({dt:.3f}s)")
+
             # Fault-code collision auto-salt fixture: forced
             # unsalted collisions must resolve by salting
             # only the colliding entries, fault table exact,

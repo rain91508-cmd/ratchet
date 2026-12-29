@@ -105,6 +105,27 @@ pub struct ActionDef {
     pub sig: syn::Signature,
     pub line: usize,
     pub col: usize,
+    /// `#[callee(rdy = expr)]` guard expression, when declared
+    /// (batch 5b: frontend owns summary derivation and
+    /// derived-`rdy` compilation).
+    pub guard: Option<syn::Expr>,
+    /// Derived body summary (§4), from ratchet-derive's
+    /// Deriver over the materialized body. Helper calls stay
+    /// unresolved descriptor paths; resolution happens at
+    /// rdy/Sim emission from current helper bodies.
+    pub summary: ratchet_derive::DerivedSummary,
+    /// Derived guard summary (empty when no guard; latency
+    /// carries the synthetic state-field read).
+    pub guard_summary: ratchet_derive::DerivedSummary,
+    /// Declared visibility: `bypass` / `pipe` (latency: pipe).
+    pub callee_vis: Option<String>,
+    pub family: bool,
+    /// `#[latency(N, pipelined|multicycle)]` contract.
+    pub latency: Option<(u32, String)>,
+    /// Summary derivation error, when the Deriver rejected
+    /// the body/guard (the stub derive expansion reports the
+    /// same error; summaries are then default/empty).
+    pub summary_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +144,10 @@ pub struct ComponentDef {
     pub const_param_types: Vec<(String, Ty)>,
     pub const_args: Vec<(String, Ty, i128)>,
     pub type_args: Vec<(String, Ty)>,
+    /// Every method in the cl_impl with its kind string
+    /// (callee/once/commit/latency/pure), for summary
+    /// re-derivation when a body changes under resident reuse.
+    pub method_kinds: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2583,9 +2608,11 @@ fn refresh_model_bodies(
     // Mutation pass.
     for comp in model.components.values_mut() {
         let container = container_of(&comp.name);
+        let method_kinds = comp.method_kinds.clone();
         for a in &mut comp.actions {
             if a.body_info.is_some() {
                 let pos = a.sig.ident.span().start();
+                let old_hash = a.body_info.as_ref().map(|i| i.hash);
                 a.body_info = lookup_new_body(
                     new_bodies,
                     &container,
@@ -2594,6 +2621,55 @@ fn refresh_model_bodies(
                     pos.column,
                 );
                 a.body.stmts.clear();
+                // Batch 5b: a body edit under resident reuse
+                // re-derives the action summary (guard/family
+                // are header data, unchanged by construction).
+                let new_hash = a.body_info.as_ref().map(|i| i.hash);
+                if new_hash != old_hash && a.kind != ActionKind::Probe {
+                    let kind_str = match a.kind {
+                        ActionKind::Callee => "callee",
+                        ActionKind::Once => "once",
+                        ActionKind::Commit => "commit",
+                        ActionKind::Latency => "latency",
+                        ActionKind::Probe => "pure",
+                    };
+                    let family_param = if a.family {
+                        a.args.first().map(|(n, _)| n.clone())
+                    } else {
+                        None
+                    };
+                    let body = a
+                        .body_info
+                        .as_ref()
+                        .and_then(|i| i.materialize().ok());
+                    match body {
+                        Some(body) => {
+                            match ratchet_derive::derive_action_summary(
+                                &a.name,
+                                kind_str,
+                                a.guard.as_ref(),
+                                family_param.as_deref(),
+                                &body,
+                                &method_kinds,
+                            ) {
+                                Ok((summary, guard_summary)) => {
+                                    a.summary = summary;
+                                    a.guard_summary = guard_summary;
+                                    a.summary_error = None;
+                                }
+                                Err(e) => {
+                                    a.summary = Default::default();
+                                    a.guard_summary = Default::default();
+                                    a.summary_error = Some(e.to_string());
+                                }
+                            }
+                        }
+                        None => {
+                            a.summary_error =
+                                Some("summary re-derivation: body unavailable".to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -3749,7 +3825,65 @@ fn parse_model_inner(
                     sig: f.sig.clone(),
                     line: pos.line,
                     col: pos.column + 1,
+                    guard: None,
+                    summary: Default::default(),
+                    guard_summary: Default::default(),
+                    callee_vis: None,
+                    family: false,
+                    latency: None,
+                    summary_error: None,
                 });
+            }
+        }
+        // Batch 5b: derive guard/summary per action with
+        // ratchet-derive's Deriver over materialized bodies
+        // (pure-method bodies stay blank: only their kind is
+        // consulted). Derivation failure is recorded per
+        // action, not fatal here: stub derive expansion
+        // reports the same error when it runs.
+        let mut method_kinds: Vec<(String, String)> = Vec::new();
+        if let Some(imp) = comp_impl {
+            let mut synth_imp = imp.clone();
+            for ii in &mut synth_imp.items {
+                let syn::ImplItem::Fn(f) = ii else { continue };
+                let kind_str = match parse_action_kind(&f.attrs) {
+                    Some(ActionKind::Callee) => "callee",
+                    Some(ActionKind::Once) => "once",
+                    Some(ActionKind::Commit) => "commit",
+                    Some(ActionKind::Latency) => "latency",
+                    _ => "pure",
+                };
+                method_kinds.push((f.sig.ident.to_string(), kind_str.to_string()));
+                if kind_str != "pure" && f.block.stmts.is_empty() {
+                    let pos = f.sig.ident.span().start();
+                    if let Some(info) =
+                        body_ctx.lookup(name, &f.sig.ident.to_string(), pos.line, pos.column)
+                    {
+                        if let Ok(block) = info.materialize() {
+                            f.block = block;
+                        }
+                    }
+                }
+            }
+            match ratchet_derive::derive_impl_summaries(&synth_imp) {
+                Ok(summaries) => {
+                    for a in &mut actions {
+                        if let Some(sm) = summaries.iter().find(|x| x.name == a.name) {
+                            a.guard = sm.guard.clone();
+                            a.summary = sm.summary.clone();
+                            a.guard_summary = sm.guard_summary.clone();
+                            a.callee_vis = sm.vis.clone();
+                            a.family = sm.family;
+                            a.latency = sm.latency.clone();
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for a in &mut actions {
+                        a.summary_error = Some(msg.clone());
+                    }
+                }
             }
         }
         let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
@@ -3779,6 +3913,13 @@ fn parse_model_inner(
                         sig,
                         line: pos.line,
                         col: pos.column + 1,
+                        guard: None,
+                        summary: Default::default(),
+                        guard_summary: Default::default(),
+                        callee_vis: None,
+                        family: false,
+                        latency: None,
+                        summary_error: None,
                     });
                 } else if let Some(target) = &f.probe_target {
                     let parsed = match target {
@@ -3866,6 +4007,13 @@ fn parse_model_inner(
                                     sig,
                                     line: pos.line,
                                     col: pos.column + 1,
+                                    guard: None,
+                                    summary: Default::default(),
+                                    guard_summary: Default::default(),
+                                    callee_vis: None,
+                                    family: false,
+                                    latency: None,
+                                    summary_error: None,
                                 });
                                 continue;
                             }
@@ -3916,6 +4064,13 @@ fn parse_model_inner(
                         sig,
                         line: pos.line,
                         col: pos.column + 1,
+                        guard: None,
+                        summary: Default::default(),
+                        guard_summary: Default::default(),
+                        callee_vis: None,
+                        family: false,
+                        latency: None,
+                        summary_error: None,
                     });
                 }
             }
@@ -3944,6 +4099,7 @@ fn parse_model_inner(
                 const_param_types,
                 const_args: Vec::new(),
                 type_args: Vec::new(),
+                method_kinds,
             },
         );
     }
@@ -4046,6 +4202,13 @@ fn parse_model_inner(
                 sig: a.sig.clone(),
                 line: a.line,
                 col: a.col,
+                guard: a.guard.clone(),
+                summary: a.summary.clone(),
+                guard_summary: a.guard_summary.clone(),
+                callee_vis: a.callee_vis.clone(),
+                family: a.family,
+                latency: a.latency.clone(),
+                summary_error: a.summary_error.clone(),
             })
             .collect();
         let mut arg_strs: Vec<String> = inst
@@ -4080,6 +4243,7 @@ fn parse_model_inner(
             const_params: Vec::new(),
             const_param_types: Vec::new(),
             const_args: inst.const_args.clone(),
+            method_kinds: gcomp.method_kinds.clone(),
             type_args: gcomp
                 .type_params
                 .iter()

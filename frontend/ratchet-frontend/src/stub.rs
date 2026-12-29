@@ -6693,7 +6693,11 @@ fn layout_known_value(expr: &str) -> Option<u64> {
 /// the runtime without rustc, exported from the model the
 /// frontend already built. Additive to the wasm sidecar;
 /// the native emit can reuse this builder unchanged.
-fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value {
+fn runtime_abi_sidecar(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+) -> serde_json::Value {
     // Const shim symbols, mirroring wrappers_source: a
     // const gets a __cl_const_<name> shim unless it is a
     // scalar with a frontend-known value.
@@ -6864,6 +6868,116 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
             })
         })
         .collect();
+    // Batch 5b: per-action derived summary + guard +
+    // derived-rdy compilation status, the input the arena
+    // binding table / Sim emission will consume.
+    let slot_json = |v: &[ratchet_derive::SummarySlotRef]| -> Vec<serde_json::Value> {
+        v.iter()
+            .map(|r| {
+                let elem = match r.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({"field": r.field, "elem": elem})
+            })
+            .collect()
+    };
+    let summary_json = |sm: &ratchet_derive::DerivedSummary| -> serde_json::Value {
+        serde_json::json!({
+            "valid_tests": slot_json(&sm.valid_tests),
+            "peeks": slot_json(&sm.peeks),
+            "consumed_tests": slot_json(&sm.consumed_tests),
+            "control_tests": slot_json(&sm.control_tests),
+            "batch_pushes": slot_json(&sm.batch_pushes),
+            "batch_checks": sm.batch_checks.iter().map(|b| {
+                let elem = match b.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "field": b.field, "elem": elem,
+                    "initial": b.initial, "segment_max": b.segment_max,
+                })
+            }).collect::<Vec<_>>(),
+            "set_writes": slot_json(&sm.set_writes),
+            "consume_writes": slot_json(&sm.consume_writes),
+            "payload_writes": slot_json(&sm.payload_writes),
+            "takes": slot_json(&sm.takes),
+            "gets": slot_json(&sm.gets),
+            "field_reads": sm.field_reads,
+            "const_reads": sm.const_reads,
+            "field_writes": sm.field_writes,
+            "helper_mut": sm.helper_mut,
+            "helper_ref": sm.helper_ref,
+            "helper_calls": sm.helper_calls.iter().map(|h| {
+                let elem = match h.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "field": h.field, "elem": elem, "descriptor": h.descriptor,
+                })
+            }).collect::<Vec<_>>(),
+            "calls": sm.calls.iter().map(|c| {
+                let elem = match c.elem {
+                    ratchet_derive::SummaryElem::Whole => serde_json::json!("whole"),
+                    ratchet_derive::SummaryElem::Index(i) => serde_json::json!({"index": i}),
+                    ratchet_derive::SummaryElem::Family => serde_json::json!("family"),
+                };
+                serde_json::json!({
+                    "caller_field": c.caller_field, "elem": elem, "form": c.form,
+                })
+            }).collect::<Vec<_>>(),
+            "consume_before_set": slot_json(&sm.consume_before_set),
+            "ghost_updates": sm.ghost_updates,
+        })
+    };
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for a in &comp.actions {
+            let key = format!("{}::{}", comp.name, a.name);
+            actions.push(serde_json::json!({
+                "comp": comp.name,
+                "name": a.name,
+                "kind": format!("{:?}", a.kind).to_lowercase(),
+                "args": a.args.iter().map(|(n, t)| {
+                    serde_json::json!({"name": n, "ty_key": t.key()})
+                }).collect::<Vec<_>>(),
+                "ret_key": a.ret.key(),
+                "guard": a.guard.as_ref().map(|g| {
+                    quote::ToTokens::to_token_stream(g).to_string()
+                }),
+                "vis": a.callee_vis,
+                "family": a.family,
+                "latency": a.latency.as_ref().map(|(c, v)| {
+                    serde_json::json!({"cycles": c, "variant": v})
+                }),
+                "summary": summary_json(&a.summary),
+                "guard_summary": summary_json(&a.guard_summary),
+                "summary_error": a.summary_error,
+                "rdy_symbol": if a.kind == crate::model::ActionKind::Callee {
+                    Some(format!("__cl_{}___cl_rdy_{}", comp.name, a.name))
+                } else {
+                    None
+                },
+                "rdy_compiled": cg.rdy_compiled.contains(&key),
+                "rdy_fallback": cg.rdy_fallbacks.get(&key),
+            }));
+        }
+    }
+    let action_summary = serde_json::json!({
+        "actions": actions.len(),
+        "callees": actions.iter().filter(|a| a["kind"] == "callee").count(),
+        "summary_errors": actions.iter().filter(|a| !a["summary_error"].is_null()).count(),
+        "rdy_compiled": cg.rdy_compiled.len(),
+        "rdy_fallbacks": cg.rdy_fallbacks.len(),
+    });
     serde_json::json!({
         "abi": {
             "desc_word_bits": 64,
@@ -6885,6 +6999,8 @@ fn runtime_abi_sidecar(model: &Model, layouts: &LayoutPlan) -> serde_json::Value
         "enums": enums,
         "structs": structs,
         "consts": consts,
+        "actions": actions,
+        "action_summary": action_summary,
     })
 }
 
@@ -6943,7 +7059,7 @@ pub fn emit_wasm(model_paths: &[&Path], out: &Path, tree: bool, tb: bool) -> Res
             serde_json::json!({"name": n, "params": p, "returns": r, "class": class, "op": op})
         }).collect::<Vec<_>>(),
         "import_classes": import_classes,
-        "runtime": runtime_abi_sidecar(&model, &layouts),
+        "runtime": runtime_abi_sidecar(&model, &layouts, &cg),
         "layouts": layout_keys,
         "faults": cg.faults.iter().map(|(c, m)| serde_json::json!([c, m])).collect::<Vec<_>>(),
         "fallbacks": fallbacks.iter().map(|(n, e)| serde_json::json!({"name": n, "error": e})).collect::<Vec<_>>(),
@@ -10706,6 +10822,263 @@ fn nested_variant_patterns_guarded_by_outer_variant() {
         );
     }
     s
+}
+
+
+/// Batch 5b differential: frontend-derived action
+/// summaries/guards (model ActionDef) vs the derive
+/// expansion's registration tokens, for every supported
+/// cl_impl in the model. Latency registrations build their
+/// summary in a variable (derived + synthetic state field),
+/// so they are counted but not token-compared here; the
+/// synthetic-field rule is unit-checked in ratchet-derive.
+pub fn summary_differential(
+    paths: &[&Path],
+    tree: bool,
+    tb: bool,
+) -> Result<String, String> {
+    let cache_dir = std::env::temp_dir().join("ratchet-frontend-wasm-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let model = crate::model::parse_model_cached(paths, tree, tb, &cache_dir)?;
+    let model = if model.body_lookup_failed {
+        crate::model::parse_model_full_cached(paths, tree, tb, &cache_dir)?
+    } else {
+        model
+    };
+    use syn::visit::Visit;
+    struct RegCalls {
+        // (method, name, summary_tokens, guard_tokens, vis_tokens, family)
+        calls: Vec<(String, String, String, Option<String>, Option<String>, Option<bool>)>,
+        guards: std::collections::BTreeMap<String, String>,
+    }
+    impl<'ast> Visit<'ast> for RegCalls {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let method = node.method.to_string();
+            if (method == "action" || method == "method")
+                && matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident("reg"))
+            {
+                let args: Vec<&syn::Expr> = node.args.iter().collect();
+                let name = match args.get(1) {
+                    Some(syn::Expr::Lit(l)) => match &l.lit {
+                        syn::Lit::Str(s) => Some(s.value()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let tok = |e: Option<&&syn::Expr>| {
+                        e.map(|e| e.to_token_stream().to_string())
+                    };
+                    if method == "action" {
+                        self.calls.push((
+                            method,
+                            name,
+                            tok(args.get(3)).unwrap_or_default(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    } else {
+                        let family = match args.get(5) {
+                            Some(syn::Expr::Lit(l)) => match &l.lit {
+                                syn::Lit::Bool(b) => Some(b.value),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        self.calls.push((
+                            method,
+                            name,
+                            tok(args.get(2)).unwrap_or_default(),
+                            tok(args.get(3)),
+                            tok(args.get(4)),
+                            family,
+                        ));
+                    }
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let name = node.sig.ident.to_string();
+            if let Some(action) = name.strip_prefix("__cl_guard_") {
+                // Body: descriptor/check ref stmts, then the
+                // guard expression as the tail.
+                // Guard fn body is `{ refs; guard }` (refs =
+                // descriptor/check `let _ = ...;` stmts), or
+                // the bare guard/`true`. A block guard stays
+                // a block: unwrap only the refs wrapper.
+                let stmts = &node.block.stmts;
+                let tail = match stmts.last() {
+                    Some(syn::Stmt::Expr(syn::Expr::Block(b), _))
+                        if stmts.len() == 1 =>
+                    {
+                        b.block.stmts.last().map(|s| match s {
+                            syn::Stmt::Expr(e, _) => {
+                                e.to_token_stream().to_string()
+                            }
+                            other => other.to_token_stream().to_string(),
+                        })
+                    }
+                    Some(syn::Stmt::Expr(e, _)) => {
+                        Some(e.to_token_stream().to_string())
+                    }
+                    Some(other) => Some(other.to_token_stream().to_string()),
+                    None => None,
+                };
+                if let Some(tail) = tail {
+                    self.guards.insert(action.to_string(), tail);
+                }
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+    }
+    let mut compared = 0usize;
+    let mut latency_skipped = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+    for imp in &model.cl_impls {
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        let Some(comp) = model.components.get(&comp_name) else {
+            continue;
+        };
+        // Materialize bodies for the derive expansion.
+        let mut imp2 = imp.clone();
+        imp2.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_impl")
+                .unwrap_or(false)
+        });
+        for ii in &mut imp2.items {
+            let syn::ImplItem::Fn(f) = ii else { continue };
+            if !f.block.stmts.is_empty() {
+                continue;
+            }
+            let pos = f.sig.ident.span().start();
+            let key = (f.sig.ident.to_string(), pos.line, pos.column);
+            if let Some(entries) = model.bodies.get(&key) {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.container == comp_name)
+                    .or_else(|| entries.first());
+                if let Some(entry) = entry {
+                    if let Ok(block) = entry.info.materialize() {
+                        f.block = block;
+                    }
+                }
+            }
+        }
+        let expanded = match ratchet_derive::expand_impl(&imp2) {
+            Ok(ts) => ts,
+            Err(e) => {
+                // Agreement if the frontend recorded the
+                // same derivation failure.
+                if comp.actions.iter().all(|a| a.summary_error.is_some()) {
+                    continue;
+                }
+                mismatches.push(format!("{comp_name}: derive expansion failed: {e}"));
+                continue;
+            }
+        };
+        let file: syn::File = syn::parse2(expanded)
+            .map_err(|e| format!("{comp_name}: parse expanded impl: {e}"))?;
+        let mut reg = RegCalls { calls: Vec::new(), guards: Default::default() };
+        reg.visit_file(&file);
+        for (method, name, summary_tok, guard_tok, vis_tok, family) in &reg.calls {
+            let Some(action) = comp.actions.iter().find(|a| &a.name == name) else {
+                mismatches.push(format!("{comp_name}::{name}: no frontend action"));
+                continue;
+            };
+            if action.kind == crate::model::ActionKind::Latency {
+                latency_skipped += 1;
+                continue;
+            }
+            compared += 1;
+            if let Some(e) = &action.summary_error {
+                mismatches.push(format!("{comp_name}::{name}: frontend summary_error: {e}"));
+                continue;
+            }
+            let want = action.summary.summary_tokens().to_string();
+            if &want != summary_tok {
+                mismatches.push(format!(
+                    "{comp_name}::{name}: summary mismatch\n  frontend: {want}\n  derive:   {summary_tok}"
+                ));
+            }
+            if method == "method" {
+                // No guard: derive registers Summary::new()
+                // directly instead of the block form.
+                let want_guard = if action.guard.is_none() {
+                    ":: ratchet :: Summary :: new ()".to_string()
+                } else {
+                    action.guard_summary.summary_tokens().to_string()
+                };
+                if guard_tok.as_deref() != Some(want_guard.as_str()) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: guard summary mismatch\n  frontend: {want_guard}\n  derive:   {}",
+                        guard_tok.as_deref().unwrap_or("<none>")
+                    ));
+                }
+                let want_vis = match &action.callee_vis {
+                    Some(v) if v == "bypass" => {
+                        ":: std :: option :: Option :: Some (:: ratchet :: Vis :: Bypass)"
+                            .to_string()
+                    }
+                    Some(_) => {
+                        ":: std :: option :: Option :: Some (:: ratchet :: Vis :: Pipe)"
+                            .to_string()
+                    }
+                    None => ":: std :: option :: Option :: None".to_string(),
+                };
+                if vis_tok.as_deref() != Some(want_vis.as_str()) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: vis mismatch frontend={want_vis} derive={}",
+                        vis_tok.as_deref().unwrap_or("<none>")
+                    ));
+                }
+                if *family != Some(action.family) {
+                    mismatches.push(format!(
+                        "{comp_name}::{name}: family mismatch frontend={} derive={family:?}",
+                        action.family
+                    ));
+                }
+                // Guard expression vs __cl_guard_<name> tail.
+                let want_guard_expr = match &action.guard {
+                    Some(g) => g.to_token_stream().to_string(),
+                    None => "true".to_string(),
+                };
+                match reg.guards.get(name) {
+                    Some(got) if got == &want_guard_expr => {}
+                    Some(got) => mismatches.push(format!(
+                        "{comp_name}::{name}: guard expr mismatch\n  frontend: {want_guard_expr}\n  derive:   {got}"
+                    )),
+                    None => mismatches.push(format!(
+                        "{comp_name}::{name}: no derive guard fn"
+                    )),
+                }
+            }
+        }
+    }
+    let mut out = format!(
+        "summary-differential: {compared} actions compared, {latency_skipped} latency skipped, {} mismatches",
+        mismatches.len()
+    );
+    for m in mismatches.iter().take(20) {
+        out.push_str(&format!("\n{m}"));
+    }
+    if mismatches.is_empty() {
+        Ok(out)
+    } else {
+        Err(out)
+    }
 }
 
 #[cfg(test)]

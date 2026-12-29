@@ -228,59 +228,62 @@ impl Derived {
     }
 
     fn summary_tokens(&self) -> TokenStream2 {
-        let mut parts: Vec<TokenStream2> = Vec::new();
-        let slot_vec = |name: &str, v: &[(String, ElemKind)]| -> Vec<TokenStream2> {
-            let field = format_ident!("{}", name);
+        self.to_public().summary_tokens()
+    }
+
+    fn to_public(&self) -> DerivedSummary {
+        let slot = |v: &[(String, ElemKind)]| -> Vec<SummarySlotRef> {
             v.iter()
-                .map(|(f, e)| {
-                    let elem = e.tokens();
-                    quote!(s.#field.push(::ratchet::SlotRef::new(#f, #elem));)
-                })
+                .map(|(f, e)| SummarySlotRef { field: f.clone(), elem: (*e).into() })
                 .collect()
         };
-        parts.extend(slot_vec("valid_tests", &self.valid_tests));
-        parts.extend(slot_vec("peeks", &self.peeks));
-        parts.extend(slot_vec("consumed_tests", &self.consumed_tests));
-        parts.extend(slot_vec("control_tests", &self.control_tests));
-        parts.extend(slot_vec("batch_pushes", &self.batch_pushes));
-        parts.extend(slot_vec("set_writes", &self.set_writes));
-        parts.extend(slot_vec("consume_writes", &self.consume_writes));
-        parts.extend(slot_vec("payload_writes", &self.payload_writes));
-        parts.extend(slot_vec("takes", &self.takes));
-        parts.extend(slot_vec("gets", &self.gets));
-        parts.extend(slot_vec("consume_before_set", &self.consume_before_set));
-        for (name, v) in [
-            ("const_reads", &self.const_reads),
-            ("field_reads", &self.field_reads),
-            ("field_writes", &self.field_writes),
-            ("helper_mut", &self.helper_mut),
-            ("helper_ref", &self.helper_ref),
-        ] {
-            let field = format_ident!("{}", name);
-            for f in v {
-                parts.push(quote!(s.#field.push(#f.to_string());));
-            }
+        DerivedSummary {
+            valid_tests: slot(&self.valid_tests),
+            peeks: slot(&self.peeks),
+            consumed_tests: slot(&self.consumed_tests),
+            control_tests: slot(&self.control_tests),
+            batch_pushes: slot(&self.batch_pushes),
+            batch_checks: self
+                .batch_checks
+                .iter()
+                .map(|(f, e, i, m)| SummaryBatchCheck {
+                    field: f.clone(),
+                    elem: (*e).into(),
+                    initial: *i,
+                    segment_max: *m,
+                })
+                .collect(),
+            set_writes: slot(&self.set_writes),
+            consume_writes: slot(&self.consume_writes),
+            payload_writes: slot(&self.payload_writes),
+            takes: slot(&self.takes),
+            gets: slot(&self.gets),
+            field_reads: self.field_reads.clone(),
+            const_reads: self.const_reads.clone(),
+            field_writes: self.field_writes.clone(),
+            helper_mut: self.helper_mut.clone(),
+            helper_ref: self.helper_ref.clone(),
+            helper_calls: self
+                .helper_calls
+                .iter()
+                .map(|(f, e, d)| SummaryHelperCall {
+                    field: f.clone(),
+                    elem: (*e).into(),
+                    descriptor: d.to_string(),
+                })
+                .collect(),
+            calls: self
+                .calls
+                .iter()
+                .map(|(f, e, form)| SummaryCallSite {
+                    caller_field: f.clone(),
+                    elem: (*e).into(),
+                    form: form.to_string(),
+                })
+                .collect(),
+            consume_before_set: slot(&self.consume_before_set),
+            ghost_updates: self.ghost_updates.clone(),
         }
-        for (f, e, desc) in &self.helper_calls {
-            let elem = e.tokens();
-            parts.push(quote!(#desc(&mut s, #f, #elem);));
-        }
-        for (f, e, form) in &self.calls {
-            let elem = e.tokens();
-            let form_ident = format_ident!("{}", form);
-            parts.push(quote!(
-                s.calls.push(::ratchet::CallSite {
-                    caller_field: #f.to_string(),
-                    elem: #elem,
-                    form: ::ratchet::CallForm::#form_ident,
-                });
-            ));
-        }
-        quote!({
-            let mut s = ::ratchet::Summary::new();
-            #(#parts)*
-            s
-        })
     }
 
     /// Statements referencing every checked-helper descriptor the
@@ -310,6 +313,393 @@ impl Derived {
             || !self.calls.is_empty()
             || !self.helper_calls.is_empty()
     }
+}
+
+/// Structured derived summary (§4), the public form of the
+/// macro-internal `Derived`: what registration code builds a
+/// `::ratchet::Summary` from, exposed so the frontend can own
+/// summary derivation + derived-`rdy` compilation and, later,
+/// Sim elaborate/schedule/tick emission without rustc
+/// (docs/FRONTEND_RUNTIME_EMIT.md batch 5b/5c). Helper calls
+/// stay unresolved here (descriptor path as written); the
+/// consumer resolves them through `derive_pure_fn_ops`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SummaryElem {
+    Whole,
+    Index(usize),
+    Family,
+}
+
+impl From<ElemKind> for SummaryElem {
+    fn from(e: ElemKind) -> Self {
+        match e {
+            ElemKind::Whole => SummaryElem::Whole,
+            ElemKind::Index(i) => SummaryElem::Index(i),
+            ElemKind::Family => SummaryElem::Family,
+        }
+    }
+}
+
+impl SummaryElem {
+    fn tokens(&self) -> TokenStream2 {
+        match self {
+            SummaryElem::Whole => quote!(::ratchet::Elem::Whole),
+            SummaryElem::Index(i) => quote!(::ratchet::Elem::Index(#i)),
+            SummaryElem::Family => quote!(::ratchet::Elem::Family),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SummarySlotRef {
+    pub field: String,
+    pub elem: SummaryElem,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SummaryBatchCheck {
+    pub field: String,
+    pub elem: SummaryElem,
+    /// Pushes before the first dominating drain (room needed).
+    pub initial: usize,
+    /// Max pushes in any later drain-separated segment
+    /// (capacity needed).
+    pub segment_max: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SummaryHelperCall {
+    pub field: String,
+    pub elem: SummaryElem,
+    /// Summary-descriptor path tokens, e.g.
+    /// `pure :: __cl_summary_fl_commit_step`.
+    pub descriptor: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SummaryCallSite {
+    pub caller_field: String,
+    pub elem: SummaryElem,
+    /// `Call` / `TryCall` / `Rdy` / `RespValid` / `Resp`.
+    pub form: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DerivedSummary {
+    pub valid_tests: Vec<SummarySlotRef>,
+    pub peeks: Vec<SummarySlotRef>,
+    pub consumed_tests: Vec<SummarySlotRef>,
+    pub control_tests: Vec<SummarySlotRef>,
+    pub batch_pushes: Vec<SummarySlotRef>,
+    pub batch_checks: Vec<SummaryBatchCheck>,
+    pub set_writes: Vec<SummarySlotRef>,
+    pub consume_writes: Vec<SummarySlotRef>,
+    pub payload_writes: Vec<SummarySlotRef>,
+    pub takes: Vec<SummarySlotRef>,
+    pub gets: Vec<SummarySlotRef>,
+    pub field_reads: Vec<String>,
+    pub const_reads: Vec<String>,
+    pub field_writes: Vec<String>,
+    pub helper_mut: Vec<String>,
+    pub helper_ref: Vec<String>,
+    pub helper_calls: Vec<SummaryHelperCall>,
+    pub calls: Vec<SummaryCallSite>,
+    pub consume_before_set: Vec<SummarySlotRef>,
+    pub ghost_updates: Vec<String>,
+}
+
+impl DerivedSummary {
+    /// The registration token block building a
+    /// `::ratchet::Summary` from this summary — byte-identical
+    /// to what `expand_impl` emits, so a differential can
+    /// compare frontend summaries against derive output.
+    pub fn summary_tokens(&self) -> TokenStream2 {
+        let mut parts: Vec<TokenStream2> = Vec::new();
+        let slot_vec = |name: &str, v: &[SummarySlotRef]| -> Vec<TokenStream2> {
+            let field = format_ident!("{}", name);
+            v.iter()
+                .map(|r| {
+                    let f = &r.field;
+                    let elem = r.elem.tokens();
+                    quote!(s.#field.push(::ratchet::SlotRef::new(#f, #elem));)
+                })
+                .collect()
+        };
+        parts.extend(slot_vec("valid_tests", &self.valid_tests));
+        parts.extend(slot_vec("peeks", &self.peeks));
+        parts.extend(slot_vec("consumed_tests", &self.consumed_tests));
+        parts.extend(slot_vec("control_tests", &self.control_tests));
+        parts.extend(slot_vec("batch_pushes", &self.batch_pushes));
+        parts.extend(slot_vec("set_writes", &self.set_writes));
+        parts.extend(slot_vec("consume_writes", &self.consume_writes));
+        parts.extend(slot_vec("payload_writes", &self.payload_writes));
+        parts.extend(slot_vec("takes", &self.takes));
+        parts.extend(slot_vec("gets", &self.gets));
+        parts.extend(slot_vec("consume_before_set", &self.consume_before_set));
+        for (name, v) in [
+            ("const_reads", &self.const_reads),
+            ("field_reads", &self.field_reads),
+            ("field_writes", &self.field_writes),
+            ("helper_mut", &self.helper_mut),
+            ("helper_ref", &self.helper_ref),
+        ] {
+            let field = format_ident!("{}", name);
+            for f in v {
+                parts.push(quote!(s.#field.push(#f.to_string());));
+            }
+        }
+        for hc in &self.helper_calls {
+            let f = &hc.field;
+            let elem = hc.elem.tokens();
+            let desc: TokenStream2 = hc
+                .descriptor
+                .parse()
+                .unwrap_or_else(|_| quote!(::ratchet::__cl_missing_descriptor));
+            parts.push(quote!(#desc(&mut s, #f, #elem);));
+        }
+        for c in &self.calls {
+            let f = &c.caller_field;
+            let elem = c.elem.tokens();
+            let form_ident = format_ident!("{}", c.form);
+            parts.push(quote!(
+                s.calls.push(::ratchet::CallSite {
+                    caller_field: #f.to_string(),
+                    elem: #elem,
+                    form: ::ratchet::CallForm::#form_ident,
+                });
+            ));
+        }
+        quote!({
+            let mut s = ::ratchet::Summary::new();
+            #(#parts)*
+            s
+        })
+    }
+}
+
+/// One method's derived registration data: body summary,
+/// guard expression + guard summary, visibility, family and
+/// latency contract. Latency summaries carry the synthetic
+/// `__latency_<name>` state-field write/read exactly as
+/// registration builds them.
+#[derive(Clone)]
+pub struct ActionSummary {
+    pub name: String,
+    /// `callee` / `once` / `commit` / `latency` / `pure`.
+    pub kind: String,
+    pub guard: Option<Expr>,
+    pub summary: DerivedSummary,
+    pub guard_summary: DerivedSummary,
+    /// `bypass` / `pipe` when declared (latency: `pipe`).
+    pub vis: Option<String>,
+    pub family: bool,
+    pub latency: Option<(u32, String)>,
+}
+
+fn method_kind_of(kind: &str) -> MethodKind {
+    match kind {
+        "callee" => MethodKind::Callee,
+        "once" => MethodKind::Once,
+        "commit" => MethodKind::Commit,
+        "latency" => MethodKind::Latency,
+        _ => MethodKind::Pure,
+    }
+}
+
+/// Derive one action's (summary, guard_summary) from its body
+/// and guard expression. `method_kinds` names every method in
+/// the impl with its kind string, for `self.<pure>()` and
+/// call-restriction resolution. This is the same Deriver
+/// `expand_impl` runs; errors are the derive errors.
+pub fn derive_action_summary(
+    name: &str,
+    kind: &str,
+    guard: Option<&Expr>,
+    family_param: Option<&str>,
+    body: &syn::Block,
+    method_kinds: &[(String, String)],
+) -> syn::Result<(DerivedSummary, DerivedSummary)> {
+    let kinds: HashMap<String, MethodKind> = method_kinds
+        .iter()
+        .map(|(n, k)| (n.clone(), method_kind_of(k)))
+        .collect();
+    let mut guard_derived: Option<Derived> = None;
+    if let Some(guard_expr) = guard {
+        let mut deriver = Deriver {
+            d: Derived::default(),
+            family_param: family_param.map(|s| s.to_string()),
+            method_kinds: kinds.clone(),
+            errors: Vec::new(),
+        };
+        deriver.walk_expr(guard_expr, false);
+        if let Some(e) = deriver.errors.into_iter().next() {
+            return Err(e);
+        }
+        guard_derived = Some(deriver.d);
+    }
+    let mut deriver = Deriver {
+        d: Derived::default(),
+        family_param: family_param.map(|s| s.to_string()),
+        method_kinds: kinds,
+        errors: Vec::new(),
+    };
+    deriver.walk_block(body, true);
+    deriver.finalize(guard_derived.as_ref());
+    if let Some(e) = deriver.errors.into_iter().next() {
+        return Err(e);
+    }
+    let mut summary = deriver.d.to_public();
+    let mut guard_summary = guard_derived
+        .as_ref()
+        .map(|g| g.to_public())
+        .unwrap_or_default();
+    if kind == "latency" {
+        let state = format!("__latency_{name}");
+        summary.field_writes.push(state.clone());
+        guard_summary.field_reads.push(state);
+    }
+    Ok((summary, guard_summary))
+}
+
+/// Derive every method's `ActionSummary` from a `#[cl_impl]`
+/// block, in declaration order.
+pub fn derive_impl_summaries(item_impl: &ItemImpl) -> syn::Result<Vec<ActionSummary>> {
+    let mut method_kinds: Vec<(String, String)> = Vec::new();
+    for item in &item_impl.items {
+        if let ImplItem::Fn(m) = item {
+            let mut kind = "pure";
+            for attr in &m.attrs {
+                match attr_ident(attr).as_deref() {
+                    Some("callee") => kind = "callee",
+                    Some("once") => kind = "once",
+                    Some("commit") => kind = "commit",
+                    Some("latency") => kind = "latency",
+                    _ => {}
+                }
+            }
+            method_kinds.push((m.sig.ident.to_string(), kind.to_string()));
+        }
+    }
+    let mut out = Vec::new();
+    for item in &item_impl.items {
+        let ImplItem::Fn(m) = item else { continue };
+        let name = m.sig.ident.to_string();
+        let kind = method_kinds
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, k)| k.clone())
+            .unwrap_or_else(|| "pure".to_string());
+        let mut guard: Option<Expr> = None;
+        let mut vis: Option<String> = None;
+        let mut family = false;
+        let mut latency: Option<(u32, String)> = None;
+        for attr in &m.attrs {
+            match attr_ident(attr).as_deref() {
+                Some("callee") => {
+                    for (key, value) in parse_attr_args(attr)? {
+                        match key.to_string().as_str() {
+                            "rdy" => {
+                                guard = Some(value.ok_or_else(|| {
+                                    Error::new_spanned(&key, "rdy requires an expression")
+                                })?);
+                            }
+                            "vis" => {
+                                let v = value.ok_or_else(|| {
+                                    Error::new_spanned(&key, "vis requires a value")
+                                })?;
+                                vis = Some(match parse_vis_value(&v)? {
+                                    VisKind::Bypass => "bypass".to_string(),
+                                    VisKind::Pipe => "pipe".to_string(),
+                                });
+                            }
+                            "family" => family = true,
+                            other => {
+                                return Err(Error::new_spanned(
+                                    &key,
+                                    format!(
+                                        "unknown #[callee] argument `{other}` (expected rdy = expr, vis = bypass|pipe, family)"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some("latency") => latency = Some(parse_latency_attr(attr)?),
+                _ => {}
+            }
+        }
+        if kind == "latency" && vis.is_none() {
+            vis = Some("pipe".to_string());
+        }
+        let family_param: Option<String> = if family {
+            match m.sig.inputs.iter().nth(1) {
+                Some(syn::FnArg::Typed(t)) => match &*t.pat {
+                    syn::Pat::Ident(p) => Some(p.ident.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (summary, guard_summary) = derive_action_summary(
+            &name,
+            &kind,
+            guard.as_ref(),
+            family_param.as_deref(),
+            &m.block,
+            &method_kinds,
+        )?;
+        out.push(ActionSummary {
+            name,
+            kind,
+            guard,
+            summary,
+            guard_summary,
+            vis,
+            family,
+            latency,
+        });
+    }
+    Ok(out)
+}
+
+/// What a checked `#[cl_pure]` helper does through its tracked
+/// parameter: `HelperOp` names (as `::ratchet::HelperOp`
+/// variants), push-site count, and nested descriptor paths —
+/// the structured form of the emitted `__cl_summary_<name>`
+/// descriptor, for resolving `SummaryHelperCall`s.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PureHelperOps {
+    pub name: String,
+    pub ops: Vec<String>,
+    pub push_count: usize,
+    pub nested: Vec<String>,
+}
+
+pub fn derive_pure_fn_ops(
+    f: &syn::ItemFn,
+    siblings: &[String],
+    impl_types: &[String],
+    impl_methods: &[String],
+) -> syn::Result<PureHelperOps> {
+    let ctx = PureCtx {
+        siblings: siblings.to_vec(),
+        impl_types: impl_types.to_vec(),
+        impl_methods: impl_methods.to_vec(),
+    };
+    let info = check_pure_fn(f, &ctx)?;
+    Ok(PureHelperOps {
+        name: f.sig.ident.to_string(),
+        ops: info
+            .ops
+            .iter()
+            .filter(|op| **op != "TryConsume" && **op != "Push")
+            .map(|op| op.to_string())
+            .collect(),
+        push_count: info.push_count,
+        nested: info.nested.iter().map(|t| t.to_string()).collect(),
+    })
 }
 
 /// How an action body touches a `self` field, for the §3
@@ -6751,6 +7141,70 @@ mod tests {
             .err()
             .expect("expansion must fail")
             .to_string()
+    }
+
+    #[test]
+    fn structured_summaries_match_registration_shape() {
+        // Batch 5b: derive_impl_summaries is the structured
+        // form of the registration data expand_impl emits.
+        let imp: ItemImpl = syn::parse_quote!(
+            impl C {
+                #[callee(rdy = !self.req.valid(), vis = bypass)]
+                pub fn enq(&mut self, v: u8) {
+                    self.req.set(v);
+                    self.out.push(v);
+                }
+                #[latency(3, pipelined)]
+                pub fn alu(&self, v: u8) -> u8 {
+                    v + 1
+                }
+                #[once]
+                pub fn drain(&mut self) {
+                    if self.req.valid() {
+                        let _ = self.req.consume();
+                    }
+                }
+            }
+        );
+        let sums = derive_impl_summaries(&imp).expect("derive summaries");
+        assert_eq!(sums.len(), 3);
+        let enq = &sums[0];
+        assert_eq!(enq.kind, "callee");
+        assert_eq!(enq.vis.as_deref(), Some("bypass"));
+        assert!(enq.guard.is_some());
+        assert_eq!(enq.guard_summary.valid_tests.len(), 1);
+        assert_eq!(enq.summary.set_writes.len(), 2);
+        assert_eq!(enq.summary.batch_pushes.len(), 1);
+        assert_eq!(enq.summary.batch_checks.len(), 1);
+        assert_eq!(enq.summary.batch_checks[0].initial, 1);
+        let alu = &sums[1];
+        assert_eq!(alu.kind, "latency");
+        assert_eq!(alu.latency, Some((3, "pipelined".to_string())));
+        assert_eq!(alu.vis.as_deref(), Some("pipe"));
+        assert_eq!(alu.summary.field_writes, vec!["__latency_alu".to_string()]);
+        assert_eq!(alu.guard_summary.field_reads, vec!["__latency_alu".to_string()]);
+        let drain = &sums[2];
+        assert_eq!(drain.summary.valid_tests.len(), 1);
+        assert_eq!(drain.summary.consume_writes.len(), 1);
+        // Summary tokens render the registration block.
+        let toks = enq.summary.summary_tokens().to_string();
+        assert!(toks.contains("set_writes"), "{toks}");
+        assert!(toks.contains("batch_pushes"), "{toks}");
+    }
+
+    #[test]
+    fn pure_fn_ops_structured() {
+        let f: syn::ItemFn = syn::parse_quote!(
+            pub fn step(slot: &mut Pending<u8>, v: u8) {
+                if slot.valid() {
+                    let _ = slot.consume();
+                }
+                slot.set(v);
+            }
+        );
+        let ops = derive_pure_fn_ops(&f, &[], &[], &[]).expect("pure ops");
+        assert!(ops.ops.iter().any(|o| o == "ValidTest"), "{ops:?}");
+        assert!(ops.ops.iter().any(|o| o == "Set"), "{ops:?}");
     }
 
     #[test]

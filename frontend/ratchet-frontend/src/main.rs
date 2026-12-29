@@ -39,6 +39,7 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend emit-tree-wasm <lib.rs> <out.wasm>");
     eprintln!("       ratchet-frontend emit-tb-wasm <model.rs> <out.wasm> [extra.rs]");
     eprintln!("       ratchet-frontend emit-tree-tb-wasm <lib.rs> <out.wasm>");
+    eprintln!("       ratchet-frontend summary-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -390,6 +391,24 @@ fn main() {
             if let Err(e) = stub::emit_wasm(&paths, &out_dir, tree, tb) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
+            }
+        }
+        "summary-differential" | "summary-differential-tree"
+        | "summary-differential-tree-tb" => {
+            let tree = cmd.contains("-tree");
+            let tb = cmd.ends_with("-tb");
+            // paths[1] is the out_dir slot for emits; here
+            // the optional second path is an extra source.
+            let mut srcs: Vec<&std::path::Path> = vec![model.as_path()];
+            if args.get(3).is_some() {
+                srcs.push(out_dir.as_path());
+            }
+            match stub::summary_differential(&srcs, tree, tb) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
         "check" => {

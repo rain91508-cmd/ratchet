@@ -860,18 +860,94 @@ byte-identical vs the rustc baseline; wasm differential
 9/9, bench `--verify`, oracle, oracle `--split`, and
 layout differential (divergence 0) green.
 
-Next scope is 5b/5c proper (caller/bind/Sim), which are
-coupled: typed derive registration and Sim elaboration
-read `Caller` fields directly (`CallerInner` target/
-declared/contract, `BOUND_CALLERS` registry), and
-derived `rdy` is derive-generated typed code the
-frontend model does not carry (no guard/summary in
-`ActionDef`). Flipping Caller to the `{id, epoch}`
-arena handle therefore requires the frontend to own
-summary derivation + derived-rdy compilation and Sim
-elaborate/schedule/tick in the same step; a binding
-table whose entries still dispatch through typed
-closures would only rename the shims.
+### 5b step 1: summary derivation + derived-rdy compilation (implemented)
+
+Frontend owns guard/summary derivation and derived-`rdy`
+compilation; caller/bind/Sim imports unchanged at 767
+(runtime 407: caller 332, bind 57, sim 14, `ratchet_*` 4),
+0 fallbacks native + wasm. This is the prerequisite the
+5b-prep note named: flipping Caller to the `{id, epoch}`
+arena handle needs frontend summaries (elaborate/schedule)
+and frontend-compiled rdy (binding-table dispatch target)
+before the typed registration can go.
+
+1. **Structured derivation API in ratchet-derive**
+   (`DerivedSummary`, `ActionSummary`,
+   `derive_impl_summaries`, `derive_action_summary`,
+   `derive_pure_fn_ops`): the same Deriver/PureWalk
+   `expand_impl`/`expand_pure` run, exposed as data.
+   `Derived::summary_tokens` now renders through the
+   public form, so registration tokens cannot drift from
+   the structured summary. Latency summaries carry the
+   synthetic `__latency_<name>` state-field write/read and
+   `vis = pipe`, exactly as registration builds them.
+   Helper calls stay unresolved descriptor paths in the
+   summary; `derive_pure_fn_ops` resolves them (ops +
+   push sites, nested descriptors folded by the consumer).
+2. **Model carries guard/summary**: `ActionDef` gains
+   `guard`, `summary`, `guard_summary`, `callee_vis`,
+   `family`, `latency`, `summary_error`; `ComponentDef`
+   gains `method_kinds`. Summaries derive at model build
+   over materialized bodies (pure-method bodies stay
+   blank; only their kind is consulted), clone into
+   specialized instantiations, and re-derive on body-hash
+   change under resident reuse (guard/family are header
+   data). Derivation failure is recorded per action, not
+   fatal at parse: stub derive expansion reports the same
+   error.
+3. **Derived rdy compiled**: one frontend function per
+   callee, `__cl_<Comp>___cl_rdy_<action>` (family callees
+   take the bind-time index), guard && slot/batch/helper
+   checks mirroring derive's `__cl_rdy_<action>` exactly
+   (set-writes minus consume-before-set and batch-checked
+   fields; batch room/capacity; helper checks from
+   resolved descriptor ops). Native object
+   `model_rdy_<Comp>_<action>.o`; wasm export. Failures
+   land in `rdy_fallbacks` (sidecar `action_summary`),
+   never the action fallback set — typed rdy still serves
+   caller dispatch until the arena batch. Codegen cache
+   version 45.
+4. **Sidecar export**: `runtime.actions` (kind, args/ret
+   keys, guard tokens, vis, family, latency, summary +
+   guard summary, rdy symbol/compiled/fallback) and
+   `runtime.action_summary` counts — the input arena
+   binding/Sim emission consumes.
+5. **Differential** (`scripts/frontend-summary-differential.py`,
+   binary `summary-differential-tree[-tb]`): frontend
+   summaries vs derive-expansion registration tokens
+   (summary, guard summary, vis, family, guard expr) for
+   every registered action; latency counted, not
+   token-compared (summary built in a variable).
+   stdlib 430 actions compared (2 latency skipped),
+   Nova 646 compared, 0 mismatches both.
+6. **Rdy semantic differential**: bench `--verify` rdy
+   fixture (guard, two-push batch room, family lane,
+   helper set-write) compares compiled rdy against typed
+   `__cl_rdy_*` over slot/batch states: green. Nova:
+   571 actions, 476 callees, **476 rdy compiled, 0 rdy
+   fallbacks, 0 summary errors**; native objects
+   2,477 -> 2,953, wasm defined 2,480 -> 2,956
+   (21,162,464 -> 21,416,529 bytes, +1.2%), imports
+   unchanged 767, 0 fallbacks. Gates: bench `--verify`
+   (incl. rdy fixture), oracle, oracle `--split`, wasm
+   differential 9/9, layout differential divergence 0,
+   Nova driver spot differential byte-identical vs the
+   rustc baseline. Note: `ratchet-derive` unit test
+   `divmod_sites_and_assert_note_collected` fails at the
+   base commit too (pre-existing, verified by stash).
+
+Next scope is 5b step 2 / 5c proper (arena binding table
++ Caller/LatencyCaller dispatch + Sim
+registration/elaborate/schedule/tick/trace), still
+coupled as the 5b-prep note describes, now with the
+summary/rdy prerequisites in place. Remaining typed
+surface to port, inventoried: `CallerInner`
+target/declared/contract + `BOUND_CALLERS` elaboration
+checks, trace/tap wrapping on the call path, latency
+response state, CompHandle 24/8 -> 16/8, Registrar
+records (comp fields/trace fields/reset/auto-commit/
+clear hooks, probes, latencies), Sim elaborate schedule
+ordering + tick phases, trace describe/sample.
 
 ## Phased plan
 
