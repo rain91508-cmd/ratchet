@@ -322,7 +322,7 @@ pub mod pure {
         let regime_len: i64 = if k >= 0 {
             k as i64 + 2
         } else {
-            -(k as i64) + 1
+            (k as i64).wrapping_neg() + 1
         };
         // Regime region: p in [1, regime_len]. For k >= 0
         // the ones run to p = k + 1; for k < 0 the single
@@ -344,7 +344,8 @@ pub mod pure {
         if a <= b {
             let bit_lo = es as i64 - 1 - (b - 1 - regime_len);
             let bit_hi = es as i64 - 1 - (a - 1 - regime_len);
-            let mask = ((1i64 << (bit_hi + 1)) - 1) ^ ((1i64 << bit_lo) - 1);
+            let mask = (1i64.wrapping_shl((bit_hi + 1) as u32) - 1)
+                ^ (1i64.wrapping_shl(bit_lo as u32) - 1);
             if e as i64 & mask != 0 {
                 return true;
             }
