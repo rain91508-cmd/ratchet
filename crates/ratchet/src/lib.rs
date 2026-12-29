@@ -829,7 +829,8 @@ pub const BINDING_ENTRY_OFFSET: usize = 24;
 /// Call trampoline ABI: unpack the caller argument tuple
 /// at `args` into the callee action's split-argument
 /// ABI and call it on `instance` (family callees also
-/// receive `index`). `out` is null for a unit return.
+/// receive `index`). `args` and `out` are always
+/// valid pointers (unit values use a dummy slot).
 /// Returns the action's fault code (0 = ok). `entry` is
 /// the `BindingEntry` address (raw fields at +0).
 pub type RawCallTrampoline = unsafe extern "C" fn(

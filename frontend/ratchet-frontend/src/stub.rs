@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "49";
+const STUB_MODULE_CACHE_VERSION: &str = "50";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2391,63 +2391,10 @@ pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
 "#
                 ));
             }
-            Ty::Caller(a, r) => {
-                let key = ty.key();
-                let at = rust_type(a, &model.structs);
-                let rt = rust_type(r, &model.structs);
-                let args_expr = if a.is_unit() {
-                    "()".to_string()
-                } else {
-                    format!("unsafe {{ *(args as *const {at}) }}")
-                };
-                let write_ret = if r.is_unit() {
-                    String::new()
-                } else {
-                    format!("unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
-                };
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_try_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return -1;
-    }}
-    let a = {args_expr};
-    match slot.try_call(a) {{
-        Some(r) => {{
-            {write_ret}
-            1
-        }}
-        None => 0,
-    }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return 10;
-    }}
-    if !slot.rdy() {{
-        return 11;
-    }}
-    let a = {args_expr};
-    let r = slot.call(a);
-    {write_ret}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_rdy(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return -1;
-    }}
-    if slot.rdy() {{ 1 }} else {{ 0 }}
-}}
-
-"#
-                ));
+            Ty::Caller(_, _) => {
+                // No dispatch shims (batch 9e): compiled
+                // call/rdy/try_call dispatch inline
+                // through the binding entry trampolines.
             }
             Ty::Vec(elem) => {
                 // Vec len/data are inline against the std
@@ -6275,7 +6222,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 38;
+const STUB_SIGNATURE_VERSION: u64 = 39;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8750,7 +8697,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 61;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 62;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles

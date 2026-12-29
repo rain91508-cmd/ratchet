@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend/target/release/ratchet-frontend"
 HERE = Path(__file__).resolve().parent
 
-BASE, END = 0x10000, 0x20000
+BASE, END = 0x10000, 0x22000
+ENTRY_BASE = 0x20000  # invented binding entries (batch 9e)
 DESC, OUT, LOG, COUNTER = 0x10000, 0x1D000, 0x1E000, 0x1BFF0
 ARG_ADDRS = [0x1C000, 0x1C400, 0x1C800, 0x1CC00]
 SCRATCH = 0x1B000
@@ -458,13 +459,6 @@ def gen_shims(sidecar, L, overrides):
                         f"std::ptr::copy_nonoverlapping(a{i + 1} as usize as *const u8, "
                         f"({out_arg} as usize as *mut u8).add({off}), {fsize});")
             body = "unsafe { " + " ".join(stmts) + " } 0"
-        elif (m := match_key(L, name, "caller", ["try_call", "call", "rdy"])):
-            key, op = m
-            opn = ["try_call", "call", "rdy"].index(op)
-            arg = "a1 as usize as *const u8" if len(a) > 1 else "std::ptr::null()"
-            outp = "a2 as usize as *mut u8" if len(a) > 2 else "std::ptr::null_mut()"
-            body = (f"unsafe {{ caller_op(a0 as usize as *const u8, {arg}, {outp}, "
-                    f"{L[f'ty.{key}.arg_size']}, {L[f'ty.{key}.ret_size']}, {opn}) }}")
         elif name in ("__cl_alloc", "__cl_realloc", "__cl_free"):
             # Host allocator (batch 8a), mirroring generic.mjs
             # bump semantics over the std allocator; buffer
@@ -558,6 +552,7 @@ def run_case(c, work):
 
     # Instances + commits (auto-discovered *_next pairs).
     instances = []
+    callers = []
     for i, (skey, patches, vecs) in enumerate(c["instances"]):
         size = L[f"ty.s_{skey}.size"]
         assert size < 0x2000, (skey, size)
@@ -579,6 +574,21 @@ def run_case(c, work):
                 # Canonical Next<T>: payload at +0, valid
                 # byte at +size(T) (batch 5a inline).
                 commits.append([foff, ssize, ssize, fields[base]])
+        # Bound caller fields (patch b"\x01") get an
+        # invented binding entry (batch 9e inline
+        # dispatch): entry at ENTRY_BASE + n*0x100 + 0x20,
+        # handle cell = entry - 24.
+        sd = next((x for x in sidecar["runtime"]["structs"]
+                   if x["name"] == skey), None)
+        patch_map = dict(patches)
+        for f in (sd["fields"] if sd else []):
+            if f["class"] == "Caller" and patch_map.get(f["name"]) == b"\x01":
+                callers.append({
+                    "caller": inst_addr(i) + fields[f["name"]],
+                    "entry": ENTRY_BASE + len(callers) * 0x100 + 0x20,
+                    "arg_size": L[f"ty.{f['ty_key']}.arg_size"],
+                    "ret_size": L[f"ty.{f['ty_key']}.ret_size"],
+                })
         instances.append({
             "addr": inst_addr(i), "size": size,
             "init": [[fields[f], data.hex()] for f, data in patches],
@@ -600,6 +610,7 @@ def run_case(c, work):
         "ops": ctx.ops, "image": [BASE, END], "desc": DESC, "out": OUT,
         "out_size": 0x800, "out_log": 128, "log": LOG, "counter": COUNTER,
         "arg_addrs": ARG_ADDRS,
+        "callers": callers,
         "caller": {"accept_mod": 3, "reject_residue": 2,
                    "log_zero": c["log_zero"]},
         "shim_overrides": c["overrides"],
@@ -643,6 +654,9 @@ def run_case(c, work):
               .replace("__LOG_ZERO__", "&[" + ",".join(
                        f"({a},{b})" for a, b in c["log_zero"]) + "]")
               .replace("__ACCEPT_MOD__", "3").replace("__REJECT_RESIDUE__", "2")
+              .replace("__CALLERS__", "&[" + ",".join(
+                       f"({c_['caller']},{c_['entry']},{c_['arg_size']},{c_['ret_size']})"
+                       for c_ in callers) + "]")
               .replace("__SHIMS__", gen_shims(sidecar, L, c["overrides"]))
               .replace("__EXPORTS__", exports_rs)
               .replace("__INSTANCES__", inst_rs)

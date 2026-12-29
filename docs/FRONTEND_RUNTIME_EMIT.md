@@ -1746,6 +1746,58 @@ new layout). Nova imports unchanged at 762,
 0 fallbacks; handle-bearing layouts shrink by
 8 bytes per handle.
 
+### 9e: dispatch flip (implemented); bind/add_named blocker
+
+Batch 9 step (5), dispatch half. Compiled
+`Caller::call`/`rdy`/`try_call` dispatch inline
+through the binding entry: null cell / bound == 0 /
+missing trampoline faults 10, rdy trampoline
+negative returns fault -code, not-ready call faults
+11, call fault propagates. Hooks run from entry
+words in typed nesting order (tap, trace, latency
+pre; latency, trace, tap post); arg/ret pointers are
+always valid (unit uses a dummy slot). Rdy is
+evaluated once per call/try_call — the old shim
+evaluated it twice on call (shim check + typed
+`Caller::call` recheck); guards are pure, so once is
+equivalent, and taps/trace now record exactly once
+after the single rdy pass, as typed. Stub caller
+dispatch shims are no longer generated;
+`LatencyCaller` dispatch keeps its shims (resp state
+is still typed; Nova has no latency callers).
+
+Nova imports 762 -> 437 (runtime 758 -> 433):
+call 129 + rdy 114 + try_call 82 shim imports gone.
+Remaining runtime: bind 370, add_named 51,
+declare_external 5, elaborate 1, trace_finish 1,
+caller_unbound_into 1, sim_new_into 1,
+sim_set_sched_seed 1, sim_tick_reset 1,
+sim_tick_with_ctx 1; alloc 1 (format), host 3
+(alloc/realloc/free); driver 0. Defined 4,317,
+0 fallbacks, driver 3/4 with the pre-existing FST
+leaf failure unchanged (175078/198044). The wasm
+differential harness fabricates binding entries with
+invented host trampolines (table-installed on the
+wasm side) instead of caller shims; a regression
+caller import fails loudly there.
+
+Bind/add_named do not flip in this batch, precisely:
+bind shims construct the `MethodRef`, register the
+caller in BOUND_CALLERS for elaboration, and install
+declared/contract checks plus typed trace
+describe/sample closures per action — the descriptor
+table (9c) carries summary refs but no trace
+describe/sample trampolines, so a generic raw bind
+cannot reproduce trace metadata or the declared/
+contract elaboration checks yet. add_named shims run
+derive registration closures; the 9c descriptor
+validates against that registration but cannot yet
+replace it (hook/probe/latency/trace closures and
+interface records have no table form). Collapsing
+either to one generic facade over stub-compiled
+registration function pointers would drop the import
+count without dropping rustc, so it is not done.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

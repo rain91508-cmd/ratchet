@@ -10078,6 +10078,180 @@ fn resolve_comp_name(shared: &Shared, name: &str) -> Option<String> {
     }
 }
 
+// ---- raw binding-entry dispatch (batch 9e) ----
+//
+// Caller {cell, epoch}; entry = cell + 24 (RcInner
+// counters + RefCell borrow cell); RawBinding offsets:
+// bound 0, epoch 8, instance 16, call 24, rdy 32,
+// desc 40, sim 48, comp 56, index 64, arg_size 72,
+// ret_size 80, trace ctx/pre/post 88/96/104, tap
+// 112/120/128, latency 136/144/152, descriptor 160,
+// flags 168. Dispatch is inline: unbound (null cell,
+// bound == 0, or missing trampoline) faults 10, rdy
+// trampoline negative returns fault -code, call fault
+// propagates. Rdy is evaluated once per call/try_call
+// (the old shim evaluated it twice on call: once in
+// the shim, once inside typed Caller::call; guards
+// are pure, so once is equivalent). Hooks run tap,
+// trace, latency pre / latency, trace, tap post —
+// the typed nesting order (taps outermost, trace
+// capture inside, latency wrapper innermost).
+
+struct RawEntry {
+    entry: Value,
+    instance: Value,
+    call: Value,
+    rdy: Value,
+    desc: Value,
+    index: Value,
+}
+
+fn caller_raw_entry(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    recv_addr: Value,
+) -> RawEntry {
+    let cell = load_word(builder, recv_addr, 0);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let is_null = builder.ins().icmp(IntCC::Equal, cell, zero);
+    emit_cond_fault(builder, state, is_null, FAULT_CALLER_RDY_UNBOUND);
+    let entry = builder.ins().iadd_imm_s(cell, 24);
+    let bound = load_word(builder, entry, 0);
+    let is_unbound = builder.ins().icmp(IntCC::Equal, bound, zero);
+    emit_cond_fault(builder, state, is_unbound, FAULT_CALLER_RDY_UNBOUND);
+    let instance = load_word(builder, entry, 16);
+    let call = load_word(builder, entry, 24);
+    let rdy = load_word(builder, entry, 32);
+    let entry_desc = load_word(builder, entry, 40);
+    let desc_zero = builder.ins().icmp(IntCC::Equal, entry_desc, zero);
+    let desc = builder.ins().select(desc_zero, state.desc, entry_desc);
+    let index = load_word(builder, entry, 64);
+    RawEntry { entry, instance, call, rdy, desc, index }
+}
+
+fn caller_raw_rdy(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    e: &RawEntry,
+) -> Value {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let no_rdy = builder.ins().icmp(IntCC::Equal, e.rdy, zero);
+    emit_cond_fault(builder, state, no_rdy, FAULT_CALLER_RDY_UNBOUND);
+    let sig = sysv_sig(&[types::I64; 4], &[types::I32]);
+    let sig_ref = builder.import_signature(sig);
+    let call = builder
+        .ins()
+        .call_indirect(sig_ref, e.rdy, &[e.instance, e.index, e.desc, e.entry]);
+    let res = builder.inst_results(call)[0];
+    let is_fault = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+    let fault_block = new_block(builder, state);
+    let ok_block = new_block(builder, state);
+    builder.ins().brif(is_fault, fault_block, &[], ok_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, fault_block);
+    let neg = builder.ins().ineg(res);
+    builder.ins().return_(&[neg]);
+    state.terminated = true;
+    switch_block(builder, state, ok_block);
+    builder.ins().icmp_imm_s(IntCC::NotEqual, res, 0)
+}
+
+/// Hook pre at ctx_off (pre at +8): if installed,
+/// state_word = pre(ctx, entry, arg_ptr), stored in a
+/// fresh local slot (zero when no hook). Returns slot.
+fn caller_hook_pre(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    e: &RawEntry,
+    ctx_off: i32,
+    arg_ptr: Value,
+) -> Result<Value, String> {
+    let slot = alloc_local(builder, state, &Ty::Int(IntTy::usize()), shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    store_word(builder, zero, slot, 0);
+    let pre = load_word(builder, e.entry, ctx_off + 8);
+    let has = builder.ins().icmp(IntCC::NotEqual, pre, zero);
+    let call_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    builder.ins().brif(has, call_block, &[], done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, call_block);
+    let ctx = load_word(builder, e.entry, ctx_off);
+    let sig = sysv_sig(&[types::I64; 3], &[types::I64]);
+    let sig_ref = builder.import_signature(sig);
+    let call = builder
+        .ins()
+        .call_indirect(sig_ref, pre, &[ctx, e.entry, arg_ptr]);
+    let word = builder.inst_results(call)[0];
+    store_word(builder, word, slot, 0);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+    Ok(slot)
+}
+
+/// Hook post at ctx_off (post at +16): if installed,
+/// post(ctx, entry, state_word, ret_ptr).
+fn caller_hook_post(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    e: &RawEntry,
+    ctx_off: i32,
+    slot: Value,
+    ret_ptr: Value,
+) {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let post = load_word(builder, e.entry, ctx_off + 16);
+    let has = builder.ins().icmp(IntCC::NotEqual, post, zero);
+    let call_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    builder.ins().brif(has, call_block, &[], done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, call_block);
+    let ctx = load_word(builder, e.entry, ctx_off);
+    let word = load_word(builder, slot, 0);
+    let sig = sysv_sig(&[types::I64; 4], &[]);
+    let sig_ref = builder.import_signature(sig);
+    builder
+        .ins()
+        .call_indirect(sig_ref, post, &[ctx, e.entry, word, ret_ptr]);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+}
+
+/// Hooks + call trampoline; fault propagates. Caller
+/// has already evaluated rdy.
+fn caller_raw_call(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    e: &RawEntry,
+    arg_ptr: Value,
+    ret_ptr: Value,
+) -> Result<(), String> {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let no_call = builder.ins().icmp(IntCC::Equal, e.call, zero);
+    emit_cond_fault(builder, state, no_call, FAULT_CALLER_RDY_UNBOUND);
+    let tap_slot = caller_hook_pre(builder, shared, state, e, 112, arg_ptr)?;
+    let trace_slot = caller_hook_pre(builder, shared, state, e, 88, arg_ptr)?;
+    let lat_slot = caller_hook_pre(builder, shared, state, e, 136, arg_ptr)?;
+    let sig = sysv_sig(&[types::I64; 6], &[types::I32]);
+    let sig_ref = builder.import_signature(sig);
+    let call = builder.ins().call_indirect(
+        sig_ref,
+        e.call,
+        &[e.instance, e.index, arg_ptr, ret_ptr, e.desc, e.entry],
+    );
+    let fault = builder.inst_results(call)[0];
+    emit_dynamic_fault(builder, state, fault);
+    caller_hook_post(builder, state, e, 136, lat_slot, ret_ptr);
+    caller_hook_post(builder, state, e, 88, trace_slot, ret_ptr);
+    caller_hook_post(builder, state, e, 112, tap_slot, ret_ptr);
+    Ok(())
+}
+
 fn lower_method_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -11071,7 +11245,10 @@ fn lower_method_call(
             }
         }
         Ty::Caller(arg_ty, ret_ty) => {
-            let key = recv_ty.key();
+            // Inline raw-entry dispatch (batch 9e): no
+            // per-caller-type shim; the binding entry's
+            // trampolines (frontend or typed adapter)
+            // serve call/rdy, hooks run from entry words.
             match method.as_str() {
                 "try_call" => {
                     if m.args.len() != 1 {
@@ -11080,33 +11257,18 @@ fn lower_method_call(
                     let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
                     let arg = coerce_val_state(builder, module, shared, state, &arg, arg_ty)?;
                     let arg_ptr = val_ptr(builder, module, shared, state, &arg)?;
-                    let ret_tmp = if ret_ty.is_unit() {
-                        builder.ins().iconst(types::I64, 0)
-                    } else {
-                        alloc_local(builder, state, ret_ty, shared.model)?
-                    };
-                    let fname = format!("__cl_caller_{key}_try_call");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, arg_ptr, ret_tmp],
-                    )?;
+                    let ret_tmp = alloc_local(builder, state, ret_ty, shared.model)?;
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let is_rdy = caller_raw_rdy(builder, state, &e);
                     let opt_ty = Ty::Option(ret_ty.clone());
                     let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
-                    let called = res[0];
-                    let is_unbound = builder.ins().icmp_imm_s(IntCC::SignedLessThan, called, 0);
-                    emit_cond_fault(builder, state, is_unbound, FAULT_CALLER_RDY_UNBOUND);
-                    let is_some = builder.ins().icmp_imm_s(IntCC::NotEqual, called, 0);
                     let some_b = new_block(builder, state);
                     let none_b = new_block(builder, state);
                     let merge_b = new_block(builder, state);
-                    builder.ins().brif(is_some, some_b, &[], none_b, &[]);
+                    builder.ins().brif(is_rdy, some_b, &[], none_b, &[]);
                     state.terminated = true;
                     switch_block(builder, state, some_b);
+                    caller_raw_call(builder, shared, state, &e, arg_ptr, ret_tmp)?;
                     tagged_make(
                         builder, shared, state, &opt_ty, 1, Some((ret_ty, ret_tmp)), opt_addr,
                     )?;
@@ -11126,22 +11288,12 @@ fn lower_method_call(
                     let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
                     let arg = coerce_val_state(builder, module, shared, state, &arg, arg_ty)?;
                     let arg_ptr = val_ptr(builder, module, shared, state, &arg)?;
-                    let ret_tmp = if ret_ty.is_unit() {
-                        builder.ins().iconst(types::I64, 0)
-                    } else {
-                        alloc_local(builder, state, ret_ty, shared.model)?
-                    };
-                    let fname = format!("__cl_caller_{key}_call");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64, types::I64, types::I64],
-                        &[types::I32],
-                        &[recv_addr, arg_ptr, ret_tmp],
-                    )?;
-                    emit_dynamic_fault(builder, state, res[0]);
+                    let ret_tmp = alloc_local(builder, state, ret_ty, shared.model)?;
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let is_rdy = caller_raw_rdy(builder, state, &e);
+                    let not_rdy = builder.ins().icmp_imm_s(IntCC::Equal, is_rdy, 0);
+                    emit_cond_fault(builder, state, not_rdy, FAULT_CALLER_CALL_NOT_RDY);
+                    caller_raw_call(builder, shared, state, &e, arg_ptr, ret_tmp)?;
                     if ret_ty.is_unit() {
                         Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                     } else {
@@ -11149,20 +11301,8 @@ fn lower_method_call(
                     }
                 }
                 "rdy" => {
-                    let fname = format!("__cl_caller_{key}_rdy");
-                    let res = call_extern(
-                        builder,
-                        module,
-                        shared,
-                        &fname,
-                        &[types::I64],
-                        &[types::I32],
-                        &[recv_addr],
-                    )?;
-                    let is_unbound = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res[0], 0);
-                    emit_cond_fault(builder, state, is_unbound, FAULT_CALLER_RDY_UNBOUND);
-                    let zero = builder.ins().iconst(types::I32, 0);
-                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    let e = caller_raw_entry(builder, state, recv_addr);
+                    let b = caller_raw_rdy(builder, state, &e);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
                 _ => Err(format!("unsupported Caller method `{method}`")),
@@ -17117,7 +17257,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "57";
+pub(crate) const CACHE_VERSION: &str = "58";
 
 
 

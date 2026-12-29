@@ -40,25 +40,39 @@ unsafe fn log_call(id: u32, result: i32, arg: *const u8, arg_size: usize) {
     }
 }
 
-// op: 0 try_call, 1 call, 2 rdy
-unsafe fn caller_op(ptr: *const u8, arg: *const u8, out: *mut u8,
-                    arg_size: usize, ret_size: usize, op: u8) -> i32 {
-    if *ptr == 0 { return if op == 1 { 10 } else { -1 }; }
+// Invented dispatch trampolines (batch 9e): bound
+// caller fields point at fabricated binding entries
+// whose call/rdy words are these functions. Rdy
+// follows the deterministic accept pattern; call
+// always succeeds (it is only reached after rdy) and
+// writes the patterned return bytes. Both log.
+const CALLERS: &[(usize, usize, usize, usize)] = __CALLERS__;
+
+unsafe extern "C" fn invented_rdy(instance: i64, _index: i64,
+                                  _desc: i64, _entry: i64) -> i32 {
     let n = CALLER_N;
     CALLER_N += 1;
     let accept = (n % __ACCEPT_MOD__) != __REJECT_RESIDUE__;
-    let result = match op {
-        2 => if accept { 1 } else { 0 },
-        1 => if accept { 0 } else { 11 },
-        _ => if accept { 1 } else { 0 },
-    };
-    if accept && op != 2 {
-        for i in 0..ret_size {
-            *out.add(i) = (0x40 + n * 7 + i) as u8;
-        }
-    }
-    log_call((rel(ptr) - BASE) as u32, result, arg, arg_size);
+    let result = if accept { 1 } else { 0 };
+    log_call((rel(instance as usize as *const u8) - BASE) as u32,
+             result, std::ptr::null(), 0);
     result
+}
+
+unsafe extern "C" fn invented_call(instance: i64, _index: i64,
+                                   args: i64, out: i64, _desc: i64,
+                                   entry: i64) -> i32 {
+    let n = CALLER_N;
+    CALLER_N += 1;
+    let e = entry as usize as *const u8;
+    let arg_size = rd64(e.add(72)) as usize;
+    let ret_size = rd64(e.add(80)) as usize;
+    for i in 0..ret_size {
+        *(out as usize as *mut u8).add(i) = (0x40 + n * 7 + i) as u8;
+    }
+    log_call((rel(instance as usize as *const u8) - BASE) as u32, 0,
+             args as usize as *const u8, arg_size);
+    0
 }
 
 unsafe fn bits_read(ptr: *const u8, w: usize) -> [u64; 8] {
@@ -182,6 +196,24 @@ fn main() {
             }
         }
     }
+    for (caller, entry, arg_size, ret_size) in CALLERS {
+        unsafe {
+            // Handle {cell = entry - 24, epoch = 1};
+            // strong count at cell+0.
+            wr64(at(*caller), at(entry - 24) as u64);
+            wr64(at(caller + 8), 1);
+            wr64(at(entry - 24), 1);
+            let words = [1u64, 1, at(*caller) as u64,
+                         invented_call as usize as u64,
+                         invented_rdy as usize as u64,
+                         at(DESC) as u64, 0, 0, u64::MAX,
+                         *arg_size as u64, *ret_size as u64];
+            for (i, w) in words.iter().enumerate() {
+                wr64(at(entry + i * 8), *w);
+            }
+            wr64(at(entry + 168), 1); // flags: frontend trampoline
+        }
+    }
     for op in OPS {
         match op {
             Op::Commit(idx) => {
@@ -222,6 +254,14 @@ fn main() {
     for inst in INSTANCES {
         for (off, _, _) in inst.vecs {
             unsafe { std::ptr::write_bytes(at(inst.addr + off + 8), 0, 8) };
+        }
+    }
+    // Normalize invented handles/entries (pointer and
+    // trampoline words differ per side) out of the image.
+    for (caller, entry, _, _) in CALLERS {
+        unsafe {
+            std::ptr::write_bytes(at(*caller), 0, 16);
+            std::ptr::write_bytes(at(entry - 24), 0, 200);
         }
     }
     let mut h: u64 = 0xcbf29ce484222325;
