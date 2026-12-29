@@ -66,6 +66,42 @@ solver-gated verdicts. Env-gated heavy sweeps
 (`RATCHET_FORMAL_UNKNOWNS_SWEEP`, `RATCHET_FORMAL_C3_SWEEP`,
 and kin) stay opt-in and are not part of either job.
 
+### Proof cache
+
+Definite per-engine verdicts can be reused across
+discharges and runs. Opt-in only, default off:
+
+```rust
+let cfg = SolverConfig::from_env()?
+    .with_proof_cache(ProofCache::new(".proof-cache"));
+let rs = cfg.check(&query)?;
+// A later identical discharge answers from cache:
+let rs = cfg.check(&query)?;
+assert!(rs.iter().all(|r| r.cached));
+```
+
+`RATCHET_FORMAL_PROOF_CACHE=<dir>` enables it for every
+`from_env` config (`=memory` memoizes in-process only,
+`=off` disables explicitly; the CI `formal-solvers` job
+sets a directory and restores it via `actions/cache`).
+A hit requires the exact SMT-LIB query text, engine kind
+and argv, and — when the present engine reports a
+version — the recorded engine version; a version bump
+stales entries out, an absent engine may still be
+answered from cache (named `cached` on the result).
+`Unknown` is never stored, and the timeout is not in the
+key: a definite verdict is a fact about the query, not
+the budget. Pair-required counting is unchanged — legs
+cache independently, one cached leg never counts alone,
+cached disagreement is the same hard failure. Corrupt or
+query-mismatching entries are counted misses, never
+verdicts; the directory is a trusted store at solver-
+binary level (checksum detects corruption, not a writer
+who can recompute it). `ProofCache::stats/inspect/
+prune_to_bytes/clear` administer it. Scope is SMT-LIB
+discharge through `SolverConfig`; sby refinement legs
+and Lean are not cached.
+
 ## SVA properties (`sva!`)
 
 Primary surface is near-verbatim SVA for the single-clock

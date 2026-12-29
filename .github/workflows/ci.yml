@@ -34,6 +34,12 @@ jobs:
       RATCHET_FORMAL_REQUIRE_TOOLS: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Cache proof cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/proof-cache
+          key: formal-proof-cache-${{ hashFiles('crates/ratchet-formal/**') }}
+          restore-keys: formal-proof-cache-
       - name: Cache OSS CAD Suite archive
         uses: actions/cache@v4
         with:
@@ -65,6 +71,7 @@ jobs:
           RATCHET_FORMAL_IVERILOG: /tmp/oss-cad/oss-cad-suite/bin/iverilog
           RATCHET_FORMAL_VVP: /tmp/oss-cad/oss-cad-suite/bin/vvp
           RATCHET_FORMAL_FST2VCD: /tmp/oss-cad/oss-cad-suite/bin/fst2vcd
+          RATCHET_FORMAL_PROOF_CACHE: /tmp/proof-cache
         run: |
           export RATCHET_RUSTC_NIGHTLY="$(rustup which --toolchain nightly-2026-12-22 rustc)"
           cargo test --locked --release -p ratchet-formal -- --test-threads=2
