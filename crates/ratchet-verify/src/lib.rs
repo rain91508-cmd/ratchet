@@ -81,9 +81,9 @@ pub use temporal::{
     spawn_assert_captured_disable_if, spawn_heartbeat, CapturedCheck,
 };
 pub use tlm::{
-    seq_fn, spawn_transport_provider, AnalysisPort, ArbFuture, ArbGuard, FnSequence, Item,
-    SeqArbMode, SeqCtx, SeqDone, SeqHandle, SeqItemPort, SeqOptions, SeqStatus, Sequence,
-    Sequencer, Subscriber, TlmFifo, TransportFuture, TransportPort,
+    seq_fn, spawn_transport_provider, AnalysisPort, ArbFuture, ArbGuard, FnSequence, Item, SendOne,
+    SendOneOptions, SeqArbMode, SeqCtx, SeqDone, SeqHandle, SeqItemPort, SeqOptions, SeqStatus,
+    Sequence, Sequencer, Subscriber, TlmFifo, TransportFuture, TransportPort,
 };
 pub use trlog::TrLog;
 
@@ -121,8 +121,9 @@ pub mod prelude {
         spawn_assert_captured_disable_if, spawn_heartbeat, CapturedCheck,
     };
     pub use crate::tlm::{
-        seq_fn, spawn_transport_provider, AnalysisPort, SeqArbMode, SeqCtx, SeqHandle, SeqItemPort,
-        SeqOptions, SeqStatus, Sequence, Sequencer, Subscriber, TlmFifo, TransportPort,
+        seq_fn, spawn_transport_provider, AnalysisPort, SendOne, SendOneOptions, SeqArbMode,
+        SeqCtx, SeqHandle, SeqItemPort, SeqOptions, SeqStatus, Sequence, Sequencer, Subscriber,
+        TlmFifo, TransportPort,
     };
     pub use crate::trlog::TrLog;
 }

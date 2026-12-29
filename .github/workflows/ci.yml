@@ -77,17 +77,101 @@ jobs:
           cargo test --locked --release -p ratchet-formal -- --test-threads=2
 
   frontend:
+    # Correctness gate, not just build + bench timing: unit
+    # tests, the bench --verify regression gate (stub
+    # definitions + cargo test on pipeline/stdlib emits and
+    # the frontend fixture emits), frontend check disposition
+    # over compiler/fixtures, the summary/registration/
+    # schedule differentials (stdlib leg; the Nova leg skips
+    # when Nova is absent, as in CI), and the wasm-vs-native
+    # execution differential. The layout differential needs
+    # Nova emit artifacts and the random-edits oracle is
+    # heavier/non-gating, so neither runs here.
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # Cache the cargo registry and the frontend target dir
+      # (release build + debug unit-test build); the parse/
+      # expand caches under ~/.cache are deliberately not
+      # cached, so the bench clean timings stay honest.
+      - name: Cache cargo registry + frontend target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            frontend/target
+          key: frontend-cargo-${{ hashFiles('frontend/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: frontend-cargo-
       - name: Build release frontend
         working-directory: frontend
         run: cargo build --release --locked -p ratchet-frontend
+      # Bench first, before the correctness steps warm the
+      # shared parse cache the clean timings measure against.
       - name: Frontend benchmark
         run: |
           python3 scripts/frontend-bench.py --check \
             --max-stdlib-clean 10 --max-stdlib-warm 4 \
             --max-pipeline-clean 2 --max-pipeline-warm 1
+      # Frontend check over every compiler/fixtures model.
+      # The accept/reject disposition table lives in
+      # compiler/check-fixtures.sh (the driver job gates on
+      # it plus the driver error needles); parse it here so
+      # there is one table, and fail on table/dir drift.
+      # Disposition only: frontend error wording differs
+      # from the driver needles for some fixtures.
+      - name: Frontend fixtures (check disposition)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+          root = pathlib.Path.cwd()
+          rows = []
+          for line in (root / "compiler/check-fixtures.sh").read_text().splitlines():
+              m = re.match(r"^run_fixture\s+(\S+)\s+(accept|reject)\s+\"", line)
+              if m:
+                  rows.append(m.groups())
+          dirs = sorted(p.name for p in (root / "compiler/fixtures").iterdir() if p.is_dir())
+          names = sorted(name for name, _ in rows)
+          if names != dirs:
+              print(f"FAIL fixture table/dirs drift: table={names} dirs={dirs}")
+              sys.exit(1)
+          binary = root / "frontend/target/release/ratchet-frontend"
+          failures = 0
+          for name, expect in rows:
+              proc = subprocess.run(
+                  [str(binary), "check", f"compiler/fixtures/{name}/src/lib.rs"],
+                  capture_output=True, text=True)
+              got = "accept" if proc.returncode == 0 else "reject"
+              if got != expect:
+                  failures += 1
+                  first = (proc.stdout + proc.stderr).strip().splitlines()
+                  print(f"FAIL {name}: expected {expect}, got {got}"
+                        + (f" ({first[0]})" if first else ""))
+          print(f"frontend fixtures: {len(rows) - failures}/{len(rows)} "
+                "disposition as expected")
+          sys.exit(1 if failures else 0)
+          PY
+      - name: Frontend unit tests
+        working-directory: frontend
+        run: cargo test --locked -p ratchet-frontend
+      - name: Frontend verify gate
+        run: python3 scripts/frontend-bench.py --verify
+      - name: Summary + registration differentials
+        run: |
+          python3 scripts/frontend-summary-differential.py
+          python3 scripts/frontend-registration-differential.py
+      - name: Schedule differential
+        run: python3 scripts/frontend-schedule-differential.py
+      # Pinned Node for the wasm differential (the version
+      # the gate is run with locally); the script also needs
+      # cargo/rustc, already installed by the build above.
+      - name: Install pinned Node (wasm differential)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.19.0"
+      - name: Wasm vs native differential
+        run: python3 scripts/wasm-differential/run.py
 
   driver:
     runs-on: ubuntu-latest

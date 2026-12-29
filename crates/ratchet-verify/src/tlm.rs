@@ -3,7 +3,9 @@
 //! (default) or weighted-random among requesting sequences;
 //! grab/lock exclusivity on top of either. Sequences started via
 //! `Ctx::start_sequence_killable` / `start_sequence_with` return
-//! a [`SeqHandle`] supporting cooperative kill.
+//! a [`SeqHandle`] supporting cooperative kill. `Ctx::send_one`
+//! sends a single item on any sequencer from any task and awaits
+//! its response, without a one-item sub-sequence.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -904,6 +906,20 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
     pub fn sequencer(&self) -> &Sequencer<Req, Rsp> {
         &self.sequencer
     }
+
+    /// Send one item on *another* sequencer and await its
+    /// response (virtual-sequence cross-sequencer poke): no
+    /// one-item sub-sequence, no poll loop. See [`Ctx::send_one`].
+    /// The item arbitrates as its own owner on that sequencer, so
+    /// grab/lock held there by another sequence delays it exactly
+    /// as a sub-sequence's item would be delayed.
+    pub fn send_one<Req2: 'static, Rsp2: 'static>(
+        &self,
+        sequencer: &Sequencer<Req2, Rsp2>,
+        item: Req2,
+    ) -> SendOne<Req2, Rsp2> {
+        self.ctx.send_one(sequencer, item)
+    }
 }
 
 pub struct GetResponse<Req, Rsp> {
@@ -1218,6 +1234,123 @@ impl Ctx {
         sequencer: Sequencer<Req, Rsp>,
     ) -> SeqHandle<Req, Rsp> {
         self.start_sequence_with(name, seq, sequencer, SeqOptions::reactive())
+    }
+}
+
+// ---------- send_one ----------
+
+/// Options for [`Ctx::send_one_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct SendOneOptions {
+    /// Item priority (higher pulled first, FIFO within priority).
+    pub priority: i32,
+    /// Arbitration weight in [`SeqArbMode::Weighted`] mode.
+    pub weight: u64,
+    /// Hold an objection until the response arrives (default), so
+    /// a bare task awaiting `send_one` owns test lifetime.
+    /// `false` for reactive pokes that must not extend the test.
+    pub objection: bool,
+}
+
+impl Default for SendOneOptions {
+    fn default() -> Self {
+        SendOneOptions {
+            priority: 0,
+            weight: 1,
+            objection: true,
+        }
+    }
+}
+
+/// Future returned by [`Ctx::send_one`]: queues the item on first
+/// poll (as its own sequencer owner, arbitrating against running
+/// sequences), then suspends until the driver's `item_done`
+/// response for it arrives. Dropping it before the response
+/// withdraws the item if still queued; if already granted, the
+/// driver finishes it and the response is dropped.
+pub struct SendOne<Req, Rsp> {
+    sequencer: Sequencer<Req, Rsp>,
+    item: Option<Req>,
+    owner: u64,
+    id: Option<u64>,
+    priority: i32,
+    weight: u64,
+    objection: Option<ObjectionGuard>,
+    done: bool,
+}
+
+impl<Req, Rsp> Future for SendOne<Req, Rsp> {
+    type Output = Rsp;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Rsp> {
+        // SAFETY: fields are taken/replaced in place, never moved
+        // out while pinned in a way that invalidates the future.
+        let this = unsafe { self.get_unchecked_mut() };
+        if let Some(item) = this.item.take() {
+            this.id = Some(
+                this.sequencer
+                    .push_item(this.owner, this.priority, this.weight, item),
+            );
+        }
+        let id = this.id.expect("item queued on first poll");
+        let mut inner = this.sequencer.inner.borrow_mut();
+        if let Some(pos) = inner.responses.iter().position(|(rid, _)| *rid == id) {
+            let (_, rsp) = inner.responses.remove(pos).expect("position checked");
+            this.done = true;
+            this.objection = None;
+            note_progress();
+            Poll::Ready(rsp)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<Req, Rsp> Drop for SendOne<Req, Rsp> {
+    fn drop(&mut self) {
+        if !self.done && self.id.is_some() {
+            // Withdraw if queued; if granted, kill_owner marks the
+            // owner dead so the eventual response is dropped.
+            self.sequencer.kill_owner(self.owner);
+        }
+    }
+}
+
+impl Ctx {
+    /// Send one item on `sequencer` from any task (including
+    /// inside a sequence body, via [`SeqCtx::send_one`]) while
+    /// other sequences keep running, and await the driver's
+    /// response: `let rsp = ctx.send_one(&seqr, item).await;`
+    /// Holds an objection until the response arrives.
+    pub fn send_one<Req: 'static, Rsp: 'static>(
+        &self,
+        sequencer: &Sequencer<Req, Rsp>,
+        item: Req,
+    ) -> SendOne<Req, Rsp> {
+        self.send_one_with(sequencer, item, SendOneOptions::default())
+    }
+
+    /// [`Ctx::send_one`] with priority / weight / objection options.
+    pub fn send_one_with<Req: 'static, Rsp: 'static>(
+        &self,
+        sequencer: &Sequencer<Req, Rsp>,
+        item: Req,
+        options: SendOneOptions,
+    ) -> SendOne<Req, Rsp> {
+        SendOne {
+            sequencer: sequencer.clone(),
+            item: Some(item),
+            owner: sequencer.next_owner(),
+            id: None,
+            priority: options.priority,
+            weight: options.weight,
+            objection: if options.objection {
+                Some(self.raise_objection("send_one awaiting response"))
+            } else {
+                None
+            },
+            done: false,
+        }
     }
 }
 

@@ -91,6 +91,8 @@ pub enum Ty {
     Next(Box<Ty>),
     Poison(Box<Ty>),
     Probe(Box<Ty>),
+    ProbeState(Box<Ty>),
+    ProbeVal(Box<Ty>),
     Caller(Box<Ty>, Box<Ty>),
     LatencyCaller(Box<Ty>, Box<Ty>),
     CompHandle(String),
@@ -152,6 +154,8 @@ impl Ty {
             Ty::Next(e) => format!("n_{}", e.key()),
             Ty::Poison(e) => format!("z_{}", e.key()),
             Ty::Probe(e) => format!("pr_{}", e.key()),
+            Ty::ProbeState(e) => format!("ps_{}", e.key()),
+            Ty::ProbeVal(e) => format!("pv_{}", e.key()),
             Ty::Caller(a, r) => format!("c_{}_{}", a.key(), r.key()),
             Ty::LatencyCaller(a, r) => format!("lc_{}_{}", a.key(), r.key()),
             Ty::CompHandle(n) => format!("h_{n}"),
@@ -267,6 +271,8 @@ impl Ty {
                 let (sz, al) = e.size_align_const()?;
                 Some((sz * n, al))
             }
+            Ty::Probe(_) | Ty::ProbeState(_) => Some((16, 8)),
+            Ty::ProbeVal(e) => e.size_align_const(),
             _ => None,
         }
     }
@@ -756,6 +762,14 @@ pub fn resolve_type_with_generics(
                 "Probe" => {
                     let e = args.first().ok_or("Probe needs a type argument")?.clone();
                     Ok(Ty::Probe(Box::new(e)))
+                }
+                "ProbeState" => {
+                    let e = args.first().ok_or("ProbeState needs a type argument")?.clone();
+                    Ok(Ty::ProbeState(Box::new(e)))
+                }
+                "ProbeVal" => {
+                    let e = args.first().ok_or("ProbeVal needs a type argument")?.clone();
+                    Ok(Ty::ProbeVal(Box::new(e)))
                 }
                 "Caller" => {
                     if args.len() != 2 {
@@ -2773,6 +2787,32 @@ mod const_eval_tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn probe_state_and_probe_val_types() {
+        let resolve = |src: &str| {
+            let ty: syn::Type = syn::parse_str(src).unwrap();
+            resolve_type_with_generics(
+                &ty,
+                &FastMap::default(),
+                &FastSet::default(),
+                &FastSet::default(),
+                None,
+                &FastSet::default(),
+                &FastSet::default(),
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let ps = resolve("ProbeState<u64>");
+        assert_eq!(ps.key(), "ps_u64");
+        assert_eq!(ps.size_align_const(), Some((16, 8)));
+        let pv = resolve("ProbeVal<u32>");
+        assert_eq!(pv.key(), "pv_u32");
+        assert_eq!(pv.size_align_const(), Some((4, 4)));
+        let nested = resolve("Next<[ProbeVal<u64>; 4]>");
+        assert_eq!(nested.key(), "n_a_pv_u64_4");
     }
 
     #[test]
