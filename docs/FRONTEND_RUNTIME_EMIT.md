@@ -2391,12 +2391,9 @@ struct/array local accessed through its base
 `stack_addr` extends past base+256, so the old frame let
 a callee spill into the caller's low locals (bridge/gsh
 names and early CompHandles corrupted). Known remaining
-translator issue: forced local reuse
-(`RATCHET_WASM_LOCAL_REUSE=1`) fails the wasm
-differential `arith` case (8/9 pass); reuse only
-triggers above 30,000 estimated locals, which no Nova
-function reaches, but the allocator needs fixing before
-a model with such a function executes host-side.
+translator issue (fixed in batch 13a below): forced
+local reuse (`RATCHET_WASM_LOCAL_REUSE=1`) failed the
+wasm differential `arith` case (8/9 pass).
 
 Verified 2026-12-29: Nova emit 27,522,910 B wasm,
 4,629 defined, 14 imports, 0 fallbacks, 51/51 complete
@@ -2460,6 +2457,35 @@ Host run with trace ~69 s under Node liftoff (sampling
 baseline 33 s). Remaining rustc: native C/ld host,
 stub statics/shims for the rustc-linked path,
 interface/declared-bind descriptor forms.
+
+### 13a: wasm local-reuse allocator fix (implemented)
+
+Root cause of the batch 12b forced-reuse `arith`
+failure: a definition with no uses has live interval
+`[p, p]`, so linear scan expired it at its own start
+point and assigned its local to a sibling definition
+at the same point. Unused definitions are still
+written — block-param parallel copy writes params in
+order, multi-result stores write every result — so
+in `__cl_u128_div` two unused exit-block params
+shared the used result param's local and clobbered
+it after it was written. Fix: every interval is
+extended to at least `[p, p+1]`, so a definition
+never shares with a same-point sibling or a value
+live through that point; reuse of a dying argument's
+local by an instruction result and of a branch
+argument's local by a block param (staged parallel
+copy) remain allowed. `RATCHET_WASM_LOCAL_REUSE`
+now also accepts a name substring to force reuse for
+matching functions only, and
+`RATCHET_WASM_REUSE_VERIFY=1` runs a brute-force
+interference check (live pairs, result vs live-after,
+param vs live-in/param) over the assignment.
+
+Verified 2026-12-29: forced reuse
+(`RATCHET_WASM_LOCAL_REUSE=1`) wasm differential
+9/9 pass (was 8/9; `arith` image diff 29 B -> 0),
+no interference conflicts on `arith`.
 
 ## Phased plan
 
