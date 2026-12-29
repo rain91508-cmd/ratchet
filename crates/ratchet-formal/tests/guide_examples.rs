@@ -503,6 +503,46 @@ fn guide_spec_datatype_example() {
 }
 
 #[test]
+fn guide_data_induction_example() {
+    // docs/FORMAL_GUIDE.md "Datatype induction (SMT)".
+    if !solver_gate("guide_data_induction_example") {
+        return;
+    }
+    use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
+    use ratchet_formal::data_induction::prove_forall_by_induction;
+    use ratchet_formal::spec::parse_specs;
+    let src = r#"
+        #[spec(datatype)]
+        pub enum List { Nil, Cons(u32, Box<List>) }
+        #[spec(recursive)]
+        pub fn len(xs: List) -> u32 {
+            match xs {
+                List::Nil => 0,
+                List::Cons(_, t) => 1 + len(*t),
+            }
+        }
+        #[spec(recursive)]
+        pub fn append(xs: List, ys: List) -> List {
+            match xs {
+                List::Nil => ys,
+                List::Cons(h, t) => List::Cons(h, Box::new(append(*t, ys))),
+            }
+        }
+    "#;
+    let file: syn::File = syn::parse_str(src).unwrap();
+    let specs = parse_specs(&[file]).unwrap();
+    let census = ContractCensus { specs, ..Default::default() };
+    let expr: syn::Expr = syn::parse_str(
+        "forall(xs, List, forall(ys, List, len(append(xs, ys)) == len(xs) + len(ys)))",
+    )
+    .unwrap();
+    let (theorem, defs, _used, _guards, dts) =
+        lower_contract_expr(&expr, &census, true, "guide").unwrap();
+    let report = prove_forall_by_induction(&dts, &defs, &theorem, "xs").unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}
+
+#[test]
 fn guide_reg_equiv_example() {
     // docs/FORMAL_GUIDE.md "Register-mapped two-design
     // equivalence (SV<->SV)".

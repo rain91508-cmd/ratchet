@@ -1751,10 +1751,33 @@ Boundaries: datatypes live in specs/contracts only —
 transition state, property leaves/arithmetic, native SVA,
 monitor, CRG, coverage bins, and counterexample FST
 refuse datatype sorts by name; generic enums and
-named-field variants refuse by name. SMT discharge does
-not do induction: quantified recursive equations unfold
-one step, and full inductive theorems (e.g. append/length
-homomorphism) are stated/proved on the Lean route.
+named-field variants refuse by name. A single SMT query
+does not do induction: quantified recursive equations
+unfold one step.
+
+Datatype induction (SMT): `prove_forall_by_induction`
+proves a universally quantified theorem by structural
+induction on a named datatype binder — one obligation
+per constructor, induction hypotheses for recursive
+fields, each case discharged pair-required with the
+recursive spec definitions unfolding one constructor
+step. This proves theorems a single query leaves
+Unknown, e.g. the append/length homomorphism
+`forall(xs, List, forall(ys, List, len(append(xs, ys)) == len(xs) + len(ys)))`
+inducting on `xs` (compile-verified guide example).
+`prove_by_induction` takes the motive directly (put the
+parameter quantifier inside the motive when the step
+needs the hypothesis at other parameter values);
+`prove_by_mutual_induction` takes one motive per sort
+of a mutual group. Named parameter assumptions are
+satisfiability-checked first (contradictory assumptions
+report vacuous, never proven); a refuted case names the
+constructor. Boundaries: structural induction only —
+nested recursion through another datatype
+(`Rose = Node(List<Rose>)`) gets no hypothesis for the
+elements inside the container field, and an uninhabited
+datatype (no base constructor) refuses by name; the
+Lean route remains for proof-term theorems.
 
 Dependent (refinement) types: `#[spec(invariant = "..")]`
 on a one-field tuple struct declares a type whose values

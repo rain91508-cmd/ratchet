@@ -9,6 +9,7 @@ pub mod buchi;
 pub mod cegar;
 pub mod code_coverage;
 pub mod cex;
+pub mod data_induction;
 pub mod closure;
 pub mod compose_gate;
 pub mod contract;
@@ -57,6 +58,12 @@ pub use code_coverage::{
     merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
     CodeCoveragePoint, CodeCoverageReport, McDcDecisionPatterns, McDcWitness,
     SourceLineCoverage,
+};
+pub use data_induction::{
+    induction_obligations, prove_by_induction, prove_by_induction_with,
+    prove_by_mutual_induction, prove_by_mutual_induction_with, prove_forall_by_induction,
+    prove_forall_by_induction_with, InductionLeg, InductionMotive, InductionObligation,
+    InductionReport, InductionVerdict,
 };
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use closure::{
