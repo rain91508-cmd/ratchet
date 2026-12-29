@@ -1227,7 +1227,8 @@ search is never its own proof.
 product potential (features gated per automaton
 state, so constant-before-commitment /
 countdown-after is inside the template); only the
-invariant remains user-supplied there.
+invariant remains user-supplied there (invariant
+synthesis below removes that too).
 `NoRankWithinTemplate` means the accumulated samples
 prove no coefficient vector inside the configured
 bounds works -- a statement about the template, not
@@ -1248,6 +1249,47 @@ let synth = synthesize_eventually_rank(
 assert!(synth.proven(), "{}", synth.summary());
 let synth = synthesize_buchi_rank(
     &ts, &prop, &fairness, &inv, &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+```
+
+Invariant synthesis (`crate::inv_synth`) removes the
+invariant itself for the two routes that still took
+one: Büchi product and parametric safety. Houdini
+predicate abstraction over an auto-derived candidate
+pool -- atoms of bad/domain/auto-invariant/seed, Bool
+variables, comparisons between numeric state/parameter
+variables and against the constants the system spells,
+and guarded implications `guard => comparison` (Bool
+guards, and `__buchi_state == s` per automaton state,
+for phase-conditional bounds) -- computes the greatest
+inductive subset, model-guided, one query per round.
+That subset is the strongest invariant the pool can
+spell, so a failed final discharge reports
+`NoInvariantWithinPool`: a statement about the pool,
+not the property. Widen it with user `predicates` or a
+`seed` invariant whose conjuncts join the pool (seed
+material is a candidate, never assumed; a
+non-inductive conjunct drops and the drop is counted).
+The search is never its own proof:
+`synthesize_parametric_invariant` discharges through
+the parametric domain/base/safety/step legs, and
+`synthesize_buchi_invariant` feeds the product
+invariant to rank synthesis and the Büchi discharge,
+so neither invariant nor rank is user-supplied there.
+Boundaries: the pool is comparisons and guarded
+comparisons -- a sum bound `x + y <= N` needs a user
+predicate or seed conjunct; datatype state,
+quantifiers, and spec applications in candidates
+refuse by name; pool/query caps are named.
+
+```rust
+let synth = synthesize_parametric_invariant(
+    &sys, &bad, &InvariantSynthOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_buchi_invariant(
+    &ts, &prop, &fairness, &InvariantSynthOptions::default(),
 )?;
 assert!(synth.proven(), "{}", synth.summary());
 ```

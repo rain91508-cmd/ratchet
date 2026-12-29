@@ -1645,3 +1645,110 @@ fn guide_array_example() {
     let report = prove_arr(&[], &goal).unwrap();
     assert!(report.proven(), "{}", report.summary());
 }
+
+#[test]
+fn guide_inv_synth_example() {
+    // docs/FORMAL_GUIDE.md invariant synthesis snippet:
+    // parametric capacity counter and Büchi gated
+    // counter, neither invariant nor rank supplied.
+    use ratchet_formal::inv_synth::{
+        synthesize_buchi_invariant, synthesize_parametric_invariant,
+        InvariantSynthOptions,
+    };
+    use ratchet_formal::parametric::ParametricSystem;
+    use ratchet_formal::prop::Prop;
+    if !solver_gate("guide_inv_synth_example") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let n = Expr::int_var("N");
+    let next = Expr::ite(
+        Expr::and(vec![
+            Expr::bool_var("push"),
+            Expr::ult(count.clone(), n.clone()),
+        ]),
+        Expr::add(count.clone(), Expr::int(1)),
+        count.clone(),
+    );
+    let ts = TransitionSystem {
+        name: "capacity".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Int }],
+        inputs: vec![Var { name: "push".into(), sort: Sort::Bool }],
+        init: vec![("count".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let sys = ParametricSystem::new(
+        ts,
+        vec![Var { name: "N".into(), sort: Sort::Int }],
+        Expr::uge(n.clone(), Expr::int(1)),
+    )
+    .unwrap();
+    let bad = Expr::ugt(count.clone(), n);
+    let synth = synthesize_parametric_invariant(
+        &sys,
+        &bad,
+        &InvariantSynthOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+
+    let step = Expr::ite(
+        Expr::eq(count.clone(), Expr::int(0)),
+        Expr::int(3),
+        Expr::sub(count.clone(), Expr::int(1)),
+    );
+    let next = Expr::ite(
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        step,
+        count.clone(),
+    );
+    let leaves = BTreeMap::from([
+        ("grant".to_string(), Expr::eq(count.clone(), Expr::int(0))),
+        (
+            "en".to_string(),
+            Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        ),
+    ]);
+    let ts = TransitionSystem {
+        name: "gated-counter".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Int }],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Int }],
+        init: vec![("count".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let gf = |name: &str| {
+        Prop::StrongAlways(Box::new(Prop::StrongEventually(Box::new(
+            Prop::leaf(name),
+        ))))
+    };
+    let prop = gf("grant");
+    let fairness = vec![("fair: GF en".to_string(), gf("en"))];
+    let synth = synthesize_buchi_invariant(
+        &ts,
+        &prop,
+        &fairness,
+        &InvariantSynthOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+}

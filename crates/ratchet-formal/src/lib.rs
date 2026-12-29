@@ -20,6 +20,7 @@ pub mod fault;
 pub mod float;
 pub mod ic3;
 pub mod info_flow;
+pub mod inv_synth;
 pub mod lean_corpus;
 pub mod lean_scanner;
 pub mod leanspec;
@@ -77,6 +78,10 @@ pub use info_flow::{
     check_info_flow, check_info_flow_with, prove_info_flow_step, prove_info_flow_step_with,
     taint_report, Declassification, InfoFlowCounterexample, InfoFlowLeg, InfoFlowOptions,
     InfoFlowPolicy, InfoFlowReport, InfoFlowVerdict, TaintFlow, TaintKind,
+};
+pub use inv_synth::{
+    synthesize_buchi_invariant, synthesize_parametric_invariant, BuchiInvariantSynthesis,
+    InvariantSynthOptions, InvariantSynthVerdict, ParametricInvariantSynthesis,
 };
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,
