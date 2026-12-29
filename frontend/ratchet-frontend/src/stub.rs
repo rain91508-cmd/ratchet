@@ -2447,6 +2447,7 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
         (3006, "attempt to calculate the remainder with a divisor of zero"),
         (3007, "attempt to calculate the remainder with overflow"),
         (3008, "attempt to negate with overflow"),
+        (3009, "attempt to compute with overflow in an integer method"),
         (5001, "called `Option::unwrap()` on a `None` value"),
         (6001, "CL hard error: push() on a full PendingBatch (len == capacity; entry would be lost)"),
         (7001, "Bits::get: index out of range"),

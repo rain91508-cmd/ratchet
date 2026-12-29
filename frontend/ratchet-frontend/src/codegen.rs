@@ -3,7 +3,7 @@
 use crate::layouts::{rust_type, LayoutPlan};
 use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ActionKind, ComponentDef, FieldClass, FieldDef, HelperDef, HelperInstance, Model, PlainMethodDef, SelfKind, StructDef};
 use serde::{Deserialize, Serialize};
-use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
+use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     types, AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Signature, StackSlotData,
@@ -53,6 +53,9 @@ const FAULT_SUB_OVERFLOW: i32 = 3002;
 const FAULT_MUL_OVERFLOW: i32 = 3003;
 const FAULT_DIV_ZERO: i32 = 3004;
 const FAULT_DIV_OVERFLOW: i32 = 3005;
+/// Panicking integer methods: next_power_of_two / abs /
+/// ilog2 overflow or domain errors, clamp with min > max.
+const FAULT_INT_METHOD_OVERFLOW: i32 = 3009;
 
 fn const_lookup<'a>(shared: &'a Shared, name: &str) -> Option<&'a crate::model::ConstDef> {
     let key = crate::types::resolve_name(name);
@@ -8050,11 +8053,14 @@ fn infer_expr_ty(
                     _ => Some(Ty::Bits(ArrayLen::Const(0))),
                 },
                 Ty::Int(it) => match method.as_str() {
+                    "checked_ilog2" | "checked_ilog10" => Some(Ty::Option(Box::new(
+                        Ty::Int(IntTy::new(false, 32)),
+                    ))),
                     m if m.starts_with("checked_") => {
                         Some(Ty::Option(Box::new(Ty::Int(it))))
                     }
                     "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros"
-                    | "leading_ones" | "trailing_ones" => {
+                    | "leading_ones" | "trailing_ones" | "ilog2" | "ilog10" => {
                         Some(Ty::Int(IntTy::new(false, 32)))
                     }
                     "is_power_of_two" | "is_multiple_of" | "is_positive" | "is_negative" => {
@@ -13031,6 +13037,88 @@ fn emit_option_from_cond(
     Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
 }
 
+/// next_power_of_two for an unsigned receiver: returns
+/// (result, overflowed). Overflow is receiver > 2^(bits-1);
+/// the result value is then unspecified (callers fault or
+/// wrap it in None). 0 maps to 1, matching core.
+fn emit_next_power_of_two(
+    builder: &mut FunctionBuilder,
+    ty: &Ty,
+    it: &IntTy,
+    lv: Value,
+) -> Result<(Value, Value), String> {
+    let one = emit_iconst(builder, ty, 1)?;
+    let zero = emit_iconst(builder, ty, 0)?;
+    let m1 = builder.ins().isub(lv, one);
+    let clz = builder.ins().clz(m1);
+    let bits_v = emit_iconst(builder, ty, it.bits as i128)?;
+    let shift = builder.ins().isub(bits_v, clz);
+    let res = builder.ins().ishl(one, shift);
+    let is_zero = builder.ins().icmp(IntCC::Equal, lv, zero);
+    let res = builder.ins().select(is_zero, one, res);
+    // Highest representable power of two: 1 << (bits - 1).
+    let highest = emit_iconst(builder, ty, 1i128 << (it.bits - 1).min(126))?;
+    let highest = if it.bits >= 128 {
+        let sh = emit_iconst(builder, ty, 127)?;
+        builder.ins().ishl(one, sh)
+    } else {
+        highest
+    };
+    let ov = builder.ins().icmp(IntCC::UnsignedGreaterThan, lv, highest);
+    Ok((res, ov))
+}
+
+/// div_euclid/rem_euclid (bits < 128): returns (result,
+/// overflowed) where overflow is divisor 0 or MIN / -1,
+/// matching checked_*_euclid. The hardware op uses a safe
+/// divisor so it cannot trap.
+fn emit_euclid(
+    builder: &mut FunctionBuilder,
+    ty: &Ty,
+    it: &IntTy,
+    lv: Value,
+    rv: Value,
+    is_div: bool,
+) -> Result<(Value, Value), String> {
+    let zero = emit_iconst(builder, ty, 0)?;
+    let one = emit_iconst(builder, ty, 1)?;
+    let rhs_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+    let min_neg_one = if it.signed {
+        let min = emit_iconst(builder, ty, -(1i128 << (it.bits - 1)))?;
+        let neg_one = emit_iconst(builder, ty, -1)?;
+        let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+        let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+        builder.ins().band(is_min, is_neg_one)
+    } else {
+        builder.ins().iconst(types::I8, 0)
+    };
+    let ov = builder.ins().bor(rhs_zero, min_neg_one);
+    let safe_rv = builder.ins().select(ov, one, rv);
+    if !it.signed {
+        let res = if is_div {
+            builder.ins().udiv(lv, safe_rv)
+        } else {
+            builder.ins().urem(lv, safe_rv)
+        };
+        return Ok((res, ov));
+    }
+    let q0 = builder.ins().sdiv(lv, safe_rv);
+    let r0 = builder.ins().srem(lv, safe_rv);
+    // Euclidean adjustment when the truncating remainder is
+    // negative: q -= sign(divisor), r += |divisor|.
+    let r_neg = builder.ins().icmp(IntCC::SignedLessThan, r0, zero);
+    let d_pos = builder.ins().icmp(IntCC::SignedGreaterThan, safe_rv, zero);
+    let q_down = builder.ins().isub(q0, one);
+    let q_up = builder.ins().iadd(q0, one);
+    let q_adj = builder.ins().select(d_pos, q_down, q_up);
+    let r_plus = builder.ins().iadd(r0, safe_rv);
+    let r_minus = builder.ins().isub(r0, safe_rv);
+    let r_adj = builder.ins().select(d_pos, r_plus, r_minus);
+    let q = builder.ins().select(r_neg, q_adj, q0);
+    let r = builder.ins().select(r_neg, r_adj, r0);
+    Ok((if is_div { q } else { r }, ov))
+}
+
 fn lower_int_method(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -13068,6 +13156,30 @@ fn lower_int_method(
         };
         Ok(rv)
     };
+    if method == "checked_ilog2" {
+        if !m.args.is_empty() {
+            return Err("checked_ilog2 expects no args".to_string());
+        }
+        let zero = emit_iconst(builder, &ty, 0)?;
+        let is_some = if it.signed {
+            builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero)
+        } else {
+            builder.ins().icmp(IntCC::NotEqual, lv, zero)
+        };
+        let clz = builder.ins().clz(lv);
+        let top = emit_iconst(builder, &ty, it.bits as i128 - 1)?;
+        let res = builder.ins().isub(top, clz);
+        let res32 = if it.bits < 32 {
+            builder.ins().uextend(types::I32, res)
+        } else if it.bits > 32 {
+            builder.ins().ireduce(types::I32, res)
+        } else {
+            res
+        };
+        let u32ty = Ty::Int(IntTy::new(false, 32));
+        let payload = Val { ty: u32ty.clone(), kind: ValKind::Scalar(res32) };
+        return emit_option_from_cond(builder, module, shared, state, &u32ty, is_some, &payload);
+    }
     if matches!(
         method,
         "checked_add"
@@ -13078,6 +13190,10 @@ fn lower_int_method(
             | "checked_rem"
             | "checked_shl"
             | "checked_shr"
+            | "checked_next_power_of_two"
+            | "checked_abs"
+            | "checked_div_euclid"
+            | "checked_rem_euclid"
     ) {
         // checked_* -> Option<Self>: None exactly on overflow
         // (or div/rem by zero, MIN / -1, shift >= bit width),
@@ -13188,6 +13304,51 @@ fn lower_int_method(
                 } else {
                     builder.ins().ushr(lv, rv)
                 };
+                (res, ov)
+            }
+            "checked_next_power_of_two" => {
+                if it.signed {
+                    return Err(format!(
+                        "integer method `checked_next_power_of_two` does not exist on {}",
+                        ty.key()
+                    ));
+                }
+                if !m.args.is_empty() {
+                    return Err("checked_next_power_of_two expects no args".to_string());
+                }
+                let (res, ov) = emit_next_power_of_two(builder, &ty, &it, lv)?;
+                (res, ov)
+            }
+            "checked_abs" => {
+                if !it.signed {
+                    return Err(format!(
+                        "integer method `checked_abs` does not exist on {}",
+                        ty.key()
+                    ));
+                }
+                if !m.args.is_empty() {
+                    return Err("checked_abs expects no args".to_string());
+                }
+                let zero = emit_iconst(builder, &ty, 0)?;
+                let neg = builder.ins().isub(zero, lv);
+                let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+                let res = builder.ins().select(is_neg, neg, lv);
+                let min = emit_iconst(
+                    builder,
+                    &ty,
+                    if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) },
+                )?;
+                let ov = builder.ins().icmp(IntCC::Equal, lv, min);
+                (res, ov)
+            }
+            "checked_div_euclid" | "checked_rem_euclid" => {
+                if it.bits == 128 {
+                    return Err(format!(
+                        "integer method `{method}` on 128-bit ints is not supported"
+                    ));
+                }
+                let rv = lower_rhs(builder, module, shared, state)?;
+                let (res, ov) = emit_euclid(builder, &ty, &it, lv, rv, method == "checked_div_euclid")?;
                 (res, ov)
             }
             _ => {
@@ -13465,10 +13626,288 @@ fn lower_int_method(
             let rem_zero = builder.ins().icmp(IntCC::Equal, rem, zero);
             builder.ins().select(rhs_zero, lhs_zero, rem_zero)
         }
-        "count_ones" => builder.ins().popcnt(lv),
-        "leading_zeros" => builder.ins().clz(lv),
-        "trailing_zeros" => builder.ins().ctz(lv),
-        "swap_bytes" => builder.ins().bswap(lv),
+        // Bit counts return u32 in Rust, whatever the
+        // receiver width.
+        "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros"
+        | "leading_ones" | "trailing_ones" | "ilog2" => {
+            out_ty = Ty::Int(IntTy::new(false, 32));
+            let raw = match method {
+                "count_ones" => builder.ins().popcnt(lv),
+                "count_zeros" => {
+                    let ones = builder.ins().popcnt(lv);
+                    let bits_v = emit_iconst(builder, &ty, it.bits as i128)?;
+                    builder.ins().isub(bits_v, ones)
+                }
+                "leading_zeros" => builder.ins().clz(lv),
+                "trailing_zeros" => builder.ins().ctz(lv),
+                "leading_ones" => {
+                    let inv = builder.ins().bnot(lv);
+                    builder.ins().clz(inv)
+                }
+                "trailing_ones" => {
+                    let inv = builder.ins().bnot(lv);
+                    builder.ins().ctz(inv)
+                }
+                _ => {
+                    // ilog2: panics on non-positive receivers.
+                    let zero = emit_iconst(builder, &ty, 0)?;
+                    let bad = if it.signed {
+                        builder.ins().icmp(IntCC::SignedLessThanOrEqual, lv, zero)
+                    } else {
+                        builder.ins().icmp(IntCC::Equal, lv, zero)
+                    };
+                    emit_cond_fault(builder, state, bad, FAULT_INT_METHOD_OVERFLOW);
+                    let clz = builder.ins().clz(lv);
+                    let top = emit_iconst(builder, &ty, it.bits as i128 - 1)?;
+                    builder.ins().isub(top, clz)
+                }
+            };
+            if it.bits < 32 {
+                builder.ins().uextend(types::I32, raw)
+            } else if it.bits > 32 {
+                builder.ins().ireduce(types::I32, raw)
+            } else {
+                raw
+            }
+        }
+        "next_power_of_two" => {
+            if it.signed {
+                return Err(format!(
+                    "integer method `next_power_of_two` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let (res, ov) = emit_next_power_of_two(builder, &ty, &it, lv)?;
+            emit_cond_fault(builder, state, ov, FAULT_INT_METHOD_OVERFLOW);
+            res
+        }
+        "abs" | "saturating_abs" | "wrapping_abs" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `{method}` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let neg = builder.ins().isub(zero, lv);
+            let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+            let res = builder.ins().select(is_neg, neg, lv);
+            let min = emit_iconst(
+                builder,
+                &ty,
+                if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) },
+            )?;
+            let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+            match method {
+                "abs" => {
+                    emit_cond_fault(builder, state, is_min, FAULT_INT_METHOD_OVERFLOW);
+                    res
+                }
+                "saturating_abs" => {
+                    let max = emit_iconst(
+                        builder,
+                        &ty,
+                        if it.bits >= 128 {
+                            i128::MAX
+                        } else {
+                            (1i128 << (it.bits - 1)) - 1
+                        },
+                    )?;
+                    builder.ins().select(is_min, max, res)
+                }
+                // wrapping_abs(MIN) == MIN, which the select
+                // above already produces (0 - MIN wraps).
+                _ => res,
+            }
+        }
+        "clamp" => {
+            if m.args.len() != 2 {
+                return Err("integer method `clamp` expects two args".to_string());
+            }
+            let lo_v = lower_expr(builder, module, shared, state, &m.args[0], Some(&ty))?;
+            let lo_c = coerce_val(builder, &lo_v, &ty)?;
+            let lo = load_scalar(builder, &lo_c)?;
+            let hi_v = lower_expr(builder, module, shared, state, &m.args[1], Some(&ty))?;
+            let hi_c = coerce_val(builder, &hi_v, &ty)?;
+            let hi = load_scalar(builder, &hi_c)?;
+            let bad = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                },
+                lo,
+                hi,
+            );
+            emit_cond_fault(builder, state, bad, FAULT_INT_METHOD_OVERFLOW);
+            let lt_lo = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::UnsignedLessThan
+                },
+                lv,
+                lo,
+            );
+            let raised = builder.ins().select(lt_lo, lo, lv);
+            let gt_hi = builder.ins().icmp(
+                if it.signed {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                },
+                raised,
+                hi,
+            );
+            builder.ins().select(gt_hi, hi, raised)
+        }
+        "div_euclid" | "rem_euclid" => {
+            if it.bits == 128 {
+                return Err(format!(
+                    "integer method `{method}` on 128-bit ints is not supported"
+                ));
+            }
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let (res, ov) =
+                emit_euclid(builder, &ty, &it, lv, rv, method == "div_euclid")?;
+            emit_cond_fault(builder, state, ov, FAULT_INT_METHOD_OVERFLOW);
+            res
+        }
+        "div_ceil" => {
+            if it.signed {
+                return Err(format!(
+                    "integer method `div_ceil` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            if it.bits == 128 {
+                return Err(
+                    "integer method `div_ceil` on 128-bit ints is not supported"
+                        .to_string(),
+                );
+            }
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_DIV_ZERO);
+            let q = builder.ins().udiv(lv, rv);
+            let r = builder.ins().urem(lv, rv);
+            let has_rem = builder.ins().icmp(IntCC::NotEqual, r, zero);
+            let one = emit_iconst(builder, &ty, 1)?;
+            let bump = builder.ins().select(has_rem, one, zero);
+            builder.ins().iadd(q, bump)
+        }
+        "saturating_div" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_DIV_ZERO);
+            if it.bits == 128 {
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let (l_lo, l_hi) = builder.ins().isplit(lv);
+                let (r_lo, r_hi) = builder.ins().isplit(rv);
+                let fname = if it.signed { "__cl_i128_div" } else { "__cl_u128_div" };
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    fname,
+                    &[types::I64, types::I64, types::I64, types::I64, types::I64],
+                    &[],
+                    &[l_lo, l_hi, r_lo, r_hi, out_addr],
+                )?;
+                let res = builder
+                    .ins()
+                    .load(types::I128, MemFlagsData::trusted(), out_addr, 0);
+                if it.signed {
+                    let min = emit_iconst(builder, &ty, i128::MIN)?;
+                    let neg_one = emit_iconst(builder, &ty, -1)?;
+                    let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+                    let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+                    let both = builder.ins().band(is_min, is_neg_one);
+                    let max = emit_iconst(builder, &ty, i128::MAX)?;
+                    builder.ins().select(both, max, res)
+                } else {
+                    res
+                }
+            } else if it.signed {
+                // MIN / -1 saturates to MAX; use a safe
+                // divisor so the hardware op cannot trap.
+                let min = emit_iconst(builder, &ty, -(1i128 << (it.bits - 1)))?;
+                let neg_one = emit_iconst(builder, &ty, -1)?;
+                let is_min = builder.ins().icmp(IntCC::Equal, lv, min);
+                let is_neg_one = builder.ins().icmp(IntCC::Equal, rv, neg_one);
+                let both = builder.ins().band(is_min, is_neg_one);
+                let one = emit_iconst(builder, &ty, 1)?;
+                let safe_rv = builder.ins().select(both, one, rv);
+                let res = builder.ins().sdiv(lv, safe_rv);
+                let max = emit_iconst(builder, &ty, (1i128 << (it.bits - 1)) - 1)?;
+                builder.ins().select(both, max, res)
+            } else {
+                builder.ins().udiv(lv, rv)
+            }
+        }
+        "is_positive" | "is_negative" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `{method}` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            out_ty = Ty::Bool;
+            let zero = emit_iconst(builder, &ty, 0)?;
+            if method == "is_positive" {
+                builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero)
+            } else {
+                builder.ins().icmp(IntCC::SignedLessThan, lv, zero)
+            }
+        }
+        "signum" => {
+            if !it.signed {
+                return Err(format!(
+                    "integer method `signum` does not exist on {}",
+                    ty.key()
+                ));
+            }
+            let zero = emit_iconst(builder, &ty, 0)?;
+            let one = emit_iconst(builder, &ty, 1)?;
+            let neg_one = emit_iconst(builder, &ty, -1)?;
+            let is_pos = builder.ins().icmp(IntCC::SignedGreaterThan, lv, zero);
+            let is_neg = builder.ins().icmp(IntCC::SignedLessThan, lv, zero);
+            let r = builder.ins().select(is_pos, one, zero);
+            builder.ins().select(is_neg, neg_one, r)
+        }
+        "midpoint" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            if it.signed {
+                if it.bits == 128 {
+                    return Err(
+                        "integer method `midpoint` on i128 is not supported"
+                            .to_string(),
+                    );
+                }
+                // a/2 + b/2 + (a%2 + b%2)/2, truncating
+                // division, matching core's rounding.
+                let two = emit_iconst(builder, &ty, 2)?;
+                let a_half = builder.ins().sdiv(lv, two);
+                let b_half = builder.ins().sdiv(rv, two);
+                let a_rem = builder.ins().srem(lv, two);
+                let b_rem = builder.ins().srem(rv, two);
+                let rem_sum = builder.ins().iadd(a_rem, b_rem);
+                let corr = builder.ins().sdiv(rem_sum, two);
+                let sum = builder.ins().iadd(a_half, b_half);
+                builder.ins().iadd(sum, corr)
+            } else {
+                let both = builder.ins().band(lv, rv);
+                let xor = builder.ins().bxor(lv, rv);
+                let one = emit_iconst(builder, &ty, 1)?;
+                let half = builder.ins().ushr(xor, one);
+                builder.ins().iadd(both, half)
+            }
+        }
+        "swap_bytes" | "to_be" | "from_be" => builder.ins().bswap(lv),
+        // Little-endian targets (x86_64 / wasm32).
+        "to_le" | "from_le" => lv,
         "reverse_bits" => builder.ins().bitrev(lv),
         _ => return Err(format!("unsupported integer method `{method}` on {}", ty.key())),
     };
@@ -13585,140 +14024,21 @@ fn eval_const_expr(
     const_types: &FastMap<String, Ty>,
     expected: Option<&Ty>,
 ) -> Result<(i128, Ty), String> {
-    match expr {
-        syn::Expr::Lit(l) => match &l.lit {
-            syn::Lit::Int(i) => {
-                let ty = int_ty_from_suffix(i.suffix())
-                    .or_else(|| expected.cloned().filter(|t| t.is_int()))
-                    .unwrap_or(Ty::Int(IntTy::new(true, 32)));
-                let v = i
-                    .base10_parse::<u128>()
-                    .map_err(|e| format!("bad const int literal: {e}"))?
-                    as i128;
-                Ok((v, ty))
-            }
-            syn::Lit::Bool(b) => Ok((if b.value { 1 } else { 0 }, Ty::Bool)),
-            _ => Err("unsupported const_lit literal".to_string()),
-        },
-        syn::Expr::Path(p) => {
-            if p.path.segments.len() == 1 {
-                let name = p.path.segments[0].ident.to_string();
-                if let Some(v) = consts.get(&name) {
-                    let ty = const_types
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or(Ty::Int(IntTy::usize()));
-                    return Ok((*v, ty));
-                }
-                return Err(format!("unknown const `{name}` in const_lit!"));
-            }
-            if p.path.segments.len() == 2 {
-                let tname = p.path.segments[0].ident.to_string();
-                let assoc = p.path.segments[1].ident.to_string();
-                let ty = int_ty_from_suffix(&tname)
-                    .ok_or_else(|| format!("unknown const type `{tname}`"))?;
-                let it = ty.int().unwrap();
-                let v = match assoc.as_str() {
-                    "MAX" => {
-                        if it.signed {
-                            if it.bits >= 128 { i128::MAX } else { (1i128 << (it.bits - 1)) - 1 }
-                        } else if it.bits >= 128 {
-                            u128::MAX as i128
-                        } else {
-                            (1i128 << it.bits) - 1
-                        }
-                    }
-                    "MIN" => {
-                        if it.signed {
-                            if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) }
-                        } else {
-                            0
-                        }
-                    }
-                    "BITS" => it.bits as i128,
-                    _ => return Err(format!("unsupported const path `{tname}::{assoc}`")),
-                };
-                return Ok((v, ty));
-            }
-            Err("unsupported const_lit path".to_string())
-        }
-        syn::Expr::Unary(u) => {
-            let (v, ty) = eval_const_expr(&u.expr, consts, const_types, expected)?;
-            match u.op {
-                syn::UnOp::Neg(_) => Ok((-v, ty)),
-                syn::UnOp::Not(_) => {
-                    if ty == Ty::Bool {
-                        Ok((if v == 0 { 1 } else { 0 }, Ty::Bool))
-                    } else {
-                        Ok((!v, ty))
-                    }
-                }
-                _ => Err("unsupported unary op in const_lit!".to_string()),
-            }
-        }
-        syn::Expr::Cast(c) => {
-            let (v, _) = eval_const_expr(&c.expr, consts, const_types, None)?;
-            let target = resolve_type(
-                &c.ty,
-                consts,
-                &FastSet::default(),
-                &FastSet::default(),
-                None,
-                &FastSet::default(),
-                &FastSet::default(),
-            )?;
-            let it = target.int().ok_or("const_lit cast target must be integer")?;
-            let mask = if it.bits >= 128 {
-                u128::MAX
-            } else {
-                (1u128 << it.bits) - 1
-            };
-            let mut r = (v as u128) & mask;
-            if it.signed && it.bits < 128 && (r & (1u128 << (it.bits - 1))) != 0 {
-                r |= !mask;
-            }
-            Ok((r as i128, target))
-        }
-        syn::Expr::Binary(b) => {
-            let (lv, lty) = eval_const_expr(&b.left, consts, const_types, expected)?;
-            let (rv, rty) = eval_const_expr(&b.right, consts, const_types, Some(&lty))?;
-            let ty = if lty.is_int() { lty } else { rty };
-            let v = match b.op {
-                syn::BinOp::Add(_) => lv.wrapping_add(rv),
-                syn::BinOp::Sub(_) => lv.wrapping_sub(rv),
-                syn::BinOp::Mul(_) => lv.wrapping_mul(rv),
-                syn::BinOp::Div(_) => {
-                    if rv == 0 { return Err("const_lit! divide by zero".to_string()); }
-                    lv / rv
-                }
-                syn::BinOp::Rem(_) => {
-                    if rv == 0 { return Err("const_lit! remainder by zero".to_string()); }
-                    lv % rv
-                }
-                syn::BinOp::BitAnd(_) => lv & rv,
-                syn::BinOp::BitOr(_) => lv | rv,
-                syn::BinOp::BitXor(_) => lv ^ rv,
-                syn::BinOp::Shl(_) => lv.wrapping_shl(rv as u32),
-                syn::BinOp::Shr(_) => lv.wrapping_shr(rv as u32),
-                syn::BinOp::Eq(_) => return Ok((if lv == rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Ne(_) => return Ok((if lv != rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Lt(_) => return Ok((if lv < rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Le(_) => return Ok((if lv <= rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Gt(_) => return Ok((if lv > rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Ge(_) => return Ok((if lv >= rv { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::And(_) => return Ok((if lv != 0 && rv != 0 { 1 } else { 0 }, Ty::Bool)),
-                syn::BinOp::Or(_) => return Ok((if lv != 0 || rv != 0 { 1 } else { 0 }, Ty::Bool)),
-                _ => return Err("unsupported binary op in const_lit!".to_string()),
-            };
-            Ok((v, ty))
-        }
-        syn::Expr::Paren(p) => eval_const_expr(&p.expr, consts, const_types, expected),
-        syn::Expr::Group(g) => eval_const_expr(&g.expr, consts, const_types, expected),
-        _ => Err(format!(
-            "unsupported const_lit! expression: {}",
-            quote::quote!(#expr)
-        )),
-    }
+    // One evaluator for every const context (model const
+    // definitions, assoc const patterns, block const items,
+    // const_lit!): integer methods, checked_*/Option
+    // unwrapping, and Rust const overflow semantics live in
+    // types::eval_const_int_typed.
+    let (v, ty) = crate::types::eval_const_int_typed(
+        expr,
+        consts,
+        Some(const_types),
+        expected,
+    )?;
+    let ty = ty
+        .or_else(|| expected.cloned())
+        .unwrap_or(Ty::Int(IntTy::new(true, 32)));
+    Ok((v, ty))
 }
 
 

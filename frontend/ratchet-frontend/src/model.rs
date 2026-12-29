@@ -3,7 +3,7 @@
 use crate::layouts::rust_type;
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
-use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
+use crate::types::{eval_const_int, eval_const_int_typed, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use crate::hash::{FastMap, FastSet};
 pub use crate::parse_cache::{BodyEntry, BodyInfo, BodyKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3205,6 +3205,52 @@ fn parse_model_inner(
             format!("{}::{}", path.join("::"), name)
         }
     };
+    // Declared const types for the typed const evaluator:
+    // width-sensitive methods (next_power_of_two,
+    // leading_zeros, checked_*, ...) need the receiver
+    // width, which the i128 value map alone does not carry.
+    // Types are known before values resolve. Qualified keys
+    // for every def; a bare name only when every def of that
+    // name agrees on the type, so a bare lookup can never
+    // pick a wrong width. Scalar types resolve without
+    // const values; a type that needs them (array length)
+    // stays Unknown and simply gives no width information.
+    let mut const_decl_tys: FastMap<(Vec<String>, String), Ty> = FastMap::default();
+    let mut const_types_env: FastMap<String, Ty> = FastMap::default();
+    {
+        let mut bare_tys: FastMap<String, Option<Ty>> = FastMap::default();
+        for (path, c) in &const_items {
+            set_module_map(&module_maps, path);
+            let name = c.ident.to_string();
+            let ty = resolve_type_with_generics(
+                &c.ty,
+                &FastMap::default(),
+                &struct_names,
+                &enum_names,
+                None,
+                &FastSet::default(),
+                &FastSet::default(),
+                &generic_structs,
+            )
+            .unwrap_or(Ty::Unknown);
+            const_types_env.insert(qualified_key(path, &name), ty.clone());
+            match bare_tys.get(&name) {
+                None => {
+                    bare_tys.insert(name.clone(), Some(ty.clone()));
+                }
+                Some(Some(prev)) if *prev != ty => {
+                    bare_tys.insert(name.clone(), None);
+                }
+                _ => {}
+            }
+            const_decl_tys.insert((path.clone(), name), ty);
+        }
+        for (name, ty) in bare_tys {
+            if let Some(ty) = ty {
+                const_types_env.insert(name, ty);
+            }
+        }
+    }
     let mut const_def_vals: FastMap<(Vec<String>, String), i128> = FastMap::default();
     // Incremental per-module eval envs. Rebuilding the env
     // (and bare-agree map) for every unresolved const was
@@ -3265,7 +3311,11 @@ fn parse_model_inner(
             set_module_map(&module_maps, path);
             let resolved = {
                 let env = const_envs.get(path).unwrap();
-                eval_const_int(&c.expr, env).ok()
+                let decl_ty = const_decl_tys.get(&(path.clone(), name.clone()));
+                let expected = decl_ty.filter(|t| **t != Ty::Unknown);
+                eval_const_int_typed(&c.expr, env, Some(&const_types_env), expected)
+                    .ok()
+                    .map(|(v, _)| v)
             };
             if let Some(v) = resolved {
                 const_def_vals.insert((path.clone(), name.clone()), v);
