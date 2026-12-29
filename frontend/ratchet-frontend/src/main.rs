@@ -1,4 +1,5 @@
 mod check;
+mod chost;
 mod codegen;
 mod hash;
 mod layouts;

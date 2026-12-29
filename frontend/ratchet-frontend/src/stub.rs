@@ -8125,8 +8125,21 @@ fn runtime_abi_sidecar(
         .collect();
     let plain_methods: Vec<serde_json::Value> = model
         .plain_methods
-        .values()
-        .map(|pm| {
+        .iter()
+        .filter(|((cname, mname), _)| {
+            // Generic-base and fallback plain methods are
+            // not compiled objects (mirrors
+            // method_decl_items); listing them would make
+            // the C host table reference missing symbols.
+            if let Some(comp) = model.components.get(cname) {
+                if comp.is_generic {
+                    return false;
+                }
+            }
+            !cg.fallback_plain_methods
+                .contains(&format!("{cname}::{mname}"))
+        })
+        .map(|(_, pm)| {
             serde_json::json!({
                 "comp": pm.comp, "name": pm.name,
                 "self_kind": format!("{:?}", pm.self_kind),
@@ -10712,7 +10725,12 @@ fn emit_crate_with(
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
-    if !force_render && manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+    let want_c_host = std::env::var_os("RATCHET_FRONTEND_C_HOST").is_some()
+        || std::env::var_os("RATCHET_FRONTEND_NO_STUB").is_some();
+    if !force_render
+        && !(want_c_host && !out_dir.join("descriptors.c").exists())
+        && manifest_fast_path(out_dir, tree, tb_mode, &path_strings)
+    {
         crate::resident::note_manifest_hit();
         if timing {
             eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
@@ -10751,6 +10769,15 @@ fn emit_crate_with(
     let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir, Some(&source))?;
     if timing {
         eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
+    }
+    if want_c_host {
+        // Batch 13b: descriptor tables as C data next to
+        // the objects, for the C host driver
+        // (frontend/host/ratchet-host.h). Same runtime
+        // block as the wasm sidecar (batch 12a).
+        let runtime = runtime_abi_sidecar(&model, &layouts, &cg);
+        let text = crate::chost::descriptors_c(&runtime, &cg.faults);
+        write_if_changed(&out_dir.join("descriptors.c"), &text)?;
     }
     let t3 = Instant::now();
     let cache_dir = out_dir.join(".ratchet-cache");

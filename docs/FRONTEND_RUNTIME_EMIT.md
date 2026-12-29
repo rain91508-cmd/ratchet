@@ -2487,6 +2487,58 @@ Verified 2026-12-29: forced reuse
 9/9 pass (was 8/9; `arith` image diff 29 B -> 0),
 no interference conflicts on `arith`.
 
+### 13b: native C/ld host (implemented)
+
+Native twin of the 12b/12c JS host. With
+`RATCHET_FRONTEND_C_HOST=1` (or
+`RATCHET_FRONTEND_NO_STUB=1`) native emit also writes
+`descriptors.c` next to the model objects
+(`chost.rs`): the layout word table finalized in the
+frontend, descriptor tables (fields, caller fields,
+methods, actions, probes, trace sections, contracts
+when present) as C data with direct trampoline/method
+function pointers, format-shim definitions forwarding
+to the host formatter, plain-method table, type-layout
+table (key -> size/align/field offsets, for drivers),
+and the fault table. Summary refs are decoded at emit
+time into structured `ClSummaryRef` arrays. The host
+proper is plain C in `frontend/host/`
+(`ratchet-host.h/.c`, `elab.h/.c`, `fst.h/.c`):
+zeroing allocator with live-pointer set, add_named /
+bind / bind_latency / bind_declared / bind_contract /
+declare_external, elaborate (full elab.mjs port),
+tick / tick_reset / tick_with_ctx, probe forces and
+sampling, latency advance/clear, Rust `format!`
+subset, and FST trace with native capture hooks
+(same ctx ABI as the compiled wasm hooks; installed
+in binding entries, gate refreshed per tick). Plain
+methods keep the always-present self slot (NULL for
+associated functions), matching codegen and the JS
+host. `frontend/host/nova-run.c` mirrors
+`nova-run.mjs`. Link is `cc`/`ld` only plus `-lz -lm`;
+no rustc, no stub crate in the loop. The sidecar
+plain-method list now excludes generic-base and
+fallback methods (not compiled objects; mirrors
+`method_decl_items`) — previously it named 133
+symbols no object defines, invisible to the JS host
+which only calls named TB methods.
+
+Verified 2026-12-29 on Nova `2a6896b`: emit 33 s,
+3,890 objects, 4,626 defined symbols, exactly the
+14 host imports undefined, `descriptors.c` 8.3 MB;
+cc link 9.4 s, binary 26 MB. riscv-tests
+rv64ui-p-{add,addi,sub,lw,sw,beq,jal,sll} 8/8 PASS
+with exit/cycles/insts matching the rustc/JS
+baseline (add 1243 cycles/470 insts, jal 599/94),
+registers dumped. FST on jal: 9,282,528 B, exactly
+the JS host size (typed baseline 9,282,534 B;
+difference is header date + zlib time-table
+encoding, as in 12c); trace run 20.7 s vs ~69 s JS.
+Remaining rustc: stub crate still emitted by
+default, interface/declared-bind lowering in
+codegen (host imports already accept them), probes
+in the stub descriptor gate.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
