@@ -936,7 +936,68 @@ before the typed registration can go.
    `divmod_sites_and_assert_note_collected` fails at the
    base commit too (pre-existing, verified by stash).
 
-Next scope is 5b step 2 / 5c proper (arena binding table
+### 5b step 2: registration-metadata export (implemented)
+
+Frontend owns component registration metadata; caller/bind/
+Sim imports unchanged at 767 (runtime 407), 0 fallbacks
+native + wasm, Nova wasm bytes unchanged (21,416,529).
+Preparatory for arena binding/Sim emission: no import
+class flips yet.
+
+1. **Structured registration API in ratchet-derive**
+   (`ComponentRegistration`, `FieldRegistration`,
+   `ProbeRegistration`, `HookOp`, `ContractRegistration`,
+   `derive_component_registration`,
+   `derive_interface_contracts`): field table (class, vis,
+   shape, next pairing, batch, probe layer/target, default/
+   uninit/const_cfg, caller kind, trace contribution,
+   wiring types), caller fields, probes (layer, rw target
+   field/index/kind, apply point, inner type),
+   reset/auto-commit/clear hook operations in declaration
+   order, synth class, declared interfaces, and interface
+   contract bounds as data. Derivation shares the
+   expansion's decision helpers (next pairing, probe-target
+   validation, shape/batch/caller-kind classification,
+   interface bound parsing), so structured and token forms
+   cannot drift in those decisions; `expand_component`
+   remains the full validator.
+2. **Model carries registration**: `ComponentDef` gains
+   `registration` / `registration_error`, derived at model
+   build from the component struct item and cloned into
+   specialized instantiations.
+3. **Sidecar export**: `runtime.components` (per
+   non-generic component: fields merged with substituted
+   type key + canonical offset, caller fields, probes,
+   hooks, plain fields, latencies with synthetic state
+   field, implements + impl-side implements + resolved
+   contracts), `runtime.contracts`,
+   `runtime.registration_summary`. Nova: 52 components,
+   326 caller fields, 0 registration errors, 0 probes/
+   latencies/contracts (none in the model); stdlib
+   contracts 8.
+4. **Differential**
+   (`scripts/frontend-registration-differential.py`,
+   binary `registration-differential-tree[-tb]`):
+   structured metadata vs derive-expansion registration
+   tokens (`reg.comp`, `FieldInfo` table,
+   `reg.caller_field`/`reg.probe`/`reg.interfaces`, hook
+   bodies rendered from structured ops, `reg.latency`,
+   `ContractInfo::new` bounds). stdlib 95 components /
+   600 fields / 27 caller fields / 285 hooks / 2
+   latencies / 8 contracts, Nova 61 components / 1,585
+   fields / 325 caller fields / 183 hooks, 0 mismatches
+   both. Probe coverage is fixture/unit only (no probe
+   fields in stdlib or Nova).
+
+Verification: bench `--verify`, oracle, oracle `--split`,
+wasm differential 9/9, summary differential (430 stdlib /
+646 Nova), registration differential above, layout
+differential divergence 0; Nova driver spot differential
+byte-identical vs the rustc baseline. `ratchet-derive`
+unit tests 68 pass + the pre-existing
+`divmod_sites_and_assert_note_collected` failure.
+
+Next scope is 5b step 3 / 5c proper (arena binding table
 + Caller/LatencyCaller dispatch + Sim
 registration/elaborate/schedule/tick/trace), still
 coupled as the 5b-prep note describes, now with the

@@ -40,6 +40,7 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend emit-tb-wasm <model.rs> <out.wasm> [extra.rs]");
     eprintln!("       ratchet-frontend emit-tree-tb-wasm <lib.rs> <out.wasm>");
     eprintln!("       ratchet-frontend summary-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
+    eprintln!("       ratchet-frontend registration-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -394,7 +395,9 @@ fn main() {
             }
         }
         "summary-differential" | "summary-differential-tree"
-        | "summary-differential-tree-tb" => {
+        | "summary-differential-tree-tb"
+        | "registration-differential" | "registration-differential-tree"
+        | "registration-differential-tree-tb" => {
             let tree = cmd.contains("-tree");
             let tb = cmd.ends_with("-tb");
             // paths[1] is the out_dir slot for emits; here
@@ -403,7 +406,12 @@ fn main() {
             if args.get(3).is_some() {
                 srcs.push(out_dir.as_path());
             }
-            match stub::summary_differential(&srcs, tree, tb) {
+            let run = if cmd.starts_with("registration") {
+                stub::registration_differential(&srcs, tree, tb)
+            } else {
+                stub::summary_differential(&srcs, tree, tb)
+            };
+            match run {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
                     eprintln!("{e}");

@@ -18346,6 +18346,8 @@ fn compile_one_plain_method(
             const_args: Vec::new(),
             type_args: Vec::new(),
             method_kinds: Vec::new(),
+            registration: None,
+            registration_error: None,
         }
     };
     let action = ActionDef {

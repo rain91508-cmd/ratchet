@@ -702,6 +702,416 @@ pub fn derive_pure_fn_ops(
     })
 }
 
+/// Structured component registration metadata (batch 5b/5c):
+/// everything `expand_component` registers with the
+/// `Registrar` — field table (class/vis/shape/pairing/batch/
+/// probe layer+target), caller fields, probes, reset /
+/// auto-commit / clear hook operations, synth class and
+/// declared interfaces — as data, so the frontend can own
+/// Sim registration/elaborate/tick emission without rustc
+/// (docs/FRONTEND_RUNTIME_EMIT.md). Derived through the same
+/// decision helpers the expansion renders from (next pairing,
+/// probe-target validation, shape/batch/caller-kind
+/// classification); the registration differential compares it
+/// against the expansion tokens. This is metadata
+/// derivation, not validation: `expand_component` remains the
+/// validator for the full component rules.
+#[derive(Clone)]
+pub struct FieldRegistration {
+    pub name: String,
+    /// `state` / `pending` / `next` / `caller` / `plain` /
+    /// `probe` / `ghost`.
+    pub class: String,
+    /// Declared field visibility (`bypass` / `pipe`).
+    pub vis: Option<String>,
+    /// `single` / `array` / `vec` (length is a
+    /// registration-time value for array/vec).
+    pub shape: String,
+    /// For a paired `#[next]` field `x_next`, the state
+    /// field `x`.
+    pub paired_state: Option<String>,
+    /// `#[pending]` field holding `PendingBatch` storage.
+    pub batch: bool,
+    pub probe_layer: Option<String>,
+    /// rw-probe storage target as written (`pc`, `regs[3]`).
+    pub probe_target: Option<String>,
+    /// `#[state(default = ..)]` / `#[ghost(default = ..)]`
+    /// expression (the reset value).
+    pub default: Option<Expr>,
+    pub uninit: bool,
+    pub const_cfg: bool,
+    /// Field type tokens as written.
+    pub ty: String,
+    /// For `#[caller]` fields: `caller` / `latency` /
+    /// `contract`.
+    pub caller_kind: Option<String>,
+    /// Contributes waveform-trace metadata at registration
+    /// (caller/probe/ghost and plain CompHandle fields do
+    /// not).
+    pub trace: bool,
+    /// Wiring type names spelled in the field type
+    /// (`CompHandle` / `MethodRef` / `Caller` / ...).
+    pub handle_types: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct ProbeRegistration {
+    pub name: String,
+    pub layer: String,
+    pub rw: bool,
+    /// Read-probe computed expression.
+    pub expr: Option<Expr>,
+    /// rw-probe target display (`pc`, `regs[3]`), field,
+    /// literal index and target kind (`state` / `poison` /
+    /// `pending` / `next`).
+    pub target: Option<String>,
+    pub target_field: Option<String>,
+    pub target_index: Option<usize>,
+    pub target_kind: Option<String>,
+    /// Force-apply point: end of ONCE for `#[next]`
+    /// targets, after COMMIT before ONCE otherwise.
+    pub apply_at_end: bool,
+    /// `Probe<T>` inner type tokens.
+    pub inner_ty: String,
+}
+
+/// One reset / auto-commit / clear hook operation, in
+/// registration (field declaration) order.
+#[derive(Clone)]
+pub struct HookOp {
+    /// `reset_default` / `reset_uninit_clear` /
+    /// `invalidate` / `ghost_default` (reset hook);
+    /// `auto_commit` (auto-commit hook, `paired` = state
+    /// field); `clear_consumed` / `clear_next` (clear hook).
+    pub op: String,
+    pub field: String,
+    pub shape: String,
+    pub paired: Option<String>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Clone)]
+pub struct ComponentRegistration {
+    pub name: String,
+    /// `none` / `synth` / `blackbox`.
+    pub synth: String,
+    /// `#[cl_component(implements = ..)]` interface type
+    /// tokens, in declaration order.
+    pub implements: Vec<String>,
+    pub fields: Vec<FieldRegistration>,
+    /// `#[caller]` field names in registration order (one
+    /// registrar entry per element for array/vec shapes).
+    pub caller_fields: Vec<String>,
+    pub probes: Vec<ProbeRegistration>,
+    pub reset: Vec<HookOp>,
+    pub auto_commit: Vec<HookOp>,
+    pub clear: Vec<HookOp>,
+    /// Plain (construct-parameter) field names in order.
+    pub plain_fields: Vec<String>,
+}
+
+/// One interface contract as data: the structured form of
+/// the `ContractInfo::new(..)` entries `#[cl_interface]`
+/// registers. `bound` is (key, value-tokens) in declaration
+/// order (`vis` value is `bypass` / `pipe`); omitted parts
+/// are unbounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractRegistration {
+    pub interface: String,
+    pub method: String,
+    pub bound: Vec<(String, String)>,
+}
+
+fn field_class_name(class: FieldClassKind) -> &'static str {
+    match class {
+        FieldClassKind::State => "state",
+        FieldClassKind::Pending => "pending",
+        FieldClassKind::Next => "next",
+        FieldClassKind::Caller => "caller",
+        FieldClassKind::Plain => "plain",
+        FieldClassKind::Probe => "probe",
+        FieldClassKind::Ghost => "ghost",
+    }
+}
+
+fn shape_name(shape: ShapeKind) -> &'static str {
+    match shape {
+        ShapeKind::Single => "single",
+        ShapeKind::Array => "array",
+        ShapeKind::Vec => "vec",
+    }
+}
+
+/// Caller-field kind from the spelled type: `latency` /
+/// `contract` wrappers carry their inner caller one level
+/// deeper than a plain signature `Caller`.
+fn caller_kind_of(ty: &Type, shape: ShapeKind) -> &'static str {
+    let toks = ty.to_token_stream().to_string();
+    if type_head_name(ty) == "LatencyCaller"
+        || (shape != ShapeKind::Single && toks.contains("LatencyCaller"))
+    {
+        "latency"
+    } else if type_head_name(ty) == "ContractCaller"
+        || (shape != ShapeKind::Single && toks.contains("ContractCaller"))
+    {
+        "contract"
+    } else {
+        "caller"
+    }
+}
+
+/// Next pairing (§1): `x_next` pairs with state field `x`
+/// by name AND shape; a mismatched pair is an error, never
+/// a silent non-pairing. Shared by the expansion and the
+/// structured registration derivation.
+fn next_pairs(comp: &CompStruct) -> syn::Result<HashMap<String, String>> {
+    let mut next_pair: HashMap<String, String> = HashMap::new();
+    for f in &comp.fields {
+        if f.class != FieldClassKind::Next {
+            continue;
+        }
+        let fname = f.name.to_string();
+        let Some(base) = fname.strip_suffix("_next").map(|b| b.to_string()) else {
+            continue;
+        };
+        let Some(g) = comp.fields.iter().find(|g| g.name == base.as_str()) else {
+            continue; // standalone next field
+        };
+        let shapes_match = g.class == FieldClassKind::State
+            && match (next_inner(&f.ty), &f.ty, &g.ty) {
+                (Some(inner), _, gty) => type_key(&inner) == type_key(gty),
+                (None, Type::Array(fa), Type::Array(ga)) => {
+                    fa.len.to_token_stream().to_string()
+                        == ga.len.to_token_stream().to_string()
+                        && next_inner(&fa.elem)
+                            .map(|inner| type_key(&inner) == type_key(&ga.elem))
+                            .unwrap_or(false)
+                }
+                _ => false,
+            };
+        if !shapes_match {
+            let fty = f.ty.to_token_stream().to_string();
+            let gty = g.ty.to_token_stream().to_string();
+            return Err(Error::new_spanned(
+                &f.name,
+                format!(
+                    "#[next] field `{fname}: {fty}` does not pair with field `{base}: {gty}`: \
+                     pairing is by name and shape (Next<T> with #[state] T, including \
+                     Next<[T; N]> with [T; N]) and a mismatched pair is an error, never a \
+                     silent non-pairing (§1). Fix the shape, or rename `{fname}` so it \
+                     is a standalone next field"
+                ),
+            ));
+        }
+        next_pair.insert(fname, base);
+    }
+    Ok(next_pair)
+}
+
+/// rw probe targets (Q7), validated once: probe field name
+/// -> resolved storage target. Two rw probes forcing one
+/// target in a component is a named error. Shared by the
+/// expansion and the structured registration derivation.
+fn probe_targets_of(
+    comp: &CompStruct,
+) -> syn::Result<HashMap<String, ProbeTarget>> {
+    let mut probe_targets: HashMap<String, ProbeTarget> = HashMap::new();
+    for f in &comp.fields {
+        if let Some(pa) = &f.probe {
+            if pa.rw {
+                let t = probe_target_of(comp, f, pa.target.as_ref().expect("rw target"))?;
+                if let Some(other) = probe_targets
+                    .iter()
+                    .find(|(_, o)| o.display == t.display)
+                    .map(|(k, _)| k.clone())
+                {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        format!(
+                            "rw probes `{other}` and `{}` both target `self.{}`: one storage field, one force owner (probe force/release, spec probe Q7)",
+                            f.name, t.display
+                        ),
+                    ));
+                }
+                probe_targets.insert(f.name.to_string(), t);
+            }
+        }
+    }
+    Ok(probe_targets)
+}
+
+fn registration_of(comp: &CompStruct) -> syn::Result<ComponentRegistration> {
+    let next_pair = next_pairs(comp)?;
+    let probe_targets = probe_targets_of(comp)?;
+    let mut fields = Vec::new();
+    let mut caller_fields = Vec::new();
+    let mut probes = Vec::new();
+    let mut reset = Vec::new();
+    let mut auto_commit = Vec::new();
+    let mut clear = Vec::new();
+    let mut plain_fields = Vec::new();
+    for f in &comp.fields {
+        let fname = f.name.to_string();
+        let shape = shape_of(&f.ty);
+        let paired_state = if f.class == FieldClassKind::Next {
+            next_pair.get(&fname).cloned()
+        } else {
+            None
+        };
+        let caller_kind = if f.class == FieldClassKind::Caller {
+            caller_fields.push(fname.clone());
+            Some(caller_kind_of(&f.ty, shape).to_string())
+        } else {
+            None
+        };
+        if f.class == FieldClassKind::Plain {
+            plain_fields.push(fname.clone());
+        }
+        let trace = !matches!(
+            f.class,
+            FieldClassKind::Caller | FieldClassKind::Probe | FieldClassKind::Ghost
+        ) && !(f.class == FieldClassKind::Plain && type_contains(&f.ty, "CompHandle"));
+        fields.push(FieldRegistration {
+            name: fname.clone(),
+            class: field_class_name(f.class).to_string(),
+            vis: f.field_vis.map(|v| match v {
+                VisKind::Bypass => "bypass".to_string(),
+                VisKind::Pipe => "pipe".to_string(),
+            }),
+            shape: shape_name(shape).to_string(),
+            paired_state: paired_state.clone(),
+            batch: f.class == FieldClassKind::Pending && is_batch_type(&f.ty),
+            probe_layer: f.probe.as_ref().map(|pa| pa.layer.clone()),
+            probe_target: probe_targets.get(&fname).map(|t| t.display.clone()),
+            default: f.default.clone(),
+            uninit: f.uninit,
+            const_cfg: f.const_cfg,
+            ty: f.ty.to_token_stream().to_string(),
+            caller_kind,
+            trace,
+            handle_types: handle_types_in(&f.ty.to_token_stream()),
+        });
+        if let Some(pa) = &f.probe {
+            let target = probe_targets.get(&fname);
+            probes.push(ProbeRegistration {
+                name: fname.clone(),
+                layer: pa.layer.clone(),
+                rw: pa.rw,
+                expr: pa.expr.clone(),
+                target: target.map(|t| t.display.clone()),
+                target_field: target.map(|t| t.field.to_string()),
+                target_index: target.and_then(|t| t.index),
+                target_kind: target.map(|t| match t.kind {
+                    ProbeTargetKind::State => "state".to_string(),
+                    ProbeTargetKind::Poison => "poison".to_string(),
+                    ProbeTargetKind::Pending => "pending".to_string(),
+                    ProbeTargetKind::Next => "next".to_string(),
+                }),
+                apply_at_end: target
+                    .map(|t| t.kind == ProbeTargetKind::Next)
+                    .unwrap_or(false),
+                inner_ty: inner_of(&f.ty, "Probe")
+                    .map(|t| t.to_token_stream().to_string())
+                    .unwrap_or_default(),
+            });
+        }
+        let hook = |op: &str, paired: Option<String>, default: Option<Expr>| HookOp {
+            op: op.to_string(),
+            field: fname.clone(),
+            shape: shape_name(shape).to_string(),
+            paired,
+            default,
+        };
+        match f.class {
+            FieldClassKind::State => {
+                if f.uninit {
+                    reset.push(hook("reset_uninit_clear", None, None));
+                } else {
+                    reset.push(hook("reset_default", None, f.default.clone()));
+                }
+            }
+            FieldClassKind::Pending => {
+                reset.push(hook("invalidate", None, None));
+                clear.push(hook("clear_consumed", None, None));
+            }
+            FieldClassKind::Next => {
+                reset.push(hook("invalidate", None, None));
+                clear.push(hook("clear_next", None, None));
+                if let Some(base) = &paired_state {
+                    auto_commit.push(hook("auto_commit", Some(base.clone()), None));
+                }
+            }
+            FieldClassKind::Ghost => {
+                reset.push(hook("ghost_default", None, f.default.clone()));
+            }
+            _ => {}
+        }
+    }
+    Ok(ComponentRegistration {
+        name: comp.name.to_string(),
+        synth: match comp.synth {
+            SynthKind::None => "none".to_string(),
+            SynthKind::Synth => "synth".to_string(),
+            SynthKind::Blackbox => "blackbox".to_string(),
+        },
+        implements: comp
+            .implements
+            .iter()
+            .map(|t| t.to_token_stream().to_string())
+            .collect(),
+        fields,
+        caller_fields,
+        probes,
+        reset,
+        auto_commit,
+        clear,
+        plain_fields,
+    })
+}
+
+/// Derive one component's structured registration metadata
+/// from its `#[cl_component(..)]` attribute tokens and
+/// struct item tokens — the same inputs
+/// `expand_component_item` expands.
+pub fn derive_component_registration(
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<ComponentRegistration> {
+    let mut comp: CompStruct = syn::parse2(item)?;
+    let (synth, implements) = parse_component_attr(attr)?;
+    match synth {
+        Some("synth") => comp.synth = SynthKind::Synth,
+        Some(_) => comp.synth = SynthKind::Blackbox,
+        None => {}
+    }
+    comp.implements = implements;
+    registration_of(&comp)
+}
+
+/// Derive an interface trait's contracts as data — the
+/// structured form of its `__cl_contracts()` entries.
+pub fn derive_interface_contracts(
+    tr: &syn::ItemTrait,
+) -> syn::Result<Vec<ContractRegistration>> {
+    let name_str = tr.ident.to_string();
+    let mut out = Vec::new();
+    for item in &tr.items {
+        let syn::TraitItem::Fn(m) = item else {
+            continue;
+        };
+        let bound_attr = m
+            .attrs
+            .iter()
+            .find(|a| attr_ident(a).as_deref() == Some("callee"));
+        out.push(ContractRegistration {
+            interface: name_str.clone(),
+            method: m.sig.ident.to_string(),
+            bound: interface_bound_fields(bound_attr)?,
+        });
+    }
+    Ok(out)
+}
+
 /// How an action body touches a `self` field, for the §3
 /// interface-only check. The impl macro cannot see field classes
 /// (they live in `#[cl_component]`), so `#[cl_component]` emits a
@@ -3751,83 +4161,13 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             ));
         }
     }
-    // rw probe targets (Q7), validated once: probe field name ->
-    // resolved storage target. Two rw probes forcing one target
-    // in a component is a named error (held forces would fight
-    // in registration order).
-    let mut probe_targets: HashMap<String, ProbeTarget> = HashMap::new();
-    for f in &comp.fields {
-        if let Some(pa) = &f.probe {
-            if pa.rw {
-                let t = probe_target_of(comp, f, pa.target.as_ref().expect("rw target"))?;
-                if let Some(other) = probe_targets
-                    .iter()
-                    .find(|(_, o)| o.display == t.display)
-                    .map(|(k, _)| k.clone())
-                {
-                    return Err(Error::new_spanned(
-                        &f.name,
-                        format!(
-                            "rw probes `{other}` and `{}` both target `self.{}`: one storage field, one force owner (probe force/release, spec probe Q7)",
-                            f.name, t.display
-                        ),
-                    ));
-                }
-                probe_targets.insert(f.name.to_string(), t);
-            }
-        }
-    }
+    let probe_targets = probe_targets_of(comp)?;
     let name = &comp.name;
     let vis = &comp.vis;
     let attrs = &comp.attrs;
     let (impl_generics, ty_generics, where_clause) = comp.generics.split_for_impl();
 
-    // Next pairing (§1, ruled 2026-12-21): `x_next` pairs with state
-    // field `x` by name AND shape — `Next<T>` with `T`, including array
-    // state (`Next<[i64; 8]>` with `[i64; 8]`), and `[Next<T>; N]` with
-    // `[T; N]`. An `x_next` whose `x` exists with a mismatched shape is
-    // a compile error, never a silent non-pairing; no `x` at all is a
-    // standalone next field.
-    let mut next_pair: HashMap<String, String> = HashMap::new();
-    for f in &comp.fields {
-        if f.class != FieldClassKind::Next {
-            continue;
-        }
-        let fname = f.name.to_string();
-        let Some(base) = fname.strip_suffix("_next").map(|b| b.to_string()) else {
-            continue;
-        };
-        let Some(g) = comp.fields.iter().find(|g| g.name == base.as_str()) else {
-            continue; // standalone next field
-        };
-        let shapes_match = g.class == FieldClassKind::State
-            && match (next_inner(&f.ty), &f.ty, &g.ty) {
-                (Some(inner), _, gty) => type_key(&inner) == type_key(gty),
-                (None, Type::Array(fa), Type::Array(ga)) => {
-                    fa.len.to_token_stream().to_string()
-                        == ga.len.to_token_stream().to_string()
-                        && next_inner(&fa.elem)
-                            .map(|inner| type_key(&inner) == type_key(&ga.elem))
-                            .unwrap_or(false)
-                }
-                _ => false,
-            };
-        if !shapes_match {
-            let fty = f.ty.to_token_stream().to_string();
-            let gty = g.ty.to_token_stream().to_string();
-            return Err(Error::new_spanned(
-                &f.name,
-                format!(
-                    "#[next] field `{fname}: {fty}` does not pair with field `{base}: {gty}`: \
-                     pairing is by name and shape (Next<T> with #[state] T, including \
-                     Next<[T; N]> with [T; N]) and a mismatched pair is an error, never a \
-                     silent non-pairing (§1). Fix the shape, or rename `{fname}` so it \
-                     is a standalone next field"
-                ),
-            ));
-        }
-        next_pair.insert(fname, base);
-    }
+    let next_pair = next_pairs(comp)?;
 
     // Interior-mutability ban on classified payloads (§2), dispatch /
     // function-value / raw-pointer ban on every field, and checked
@@ -3986,15 +4326,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             // the crate is compiled with `--cfg ratchet_driver`, in
             // which case the rustc driver identifies components and
             // field classes by these tool attributes after expansion.
-            let class_name = match f.class {
-                FieldClassKind::State => "state",
-                FieldClassKind::Pending => "pending",
-                FieldClassKind::Next => "next",
-                FieldClassKind::Caller => "caller",
-                FieldClassKind::Plain => "plain",
-                FieldClassKind::Probe => "probe",
-                FieldClassKind::Ghost => "ghost",
-            };
+            let class_name = field_class_name(f.class);
             let marker = format_ident!("field_{}", class_name);
             quote!(
                 #(#f_attrs)*
@@ -4061,18 +4393,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             FieldClassKind::Caller => {
                 // Contract-typed caller (§3 API/impl, Q3) constructs
                 // through its own unbound(); signature Caller as before.
-                let ctor = if type_head_name(&f.ty) == "LatencyCaller"
-                    || (shape != ShapeKind::Single
-                        && f.ty.to_token_stream().to_string().contains("LatencyCaller"))
-                {
-                    quote!(::ratchet::LatencyCaller::unbound())
-                } else if type_head_name(&f.ty) == "ContractCaller"
-                    || (shape != ShapeKind::Single
-                        && f.ty.to_token_stream().to_string().contains("ContractCaller"))
-                {
-                    quote!(::ratchet::ContractCaller::unbound())
-                } else {
-                    quote!(::ratchet::Caller::unbound())
+                let ctor = match caller_kind_of(&f.ty, shape) {
+                    "latency" => quote!(::ratchet::LatencyCaller::unbound()),
+                    "contract" => quote!(::ratchet::ContractCaller::unbound()),
+                    _ => quote!(::ratchet::Caller::unbound()),
                 };
                 match shape {
                     ShapeKind::Single => ctor,
@@ -4280,8 +4604,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
         let n = &f.name;
         let fname = f.name.to_string();
-        let contract = f.ty.to_token_stream().to_string().contains("ContractCaller")
-            || f.ty.to_token_stream().to_string().contains("LatencyCaller");
+        let contract = caller_kind_of(&f.ty, shape_of(&f.ty)) != "caller";
         match shape_of(&f.ty) {
             ShapeKind::Single => {
                 let cell = if contract {
@@ -9241,6 +9564,96 @@ mod tests {
             ),
         )
         .expect("synth top with handle field expands");
+    }
+
+    #[test]
+    fn component_registration_metadata() {
+        // Batch 5b/5c structured registration: field table,
+        // caller/probe records and hook ops as data.
+        let reg = derive_component_registration(
+            quote!(synth),
+            quote!(
+                pub struct C {
+                    #[state(default = 0)]
+                    pub x: u32,
+                    #[next]
+                    pub x_next: Next<u32>,
+                    #[pending(vis = bypass)]
+                    pub req: Pending<u64>,
+                    #[pending]
+                    pub batch: PendingBatch<u64, 4>,
+                    #[caller]
+                    pub send: Caller<u64, ()>,
+                    #[caller]
+                    pub lat: [LatencyCaller<u64, u64>; 2],
+                    #[probe(layer = "dbg", expr = self.x)]
+                    pub x_probe: Probe<u32>,
+                    #[probe(rw, layer = "dbg", target = self.x)]
+                    pub x_force: Probe<u32>,
+                    pub cfg_v: u32,
+                }
+            ),
+        )
+        .expect("registration derives");
+        assert_eq!(reg.name, "C");
+        assert_eq!(reg.synth, "synth");
+        assert_eq!(reg.fields.len(), 9);
+        assert_eq!(reg.fields[1].paired_state.as_deref(), Some("x"));
+        assert_eq!(reg.fields[2].vis.as_deref(), Some("bypass"));
+        assert!(reg.fields[3].batch);
+        assert_eq!(reg.fields[4].caller_kind.as_deref(), Some("caller"));
+        assert_eq!(reg.fields[5].caller_kind.as_deref(), Some("latency"));
+        assert_eq!(reg.fields[5].shape, "array");
+        assert!(!reg.fields[4].trace && !reg.fields[6].trace);
+        assert!(reg.fields[0].trace);
+        assert_eq!(reg.caller_fields, vec!["send", "lat"]);
+        assert_eq!(reg.plain_fields, vec!["cfg_v"]);
+        assert_eq!(reg.probes.len(), 2);
+        assert_eq!(reg.probes[0].layer, "dbg");
+        assert!(!reg.probes[0].rw);
+        assert!(reg.probes[1].rw);
+        assert_eq!(reg.probes[1].target.as_deref(), Some("x"));
+        assert_eq!(reg.probes[1].target_kind.as_deref(), Some("state"));
+        assert!(!reg.probes[1].apply_at_end);
+        let ops = |v: &[HookOp]| {
+            v.iter()
+                .map(|h| format!("{}:{}", h.op, h.field))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ops(&reg.reset),
+            vec![
+                "reset_default:x",
+                "invalidate:x_next",
+                "invalidate:req",
+                "invalidate:batch"
+            ]
+        );
+        assert_eq!(ops(&reg.auto_commit), vec!["auto_commit:x_next"]);
+        assert_eq!(reg.auto_commit[0].paired.as_deref(), Some("x"));
+        assert_eq!(
+            ops(&reg.clear),
+            vec!["clear_next:x_next", "clear_consumed:req", "clear_consumed:batch"]
+        );
+        // Interface contracts as data.
+        let tr: syn::ItemTrait = syn::parse_quote!(
+            pub trait QueueIfc<T> {
+                #[callee(vis = bypass, sets = 1, calls = 0)]
+                fn enq(&mut self, msg: T);
+            }
+        );
+        let contracts = derive_interface_contracts(&tr).expect("contracts derive");
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].interface, "QueueIfc");
+        assert_eq!(contracts[0].method, "enq");
+        assert_eq!(
+            contracts[0].bound,
+            vec![
+                ("vis".to_string(), "bypass".to_string()),
+                ("sets".to_string(), "1".to_string()),
+                ("calls".to_string(), "0".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -20953,8 +21366,10 @@ fn snake_case(s: &str) -> String {
 /// Bound tokens from `#[callee(vis = pipe, sets = 1, ...)]` on an
 /// interface method. Unknown keys are named errors; omitted parts
 /// are unbounded.
-fn interface_bound_tokens(attr: Option<&Attribute>) -> syn::Result<TokenStream2> {
-    let mut fields: Vec<TokenStream2> = Vec::new();
+fn interface_bound_fields(
+    attr: Option<&Attribute>,
+) -> syn::Result<Vec<(String, String)>> {
+    let mut fields: Vec<(String, String)> = Vec::new();
     if let Some(attr) = attr {
         for (key, value) in parse_attr_args(attr)? {
             let value = value.ok_or_else(|| {
@@ -20962,24 +21377,20 @@ fn interface_bound_tokens(attr: Option<&Attribute>) -> syn::Result<TokenStream2>
             })?;
             match key.to_string().as_str() {
                 "vis" => {
-                    let v = parse_vis_value(&value)?.tokens();
-                    fields.push(quote!(vis: Some(#v)));
+                    let v = match parse_vis_value(&value)? {
+                        VisKind::Bypass => "bypass",
+                        VisKind::Pipe => "pipe",
+                    };
+                    fields.push(("vis".to_string(), v.to_string()));
                 }
-                "sets" => fields.push(quote!(max_sets: Some(#value))),
-                "consumes" => fields.push(quote!(max_consumes: Some(#value))),
-                "payload" => fields.push(quote!(max_payload_writes: Some(#value))),
-                "valid" => fields.push(quote!(max_valid_tests: Some(#value))),
-                "peeks" => fields.push(quote!(max_peeks: Some(#value))),
-                "consumed" => fields.push(quote!(max_consumed_tests: Some(#value))),
-                "control" => fields.push(quote!(max_control_tests: Some(#value))),
-                "pushes" => fields.push(quote!(max_batch_pushes: Some(#value))),
-                "gets" => fields.push(quote!(max_gets: Some(#value))),
-                "takes" => fields.push(quote!(max_takes: Some(#value))),
-                "field_reads" => fields.push(quote!(max_field_reads: Some(#value))),
-                "field_writes" => fields.push(quote!(max_field_writes: Some(#value))),
-                "calls" => fields.push(quote!(max_calls: Some(#value))),
-                "reads" => fields.push(quote!(max_reads: Some(#value))),
-                "writes" => fields.push(quote!(max_writes: Some(#value))),
+                "sets" | "consumes" | "payload" | "valid" | "peeks" | "consumed"
+                | "control" | "pushes" | "gets" | "takes" | "field_reads"
+                | "field_writes" | "calls" | "reads" | "writes" => {
+                    fields.push((
+                        key.to_string(),
+                        value.to_token_stream().to_string(),
+                    ));
+                }
                 other => {
                     return Err(Error::new_spanned(
                         &key,
@@ -20989,6 +21400,46 @@ fn interface_bound_tokens(attr: Option<&Attribute>) -> syn::Result<TokenStream2>
                     ));
                 }
             }
+        }
+    }
+    Ok(fields)
+}
+
+fn interface_bound_tokens(attr: Option<&Attribute>) -> syn::Result<TokenStream2> {
+    let mut fields: Vec<TokenStream2> = Vec::new();
+    for (key, value) in interface_bound_fields(attr)? {
+        if key == "vis" {
+            let vt = if value == "bypass" {
+                VisKind::Bypass.tokens()
+            } else {
+                VisKind::Pipe.tokens()
+            };
+            fields.push(quote!(vis: Some(#vt)));
+        } else {
+            let field = format_ident!(
+                "{}",
+                match key.as_str() {
+                    "sets" => "max_sets",
+                    "consumes" => "max_consumes",
+                    "payload" => "max_payload_writes",
+                    "valid" => "max_valid_tests",
+                    "peeks" => "max_peeks",
+                    "consumed" => "max_consumed_tests",
+                    "control" => "max_control_tests",
+                    "pushes" => "max_batch_pushes",
+                    "gets" => "max_gets",
+                    "takes" => "max_takes",
+                    "field_reads" => "max_field_reads",
+                    "field_writes" => "max_field_writes",
+                    "calls" => "max_calls",
+                    "reads" => "max_reads",
+                    _ => "max_writes",
+                }
+            );
+            let value: TokenStream2 = value
+                .parse()
+                .unwrap_or_else(|_| quote!(::ratchet::__cl_missing_bound));
+            fields.push(quote!(#field: Some(#value)));
         }
     }
     Ok(quote!(::ratchet::MethodBound {

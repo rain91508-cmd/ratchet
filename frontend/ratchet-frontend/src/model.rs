@@ -128,7 +128,7 @@ pub struct ActionDef {
     pub summary_error: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ComponentDef {
     pub name: String,
     pub module_path: Vec<String>,
@@ -148,6 +148,15 @@ pub struct ComponentDef {
     /// (callee/once/commit/latency/pure), for summary
     /// re-derivation when a body changes under resident reuse.
     pub method_kinds: Vec<(String, String)>,
+    /// Structured registration metadata (batch 5b/5c):
+    /// field table, caller fields, probes, hooks, synth,
+    /// interfaces — derived by ratchet-derive from the
+    /// component struct item, cloned into specialized
+    /// instantiations (field types there come from the
+    /// substituted `fields`). `None` with
+    /// `registration_error` set when derivation failed.
+    pub registration: Option<ratchet_derive::ComponentRegistration>,
+    pub registration_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -4076,6 +4085,43 @@ fn parse_model_inner(
             }
         }
         let synth = s_has_synth(&component_struct_items, name);
+        let (registration, registration_error) = {
+            let item = struct_items.iter().find_map(|(path, s)| {
+                let key = def_keys
+                    .get(&(path.clone(), s.ident.to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| s.ident.to_string());
+                if &key == name {
+                    Some(s)
+                } else {
+                    None
+                }
+            });
+            match item {
+                Some(s) => {
+                    let attr = s
+                        .attrs
+                        .iter()
+                        .find(|a| {
+                            a.path()
+                                .segments
+                                .last()
+                                .map(|seg| seg.ident == "cl_component")
+                                .unwrap_or(false)
+                        })
+                        .map(attr_tokens)
+                        .unwrap_or_default();
+                    match ratchet_derive::derive_component_registration(
+                        attr,
+                        quote::ToTokens::to_token_stream(s),
+                    ) {
+                        Ok(r) => (Some(r), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    }
+                }
+                None => (None, Some("no component struct item".to_string())),
+            }
+        };
         let comp_path = item_paths.get(name).cloned().unwrap_or_default();
         let comp_rust_path = if comp_path.is_empty() {
             name.clone()
@@ -4100,6 +4146,8 @@ fn parse_model_inner(
                 const_args: Vec::new(),
                 type_args: Vec::new(),
                 method_kinds,
+                registration,
+                registration_error,
             },
         );
     }
@@ -4244,6 +4292,8 @@ fn parse_model_inner(
             const_param_types: Vec::new(),
             const_args: inst.const_args.clone(),
             method_kinds: gcomp.method_kinds.clone(),
+            registration: gcomp.registration.clone(),
+            registration_error: gcomp.registration_error.clone(),
             type_args: gcomp
                 .type_params
                 .iter()
