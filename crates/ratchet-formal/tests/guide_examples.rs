@@ -732,6 +732,100 @@ fn guide_buchi_examples() {
 }
 
 #[test]
+fn guide_rank_synthesis_example() {
+    // docs/FORMAL_GUIDE.md "Full LTL (liveness)": rank
+    // synthesis snippet, over the gated reload counter
+    // (decrement/reload only on en ticks).
+    use ratchet_formal::buchi::{buchi_automaton, BUCHI_STATE_VAR};
+    use ratchet_formal::prop::Prop;
+    use ratchet_formal::rank::{
+        synthesize_buchi_rank, synthesize_eventually_rank, RankOptions,
+    };
+    if !solver_gate("guide_rank_synthesis_example") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let step = Expr::ite(
+        Expr::eq(count.clone(), Expr::int(0)),
+        Expr::int(3),
+        Expr::sub(count.clone(), Expr::int(1)),
+    );
+    let next = Expr::ite(
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+        step,
+        count.clone(),
+    );
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(count.clone(), Expr::int(0)),
+    );
+    leaves.insert(
+        "en".to_string(),
+        Expr::eq(Expr::int_var("en"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "gated-counter".into(),
+        state: vec![Var {
+            name: "count".into(),
+            sort: Sort::Int,
+        }],
+        inputs: vec![Var {
+            name: "en".into(),
+            sort: Sort::Int,
+        }],
+        init: vec![("count".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let inv = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+    ]);
+    let goal = Expr::eq(Expr::int_var("count"), Expr::int(0));
+    let fair = Expr::eq(Expr::int_var("en"), Expr::int(1));
+    let synth = synthesize_eventually_rank(
+        &ts,
+        &inv,
+        &goal,
+        &fair,
+        Some("fair: en"),
+        &RankOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+    let gf = |name: &str| {
+        Prop::StrongAlways(Box::new(Prop::StrongEventually(Box::new(
+            Prop::leaf(name),
+        ))))
+    };
+    let prop = gf("grant");
+    let fairness = vec![("fair: GF en".to_string(), gf("en"))];
+    let aut = buchi_automaton(&prop, &fairness).unwrap();
+    let inv = Expr::and(vec![
+        inv,
+        Expr::uge(Expr::int_var(BUCHI_STATE_VAR), Expr::int(0)),
+        Expr::ult(
+            Expr::int_var(BUCHI_STATE_VAR),
+            Expr::int(aut.states.len() as i128),
+        ),
+    ]);
+    let synth =
+        synthesize_buchi_rank(&ts, &prop, &fairness, &inv, &RankOptions::default())
+            .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+}
+
+#[test]
 fn guide_reg_manifest_example() {
     // docs/FORMAL_GUIDE.md "Register-mapped two-design
     // equivalence (SV<->SV)", manifest paragraph.
