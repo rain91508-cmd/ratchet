@@ -1069,6 +1069,51 @@ assert!(report.killed() > 0);
 println!("{}", report.summary());
 ```
 
+Formal fault injection (`crate::fault`): fault-tolerance
+signoff, the runtime-fault dual of mutation score -- the
+design is correct and the fault is in the running
+hardware. `generate_faults` injects, per bit of every
+Bool/BV state register and input, transient bit-flips
+(single-event upsets: the bit reads flipped for exactly
+the injection cycle) and permanent stuck-at-zero/one
+(state forced in init and every next-state, input forced
+at every read), deterministically with stable ids
+`<site>:<name>[<bit>]:<kind>[@<cycle>]`. Int and datatype
+signals have no bit census and are listed as excluded
+with reasons, never silently skipped.
+`check_fault_campaign(ts, correctness, detection, depth)`
+discharges every fault by bounded search, pair-required,
+modulo the blocks' `assume`/`restrict` statements
+(covers named as ignored). Correctness assertions must
+hold; detection assertions are written as firing
+conditions, and encoder obligations join detection under
+`include_obligations` (default on -- they are the
+design's own checkers). Each fault classifies as
+silent-corruption (a legal trace violates correctness
+with no detection firing on it), detected (correctness
+violated only where detection fires, or detection fires
+while correctness holds), tolerated (correctness holds,
+no detection, but observable divergence from golden), or
+masked (no observable divergence within the bound, by
+equivalence miter). `coverage()` is
+(masked + tolerated + detected) / classified. A baseline
+that violates correctness or fires detection unfaulted
+refuses by name, as do no correctness criterion, an
+injection cycle outside the depth, and liveness or
+over-wide criteria. Options cap the fault count (the
+report names the generated total and truncation), filter
+kinds/sites, choose injection cycles (default every
+cycle of the depth), and can disable masked
+classification. Every verdict is bounded: masked and
+tolerated are within-depth statements, never unbounded
+fault tolerance.
+
+```rust
+let report = check_fault_campaign(&ts, &correctness, &detection, 4)?;
+assert!(report.silent() > 0);
+println!("{}", report.summary());
+```
+
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA

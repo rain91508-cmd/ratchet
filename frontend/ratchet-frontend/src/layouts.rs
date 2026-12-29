@@ -152,6 +152,13 @@ pub struct LayoutPlan {
     pub uncovered: BTreeMap<String, String>,
 }
 
+/// Canonical layout of one type on demand (batch 9b:
+/// trampoline tuple-arg offsets for types the plan may
+/// not cover as a whole).
+pub fn canonical_layout_of(model: &Model, ty: &Ty) -> Result<CanonicalLayout, String> {
+    Canon::new(model).layout(ty)
+}
+
 fn align_up_u64(n: u64, align: u64) -> Option<u64> {
     if align <= 1 {
         Some(n)
@@ -753,18 +760,19 @@ impl<'m> Canon<'m> {
             // Heap headers. Vec/String/Box canonical sizes
             // match the native std layout the stub produces
             // (verified by the layout differential), so they
-            // migrate; VecDeque/HashMap are transition blobs
-            // at their typed std sizes until the alloc batch
-            // replaces them with arena ids, migrated at the
-            // transition size (batch 4c, differential-checked).
+            // migrate; VecDeque/HashMap are the canonical
+            // ClVecDeque/ClHashMap headers (batch 8b).
             Ty::Vec(_) | Ty::String => Ok(CanonicalLayout {
                 size: 24,
                 align: 8,
                 migrated: true,
+                // std header order {cap, ptr, len}: compiled
+                // alloc ops (batch 8a) read/write these words
+                // directly and interop with typed values.
                 field_offsets: vec![
-                    ("ptr".to_string(), 0),
-                    ("len".to_string(), 8),
-                    ("cap".to_string(), 16),
+                    ("cap".to_string(), 0),
+                    ("ptr".to_string(), 8),
+                    ("len".to_string(), 16),
                 ],
                 variants: Vec::new(),
             }),
@@ -775,8 +783,30 @@ impl<'m> Canon<'m> {
                 field_offsets: vec![("ptr".to_string(), 0)],
                 variants: Vec::new(),
             }),
-            Ty::VecDeque(_) => Ok(CanonicalLayout::plain(32, 8, true)),
-            Ty::HashMap(_, _) => Ok(CanonicalLayout::plain(48, 8, true)),
+            Ty::VecDeque(_) => Ok(CanonicalLayout {
+                size: 32,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![
+                    ("cap".to_string(), 0),
+                    ("ptr".to_string(), 8),
+                    ("len".to_string(), 16),
+                    ("head".to_string(), 24),
+                ],
+                variants: Vec::new(),
+            }),
+            Ty::HashMap(_, _) => Ok(CanonicalLayout {
+                size: 32,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![
+                    ("cap".to_string(), 0),
+                    ("ptr".to_string(), 8),
+                    ("len".to_string(), 16),
+                    ("tomb".to_string(), 24),
+                ],
+                variants: Vec::new(),
+            }),
             // Fat pair {ptr, len}; thin reference one word.
             Ty::Slice(_) | Ty::Str => Ok(CanonicalLayout {
                 size: 16,
@@ -1629,8 +1659,20 @@ fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bo
         Ty::Str => "&'static str".to_string(),
         Ty::String => "::std::string::String".to_string(),
         Ty::Box(e) => format!("::std::boxed::Box<{}>", rust_type_inner(e, structs, canonical)),
-        Ty::HashMap(k, v) => format!("::std::collections::HashMap<{}, {}>", rust_type_inner(k, structs, canonical), rust_type_inner(v, structs, canonical)),
-        Ty::VecDeque(e) => format!("::std::collections::VecDeque<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::HashMap(k, v) => {
+            if canonical {
+                format!("::ratchet::ClHashMap<{}, {}>", rust_type_inner(k, structs, canonical), rust_type_inner(v, structs, canonical))
+            } else {
+                format!("::std::collections::HashMap<{}, {}>", rust_type_inner(k, structs, canonical), rust_type_inner(v, structs, canonical))
+            }
+        }
+        Ty::VecDeque(e) => {
+            if canonical {
+                format!("::ratchet::ClVecDeque<{}>", rust_type_inner(e, structs, canonical))
+            } else {
+                format!("::std::collections::VecDeque<{}>", rust_type_inner(e, structs, canonical))
+            }
+        }
         Ty::Result(o, e) => {
             if canonical {
                 format!("::ratchet::ClRes<{}, {}>", rust_type_inner(o, structs, canonical), rust_type_inner(e, structs, canonical))

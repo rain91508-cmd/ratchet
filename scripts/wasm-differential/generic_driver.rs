@@ -175,8 +175,9 @@ fn main() {
         }
         for (off, buf, count) in inst.vecs {
             unsafe {
-                wr64(at(inst.addr + off), at(*buf) as u64);
-                wr64(at(inst.addr + off + 8), *count as u64);
+                // std Vec header {cap, ptr, len}.
+                wr64(at(inst.addr + off), *count as u64);
+                wr64(at(inst.addr + off + 8), at(*buf) as u64);
                 wr64(at(inst.addr + off + 16), *count as u64);
             }
         }
@@ -220,7 +221,7 @@ fn main() {
     println!("caller_calls {} log_entries {}", unsafe { CALLER_N }, unsafe { LOG_N });
     for inst in INSTANCES {
         for (off, _, _) in inst.vecs {
-            unsafe { std::ptr::write_bytes(at(inst.addr + off), 0, 8) };
+            unsafe { std::ptr::write_bytes(at(inst.addr + off + 8), 0, 8) };
         }
     }
     let mut h: u64 = 0xcbf29ce484222325;

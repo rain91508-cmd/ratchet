@@ -441,6 +441,25 @@ pub fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
     let seg = tp.path.segments.last()?;
     let name = seg.ident.to_string();
     let alias = TYPE_ALIASES.with(|m| m.borrow().get(&name).cloned())?;
+    let expanded = expand_alias_item(&alias, seg, depth);
+    // Recursively expand a nested alias at the head.
+    if let Some(t) = expand_alias_type(&expanded, depth + 1) {
+        return Some(t);
+    }
+    Some(expanded)
+}
+
+/// Expand one alias definition (module-level or block-local)
+/// at the generic arguments carried by `seg`, substituting
+/// type/const parameters into the alias target. Nested
+/// module-level aliases in the target are expanded; a nested
+/// block-local alias is the caller's to expand (it owns the
+/// local registry).
+pub fn expand_alias_item(
+    alias: &syn::ItemType,
+    seg: &syn::PathSegment,
+    depth: usize,
+) -> syn::Type {
     let mut subst = AliasSubst {
         types: FastMap::default(),
         consts: FastMap::default(),
@@ -498,11 +517,7 @@ pub fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
     let mut target = (*alias.ty).clone();
     syn::visit_mut::VisitMut::visit_type_mut(&mut subst, &mut target);
     // Recursively expand nested aliases in the substituted target.
-    let mut expanded = expand_aliases_in_type(&target, depth + 1);
-    if let Some(t) = expand_alias_type(&expanded, depth + 1) {
-        expanded = t;
-    }
-    Some(expanded)
+    expand_aliases_in_type(&target, depth + 1)
 }
 
 fn expand_aliases_in_type(ty: &syn::Type, depth: usize) -> syn::Type {

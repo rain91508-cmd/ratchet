@@ -465,28 +465,25 @@ def gen_shims(sidecar, L, overrides):
             outp = "a2 as usize as *mut u8" if len(a) > 2 else "std::ptr::null_mut()"
             body = (f"unsafe {{ caller_op(a0 as usize as *const u8, {arg}, {outp}, "
                     f"{L[f'ty.{key}.arg_size']}, {L[f'ty.{key}.ret_size']}, {opn}) }}")
-        elif name.startswith("__cl_vec_new_") or name.startswith("__cl_vec_push_"):
-            # Invented Vec header {ptr, cap, len} (mirrors
-            # generic.mjs): new zeroes it; push appends when
-            # a buffer exists.
-            if name.startswith("__cl_vec_new_"):
-                body = "unsafe { std::ptr::write_bytes(a0 as usize as *mut u8, 0, 24); }"
+        elif name in ("__cl_alloc", "__cl_realloc", "__cl_free"):
+            # Host allocator (batch 8a), mirroring generic.mjs
+            # bump semantics over the std allocator; buffer
+            # addresses differ per side and are normalized
+            # out of the image compare like vec ptrs.
+            if name == "__cl_alloc":
+                body = ("unsafe { let layout = std::alloc::Layout::from_size_align("
+                        "(a0 as usize).max(1), (a1 as usize).max(1)).unwrap(); "
+                        "std::alloc::alloc(layout) as i64 }")
+            elif name == "__cl_realloc":
+                body = ("unsafe { if a1 == 0 { let layout = std::alloc::Layout::from_size_align("
+                        "(a2 as usize).max(1), (a3 as usize).max(1)).unwrap(); "
+                        "std::alloc::alloc(layout) as i64 } else { "
+                        "let layout = std::alloc::Layout::from_size_align(a1 as usize, "
+                        "(a3 as usize).max(1)).unwrap(); "
+                        "std::alloc::realloc(a0 as usize as *mut u8, layout, "
+                        "(a2 as usize).max(1)) as i64 } }")
             else:
-                key = name[len("__cl_vec_push_"):]
-                esize = L.get(f"ty.{key[2:]}.size", 0)
-                body = ("unsafe { let buf = rd64(a0 as usize as *const u8); "
-                        "let len = rd64((a0 as usize as *const u8).add(16)); "
-                        f"if buf != 0 && {esize} != 0 {{ std::ptr::copy_nonoverlapping("
-                        f"a1 as usize as *const u8, (buf as usize as *mut u8).add(len as usize * {esize}), {esize}); }} "
-                        "wr64((a0 as usize as *mut u8).add(16), len + 1); }")
-        elif (m := match_key(L, name, "vec", ["len", "data", "clear"])):
-            op = m[1]
-            if op == "len":
-                body = "unsafe { rd64((a0 as usize as *const u8).add(16)) as i64 }"
-            elif op == "data":
-                body = "unsafe { rd64(a0 as usize as *const u8) as i64 }"
-            else:
-                body = "unsafe { wr64((a0 as usize as *mut u8).add(16), 0); }"
+                body = "unsafe { if a1 != 0 { let layout = std::alloc::Layout::from_size_align(a1 as usize, (a2 as usize).max(1)).unwrap(); std::alloc::dealloc(a0 as usize as *mut u8, layout); } }"
         if body is None:
             raise SystemExit(f"no shim generator for import {name}")
         out.append(f"{head} {{ {body} }}")

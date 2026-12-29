@@ -1298,6 +1298,430 @@ clear hooks, probes, latencies), Sim tick phases
 (elaborate/schedule ordering ported in 5b step 3),
 trace describe/sample.
 
+### 7a: wiring-body lowering + last driver fallbacks (implemented); arena/Sim still coupled
+
+Nova imports 489 -> 894 (driver 3 -> 0; runtime
+401 -> 758, alloc 85 -> 136), 0 fallbacks native +
+wasm, native objects 3,256 -> 3,267, wasm defined
+3,259 -> 3,270 (24,446,550 bytes). The total rises
+because the wiring bodies are now frontend-compiled
+and explicitly reference the bind/add_named/format
+facade shims that were previously internal to the
+rustc stub serving `O3Core::build`; the driver class
+is empty and construction is fully frontend-owned
+(const 249, cl_new 52, plaincall 9/9, no fallbacks).
+The rise is the measured surface the arena flip must
+replace: bind 370, add_named 51, caller
+call/rdy/try_call 129/114/82, format 55.
+
+Wiring-body lowering: block-local generic and
+non-generic type aliases (`type FeT = FrontendV2<...>;`
+used as `FeT::<NT>::build(..)`, `BtbT::construct(0)`)
+expand at exact generic arguments and shadow module
+aliases; generic-component associated calls without
+turbofish resolve the exact instantiation instead of
+the unspecialized base plain method; `bind` family
+arguments may be runtime indices (dynamic `usize`
+shim arguments, `dyn` name component) as well as
+consts; plaincall thin-reference ABI unified
+(pointer-to-pointer at both compiled and stub-shim
+boundaries — the two conventions previously differed
+and segfaulted once a compiled wiring body took
+`&mut Sim`). Let-temp compaction reclaims large
+(>64-slot) initializer temp regions so wiring bodies
+fit the frame; unrestricted compaction miscompiled
+Nova (driver stall) even with wiring forced to
+fallback, mechanism not isolated, so compaction stays
+restricted to large temp regions — a named caveat,
+not proven sound in general.
+`RATCHET_FRONTEND_FORCE_FALLBACK` now also names
+plaincall functions (bisect knob).
+
+Last driver fallbacks: called non-generic helper
+instances compile from their bodies regardless of
+pure-module membership (honest shim fallback on
+lowering failure), which brought in `ceil_log2` and
+`parse_elf64`/`parse_elf64_entry`. The latter needed
+`T::from_le_bytes(slice[a..b].try_into().unwrap())`
+(and `from_be_bytes`), slice-range references on
+slice bases, byte-string literals, slice/str
+elementwise equality, `&str.into()` to String, and
+tuple/push type inference for `Vec::new()`. Cache
+versions bumped (codegen 50, stub signature 33,
+split render 56).
+
+Verification: bench `--verify`, oracle, oracle
+`--split` (13 states byte-identical each), wasm
+differential pass, layout differential migrated/known
+values match, summary (430/646) + registration
+(95/61) differentials 0 mismatches, schedule
+differential 12/12; Nova driver test against a fresh
+native emit 3/4, the failure exactly the pre-existing
+FST trace_finish leaf count (sampled 175,078 leaves
+for 198,044 signals), ELF-loader tests passing with
+compiled `parse_elf64`.
+
+**Remaining blocker, precise.** Steps (2)-(4) of the
+6c unblock order are not done: arena instance storage
++ CompHandle 16/8 `{id, epoch}` + bind writing the
+arena table, Caller/LatencyCaller dispatch to compiled
+actions/rdy with trace/tap/latency table entries, and
+Sim tick emission must still flip together. Wiring
+bodies now execute in frontend code, so the table
+population sites are explicit (bind 370 / add_named 51
+imports above), but they still call the typed runtime
+facade (`CallerInner`, `BOUND_CALLERS`); trace/tap/
+latency state still lives on that typed call path
+(`CallerState::install_trace`), and CompHandle is
+still 24/8 Rc-based, so typed and arena handles cannot
+mix and bypassing `CallerInner` would silently drop
+trace/taps/latency unless table entries carry that
+state installed by Sim after binding. Remaining
+imports: runtime 758 (bind 370, call 129, rdy 114,
+try_call 82, add_named 51, declare_external 5,
+elaborate 1, trace_finish 1, caller_unbound_into 1,
+`ratchet_sim_*` 4), alloc 136 (format 55, container
+ops/clone/from_str/as_str the rest), driver 0.
+
+### 8a: alloc inline — Vec/String/Box/clone + host allocator (implemented)
+
+Nova imports 894 -> 838 (alloc 136 -> 78, host 0 -> 2,
+runtime 758 unchanged), 0 fallbacks. Vec new/push/
+len/data/remove/clear, String from_str, `&Vec`/`&String`
+fat-pair coercion, Box::new, and clone (Caller/
+LatencyCaller/CompHandle refcount bump, Vec/String deep
+copy) lower inline against the std header layout
+`{cap, ptr, len}` (24/8; word order verified against
+rustc — the `{ptr, len, cap}` order sketched earlier in
+this doc is not std's and is not adopted, so compiled
+values interop with typed stub/driver values during the
+transition). Growth: cap 0 -> 4 elems (8 for 1-byte
+elems), then doubling, matching std's minimum
+allocation; `remove` bounds failure is a dynamic fault
+code. Element drop/clone glue is not run: clear/remove/
+clone inline only where elements are plain data
+(non-plain clear and VecDeque/HashMap clone keep their
+shims until 8b), and heap buffers leak into the arena
+as before.
+
+Allocation itself is the fixed host import set
+`__cl_alloc(size, align)`, `__cl_realloc(ptr, old_size,
+new_size, align)` (old_size 0 = fresh alloc, so a
+dangling empty-Vec pointer never reaches the
+allocator), `__cl_free(ptr, size, align)` (defined,
+not yet referenced), classified `host`, not `alloc`.
+The native stub defines them over the std allocator in
+the fault crate, so buffers interop with typed
+Vec/String; wasm hosts provide them over linear memory
+(the differential harness bump-allocates and its
+invented Vec shims are deleted, so a regression import
+fails loudly). Literal `add_named` names no longer go
+through a format shim (format 55 -> 54).
+
+Remaining alloc 78: format 54, VecDeque 21 (new 4,
+push_back 4, push_front 1, pop_front 4, front 4,
+clear 4), HashMap 3 (new, get,
+entry_or_insert_with). Next: 8b canonical
+ClVecDeque/ClHashMap + inline ops, 8c format emission,
+then the arena flip (7a blocker unchanged).
+
+Verification: bench `--verify`, oracle, oracle
+`--split` (13 states byte-identical each), wasm
+differential 9/9; Nova driver test against a fresh
+native emit 3/4, the failure exactly the pre-existing
+FST trace_finish leaf count (sampled 175,078 leaves
+for 198,044 signals). First Nova run segfaulted in a
+format shim: header words were written `{ptr, cap,
+len}`; std is `{cap, ptr, len}`. Fixed in codegen,
+layout descriptor, and both differential harnesses.
+
+### 8b: canonical ClVecDeque/ClHashMap + inline ops (implemented)
+
+Nova imports 838 -> 815 (alloc 78 -> 54, all remaining
+alloc is format; host 2 -> 3 as `__cl_free` is now
+referenced; runtime 758 unchanged), 0 fallbacks.
+`VecDeque<T>`/`HashMap<K, V>` in model state are now
+`::ratchet::ClVecDeque`/`ClHashMap` in the stub (same
+rewriting machinery as ClOpt/ClRes/ClTupleN, including
+`VecDeque::new()` path rewriting in retained bodies and
+std<->canonical conversion via collect at retained-body
+boundaries), repr(C) headers `{cap, ptr, len, head}`
+and `{cap, ptr, len, tomb}` (32/8; HashMap shrinks
+from the 48-byte transition blob). Algorithms are the
+contract both sides implement: power-of-two cap,
+VecDeque head-index ring (grow 0 -> 4 -> doubling, copy
+in ring order, free old), HashMap open addressing with
+linear probing from `(hash | 2) & (cap - 1)`, stored
+hash word 0 = empty / 1 = tombstone / else `hash | 2`,
+grow when `(len + tomb + 1) * 2 > cap` (rehash in
+place when tombstones dominate), entry slot
+`{hash, key, val}` repr(C). Hashing is a fixed
+FxHash-style `ClHasher`, never SipHash, so tables are
+interchangeable between compiled and typed code.
+
+Compiled inline: VecDeque new/push_back/push_front/
+pop_front/front/len/is_empty/clear (plain-data elem;
+non-plain clear keeps the shim) and plain-data clone
+(push-order, matching typed Clone cap sequence);
+HashMap new/len/is_empty/clear (plain key+val),
+plain-data clone (verbatim table copy), and
+get/get_mut/contains_key/remove/insert/
+entry().or_insert_with for scalar keys (int/bool/char,
+replicating the Hash `write_*` sequence). Non-scalar
+keys keep the stub shim, which now operates on the
+canonical table through the typed API. Element/key
+drop glue is not run on the inline paths (same caveat
+as 8a).
+
+Verification: canon unit tests (layout + ops incl.
+rehash/remove/entry/clone), bench `--verify`, oracle
+`--split` 13 states byte-identical, wasm differential
+9/9, layout differential migrated/known values match
+(canonical vs rustc size totals equal), Nova driver
+3/4 with the pre-existing FST trace_finish leaf-count
+failure unchanged. Remaining alloc: format 54 (8c);
+arena flip blocker (7a) unchanged.
+
+### 8c: format! emission (implemented)
+
+Nova imports 815 -> 762 (alloc 54 -> 1; host 3, runtime
+758 unchanged), 0 fallbacks. `format!` lowers inline
+when every piece/arg is supported: literal text with
+`{{`/`}}` escapes, positional `{}`/`{n}`, specs
+`[[fill]align][+][#][0][width][type]` with type Display,
+`x`/`X`/`o`/`b`, or `?` for str/String/int/bool; args
+`&str`, `String`, `&String`, int (<= 64-bit, signed
+decimal with sign, signed hex/oct/bin as the
+two's-complement pattern at type width), bool. The
+result String is built by appends through the host
+allocator (doubling growth; capacity may differ from
+std `format!`, observable only via `capacity()`).
+Debug for strings is quoted with the common escapes
+(`\"`, `\\`, `\n`, `\r`, `\t`); other control/non-ASCII
+bytes pass through, a documented divergence from std
+Debug for exotic text. Unsupported pieces (floats,
+precision, Debug of other types) keep the format shim:
+Nova's precise alloc remainder is 1,
+`format!("trace_finish failed: {:?}", io::Error)`.
+
+Verification: bench `--verify`, wasm differential 9/9,
+Nova driver 3/4 with the pre-existing FST
+trace_finish leaf-count failure unchanged (instance
+names now built by inline format through wiring).
+Alloc family is done modulo that one Debug shim;
+remaining surface is runtime 758 (arena flip, 7a
+blocker) + host 3.
+
+### 8d: arena flip — precise blocker (alloc done, runtime coupled)
+
+Batch 8 landed alloc (8a-8c): Nova imports 894 -> 762,
+alloc 136 -> 1 (Debug of `io::Error`), host 3
+(`__cl_alloc`/`__cl_realloc`/`__cl_free`), driver 0,
+0 fallbacks. Runtime remains 758: bind 370, call 129,
+rdy 114, try_call 82, add_named 51, declare_external
+5, elaborate 1, trace_finish 1, caller_unbound_into 1,
+`ratchet_sim_*` 4. No verified sub-batch of the arena
+flip was landed; the coupling is exact, not a matter
+of sequencing:
+
+1. **Bind cannot go inline alone.** A compiled bind
+   would write a binding-table entry (instance,
+   trampoline, descriptor, target ids), but typed
+   `bind` also registers the caller in the thread-local
+   `BOUND_CALLERS` list and installs `declared` /
+   `contract` / `trace_meta` objects on `CallerInner`;
+   typed `Sim::elaborate` verifies every live bound
+   caller against registered caller fields through that
+   list. Skipping registration makes elaboration fail;
+   keeping it means bind still calls typed code.
+2. **Dispatch cannot bypass `CallerInner` alone.**
+   Trace (`CallerState::install_trace` wraps `call_fn`),
+   taps (`CallerInner::taps`), and latency response
+   state live on the typed call path. Inline dispatch
+   through a table entry needs pre/post hook fields on
+   the entry, installed by Sim/tap registration, plus
+   per-(component, action, family-index) trampolines
+   unpacking the caller arg tuple into the action's
+   split-argument ABI (a generic indirect call cannot
+   match wasm signatures). Trampoline generation is new
+   frontend machinery (synthetic jobs), not a lowering
+   tweak.
+3. **CompHandle/Caller representation flip is
+   crate-wide.** `CompHandle` 24/8 Rc-based -> 16/8
+   `{entry, epoch}` and arena instance storage touch
+   `crates/ratchet` (Sim, summary/registration,
+   snapshot, trace layout), `ratchet-derive` hooks, and
+   every typed consumer in the stub/driver; typed and
+   arena handles cannot mix during the transition.
+4. **add_named is registration.** The 51 imports are
+   per-component because `Sim::add_named` runs
+   derive-generated `cl_register`/`cl_register_actions`
+   (fields, hooks, action/method/probe/latency records
+   as typed closures). A synthetic add_named needs the
+   registrar to become table-driven from the exported
+   registration metadata (5b step 2) plus hook/action
+   function pointers — the same table the tick loop
+   then executes.
+5. **Sim tick/elaborate/trace** execute over those
+   typed records (phases, latency advance, probe
+   forces, FST sampling through `TraceState`); emitting
+   tick requires the table-driven registrar of (4) and
+   a host I/O contract for trace output
+   (`__cl_host_*`), and must not regress the
+   pre-existing FST leaf-count failure (sampled
+   175,078 leaves for 198,044 signals at base and at
+   every 8x checkpoint; plain-rustc Nova passes 4/4).
+
+Design that unblocks, in order: (a) repr(C) binding
+entry in `crates/ratchet` carrying both raw dispatch
+fields (instance, trampoline, rdy, descriptor, bound
+flag, target ids, trace/tap/latency hooks) and the
+typed fields, with `Caller` staying 16/8
+`{entry, epoch}`; (b) frontend trampoline synthetic
+jobs per bind site; (c) table-driven registrar from
+registration metadata, dual-registered against the
+typed Sim for differential verification; (d) CompHandle
+flip + arena instance storage; (e) Sim
+tick/elaborate/declare_external/trace emission over
+the tables. Each step is verifiable against the Nova
+driver differential (3/4, FST failure identical) and
+the summary/registration/schedule differentials, all
+green at 8c.
+
+### 9a: repr(C) binding entry (implemented)
+
+Batch 9 step (1) (§8d unblock order (a)). Nova imports
+unchanged at 762 (runtime 758, alloc 1, host 3), 0
+fallbacks: this is the entry the trampoline/dispatch
+steps consume, not an import flip yet.
+
+`CallerInner` is now `BindingEntry<A, R>`, `#[repr(C)]`
+with a raw prefix (`RawBinding`, 176/8, all-u64 words:
+bound, epoch, instance, call/rdy trampoline, desc,
+sim, comp, family index, arg/ret sizes, trace/tap/
+latency hook ctx+pre+post triples, registration
+descriptor, flags) followed by the typed fields
+(target, declared, contract, trace meta, taps, latency
+state) elaboration/trace/tap still consume. `Caller`
+stays 16/8 `{cell, epoch}`; the entry sits at cell+24
+(RcInner counters + RefCell borrow cell), the same
+Rc/RefCell layout computation CompHandle borrow
+already relies on, unit-tested against the stored Rc
+word. `bind` (and the ratchet-abi raw bind) stamps
+bound/sim/comp/index, bumps the entry epoch (and the
+`Caller` epoch word), clears stale hook/descriptor
+words, and installs typed adapter trampolines
+(`RawCallTrampoline`/`RawRdyTrampoline` ABI:
+`(instance, index, args, out, desc, entry) -> i32`
+fault code; rdy `(instance, index, desc, entry) ->
+i32` 1/0/negative-fault) that invoke the typed
+`call_fn`/`rdy_fn`, so a caller bound only through
+the typed path already dispatches through the raw
+entry. `Caller::__cl_install_raw` replaces the
+adapters with frontend trampolines and sets
+`RAW_FLAG_FRONTEND_TRAMPOLINE` (step (2)).
+
+Hooks: `Sim::tap` installs the raw tap hook (pre
+clones args into per-tap finishers, post records the
+return; cleared when the last receiver drops), and
+trace installation installs the raw trace hook
+(pre/post arg/ret leaf capture) only when the
+trampoline is frontend-emitted — adapter dispatch
+goes through the `call_fn` trace wrapper, so exactly
+one capture path runs per call. Latency hook words
+are reserved; `bind_latency` still installs the
+typed adapter and resp state stays typed.
+
+Verification: `ratchet`/`ratchet-abi` unit tests
+(entry offsets, cell+24 address, adapter dispatch
+through raw words, install/rebind clearing), plus
+the standard gates below at each 9x checkpoint.
+
+
+### 9b: frontend dispatch trampolines (implemented)
+
+Batch 9 step (2). One call + one rdy trampoline per
+callee action — `__cl_tramp_<Comp>_<action>` /
+`__cl_rdytramp_<Comp>_<action>`, one
+`model_tramp_<Comp>_<action>.o` object — rather than
+per-(comp, action, index): the family index arrives at
+runtime in the binding entry, so per-index objects
+would only multiply code. The call trampoline unpacks
+the caller argument (unit / single / canonical
+ClTupleN declaration-order offsets, computed on demand
+from the canonical layout computer) into the compiled
+action's per-arg pointers (family index via a stack
+slot); the rdy trampoline wraps the derived-rdy
+function, mapping fault `c` to `-c` and the bool
+out-param to 1/0. Synthetic `JobKind::Tramp` in both
+emit paths, cached by comp/action/family/arg/ret keys;
+failures land in `tramp_fallbacks` (sidecar
+`tramp_compiled`/`tramp_fallback` per action), never
+the action fallback set. The stub bind shim installs
+the trampolines into the raw entry after the typed
+bind (`__cl_install_raw`, descriptor word 0 until the
+registrar batch); a caller bound from a retained
+(rustc) wiring body keeps the typed adapter
+trampolines, which dispatch identically. Dispatch
+itself still goes through the typed caller shims
+until the flip (9e), so Nova imports are unchanged
+at 762 (runtime 758, alloc 1, host 3), 0 fallbacks;
+defined wasm functions 3,270 -> 4,222 (+952 = 476
+callees x call+rdy, 476/476 trampolines compiled,
+0 tramp fallbacks).
+
+Verification: fixture differential invoking the
+trampolines directly through the raw ABI (multi-arg
+canonical tuple offsets `(u64, u8, u32)`, family index
+2, rdy free/full transitions, tick totals equal to
+the typed path), plus the standard gates.
+
+### 9c: table-driven registrar, dual-registered (implemented)
+
+Batch 9 step (3). `RawCompDesc` (ratchet crate) is the
+table form of derive registration: base+mangled name,
+synth class, fields (class/vis/shape/length/canonical
+offset+size/batch/paired state), once/commit actions
+(kind, exec trampoline, encoded summary refs),
+callee/latency methods (family/vis/latency, call+rdy
+trampolines, summary + guard refs), caller fields
+(offset/elems/stride 16), reset/auto-commit/clear
+hook ops, probe names. Summary refs encode as
+`kind:field[@elem]` / `kind:name` /
+`helper_call:field[@elem]:path` /
+`batch_check:field[@elem]:initial:segment_max` /
+`call:field[@elem]:Form` (ghost updates omitted: no
+typed-summary counterpart). Exec trampolines
+(`__cl_exectramp_<Comp>_<action>(instance, desc) ->
+i32`, synthetic `JobKind::ExecTramp`, dummy return
+slot) give once/commit actions the uniform exec ABI
+tick-over-tables needs; Nova 95/95 compiled, 0
+fallbacks, defined 4,222 -> 4,317.
+
+The stub generates one descriptor static per
+component added or bound through a compiled shim
+(from frontend registration metadata; the statics are
+rustc-compiled stub data for now — the shape is what
+frontend data emission will produce), the add_named
+shim dual-registers it (`Sim::__cl_register_raw`
+with comp id + instance pointer), and the bind shim
+stamps the descriptor address into the binding
+entry. `Sim::elaborate` differentially checks every
+dual-registered descriptor against the typed
+registrar before elaborating: name/synth, field
+class/shape/length/batch/vis/paired, action/method
+presence+kind/family/vis/latency, caller-field
+element counts, probe names exact; summary refs as
+subsets (typed summaries have helper charges merged
+in; helper calls check against the charged
+`helper_mut_fields`; full summary equality remains
+the summary differential gate). Components added
+only through retained typed bodies have no raw
+record yet — coverage is exactly the compiled
+add_named sites. Nova imports unchanged at 762,
+0 fallbacks. `Sim` approx size in codegen bumped
+920 -> 2048 (unit test pins `size_of::<Sim>()`).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

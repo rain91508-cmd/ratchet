@@ -12,8 +12,10 @@
 //     these families fails loudly below.
 //   Caller: bound byte at +0; try_call/call/rdy follow a
 //     deterministic accept pattern and log into the image.
-//   Vec: ptr/cap/len u64s at +0/+8/+16 (ptr normalized out
-//     of the image compare).
+//   Vec/String: no shims (batch 8a inline against the std
+//     header {cap, ptr, len} at +0/+8/+16; growth through
+//     the host allocator below, ptr normalized out of the
+//     image compare).
 //   Bits<W>: [u64; 8] little-endian words, masked to W.
 //   Enum (fieldless): tag byte at +0.
 import fs from 'node:fs';
@@ -27,6 +29,7 @@ const dv = () => new DataView(memory.buffer);
 const BASE = spec.image[0], END = spec.image[1];
 const DESC = spec.desc, OUT = spec.out, LOG = spec.log;
 let logN = 0, callerN = 0;
+let heapTop = 0x80000;
 let ex = null;
 
 const tySize = (key) => L[`ty.${key}.size`];
@@ -116,34 +119,23 @@ function makeShim(name) {
       return 0;
     };
   }
+  if (name === '__cl_alloc' || name === '__cl_realloc' || name === '__cl_free') {
+    // Host allocator (batch 8a): bump region above the
+    // image, below the shadow stack top (1 MiB).
+    return (a, b, c, d) => {
+      if (name === '__cl_free') return;
+      const size = Number(name === '__cl_alloc' ? a : c);
+      const align = Number(name === '__cl_alloc' ? b : d) || 1;
+      heapTop = Math.ceil(heapTop / align) * align;
+      const ptr = heapTop;
+      heapTop += Math.max(size, 1);
+      if (name === '__cl_realloc' && Number(b) > 0)
+        mem().copyWithin(ptr, Number(a), Number(a) + Math.min(Number(b), size));
+      return BigInt(ptr);
+    };
+  }
   if ((m = matchKey(name, 'caller', ['try_call', 'call', 'rdy'])))
     return callerShim(m[0], m[1]);
-  if ((m = name.match(/^__cl_vec_(new|push)_(.+)$/))) {
-    // Invented Vec header {ptr, cap, len}: new zeroes it;
-    // push appends when a buffer exists (construct bodies
-    // that reach here are not exercised by the ops; the
-    // shim exists so the import links identically).
-    const op = m[1];
-    const elemSize = tySize(m[2].slice(2)) || 0;
-    return (ptr, val) => {
-      ptr = Number(ptr);
-      if (op === 'new') { mem().fill(0, ptr, ptr + 24); return; }
-      const buf = Number(dv().getBigUint64(ptr, true));
-      const len = Number(dv().getBigUint64(ptr + 16, true));
-      if (buf && elemSize)
-        mem().copyWithin(buf + len * elemSize, Number(val), Number(val) + elemSize);
-      dv().setBigUint64(ptr + 16, BigInt(len + 1), true);
-    };
-  }
-  if ((m = matchKey(name, 'vec', ['len', 'data', 'clear']))) {
-    const op = m[1];
-    return (ptr) => {
-      ptr = Number(ptr);
-      if (op === 'len') return dv().getBigInt64(ptr + 16, true);
-      if (op === 'data') return dv().getBigInt64(ptr, true);
-      dv().setBigUint64(ptr + 16, 0n, true);
-    };
-  }
   throw new Error('no shim for ' + name);
 }
 const env = { memory };
@@ -160,8 +152,8 @@ for (const instance of spec.instances) {
   for (const [off, hex] of instance.init)
     mem().set(Buffer.from(hex, 'hex'), instance.addr + off);
   for (const vec of instance.vecs) {
-    dv().setBigUint64(instance.addr + vec.off, BigInt(vec.buf), true);
-    dv().setBigUint64(instance.addr + vec.off + 8, BigInt(vec.count), true);
+    dv().setBigUint64(instance.addr + vec.off, BigInt(vec.count), true);
+    dv().setBigUint64(instance.addr + vec.off + 8, BigInt(vec.buf), true);
     dv().setBigUint64(instance.addr + vec.off + 16, BigInt(vec.count), true);
   }
 }
@@ -204,7 +196,7 @@ console.log('caller_calls', callerN, 'log_entries', logN);
 // Normalize vec data pointers out of the image.
 for (const instance of spec.instances)
   for (const vec of instance.vecs)
-    mem().fill(0, instance.addr + vec.off, instance.addr + vec.off + 8);
+    mem().fill(0, instance.addr + vec.off + 8, instance.addr + vec.off + 16);
 let h = 0xcbf29ce484222325n;
 for (let i = BASE; i < END; i++) { h ^= BigInt(mem()[i]); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
 console.log('memhash', h.toString(16));
