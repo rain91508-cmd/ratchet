@@ -577,7 +577,7 @@ pub struct CodegenOutput {
     #[serde(default)]
     pub sim_add_named: BTreeSet<String>,
     #[serde(default)]
-    pub bind_shims: BTreeMap<String, (Ty, String, String)>,
+    pub bind_shims: BTreeMap<String, (Ty, String, String, usize)>,
     #[serde(default)]
     pub fallback_plain_methods: BTreeSet<String>,
     #[serde(default)]
@@ -666,7 +666,7 @@ struct Shared<'a> {
     result_helpers: BTreeMap<String, Ty>,
     format_shims: BTreeMap<String, (String, Vec<Ty>)>,
     sim_add_named: BTreeSet<String>,
-    bind_shims: BTreeMap<String, (Ty, String, String)>,
+    bind_shims: BTreeMap<String, (Ty, String, String, usize)>,
     cl_new_comps: BTreeSet<String>,
     plain_call_shims: BTreeMap<String, PlainCallShim>,
     pure_ops: BTreeSet<String>,
@@ -779,6 +779,10 @@ struct State {
     /// are defined in the `pure` submodule.
     const_module_path: Vec<String>,
     type_subst: FastMap<String, Ty>,
+    /// Block-local generic type items (`type FeT<const N: usize> = ...`)
+    /// in scope, for wiring-body lowering. Scoped like type_subst:
+    /// snapshot/restore per block in lower_block.
+    local_aliases: FastMap<String, syn::ItemType>,
     impl_type: Option<String>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
     inner_fns: Vec<FastMap<String, InnerFn>>,
@@ -991,6 +995,19 @@ fn resolve_state_ty(
     shared: &Shared,
     state: &State,
 ) -> Result<Ty, String> {
+    // Block-local generic alias at the head: expand at the
+    // exact generic arguments, then resolve the target
+    // (which may itself head with another local alias).
+    if let syn::Type::Path(tp) = ty {
+        if tp.qself.is_none() {
+            if let Some(seg) = tp.path.segments.last() {
+                if let Some(alias) = state.local_aliases.get(&seg.ident.to_string()) {
+                    let expanded = crate::types::expand_alias_item(alias, seg, 0);
+                    return resolve_state_ty(&expanded, shared, state);
+                }
+            }
+        }
+    }
     let tp: FastSet<String> = state.type_subst.keys().cloned().collect();
     let cp: FastSet<String> = state.const_values.keys().cloned().collect();
     let consts = state_const_vals(shared, state);
@@ -1348,6 +1365,67 @@ fn ty_is_plain_data(ty: &Ty, model: &Model, depth: usize) -> bool {
                     sd.fields
                         .iter()
                         .all(|f| ty_is_plain_data(&f.ty, model, depth + 1))
+                })
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Value bytes contain no pointer into a frame temp slot:
+/// copying the bytes to the temp-region checkpoint and
+/// reusing the temps afterwards is sound. Heap-owning
+/// handles/containers qualify (their pointers are heap,
+/// not frame); references/slices/opaque do not (a ref may
+/// point into an initializer temp). Used by let compaction
+/// in lower_let, which wiring bodies need: each
+/// `let h = sim.add_named(.., Comp::construct())` otherwise
+/// keeps the whole-component construct temp allocated for
+/// the rest of the function.
+fn ty_temp_free(ty: &Ty, model: &Model, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Bits(_) => true,
+        Ty::CompHandle(_)
+        | Ty::Caller(_, _)
+        | Ty::LatencyCaller(_, _)
+        | Ty::String
+        | Ty::Vec(_)
+        | Ty::VecDeque(_)
+        | Ty::HashMap(_, _)
+        | Ty::Box(_) => true,
+        Ty::Tuple(es) => es.iter().all(|e| ty_temp_free(e, model, depth + 1)),
+        Ty::Array(e, _)
+        | Ty::Option(e)
+        | Ty::Pending(e)
+        | Ty::Next(e)
+        | Ty::Poison(e)
+        | Ty::PendingBatch(e, _) => ty_temp_free(e, model, depth + 1),
+        Ty::Result(a, b) => {
+            ty_temp_free(a, model, depth + 1) && ty_temp_free(b, model, depth + 1)
+        }
+        Ty::Enum(name) | Ty::EnumInst(name, _) => model
+            .enums
+            .get(name)
+            .map(|ed| {
+                ed.variant_fields
+                    .values()
+                    .flat_map(|fs| fs.iter())
+                    .all(|f| ty_temp_free(f, model, depth + 1))
+            })
+            .unwrap_or(false),
+        Ty::Struct(_) | Ty::StructInst(_, _, _) => {
+            let key = ty.key();
+            let mangled = key.strip_prefix("s_").unwrap_or(&key);
+            model
+                .structs
+                .get(mangled)
+                .map(|sd| {
+                    sd.fields
+                        .iter()
+                        .all(|f| ty_temp_free(&f.ty, model, depth + 1))
                 })
                 .unwrap_or(false)
         }
@@ -3496,6 +3574,7 @@ fn lower_block(
     let saved_pattern_consts = state.pattern_consts.clone();
     let saved_const_scope = state.const_scope.clone();
     let saved_type_subst = state.type_subst.clone();
+    let saved_local_aliases = state.local_aliases.clone();
     // Rust items are usable before their declaration point in
     // the block, so register them up front. Consts may refer
     // to earlier (or later) sibling consts: retry until no
@@ -3532,11 +3611,18 @@ fn lower_block(
     }
     for stmt in &block.stmts {
         if let syn::Stmt::Item(syn::Item::Type(t)) = stmt {
+            // Register every local alias for expansion at
+            // use sites (type position via resolve_state_ty,
+            // associated-call position via
+            // lower_generic_assoc_call, e.g. `BtbT::construct`
+            // for a non-generic alias). A generic alias's
+            // target is not resolved here: its parameters
+            // are only bound at a use site.
+            state
+                .local_aliases
+                .insert(t.ident.to_string(), t.clone());
             if !t.generics.params.is_empty() {
-                return Err(format!(
-                    "generic type item `{}` is not supported in CL bodies",
-                    t.ident
-                ));
+                continue;
             }
             let ty = resolve_state_ty(&t.ty, shared, state)?;
             state.type_subst.insert(t.ident.to_string(), ty);
@@ -3651,6 +3737,7 @@ fn lower_block(
     state.pattern_consts = saved_pattern_consts;
     state.const_scope = saved_const_scope;
     state.type_subst = saved_type_subst;
+    state.local_aliases = saved_local_aliases;
     state.pop_scope();
     Ok(tail.unwrap_or(Val {
         ty: Ty::Unit,
@@ -3796,6 +3883,7 @@ fn lower_let(
             _ => {}
         }
     }
+    let let_checkpoint = state.next_local_idx;
     let val = lower_expr(
         builder,
         module,
@@ -3854,12 +3942,54 @@ fn lower_let(
     match pat {
         syn::Pat::Ident(pi) if pi.subpat.is_none() => {
             let name = pi.ident.to_string();
+            // Let compaction, restricted to large
+            // initializer temp regions: a temp-free value is
+            // copied (memmove) to the checkpoint slot and
+            // the initializer temps are reused by later
+            // statements, instead of accumulating for the
+            // whole function. Wiring bodies construct whole
+            // components by value per let (FUPool: ~2,075
+            // slots), so without reclamation IEW::build
+            // needs ~65k slots. The restriction matters:
+            // compacting ordinary small lets miscompiled
+            // Nova (core stalls after 2 commits; bisected to
+            // single-slot plain-data lets, mechanism not yet
+            // isolated -- some temp slot stays referenced
+            // past the let, cf. the condition-temp note in
+            // lower_if), while large-region compaction
+            // (construction temps) is differential-clean.
+            if init.diverge.is_none()
+                && ty_temp_free(&ty, shared.model, 0)
+                && state.next_local_idx > let_checkpoint + 64
+            {
+                let slots = slots_for_ty(&ty, shared.model);
+                if let_checkpoint + slots > state.local_addrs.len() {
+                    return Err(format!(
+                        "stack frame overflow in {}.{} (need {} slots, have {})",
+                        state.comp_name,
+                        state.action_name,
+                        let_checkpoint + slots,
+                        state.local_addrs.len()
+                    ));
+                }
+                let addr = state.local_addrs[let_checkpoint];
+                store_value_state(builder, module, shared, state, &val, addr)?;
+                state.next_local_idx = let_checkpoint + slots;
+                state.peak_local_idx = state.peak_local_idx.max(state.next_local_idx);
+                state.bind(name, Local { ty, addr });
+                return Ok(());
+            }
             let addr = alloc_local(builder, state, &ty, shared.model)?;
             store_value_state(builder, module, shared, state, &val, addr)?;
             state.bind(name, Local { ty, addr });
             Ok(())
         }
-        syn::Pat::Wild(_) => Ok(()),
+        syn::Pat::Wild(_) => {
+            if init.diverge.is_none() {
+                state.next_local_idx = let_checkpoint;
+            }
+            Ok(())
+        }
         syn::Pat::Tuple(tp) => {
             let elems = ty
                 .tuple_elems()
@@ -4242,6 +4372,18 @@ fn lower_expr(
             load_from_addr(builder, &ty, addr)
         }
         syn::Expr::Index(ix) => {
+            // Slice-range place value (`bytes[a..b]`, e.g.
+            // under try_into): represented as the fat
+            // reference, like `&bytes[a..b]`.
+            if matches!(&*ix.index, syn::Expr::Range(_)) {
+                let ref_expr = syn::Expr::Reference(syn::ExprReference {
+                    attrs: Vec::new(),
+                    and_token: Default::default(),
+                    mutability: None,
+                    expr: Box::new(syn::Expr::Index(ix.clone())),
+                });
+                return lower_expr(builder, module, shared, state, &ref_expr, expected);
+            }
             let (addr, ty) = lower_place(builder, module, shared, state, &syn::Expr::Index(ix.clone()))?;
             load_from_addr(builder, &ty, addr)
         }
@@ -4286,9 +4428,32 @@ fn lower_expr(
                     if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
                         base_ty = (**inner).clone();
                     }
-                    let (elem_ty, arr_len) = match &base_ty {
-                        Ty::Array(e, l) => ((**e).clone(), l.clone()),
-                        _ => return Err(format!("slice range on non-array {}", base_ty.key())),
+                    // Array base: data at base_addr. Slice
+                    // base (`&bytes[a..b]` with bytes: &[u8]):
+                    // base_addr is the fat pair slot.
+                    let (elem_ty, arr_len, data_base, slice_len) = match &base_ty {
+                        Ty::Array(e, l) => ((**e).clone(), Some(l.clone()), base_addr, None),
+                        Ty::Slice(e) => {
+                            let data = builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                base_addr,
+                                0,
+                            );
+                            let len = builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                base_addr,
+                                8,
+                            );
+                            ((**e).clone(), None, data, Some(len))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "slice range on non-array {}",
+                                base_ty.key()
+                            ))
+                        }
                     };
                     let start_val = match &range.start {
                         Some(e) => lower_expr(
@@ -4317,17 +4482,23 @@ fn lower_expr(
                             )?;
                             index_i64(builder, &v)?
                         }
-                        None => match &arr_len {
-                            ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
-                            ArrayLen::Param(_) => {
+                        None => match (&arr_len, slice_len) {
+                            (_, Some(len)) => len,
+                            (Some(ArrayLen::Const(n)), _) => {
+                                builder.ins().iconst(types::I64, *n as i64)
+                            }
+                            (Some(ArrayLen::Param(_)), _) => {
                                 let key = format!("ty.{}.len", base_ty.key());
                                 load_layout(builder, shared, state, &key)?
+                            }
+                            (None, None) => {
+                                return Err("slice range end unknown".to_string())
                             }
                         },
                     };
                     let esize = size_of_ty(builder, shared, state, &elem_ty)?;
                     let off = builder.ins().imul(start, esize);
-                    let data_ptr = builder.ins().iadd(base_addr, off);
+                    let data_ptr = builder.ins().iadd(data_base, off);
                     let count = builder.ins().isub(end, start);
                     let fat_ty = Ty::Array(
                         Box::new(Ty::Int(IntTy::usize())),
@@ -4610,6 +4781,44 @@ fn lower_lit(
             let data_ptr = builder.ins().symbol_value(types::I64, gv);
             let ty = Ty::Str;
             let fat = alloc_local(builder, state, &ty, shared.model)?;
+            builder.ins().store(MemFlagsData::trusted(), data_ptr, fat, 0);
+            let len = builder.ins().iconst(types::I64, bytes.len() as i64);
+            builder.ins().store(MemFlagsData::trusted(), len, fat, 8);
+            Ok(Val { ty, kind: ValKind::Addr(fat) })
+        }
+        syn::Lit::ByteStr(s) => {
+            // b"..." as &'static [u8]: same fat-pair
+            // materialization as a str literal.
+            let bytes = s.value();
+            let name = format!(
+                "__cl_bytelit_{:016x}_{}",
+                crate::hash::fast_hash_str(&String::from_utf8_lossy(&bytes)),
+                shared.str_lit_counter
+            );
+            shared.str_lit_counter += 1;
+            let data_id = module
+                .declare_data(&name, Linkage::Local, false, false)
+                .map_err(|e| format!("declare byte literal data: {e}"))?;
+            let mut desc = DataDescription::new();
+            let mut init = bytes.clone();
+            if init.is_empty() {
+                init.push(0);
+            }
+            desc.define(init.into_boxed_slice());
+            desc.set_align(1);
+            module
+                .define_data(data_id, &desc)
+                .map_err(|e| format!("define byte literal data: {e}"))?;
+            shared.data_decls.push((
+                data_id.as_u32(),
+                name.clone(),
+                if bytes.is_empty() { vec![0] } else { bytes.clone() },
+            ));
+            let gv = module.declare_data_in_func(data_id, builder.func);
+            let data_ptr = builder.ins().symbol_value(types::I64, gv);
+            let ty = Ty::Ref(Box::new(Ty::Slice(Box::new(Ty::Int(IntTy::new(false, 8))))));
+            let fat_ty = Ty::Array(Box::new(Ty::Int(IntTy::usize())), ArrayLen::Const(2));
+            let fat = alloc_local(builder, state, &fat_ty, shared.model)?;
             builder.ins().store(MemFlagsData::trusted(), data_ptr, fat, 0);
             let len = builder.ins().iconst(types::I64, bytes.len() as i64);
             builder.ins().store(MemFlagsData::trusted(), len, fat, 8);
@@ -5182,6 +5391,51 @@ fn lower_eq_at(
             )?;
             Ok(builder.ins().icmp_imm_s(IntCC::Equal, res[0], 0))
         }
+        Ty::Slice(_) | Ty::Str => {
+            // Fat pairs at laddr/raddr: equal lengths and
+            // elementwise equality (bytewise for str).
+            let elem = match ty {
+                Ty::Slice(e) => (**e).clone(),
+                _ => Ty::Int(IntTy::new(false, 8)),
+            };
+            let lptr = builder.ins().load(types::I64, MemFlagsData::trusted(), laddr, 0);
+            let llen = builder.ins().load(types::I64, MemFlagsData::trusted(), laddr, 8);
+            let rptr = builder.ins().load(types::I64, MemFlagsData::trusted(), raddr, 0);
+            let rlen = builder.ins().load(types::I64, MemFlagsData::trusted(), raddr, 8);
+            let same_len = builder.ins().icmp(IntCC::Equal, llen, rlen);
+            let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+            builder.ins().store(MemFlagsData::trusted(), same_len, res_addr, 0);
+            let idx_addr = alloc_local(builder, state, &Ty::Int(IntTy::usize()), shared.model)?;
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+            let esize = size_of_ty(builder, shared, state, &elem)?;
+            let loop_block = new_block(builder, state);
+            let body_block = new_block(builder, state);
+            let merge_block = new_block(builder, state);
+            builder.ins().brif(same_len, loop_block, &[], merge_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, loop_block);
+            let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+            let more = builder.ins().icmp(IntCC::UnsignedLessThan, idx, llen);
+            builder.ins().brif(more, body_block, &[], merge_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, body_block);
+            let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+            let off = builder.ins().imul(idx, esize);
+            let la = builder.ins().iadd(lptr, off);
+            let ra = builder.ins().iadd(rptr, off);
+            let c = lower_eq_at(builder, module, shared, state, &elem, la, ra)?;
+            let one = builder.ins().iconst(types::I64, 1);
+            let next = builder.ins().iadd(idx, one);
+            builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+            if !state.terminated {
+                builder.ins().store(MemFlagsData::trusted(), c, res_addr, 0);
+                builder.ins().brif(c, loop_block, &[], merge_block, &[]);
+                state.terminated = true;
+            }
+            switch_block(builder, state, merge_block);
+            Ok(builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0))
+        }
         Ty::Box(inner) => {
             let inner = (**inner).clone();
             let lp = builder
@@ -5197,7 +5451,8 @@ fn lower_eq_at(
             // at each address is the pointee pointer.
             let inner = (**inner).clone();
             if matches!(inner, Ty::Slice(_) | Ty::Str) {
-                return Err("comparison on slice/str reference".to_string());
+                // Stored fat pair inline at each address.
+                return lower_eq_at(builder, module, shared, state, &inner, laddr, raddr);
             }
             let lp = builder
                 .ins()
@@ -6663,6 +6918,12 @@ fn infer_expr_ty(
             None
         }
         syn::Expr::Reference(r) => {
+            // `&bytes[a..b]`: the index-range inference
+            // already yields the fat reference type.
+            if matches!(&*r.expr, syn::Expr::Index(ix) if matches!(&*ix.index, syn::Expr::Range(_)))
+            {
+                return infer_expr_ty(shared, state, &r.expr);
+            }
             let inner = infer_expr_ty(shared, state, &r.expr)?;
             if r.mutability.is_some() {
                 Some(Ty::RefMut(Box::new(inner)))
@@ -6898,6 +7159,9 @@ fn infer_expr_ty(
                     let inner = infer_expr_ty(shared, state, &c.args[0])?;
                     Some(Ty::Option(Box::new(inner)))
                 }
+                "from_le_bytes" | "from_be_bytes" if p.path.segments.len() == 2 => {
+                    int_ty_from_suffix(&p.path.segments[0].ident.to_string())
+                }
                 _ => None,
             }
         }
@@ -7122,7 +7386,39 @@ fn lower_generic_assoc_call(
 ) -> Result<Option<Val>, String> {
     let raw_name = seg.ident.to_string();
     // Expand alias segment to its target type segment.
-    let target_seg: syn::PathSegment = if let Some(ad) = shared.model.alias_defs.get(&raw_name) {
+    // Block-local generic aliases shadow module aliases.
+    let target_seg: syn::PathSegment = if let Some(alias) = state.local_aliases.get(&raw_name) {
+        let mut expanded = crate::types::expand_alias_item(alias, seg, 0);
+        // The target may itself head with another local alias.
+        for _ in 0..32 {
+            let next = match &expanded {
+                syn::Type::Path(tp) if tp.qself.is_none() => tp
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|s| {
+                        state
+                            .local_aliases
+                            .get(&s.ident.to_string())
+                            .map(|a| crate::types::expand_alias_item(a, s, 0))
+                    }),
+                _ => None,
+            };
+            match next {
+                Some(t) => expanded = t,
+                None => break,
+            }
+        }
+        match expanded {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .cloned()
+                .ok_or_else(|| format!("local alias `{raw_name}` expands to non-path type"))?,
+            _ => return Err(format!("local alias `{raw_name}` expands to non-path type")),
+        }
+    } else if let Some(ad) = shared.model.alias_defs.get(&raw_name) {
         if ad.ambiguous {
             return Err(format!("type alias `{raw_name}` is ambiguous"));
         }
@@ -7412,7 +7708,12 @@ fn lower_generic_assoc_call(
         for (i, aty) in arg_tys.iter().enumerate() {
             let av = lower_expr(builder, module, shared, state, &c.args[i], Some(aty))?;
             let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
-            ptrs.push(val_ptr(builder, module, shared, state, &av)?);
+            // arg_ptr, not val_ptr: a frontend-compiled
+            // plaincall body binds each argument as a pointer
+            // to the argument value (thin ref = pointer to
+            // pointer); the fallback stub shim matches.
+            // Wiring bodies pass `&mut Sim` this way.
+            ptrs.push(arg_ptr(builder, module, shared, state, &av)?);
         }
         let is_unit = matches!(ret_ty, Ty::Unit);
         let out_addr = if is_unit {
@@ -7609,12 +7910,25 @@ fn lower_call(
                     return Err("bind method ref must be a path".to_string());
                 };
                 let ref_name = ref_path.path.segments.last().map(|seg| seg.ident.to_string()).unwrap_or_default();
+                // Family-index arguments: constants bake into
+                // the shim name/expr as before; a runtime index
+                // (wiring loops binding `arr[i]` callers to
+                // `X::action_ref(i)`) becomes an extra shim
+                // parameter `__cl_arg{n}: usize`.
                 let mut ref_args = Vec::new();
+                let mut dyn_args: Vec<Value> = Vec::new();
                 for a in &ref_call.args {
                     let consts = state_const_vals(shared, state);
-                    let v = eval_const_int(a, &consts)
-                        .map_err(|e| format!("bind method ref arg: {e}"))?;
-                    ref_args.push(v.to_string());
+                    match eval_const_int(a, &consts) {
+                        Ok(v) => ref_args.push(v.to_string()),
+                        Err(_) => {
+                            let usize_ty = Ty::Int(IntTy::usize());
+                            let av = lower_expr(builder, module, shared, state, a, Some(&usize_ty))?;
+                            let av = coerce_val_state(builder, module, shared, state, &av, &usize_ty)?;
+                            dyn_args.push(load_scalar(builder, &av)?);
+                            ref_args.push(format!("__cl_arg{}", dyn_args.len() - 1));
+                        }
+                    }
                 }
                 let comp = shared.model.components.get(&comp_name).cloned()
                     .ok_or_else(|| format!("bind component {comp_name} unknown"))?;
@@ -7627,9 +7941,30 @@ fn lower_call(
                 let ref_expr = format!("{}::{}({})", comp_expr, ref_name, ref_args.join(", "));
                 let shim_name = format!("__cl_bind_{}_{}_{}", caller_ty.key(), comp_name, ref_name);
                 // Family index distinguishes shims with same name.
-                let shim_name = if ref_args.is_empty() { shim_name } else { format!("{shim_name}_{}", ref_args.join("_")) };
-                shared.bind_shims.entry(shim_name.clone()).or_insert((caller_ty, comp_name, ref_expr));
-                let _ = call_extern(builder, module, shared, &shim_name, &[types::I64, types::I64], &[], &[caller_addr, handle_addr])?;
+                let shim_name = if ref_args.is_empty() {
+                    shim_name
+                } else {
+                    let suffix: Vec<String> = ref_args
+                        .iter()
+                        .map(|a| {
+                            if a.starts_with("__cl_arg") {
+                                "dyn".to_string()
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    format!("{shim_name}_{}", suffix.join("_"))
+                };
+                let ndyn = dyn_args.len();
+                shared
+                    .bind_shims
+                    .entry(shim_name.clone())
+                    .or_insert((caller_ty, comp_name, ref_expr, ndyn));
+                let mut ptrs = vec![caller_addr, handle_addr];
+                ptrs.extend(dyn_args);
+                let params = vec![types::I64; ptrs.len()];
+                let _ = call_extern(builder, module, shared, &shim_name, &params, &[], &ptrs)?;
                 return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
             }
             if name == "Ok" || name == "Err" {
@@ -7822,12 +8157,107 @@ fn lower_call(
                     }
                 }
             }
-            if let Some(pm) = shared
+            if (mname == "from_le_bytes" || mname == "from_be_bytes") && c.args.len() == 1 {
+                if let Some(Ty::Int(ity)) = int_ty_from_suffix(&tname) {
+                    // `T::from_le_bytes(bytes[a..b].try_into().unwrap())`
+                    // or an array value: load the integer from
+                    // the byte pointer (native little-endian;
+                    // bswap for big-endian).
+                    let nbytes = (ity.bits / 8) as usize;
+                    let arr_ty = Ty::Array(
+                        Box::new(Ty::Int(IntTy::new(false, 8))),
+                        ArrayLen::Const(nbytes),
+                    );
+                    let arg = &c.args[0];
+                    let bytes_ptr = match arg {
+                        syn::Expr::MethodCall(mc)
+                            if mc.method == "unwrap" && mc.args.is_empty() =>
+                        {
+                            match &*mc.receiver {
+                                syn::Expr::MethodCall(tc)
+                                    if tc.method == "try_into" && tc.args.is_empty() =>
+                                {
+                                    let v = lower_expr(
+                                        builder,
+                                        module,
+                                        shared,
+                                        state,
+                                        &tc.receiver,
+                                        None,
+                                    )?;
+                                    match &v.kind {
+                                        ValKind::Addr(a) => {
+                                            if is_fat_ref(&v.ty) {
+                                                builder.ins().load(
+                                                    types::I64,
+                                                    MemFlagsData::trusted(),
+                                                    *a,
+                                                    0,
+                                                )
+                                            } else {
+                                                *a
+                                            }
+                                        }
+                                        _ => {
+                                            return Err(
+                                                "from_le_bytes slice must be an address"
+                                                    .to_string(),
+                                            )
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let v = lower_expr(
+                                        builder, module, shared, state, arg, Some(&arr_ty),
+                                    )?;
+                                    val_ptr(builder, module, shared, state, &v)?
+                                }
+                            }
+                        }
+                        _ => {
+                            let v = lower_expr(
+                                builder, module, shared, state, arg, Some(&arr_ty),
+                            )?;
+                            val_ptr(builder, module, shared, state, &v)?
+                        }
+                    };
+                    let ty = Ty::Int(ity);
+                    let v = builder.ins().load(
+                        cl_type(&ty)?,
+                        MemFlagsData::trusted(),
+                        bytes_ptr,
+                        0,
+                    );
+                    let v = if mname == "from_be_bytes" && ity.bits > 8 {
+                        builder.ins().bswap(v)
+                    } else {
+                        v
+                    };
+                    return Ok(Val { ty, kind: ValKind::Scalar(v) });
+                }
+            }
+            // A generic component's base plain method has an
+            // unspecialized signature (ret `Self` is the
+            // generic struct, whose approx size is wildly
+            // overestimated); associated calls on it resolve
+            // through lower_generic_assoc_call to the exact
+            // instantiation instead (e.g. `FUPoolCL::construct()`
+            // at default generic arguments in wiring bodies).
+            let generic_comp = shared
                 .model
-                .plain_methods
-                .get(&(tname.clone(), mname.clone()))
-                .cloned()
-            {
+                .components
+                .get(&tname)
+                .map(|c| c.is_generic)
+                .unwrap_or(false);
+            if let Some(pm) = if generic_comp {
+                None
+            } else {
+                shared
+                    .model
+                    .plain_methods
+                    .get(&(tname.clone(), mname.clone()))
+                    .cloned()
+            } {
                 if matches!(pm.self_kind, SelfKind::None) {
                     if c.args.len() != pm.args.len() {
                         return Err(format!("method {tname}::{mname} arity mismatch"));
@@ -8255,6 +8685,27 @@ fn lower_call(
                         })
                         .collect();
                     concrete_ret = rewrite_ty_struct_insts(&concrete_ret, &shared.model.structs);
+                    // Non-pure helpers are not in the
+                    // all-helpers sweep; record the instance
+                    // so the instance loop compiles the body
+                    // (honest shim fallback on failure).
+                    if !h.is_pure
+                        && !shared
+                            .helper_instances
+                            .iter()
+                            .any(|i| i.wrapper_name == wrapper_name)
+                    {
+                        shared.helper_instances.push(HelperInstance {
+                            wrapper_name: wrapper_name.clone(),
+                            module: h.module.clone(),
+                            name: h.name.clone(),
+                            turbofish: Vec::new(),
+                            args: concrete_args.clone(),
+                            ret: concrete_ret.clone(),
+                            type_args: Vec::new(),
+                            const_args: Vec::new(),
+                        });
+                    }
                 }
                 if c.args.len() != concrete_args.len() {
                     return Err(format!(
@@ -8651,6 +9102,48 @@ fn lower_method_call(
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
     let method = m.method.to_string();
+    if (method == "into" || method == "to_string" || method == "to_owned")
+        && m.args.is_empty()
+        && (method != "into" || matches!(expected, Some(Ty::String)))
+    {
+        // `&str` -> String via the from_str facade
+        // (parse_elf64 error strings).
+        let v = lower_expr(builder, module, shared, state, &m.receiver, None)?;
+        match &v.ty {
+            Ty::String => return Ok(v),
+            Ty::Str => {
+                let fat = val_ptr(builder, module, shared, state, &v)?;
+                let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
+                request_std_shim(shared, "string_from_str", &Ty::String);
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    "__cl_string_from_str_string",
+                    &[types::I64, types::I64],
+                    &[],
+                    &[fat, out_addr],
+                )?;
+                return Ok(Val { ty: Ty::String, kind: ValKind::Addr(out_addr) });
+            }
+            Ty::Ref(inner) | Ty::RefMut(inner) if matches!(inner.as_ref(), Ty::Str) => {
+                let fat = val_ptr(builder, module, shared, state, &v)?;
+                let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
+                request_std_shim(shared, "string_from_str", &Ty::String);
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    "__cl_string_from_str_string",
+                    &[types::I64, types::I64],
+                    &[],
+                    &[fat, out_addr],
+                )?;
+                return Ok(Val { ty: Ty::String, kind: ValKind::Addr(out_addr) });
+            }
+            _ => {}
+        }
+    }
     if method == "or_insert_with" && m.args.len() == 1 {
         if let syn::Expr::MethodCall(entry_call) = &*m.receiver {
             if entry_call.method == "entry" && entry_call.args.len() == 1 {
@@ -11528,6 +12021,7 @@ fn compile_closure_fn_predeclared(
         name_map: outer.name_map.clone(),
         const_module_path: outer.const_module_path.clone(),
         type_subst: outer.type_subst.clone(),
+        local_aliases: outer.local_aliases.clone(),
         impl_type: outer.impl_type.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: outer.inner_fns.clone(),
@@ -14866,7 +15360,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "48";
+pub(crate) const CACHE_VERSION: &str = "50";
 
 
 
@@ -16756,7 +17250,14 @@ pub fn capture_model(
             let Some(h) = find_helper_def(model, inst) else {
                 continue;
             };
-            if !h.is_pure || h.body.is_none() {
+            // Helper instances actually called from compiled
+            // code compile from the body whether or not the
+            // helper lives in a `pure` module (ceil_log2 in
+            // cl::lsq_v2::config, parse_elf64 in the TB):
+            // lowering failure keeps the stub shim, exactly
+            // as for pure helpers. The all-helpers sweep
+            // above stays pure-only.
+            if h.body.is_none() {
                 continue;
             }
             if inst.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
@@ -18434,6 +18935,7 @@ fn compile_helper_fn(
         name_map: merged_name_map(shared.model, &helper_module),
         const_module_path: helper_const_module,
         type_subst,
+        local_aliases: FastMap::default(),
         impl_type,
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
@@ -20717,7 +21219,14 @@ pub fn emit_object(
             let Some(h) = find_helper_def(model, inst) else {
                 continue;
             };
-            if !h.is_pure || h.body.is_none() {
+            // Helper instances actually called from compiled
+            // code compile from the body whether or not the
+            // helper lives in a `pure` module (ceil_log2 in
+            // cl::lsq_v2::config, parse_elf64 in the TB):
+            // lowering failure keeps the stub shim, exactly
+            // as for pure helpers. The all-helpers sweep
+            // above stays pure-only.
+            if h.body.is_none() {
                 continue;
             }
             if inst.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
@@ -20854,11 +21363,17 @@ pub fn emit_object(
             retry_stack_max: 1 << 20,
             fault_salt: 0,
         };
-        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &ckey, &obj_name)? {
-            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
-            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
-            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
-            CacheLoad::Miss => EntryInit::Miss(job.clone()),
+        // Bisect knob: RATCHET_FRONTEND_FORCE_FALLBACK also
+        // names plaincall fnames (__cl_plaincall_...).
+        let init = if force_fallback.contains(fname) {
+            EntryInit::ForceFallback
+        } else {
+            match cache_load(&mut ec.index, &cache_dir, out_dir, &ckey, &obj_name)? {
+                CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+                CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+                CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+                CacheLoad::Miss => EntryInit::Miss(job.clone()),
+            }
         };
         entries.push(Entry {
             fname: Some(obj_name),
@@ -21047,6 +21562,7 @@ fn compile_action_named(
             .unwrap_or_else(|| std::rc::Rc::new(FastMap::default())),
         const_module_path: comp.module_path.clone(),
         type_subst: comp.type_args.iter().cloned().collect(),
+        local_aliases: FastMap::default(),
         impl_type: None,
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],

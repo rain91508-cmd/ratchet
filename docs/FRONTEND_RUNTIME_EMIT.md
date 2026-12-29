@@ -1298,6 +1298,91 @@ clear hooks, probes, latencies), Sim tick phases
 (elaborate/schedule ordering ported in 5b step 3),
 trace describe/sample.
 
+### 7a: wiring-body lowering + last driver fallbacks (implemented); arena/Sim still coupled
+
+Nova imports 489 -> 894 (driver 3 -> 0; runtime
+401 -> 758, alloc 85 -> 136), 0 fallbacks native +
+wasm, native objects 3,256 -> 3,267, wasm defined
+3,259 -> 3,270 (24,446,550 bytes). The total rises
+because the wiring bodies are now frontend-compiled
+and explicitly reference the bind/add_named/format
+facade shims that were previously internal to the
+rustc stub serving `O3Core::build`; the driver class
+is empty and construction is fully frontend-owned
+(const 249, cl_new 52, plaincall 9/9, no fallbacks).
+The rise is the measured surface the arena flip must
+replace: bind 370, add_named 51, caller
+call/rdy/try_call 129/114/82, format 55.
+
+Wiring-body lowering: block-local generic and
+non-generic type aliases (`type FeT = FrontendV2<...>;`
+used as `FeT::<NT>::build(..)`, `BtbT::construct(0)`)
+expand at exact generic arguments and shadow module
+aliases; generic-component associated calls without
+turbofish resolve the exact instantiation instead of
+the unspecialized base plain method; `bind` family
+arguments may be runtime indices (dynamic `usize`
+shim arguments, `dyn` name component) as well as
+consts; plaincall thin-reference ABI unified
+(pointer-to-pointer at both compiled and stub-shim
+boundaries — the two conventions previously differed
+and segfaulted once a compiled wiring body took
+`&mut Sim`). Let-temp compaction reclaims large
+(>64-slot) initializer temp regions so wiring bodies
+fit the frame; unrestricted compaction miscompiled
+Nova (driver stall) even with wiring forced to
+fallback, mechanism not isolated, so compaction stays
+restricted to large temp regions — a named caveat,
+not proven sound in general.
+`RATCHET_FRONTEND_FORCE_FALLBACK` now also names
+plaincall functions (bisect knob).
+
+Last driver fallbacks: called non-generic helper
+instances compile from their bodies regardless of
+pure-module membership (honest shim fallback on
+lowering failure), which brought in `ceil_log2` and
+`parse_elf64`/`parse_elf64_entry`. The latter needed
+`T::from_le_bytes(slice[a..b].try_into().unwrap())`
+(and `from_be_bytes`), slice-range references on
+slice bases, byte-string literals, slice/str
+elementwise equality, `&str.into()` to String, and
+tuple/push type inference for `Vec::new()`. Cache
+versions bumped (codegen 50, stub signature 33,
+split render 56).
+
+Verification: bench `--verify`, oracle, oracle
+`--split` (13 states byte-identical each), wasm
+differential pass, layout differential migrated/known
+values match, summary (430/646) + registration
+(95/61) differentials 0 mismatches, schedule
+differential 12/12; Nova driver test against a fresh
+native emit 3/4, the failure exactly the pre-existing
+FST trace_finish leaf count (sampled 175,078 leaves
+for 198,044 signals), ELF-loader tests passing with
+compiled `parse_elf64`.
+
+**Remaining blocker, precise.** Steps (2)-(4) of the
+6c unblock order are not done: arena instance storage
++ CompHandle 16/8 `{id, epoch}` + bind writing the
+arena table, Caller/LatencyCaller dispatch to compiled
+actions/rdy with trace/tap/latency table entries, and
+Sim tick emission must still flip together. Wiring
+bodies now execute in frontend code, so the table
+population sites are explicit (bind 370 / add_named 51
+imports above), but they still call the typed runtime
+facade (`CallerInner`, `BOUND_CALLERS`); trace/tap/
+latency state still lives on that typed call path
+(`CallerState::install_trace`), and CompHandle is
+still 24/8 Rc-based, so typed and arena handles cannot
+mix and bypassing `CallerInner` would silently drop
+trace/taps/latency unless table entries carry that
+state installed by Sim after binding. Remaining
+imports: runtime 758 (bind 370, call 129, rdy 114,
+try_call 82, add_named 51, declare_external 5,
+elaborate 1, trace_finish 1, caller_unbound_into 1,
+`ratchet_sim_*` 4), alloc 136 (format 55, container
+ops/clone/from_str/as_str the rest), driver 0.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

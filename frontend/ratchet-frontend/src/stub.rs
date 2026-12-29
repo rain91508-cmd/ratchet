@@ -4980,7 +4980,9 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                     if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
                     } else {
-                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                        // Thin ref: arg_ptr convention (pointer
+                        // to pointer), matching the compiled body.
+                        lets.push(format!("let a{i} = unsafe {{ &**(arg{i} as *const *const {rt}) }};"));
                     }
                 }
                 Ty::RefMut(inner) => {
@@ -4989,7 +4991,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                     if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
                     } else {
-                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                        lets.push(format!("let a{i} = unsafe {{ &mut **(arg{i} as *mut *mut {rt}) }};"));
                     }
                 }
                 _ => {
@@ -5644,15 +5646,18 @@ fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
             "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
         ));
     }
-    for (name, (caller_ty, comp_name, ref_expr)) in &cg.bind_shims {
+    for (name, (caller_ty, comp_name, ref_expr, ndyn)) in &cg.bind_shims {
         let Some(comp) = model.components.get(comp_name) else { continue };
         if comp.is_generic {
             continue;
         }
         let cty = comp.rust_path.clone();
         let caller_rty = rust_type(caller_ty, &model.structs);
+        let dyn_params: String = (0..*ndyn)
+            .map(|i| format!(", __cl_arg{i}: usize"))
+            .collect();
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n    }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8{dyn_params}) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n    }}\n}}\n\n"
         ));
     }
     s
@@ -5951,7 +5956,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 31;
+const STUB_SIGNATURE_VERSION: u64 = 33;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8400,7 +8405,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 54;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 56;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
