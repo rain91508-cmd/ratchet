@@ -110,6 +110,74 @@ pub struct InterfaceDef {
     pub methods: Vec<(String, Vec<Type>, Type)>,
 }
 
+/// One `#[latency(N, pipelined|multicycle)]` method as
+/// declared, recorded before `World::expand_latency` rewrites
+/// it into accept/resp callees + queue state. The emitter
+/// consults this for the float-latency simulation-model
+/// opt-in (plain-component allowance, exact-contract
+/// registry redirect).
+#[derive(Clone)]
+pub struct LatencyUnit {
+    pub component: String,
+    pub name: String,
+    pub cycles: u32,
+    pub pipelined: bool,
+    pub sig: Signature,
+    pub block: syn::Block,
+}
+
+impl LatencyUnit {
+    /// Argument types (excluding `&self`) and return type.
+    pub fn arg_ret_types(&self) -> (Vec<Type>, Option<Type>) {
+        let args = self
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|a| match a {
+                syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let ret = match &self.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, t) => Some((**t).clone()),
+        };
+        (args, ret)
+    }
+
+    pub fn is_float(&self) -> bool {
+        let (args, ret) = self.arg_ret_types();
+        args.iter().any(type_contains_float)
+            || ret.as_ref().is_some_and(type_contains_float)
+    }
+}
+
+/// Syntactic float-type test (`f32`/`f64` anywhere in the
+/// type, containers included).
+pub fn type_contains_float(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => {
+            p.path
+                .segments
+                .iter()
+                .any(|s| s.ident == "f32" || s.ident == "f64")
+                || p.path.segments.iter().any(|s| match &s.arguments {
+                    syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| {
+                        matches!(a, syn::GenericArgument::Type(t) if type_contains_float(t))
+                    }),
+                    _ => false,
+                })
+        }
+        Type::Array(a) => type_contains_float(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(type_contains_float),
+        Type::Paren(p) => type_contains_float(&p.elem),
+        Type::Group(g) => type_contains_float(&g.elem),
+        Type::Reference(r) => type_contains_float(&r.elem),
+        Type::Slice(s) => type_contains_float(&s.elem),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct World {
     pub interfaces: BTreeMap<String, InterfaceDef>,
@@ -121,6 +189,25 @@ pub struct World {
     // Associated consts live in `consts` under `Type::NAME`
     // keys (`FpDivSqrtState::IDLE`); see collect_items.
     pub aliases: BTreeMap<String, Type>,
+    /// Declared `#[latency]` methods, pre-expansion.
+    pub latency_units: Vec<LatencyUnit>,
+}
+
+impl World {
+    pub fn latency_units_of(&self, component: &str) -> Vec<&LatencyUnit> {
+        self.latency_units
+            .iter()
+            .filter(|u| u.component == component)
+            .collect()
+    }
+
+    /// Component declares a float `#[latency]` method (the
+    /// plain-component simulation-model allowance).
+    pub fn has_float_latency(&self, component: &str) -> bool {
+        self.latency_units
+            .iter()
+            .any(|u| u.component == component && u.is_float())
+    }
 }
 
 fn attr_name(attr: &Attribute) -> String {
@@ -910,7 +997,12 @@ impl World {
     /// frees queue capacity for accept (ready/valid convention).
     /// A non-synth compute body (e.g. f64 div) fails lowering
     /// by name unless a stdlib substitution is supplied as
-    /// source; the latency contract itself is emitted exactly.
+    /// source (exact contract: autosynth registry) or the
+    /// caller opts into the NON-SYNTHESIZABLE simulation
+    /// model (`EmitConfig::latency_sim_model`, same cycle
+    /// contract/function, real-arithmetic compute at accept);
+    /// the latency contract itself is emitted exactly either
+    /// way.
     fn expand_latency(&mut self) -> Result<(), EmitError> {
         use quote::ToTokens;
         let mut jobs: Vec<(String, String, u32, bool, Signature, syn::Block)> = Vec::new();
@@ -929,6 +1021,14 @@ impl World {
             }
         }
         for (self_name, name, cycles, pipelined, sig, block) in jobs {
+            self.latency_units.push(LatencyUnit {
+                component: self_name.clone(),
+                name: name.clone(),
+                cycles,
+                pipelined,
+                sig: sig.clone(),
+                block: block.clone(),
+            });
             let cap = if pipelined { cycles as usize + 1 } else { 1 };
             let ret: Type = match &sig.output {
                 syn::ReturnType::Default => {

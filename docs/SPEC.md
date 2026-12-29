@@ -1664,8 +1664,15 @@ commit advance — DelayPipe-equivalent registers for
 pipelined, busy counter for multicycle — with accept,
 `<m>_resp_valid`, and `<m>_resp` ready/valid port groups;
 latency-exact against CL. A non-synth compute body (float)
-refuses by name until a stdlib substitution source is
-supplied; the latency contract itself emits exactly.
+refuses by name by default: an exact-contract stdlib unit
+(FpDivSqrtCL f32 28 / f64 57 cycles multicycle) is
+substituted through the autosynth registry, and a contract
+no stdlib unit meets emits a NON-SYNTHESIZABLE simulation
+model (same cycle contract/function, Verilog real
+arithmetic at accept, packed f64 ports/storage) only under
+the explicit `EmitConfig::latency_sim_model(true)` opt-in,
+flagged in the module header/note; the latency
+queue/countdown itself emits exactly either way.
 Formal encoding of the queue/countdown contract is a named
 exclusion (no same-cycle approximation); compute contracts
 (`#[requires]`/`#[ensures]`) remain pure-function contracts.
