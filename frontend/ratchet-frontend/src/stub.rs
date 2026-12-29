@@ -2326,7 +2326,7 @@ fn ty_has_param(ty: &Ty) -> bool {
         Ty::Bits(l) => len_has_param(l),
         Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
         | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
-        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
         Ty::Tuple(es) => es.iter().any(ty_has_param),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
             ty_has_param(a) || ty_has_param(r)
@@ -2608,7 +2608,7 @@ fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
             !model.enums.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
         }
         Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) | Ty::Option(e)
-        | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e)
+        | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) | Ty::Ref(e)
         | Ty::RefMut(e) => ty_has_missing(model, e),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
             ty_has_missing(model, a) || ty_has_missing(model, r)
@@ -5101,7 +5101,7 @@ pub fn emit_stub(
     if has_plain_methods {
         out.push_str("extern crate ratchet_abi;\n\n");
     }
-    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, ProbeState, ProbeVal, Sim, TraceValue, const_lit, ghost, probe, specialize};\n\n");
     out.push_str("extern \"C-unwind\" { fn __cl_fault_panic(code: i32) -> !; }\n\n");
     out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
@@ -5489,6 +5489,7 @@ fn concrete_ty_ok(model: &Model, ty: &Ty) -> bool {
                 n.trim(),
                 "Sim" | "CompHandle" | "Caller" | "LatencyCaller" | "Pending"
                     | "PendingBatch" | "Bits" | "Next" | "Poison" | "Probe"
+                    | "ProbeState" | "ProbeVal"
             ) || n.trim_start().starts_with("::")
         }
         Ty::Array(e, l) | Ty::PendingBatch(e, l) => {
@@ -5501,7 +5502,7 @@ fn concrete_ty_ok(model: &Model, ty: &Ty) -> bool {
         | Ty::Pending(e)
         | Ty::Next(e)
         | Ty::Poison(e)
-        | Ty::Probe(e)
+        | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
         | Ty::Box(e)
         | Ty::VecDeque(e)
         | Ty::Ref(e)
@@ -5528,6 +5529,8 @@ fn qualify_concrete_types(s: &str) -> String {
         "Bits",
         "Next",
         "Poison",
+        "ProbeState",
+        "ProbeVal",
         "Probe",
     ];
     let mut out = String::with_capacity(s.len());
@@ -5945,7 +5948,7 @@ fn concrete_wrappers(
             | Ty::Pending(e)
             | Ty::Next(e)
             | Ty::Poison(e)
-            | Ty::Probe(e)
+            | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
             | Ty::Box(e)
             | Ty::VecDeque(e)
             | Ty::PendingBatch(e, _) => ty_contains_ref(e),
@@ -8637,6 +8640,11 @@ fn runtime_abi_sidecar(
                 "clear_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_clear", comp.name)),
                 "probes": reg.map(|r| r.probes.iter().map(|pr| serde_json::json!({
                     "name": pr.name, "layer": pr.layer, "rw": pr.rw,
+                    "state": pr.state,
+                    "target": pr.target,
+                    "inner_ty": pr.inner_ty,
+                    "default": pr.default.as_ref()
+                        .map(|e| e.to_token_stream().to_string()),
                     "apply_at_end": pr.apply_at_end,
                     "sample_symbol": hook_compiled.then(|| format!("__cl_probetramp_{}_{}_sample", comp.name, pr.name)),
                     "apply_symbol": (hook_compiled && pr.rw).then(|| format!("__cl_probetramp_{}_{}_apply", comp.name, pr.name)),
@@ -8964,7 +8972,7 @@ fn stub_header(has_plain_methods: bool) -> String {
     if has_plain_methods {
         out.push_str("extern crate ratchet_abi;\n\n");
     }
-    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, ProbeState, ProbeVal, Sim, TraceValue, const_lit, ghost, probe, specialize};\n\n");
     // Fault panic entry point, defined in the fault crate
     // (see fault_message_source). Declared extern in every
     // crate so wrappers need no fault-crate dependency.
@@ -13015,7 +13023,7 @@ pub fn registration_differential(
         comp: Option<(String, String)>,
         fields: Vec<std::collections::BTreeMap<String, String>>,
         caller_fields: Vec<String>,
-        probes: Vec<(String, String, Option<String>, bool)>,
+        probes: Vec<(String, String, Option<String>, bool, bool)>,
         interfaces: usize,
         latencies: Vec<(String, String)>,
         hooks: std::collections::BTreeMap<String, String>,
@@ -13044,17 +13052,20 @@ pub fn registration_differential(
                         let name = args.get(1).and_then(|a| lit_str(a));
                         let layer = args.get(2).and_then(|a| lit_str(a));
                         let target = args.get(7).and_then(|a| opt_str(a));
-                        let at_end = match args.get(9) {
+                        let bool_arg = |i: usize| match args.get(i) {
                             Some(syn::Expr::Lit(l)) => match &l.lit {
                                 syn::Lit::Bool(b) => Some(b.value),
                                 _ => None,
                             },
                             _ => None,
                         };
-                        if let (Some(n), Some(l), Some(t), Some(e)) =
-                            (name, layer, target, at_end)
+                        let at_end = bool_arg(9);
+                        // Stateful-probe identity (arg 13).
+                        let state = bool_arg(13);
+                        if let (Some(n), Some(l), Some(t), Some(e), Some(st)) =
+                            (name, layer, target, at_end, state)
                         {
-                            self.probes.push((n, l, t, e));
+                            self.probes.push((n, l, t, e, st));
                         }
                     }
                     "interfaces" => self.interfaces += 1,
@@ -13389,10 +13400,18 @@ pub fn registration_differential(
             ));
         }
         n_probes += reg.probes.len();
-        let want_probes: Vec<(String, String, Option<String>, bool)> = reg
+        let want_probes: Vec<(String, String, Option<String>, bool, bool)> = reg
             .probes
             .iter()
-            .map(|p| (p.name.clone(), p.layer.clone(), p.target.clone(), p.apply_at_end))
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.layer.clone(),
+                    p.target.clone(),
+                    p.apply_at_end,
+                    p.state,
+                )
+            })
             .collect();
         if tok.probes != want_probes {
             mismatches.push(format!(

@@ -84,7 +84,7 @@ impl Layouts<'_> {
         let Some(t) = self.type_by_key.get(key).copied() else {
             // Handle/caller types may not appear in the
             // type table; their canonical size is fixed.
-            if ["h_", "c_", "lc_", "probe_"]
+            if ["h_", "c_", "lc_", "probe_", "pr_", "ps_"]
                 .iter()
                 .any(|p| key.starts_with(p))
             {
@@ -245,7 +245,12 @@ impl Layouts<'_> {
             }
             "Box" | "Ref" | "RefMut" => Some(plain(8, 8)),
             "Slice" | "Str" => Some(plain(16, 8)),
-            "Caller" | "LatencyCaller" | "CompHandle" | "Probe" => Some(plain(16, 8)),
+            "Caller" | "LatencyCaller" | "CompHandle" | "Probe" | "ProbeState" => {
+                Some(plain(16, 8))
+            }
+            // Probe payload: layout is exactly the inner
+            // type's (zero-width only in SV/formal/FST).
+            "ProbeVal" => self.layout_of_ty(v),
             "Pending" | "Next" | "Poison" => {
                 let inner = self.layout_of_ty(v)?;
                 let flags = if kind == "Pending" { 2 } else { 1 };
@@ -716,6 +721,24 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                 ));
             }
             let n = g.fresh("probes");
+            // ClProbeDesc has no stateful flag (host
+            // header): stateful probes are identified in
+            // the JSON descriptor ("state": true); here
+            // their sample/clear_force symbols are the
+            // compiled no-op trampolines and apply is
+            // NULL, so calling them is safe. Name them in
+            // a comment so the identity is not lost.
+            let stateful: Vec<&str> = probes
+                .iter()
+                .filter(|p| b(&p["state"]))
+                .map(|p| s(&p["name"]))
+                .collect();
+            if !stateful.is_empty() {
+                g.out.push_str(&format!(
+                    "/* stateful probes (sample/clear_force are no-ops, apply NULL): {} */\n",
+                    stateful.join(", ")
+                ));
+            }
             g.out.push_str(&format!(
                 "static const ClProbeDesc {n}[] = {{\n  {},\n}};\n",
                 rows.join(",\n  ")
@@ -978,4 +1001,30 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
     g.out.insert_str(pos, &format!("{externs}\n"));
     let _ = BTreeMap::<String, ()>::new();
     g.out
+}
+
+#[cfg(test)]
+mod probe_layout_tests {
+    use super::*;
+
+    #[test]
+    fn probe_state_and_probe_val_layouts() {
+        let mut lx = Layouts {
+            types: HashMap::new(),
+            type_by_key: HashMap::new(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            visiting: HashSet::new(),
+        };
+        let ps = lx
+            .layout_of_ty(&serde_json::json!({"ProbeState": {"Int": {"bits": 64}}}))
+            .unwrap();
+        assert_eq!((ps.size, ps.align), (16, 8));
+        let pv = lx
+            .layout_of_ty(&serde_json::json!({"ProbeVal": {"Int": {"bits": 32}}}))
+            .unwrap();
+        assert_eq!((pv.size, pv.align), (4, 4));
+        let ps_key = lx.layout_of_key("ps_u64").unwrap();
+        assert_eq!((ps_key.size, ps_key.align), (16, 8));
+    }
 }

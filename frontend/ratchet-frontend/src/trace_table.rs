@@ -93,6 +93,11 @@ fn flattenable(model: &Model, ty: &Ty, depth: usize) -> bool {
     }
     match ty {
         Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Bits(_) => true,
+        // Probe payload: zero-width in FST/KDB (like
+        // SV/formal); flattening with no leaves keeps a
+        // containing ClTrace struct/array/slot covered
+        // instead of opaque-tracing the payload bits.
+        Ty::ProbeVal(_) => true,
         Ty::Option(e) => flattenable(model, e, depth + 1),
         Ty::Array(e, _) => flattenable(model, e, depth + 1),
         Ty::Tuple(es) => {
@@ -148,6 +153,7 @@ fn leaves_for(
     }
     match ty {
         Ty::Unit => Ok(Vec::new()),
+        Ty::ProbeVal(_) => Ok(Vec::new()),
         Ty::Bool => Ok(vec![leaf(path, 1, 1, offset, 1, 4, conds)]),
         Ty::Int(i) => Ok(vec![leaf(
             path,
@@ -384,6 +390,9 @@ fn subst_ty(
         Ty::Pending(e) => Ty::Pending(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Next(e) => Ty::Next(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Poison(e) => Ty::Poison(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::Probe(e) => Ty::Probe(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Box(e) => Ty::Box(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Result(a, b) => Ty::Result(
             Box::new(subst_ty(a, type_map, const_map)),

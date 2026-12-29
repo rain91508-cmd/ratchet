@@ -59,7 +59,7 @@ fn ty_has_param(ty: &Ty) -> bool {
         Ty::Bits(l) => len_has_param(l),
         Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
         | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
-        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
         Ty::Tuple(es) => es.iter().any(ty_has_param),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
             ty_has_param(a) || ty_has_param(r)
@@ -246,6 +246,8 @@ fn subst_canonical(
         Ty::Next(e) => Ty::Next(Box::new(s(e))),
         Ty::Poison(e) => Ty::Poison(Box::new(s(e))),
         Ty::Probe(e) => Ty::Probe(Box::new(s(e))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(s(e))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(s(e))),
         Ty::Caller(a, r) => Ty::Caller(Box::new(s(a)), Box::new(s(r))),
         Ty::LatencyCaller(a, r) => Ty::LatencyCaller(Box::new(s(a)), Box::new(s(r))),
         Ty::HashMap(k, v) => Ty::HashMap(Box::new(s(k)), Box::new(s(v))),
@@ -703,6 +705,29 @@ impl<'m> Canon<'m> {
                 field_offsets: vec![("cell".to_string(), 0), ("forced".to_string(), 8)],
                 variants: Vec::new(),
             }),
+            // Stateful probe storage is likewise two
+            // shared cells (value + layer toggle),
+            // repr(C) 16/8; payload does not appear inline.
+            Ty::ProbeState(_) => Ok(CanonicalLayout {
+                size: 16,
+                align: 8,
+                migrated: true,
+                field_offsets: vec![("cell".to_string(), 0), ("layer_on".to_string(), 8)],
+                variants: Vec::new(),
+            }),
+            // Probe payload value: repr(transparent)-like
+            // single inner field at offset 0; layout is
+            // exactly the inner type's.
+            Ty::ProbeVal(e) => {
+                let pl = self.layout(e)?;
+                Ok(CanonicalLayout {
+                    size: pl.size,
+                    align: pl.align,
+                    migrated: pl.migrated,
+                    field_offsets: vec![("value".to_string(), 0)],
+                    variants: Vec::new(),
+                })
+            }
             Ty::PendingBatch(e, n) => {
                 let n = match n {
                     ArrayLen::Const(v) => *v as u64,
@@ -988,7 +1013,7 @@ fn canonical_field_values(
                     }
                 }
             }
-            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+            Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) => {
                 match canon.layout(e) {
                     Ok(el) => {
                         put(&mut out, format!("{prefix}.payload_size"), Some(el.size), el.migrated);
@@ -1044,7 +1069,7 @@ impl LayoutPlan {
             fn has_unspecialized_generic(model: &Model, ty: &Ty) -> bool {
                 match ty {
                     Ty::Struct(n) => model.structs.get(n).map(|sd| sd.is_generic && !all_generic_params_have_defaults(&sd.generics)).unwrap_or(false),
-                    Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) | Ty::Slice(e) => has_unspecialized_generic(model, e),
+                    Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) | Ty::Ref(e) | Ty::RefMut(e) | Ty::Slice(e) => has_unspecialized_generic(model, e),
                     Ty::HashMap(k, v) | Ty::Result(k, v) | Ty::Caller(k, v) | Ty::LatencyCaller(k, v) => has_unspecialized_generic(model, k) || has_unspecialized_generic(model, v),
                     Ty::Tuple(es) => es.iter().any(|e| has_unspecialized_generic(model, e)),
                     _ => false,
@@ -1070,7 +1095,7 @@ impl LayoutPlan {
                     | Ty::Pending(e)
                     | Ty::Next(e)
                     | Ty::Poison(e)
-                    | Ty::Probe(e)
+                    | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
                     | Ty::Ref(e)
                     | Ty::RefMut(e)
                     | Ty::Slice(e) => has_unknown_handle(model, e),
@@ -1130,7 +1155,7 @@ impl LayoutPlan {
                         add_ty(model, e, types, order);
                     }
                 }
-                Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+                Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) => {
                     add_ty(model, e, types, order)
                 }
                 Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
@@ -1210,7 +1235,7 @@ impl LayoutPlan {
                     | Ty::Pending(e)
                     | Ty::Next(e)
                     | Ty::Poison(e)
-                    | Ty::Probe(e)
+                    | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
                     | Ty::Ref(e)
                     | Ty::RefMut(e)
                     | Ty::Slice(e) => has_handle_or_opaque(e),
@@ -1251,7 +1276,7 @@ impl LayoutPlan {
                     | Ty::Pending(e)
                     | Ty::Next(e)
                     | Ty::Poison(e)
-                    | Ty::Probe(e)
+                    | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
                     | Ty::Ref(e)
                     | Ty::RefMut(e)
                     | Ty::Slice(e) => collect_opaque(e, out),
@@ -1699,7 +1724,7 @@ impl LayoutPlan {
                         &mut index,
                     );
                 }
-                Ty::Pending(elem) | Ty::Next(elem) | Ty::Poison(elem) | Ty::Probe(elem) => {
+                Ty::Pending(elem) | Ty::Next(elem) | Ty::Poison(elem) | Ty::Probe(elem) | Ty::ProbeState(elem) | Ty::ProbeVal(elem) => {
                     push(
                         format!("{prefix}.size"),
                         format!("std::mem::size_of::<{rty}>()"),
@@ -1966,6 +1991,8 @@ fn rust_type_inner(ty: &Ty, structs: &BTreeMap<String, StructDef>, canonical: bo
         Ty::Next(e) => format!("Next<{}>", rust_type_inner(e, structs, canonical)),
         Ty::Poison(e) => format!("Poison<{}>", rust_type_inner(e, structs, canonical)),
         Ty::Probe(e) => format!("Probe<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::ProbeState(e) => format!("ProbeState<{}>", rust_type_inner(e, structs, canonical)),
+        Ty::ProbeVal(e) => format!("ProbeVal<{}>", rust_type_inner(e, structs, canonical)),
         Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type_inner(a, structs, canonical), rust_type_inner(r, structs, canonical)),
         Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type_inner(a, structs, canonical), rust_type_inner(r, structs, canonical)),
         Ty::CompHandle(n) => {
@@ -2067,6 +2094,26 @@ mod tests {
         assert_eq!(
             subst_canonical(&ty, &type_map, &const_map).key(),
             "bits_W"
+        );
+    }
+
+    #[test]
+    fn probe_types_subst_and_rust_type() {
+        let mut type_map: FastMap<String, Ty> = FastMap::default();
+        type_map.insert("T".to_string(), Ty::Int(IntTy::new(false, 64)));
+        let const_map: FastMap<String, i128> = FastMap::default();
+        let ps = Ty::ProbeState(Box::new(Ty::Param("T".to_string())));
+        assert_eq!(subst_canonical(&ps, &type_map, &const_map).key(), "ps_u64");
+        let pv = Ty::ProbeVal(Box::new(Ty::Param("T".to_string())));
+        assert_eq!(subst_canonical(&pv, &type_map, &const_map).key(), "pv_u64");
+        let structs: BTreeMap<String, StructDef> = BTreeMap::new();
+        assert_eq!(
+            super::rust_type(&Ty::ProbeState(Box::new(Ty::Int(IntTy::new(false, 64)))), &structs),
+            "ProbeState<u64>"
+        );
+        assert_eq!(
+            super::rust_type(&Ty::ProbeVal(Box::new(Ty::Int(IntTy::new(false, 64)))), &structs),
+            "ProbeVal<u64>"
         );
     }
 

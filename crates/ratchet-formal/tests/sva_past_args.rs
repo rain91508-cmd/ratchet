@@ -6,10 +6,13 @@
 //! Depth n is fixed history (nested Past /
 //! PropExpr::Past), n=0 is $sampled. The enable
 //! (gating) expression counts only ticks where it was
-//! true, strictly before the evaluation cycle:
-//! unbounded history search, so evaluator and native
-//! SVA are exact and SMT/monitor refuse by name
-//! (liveness route restriction). Verilator 5.055
+//! true, strictly before the evaluation cycle. SMT
+//! compilation over a finite unroll is exact (search
+//! over pre-attempt unroll cycles; insufficient
+//! enabled ticks or an undecided enable in the scan
+//! is undecided, matching the evaluator); monitor
+//! RTL refuses by name (streaming history search).
+//! Verilator 5.055
 //! rejects the enable argument (checked: "Unsupported:
 //! $past expr2 argument"), so native enable text is
 //! for external formal tools; depth/$sampled/clock
@@ -19,9 +22,12 @@
 //!
 //! Differential: evaluator directed + mutations
 //! (enable ignored, current-tick enable counted,
-//! depth off-by-one, $sampled=$past), SMT
-//! pair-required for depth/$sampled, monitor/native
-//! Verilator exact cycles for depth/$sampled.
+//! depth off-by-one, $sampled=$past), SMT exhaustive
+//! concrete differential over every a/en trace
+//! (boolean/arithmetic/negated/implication/sequence
+//! forms) + pair-required solver legs, monitor
+//! refusal, native Verilator exact cycles for
+//! depth/$sampled.
 
 use ratchet_formal::prop::{NamedProp, Prop, PropExpr, PropKind};
 use ratchet_formal::smt::{check_both, Expr, Query, Sort};
@@ -262,8 +268,8 @@ fn past_ts() -> TransitionSystem {
 }
 
 #[test]
-fn past_args_smt_differential_and_enable_refusal() {
-    if !solver_gate("past_args_smt_differential_and_enable_refusal") {
+fn past_args_smt_differential() {
+    if !solver_gate("past_args_smt_differential") {
         return;
     }
     let ts = past_ts();
@@ -325,25 +331,281 @@ fn past_args_smt_differential_and_enable_refusal() {
             c.is_unsat()
         );
     }
-    // Enable form refuses SMT by name (unbounded
-    // history search), boolean and arithmetic.
-    let e = Prop::past_enabled(leaf("a"), 1, leaf("en"))
-        .compile_at(&ts, 4, 8)
-        .unwrap_err();
-    assert!(e.contains("gating expression"), "{e}");
-    let e = Prop::ArithCmp {
+    println!("past args SMT differential pair-required UNSAT x{}", cases.len());
+
+    // Enable form, pair-required: at t=4 with enabled
+    // ticks 3 (a=0) and 1 (a=1) before it, the 1st
+    // enabled tick reads a@3 and the 2nd reads a@1;
+    // the current tick's enable never counts.
+    let en_cases: Vec<(Prop, Vec<(&str, Expr)>, bool)> = vec![
+        (
+            Prop::past_enabled(leaf("a"), 1, leaf("en")),
+            vec![
+                ("en@1", Expr::Bool(true)),
+                ("en@2", Expr::Bool(false)),
+                ("en@3", Expr::Bool(true)),
+                ("en@4", Expr::Bool(true)),
+                ("a@3", Expr::Bool(false)),
+                ("a@4", Expr::Bool(true)),
+            ],
+            false,
+        ),
+        (
+            Prop::past_enabled(leaf("a"), 2, leaf("en")),
+            vec![
+                ("en@1", Expr::Bool(true)),
+                ("en@2", Expr::Bool(false)),
+                ("en@3", Expr::Bool(true)),
+                ("a@1", Expr::Bool(true)),
+                ("a@3", Expr::Bool(false)),
+            ],
+            true,
+        ),
+        // Arithmetic: selected count is count@1.
+        (
+            Prop::ArithCmp {
+                lhs: PropExpr::PastEnabled(
+                    Box::new(PropExpr::Leaf("count".into())),
+                    2,
+                    Box::new(leaf("en")),
+                ),
+                op: "==",
+                rhs: PropExpr::Const(20),
+            },
+            vec![
+                ("en@1", Expr::Bool(true)),
+                ("en@2", Expr::Bool(false)),
+                ("en@3", Expr::Bool(true)),
+                ("count@1", Expr::bv(20, 8)),
+                ("count@3", Expr::bv(40, 8)),
+            ],
+            true,
+        ),
+    ];
+    for (prop, assigns, expected) in &en_cases {
+        let hit = prop.compile_hit_at(&ts, 4, 8).unwrap();
+        let at = prop.compile_at(&ts, 4, 8).unwrap();
+        for (compiled, want) in [(hit, *expected), (at, *expected)] {
+            let mut q = Query::new();
+            for (name, val) in assigns {
+                let sort = val.sort();
+                q.assert(Expr::eq(
+                    Expr::var(*name, sort),
+                    val.clone(),
+                ));
+            }
+            q.assert(if want {
+                compiled.not()
+            } else {
+                compiled
+            });
+            let (z, c) = check_both(&q);
+            assert!(
+                z.is_unsat() && c.is_unsat(),
+                "{prop:?} expected {expected}: z3 unsat={} cvc5 unsat={}",
+                z.is_unsat(),
+                c.is_unsat()
+            );
+        }
+    }
+    // Insufficient enabled history is undecided, never
+    // a fail: hit is false, compile_at (not-false) is
+    // true, under every assignment with en tied low.
+    let prop = Prop::past_enabled(leaf("a"), 1, leaf("en"));
+    for (compiled, want) in [
+        (prop.compile_hit_at(&ts, 4, 8).unwrap(), false),
+        (prop.compile_at(&ts, 4, 8).unwrap(), true),
+        (
+            Prop::Not(Box::new(prop.clone()))
+                .compile_at(&ts, 4, 8)
+                .unwrap(),
+            true,
+        ),
+    ] {
+        let mut q = Query::new();
+        for k in 0..4 {
+            q.assert(
+                Expr::var(format!("en@{k}"), Sort::Bool).not(),
+            );
+        }
+        q.assert(if want {
+            compiled.not()
+        } else {
+            compiled
+        });
+        let (z, c) = check_both(&q);
+        assert!(z.is_unsat() && c.is_unsat(), "undecided leg");
+    }
+    // History search width cap refuses by name.
+    let e = prop.compile_at(&ts, 129, 200).unwrap_err();
+    assert!(e.contains("cap 128"), "{e}");
+    println!("past enable SMT pair-required exact");
+}
+
+/// Exhaustive SMT-vs-evaluator differential: every
+/// a/en trace of 6 cycles (count fixed per cycle),
+/// every attempt cycle, boolean/arithmetic/negated/
+/// implication/conjunction/sequence/triggered forms.
+/// compile_hit_at is decided-true, compile_at is
+/// not-decided-false; the evaluator verdict must
+/// agree three-valued exactly.
+#[test]
+fn past_enable_smt_exhaustive_differential() {
+    let ts = past_ts();
+    let arith = |n: u32, op: &'static str, v: i128| Prop::ArithCmp {
         lhs: PropExpr::PastEnabled(
             Box::new(PropExpr::Leaf("count".into())),
-            1,
+            n,
             Box::new(leaf("en")),
         ),
-        op: "==",
-        rhs: PropExpr::Const(10),
+        op,
+        rhs: PropExpr::Const(v),
+    };
+    let props: Vec<Prop> = vec![
+        Prop::past_enabled(leaf("a"), 1, leaf("en")),
+        Prop::past_enabled(leaf("a"), 2, leaf("en")),
+        Prop::past_enabled(leaf("a"), 3, leaf("en")),
+        Prop::Not(Box::new(Prop::past_enabled(
+            leaf("a"),
+            1,
+            leaf("en"),
+        ))),
+        Prop::Overlap(
+            Box::new(Prop::past_enabled(leaf("a"), 1, leaf("en"))),
+            Box::new(leaf("a")),
+        ),
+        Prop::And(vec![
+            Prop::past_enabled(leaf("a"), 1, leaf("en")),
+            leaf("en"),
+        ]),
+        Prop::Or(vec![
+            Prop::past_enabled(leaf("a"), 2, leaf("en")),
+            leaf("a"),
+        ]),
+        arith(1, "==", 10),
+        arith(2, "<", 30),
+        Prop::Not(Box::new(arith(1, "==", 10))),
+        Prop::triggered(Prop::past_enabled(
+            leaf("a"),
+            1,
+            leaf("en"),
+        )),
+        // Enable itself undecided early ($past(en)):
+        // scan hitting the undecided tick is undecided.
+        Prop::past_enabled(
+            leaf("a"),
+            1,
+            Prop::past_n(leaf("en"), 1),
+        ),
+        // Nested enabled past in the operand.
+        Prop::past_enabled(
+            Prop::past_enabled(leaf("a"), 1, leaf("en")),
+            1,
+            leaf("en"),
+        ),
+    ];
+    let depth = 6usize;
+    let compiled: Vec<Vec<(Expr, Expr)>> = props
+        .iter()
+        .map(|prop| {
+            (0..depth)
+                .map(|t| {
+                    (
+                        prop.compile_hit_at(&ts, t, depth).unwrap(),
+                        prop.compile_at(&ts, t, depth).unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let mut checked = 0usize;
+    for bits in 0..(1u32 << (2 * depth)) {
+        let rows: Vec<BTreeMap<String, u128>> = (0..depth)
+            .map(|t| {
+                BTreeMap::from([
+                    ("a".to_string(), ((bits >> t) & 1) as u128),
+                    (
+                        "en".to_string(),
+                        ((bits >> (depth + t)) & 1) as u128,
+                    ),
+                    ("count".to_string(), (t as u128 + 1) * 10),
+                ])
+            })
+            .collect();
+        let env: BTreeMap<String, u128> = (0..depth)
+            .flat_map(|t| {
+                [
+                    (format!("a@{t}"), rows[t]["a"]),
+                    (format!("en@{t}"), rows[t]["en"]),
+                    (format!("count@{t}"), rows[t]["count"]),
+                ]
+            })
+            .collect();
+        for (prop, per_t) in props.iter().zip(compiled.iter()) {
+            for t in 0..depth {
+                let verdict = prop.eval(&rows, t);
+                let (hit, at) = &per_t[t];
+                assert_eq!(
+                    hit.eval(&env) != 0,
+                    verdict == Some(true),
+                    "{prop:?} t={t} bits={bits:b} hit vs {verdict:?}"
+                );
+                assert_eq!(
+                    at.eval(&env) != 0,
+                    verdict != Some(false),
+                    "{prop:?} t={t} bits={bits:b} at vs {verdict:?}"
+                );
+                checked += 1;
+            }
+        }
     }
-    .compile_at(&ts, 4, 8)
-    .unwrap_err();
-    assert!(e.contains("gating expression"), "{e}");
-    println!("past args SMT differential pair-required UNSAT x{}", cases.len());
+    // Sequence operand: goto over the enabled-past
+    // boolean, attempts whose window fits the trace.
+    let seq = Prop::Goto(
+        Box::new(Prop::past_enabled(leaf("a"), 1, leaf("en"))),
+        1,
+        3,
+    );
+    for bits in 0..(1u32 << (2 * depth)) {
+        let rows: Vec<BTreeMap<String, u128>> = (0..depth)
+            .map(|t| {
+                BTreeMap::from([
+                    ("a".to_string(), ((bits >> t) & 1) as u128),
+                    (
+                        "en".to_string(),
+                        ((bits >> (depth + t)) & 1) as u128,
+                    ),
+                    ("count".to_string(), (t as u128 + 1) * 10),
+                ])
+            })
+            .collect();
+        let env: BTreeMap<String, u128> = (0..depth)
+            .flat_map(|t| {
+                [
+                    (format!("a@{t}"), rows[t]["a"]),
+                    (format!("en@{t}"), rows[t]["en"]),
+                    (format!("count@{t}"), rows[t]["count"]),
+                ]
+            })
+            .collect();
+        for t in 0..=2 {
+            let verdict = seq.eval(&rows, t);
+            let hit = seq.compile_hit_at(&ts, t, depth).unwrap();
+            let at = seq.compile_at(&ts, t, depth).unwrap();
+            assert_eq!(
+                hit.eval(&env) != 0,
+                verdict == Some(true),
+                "goto t={t} bits={bits:b} hit vs {verdict:?}"
+            );
+            assert_eq!(
+                at.eval(&env) != 0,
+                verdict != Some(false),
+                "goto t={t} bits={bits:b} at vs {verdict:?}"
+            );
+            checked += 1;
+        }
+    }
+    println!("past enable SMT exhaustive differential x{checked}");
 }
 
 fn binding(leaf: &str, width: u32) -> BoundLeaf {
