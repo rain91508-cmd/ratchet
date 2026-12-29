@@ -1305,6 +1305,49 @@ let pack = ready_valid(&ReadyValid {
 pack.validate(&ts)?;
 ```
 
+## Information flow / noninterference (`crate::info_flow`)
+
+Self-composition: two copies run in lockstep, public
+inputs equal every cycle, secret inputs and secret
+initial state may differ, and every named observable
+must agree every cycle. `check_info_flow(ts, policy,
+depth)` searches for a leak within the bound;
+`prove_info_flow_step(ts, policy)` proves the unwinding
+step (equal public state + public inputs => observables
+agree and public next-state agrees), which composes to
+all lengths. Timing leaks are in scope exactly when the
+timing signal (valid/ready/grant) is named observable.
+Classification is a census: every input/state variable
+is secret or public (explicit public lists must
+partition; omitted means complement), observables
+resolve to one output/leaf/state (`output:`/`leaf:`/
+`state:` qualify ambiguity), and declassification is
+named data -- a difference is permitted only on cycles
+where its condition holds in both copies. Assumptions
+are named in the report, a vacuous assumption set
+refuses by name, and a candidate invariant is
+discharged init+step before use. Leaks are
+replay-verified concretely on both copies (observable,
+cycle, both input traces); `taint_report` adds the
+one-tick syntactic potential-flow list, explicit vs
+implicit through `ite` conditions -- the SMT verdict
+decides, taint only points.
+
+```rust
+let policy = InfoFlowPolicy::new(
+    vec!["key_in".into()], vec!["grant".into()])
+    .with_secret_state(vec!["key_q".into()]);
+let report = prove_info_flow_step(&ts, &policy)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Boundaries, named: cycle-level observables only (no
+sub-cycle/combinational timing, power, or other side
+channels); datatype state and spec-application /
+quantified assumption expressions refuse by name;
+bounded verdicts are within-depth, only the unwinding
+step is all-lengths.
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):

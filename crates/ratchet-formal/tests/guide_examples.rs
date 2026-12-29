@@ -1307,3 +1307,50 @@ fn guide_coverage_closure_example() {
     assert!(!report.closed());
     assert_eq!(report.proven_unreachable(), 2);
 }
+
+#[test]
+fn guide_info_flow_example() {
+    // docs/FORMAL_GUIDE.md information-flow paragraph.
+    use ratchet_formal::info_flow::{prove_info_flow_step, InfoFlowPolicy};
+    if !solver_gate("guide_info_flow_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    leaves.insert(
+        "grant".to_string(),
+        Expr::eq(Expr::int_var("grant_q"), Expr::int(1)),
+    );
+    let ts = TransitionSystem {
+        name: "guide-info-flow".into(),
+        state: vec![
+            Var { name: "key_q".into(), sort: Sort::Int },
+            Var { name: "grant_q".into(), sort: Sort::Int },
+        ],
+        inputs: vec![
+            Var { name: "key_in".into(), sort: Sort::Int },
+            Var { name: "en".into(), sort: Sort::Int },
+        ],
+        init: vec![
+            ("key_q".into(), Expr::int(0)),
+            ("grant_q".into(), Expr::int(0)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            ("key_q".into(), Expr::int_var("key_in")),
+            ("grant_q".into(), Expr::int_var("en")),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let policy = InfoFlowPolicy::new(vec!["key_in".into()], vec!["grant".into()])
+        .with_secret_state(vec!["key_q".into()]);
+    let report = prove_info_flow_step(&ts, &policy).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}
