@@ -878,6 +878,7 @@ impl Randomizer {
                 quantified: false,
                 mutual_rec: false,
                 datatypes: declared.values().any(|s| s.is_data()),
+                fp: false,
             };
             let caps = config.probe();
             let chosen = config

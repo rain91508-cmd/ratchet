@@ -16,6 +16,7 @@ pub mod coverage;
 pub mod crg;
 pub mod encode;
 pub mod fault;
+pub mod float;
 pub mod ic3;
 pub mod info_flow;
 pub mod lean_corpus;
@@ -55,6 +56,10 @@ pub use closure::{
     ClosureWitness,
 };
 pub use contract::Contract;
+pub use float::{
+    check_fp_sat, check_fp_sat_with, classify_bits, prove_fp, prove_fp_with, FpClass,
+    FpExpr, FpFormat, FpPred, FpReport, FpVerdict, RoundingMode,
+};
 pub use fault::{
     check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,
     FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport, FaultSiteKind,

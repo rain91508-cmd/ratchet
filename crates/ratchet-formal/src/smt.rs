@@ -2297,9 +2297,61 @@ fn parse_model(s: &str) -> BTreeMap<String, u128> {
                 }
                 j += 1;
             }
-            // value is toks[..j] tail: either single atom or
-            // ( _ bvN W )
-            if j >= 5 && toks[j - 5] == "(" && toks[j - 4] == "_" {
+            // value is toks[..j] tail: single atom,
+            // ( _ bvN W ), an FP literal ( fp #bS #bE #bF ),
+            // or an FP special ( _ NaN/+oo/-oo/+zero/-zero
+            // eb sb ) -- FP values enter the model map as
+            // their bit pattern (crate::float replay).
+            if j >= 7 && toks[j - 6] == "(" && toks[j - 5] == "fp" {
+                // Solvers spell FP literal fields in binary
+                // (cvc5) or hex (z3 exponent field): accept
+                // both, width from the digit count.
+                let part = |t: &str| {
+                    if let Some(b) = t.strip_prefix("#b") {
+                        u128::from_str_radix(b, 2)
+                            .ok()
+                            .map(|v| (v, b.len() as u32))
+                    } else if let Some(h) = t.strip_prefix("#x") {
+                        u128::from_str_radix(h, 16)
+                            .ok()
+                            .map(|v| (v, (h.len() * 4) as u32))
+                    } else {
+                        None
+                    }
+                };
+                if let (Some((sign, _)), Some((exp, eb)), Some((frac, fb))) = (
+                    part(&toks[j - 4]),
+                    part(&toks[j - 3]),
+                    part(&toks[j - 2]),
+                ) {
+                    let bits = (sign << (eb + fb)) | (exp << fb) | frac;
+                    out.insert(name, bits);
+                }
+            } else if j >= 7
+                && toks[j - 6] == "("
+                && toks[j - 5] == "_"
+                && matches!(
+                    toks[j - 4].as_str(),
+                    "NaN" | "+oo" | "-oo" | "+zero" | "-zero"
+                )
+            {
+                if let (Ok(eb), Ok(sb)) =
+                    (toks[j - 3].parse::<u32>(), toks[j - 2].parse::<u32>())
+                {
+                    if eb >= 2 && sb >= 2 && eb + sb <= 128 {
+                        let sign = 1u128 << (eb + sb - 1);
+                        let exp = ((1u128 << eb) - 1) << (sb - 1);
+                        let bits = match toks[j - 4].as_str() {
+                            "NaN" => exp | (1u128 << (sb - 2)),
+                            "+oo" => exp,
+                            "-oo" => sign | exp,
+                            "-zero" => sign,
+                            _ => 0,
+                        };
+                        out.insert(name, bits);
+                    }
+                }
+            } else if j >= 5 && toks[j - 5] == "(" && toks[j - 4] == "_" {
                 if let Some(v) = toks[j - 3].strip_prefix("bv") {
                     if let Ok(n) = v.parse::<u128>() {
                         out.insert(name, n);

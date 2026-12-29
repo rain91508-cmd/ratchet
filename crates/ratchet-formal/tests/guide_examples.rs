@@ -1469,3 +1469,19 @@ fn guide_parametric_example() {
     let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)])).unwrap();
     assert_eq!(inst.name, "guide-capacity[N=4]");
 }
+
+#[test]
+fn guide_float_example() {
+    // docs/FORMAL_GUIDE.md "Floating point": addition
+    // commutes under SMT equality (NaN included).
+    use ratchet_formal::float::{prove_fp, FpExpr, FpFormat, FpPred, RoundingMode};
+    if !solver_gate("guide_float_example") {
+        return;
+    }
+    let x = FpExpr::var("x", FpFormat::F32);
+    let goal = FpPred::smt_eq(
+        FpExpr::add(RoundingMode::Rne, x.clone(), FpExpr::var("y", FpFormat::F32)),
+        FpExpr::add(RoundingMode::Rne, FpExpr::var("y", FpFormat::F32), x));
+    let report = prove_fp(&[], &goal).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}

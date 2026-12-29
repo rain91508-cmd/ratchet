@@ -202,6 +202,10 @@ pub struct QueryNeeds {
     /// Inductive datatypes (`declare-datatypes`): probed
     /// separately; some engines refuse datatype sorts.
     pub datatypes: bool,
+    /// Floating-point theory (`QF_FP`, or `QF_BVFP` when
+    /// `bv` also holds): probed separately; yices has no
+    /// FP theory and refuses the logic by name.
+    pub fp: bool,
 }
 
 impl QueryNeeds {
@@ -219,6 +223,7 @@ impl QueryNeeds {
                     .any(|d| d.recursive || d.body.has_quantifier()),
             mutual_rec: q.has_mutual_recursion(),
             datatypes: !q.datatypes.is_empty(),
+            fp: false,
         }
     }
     /// Needs for an SMT-LIB logic name (translator queries
@@ -233,6 +238,7 @@ impl QueryNeeds {
                 quantified: false,
                 mutual_rec: false,
                 datatypes: false,
+                fp: false,
             }),
             "QF_LIA" | "QF_NIA" => Ok(QueryNeeds {
                 lia: true,
@@ -240,6 +246,7 @@ impl QueryNeeds {
                 quantified: false,
                 mutual_rec: false,
                 datatypes: false,
+                fp: false,
             }),
             "QF_AUFBVLIA" | "QF_AUFBVNIA" => Ok(QueryNeeds {
                 lia: true,
@@ -247,6 +254,7 @@ impl QueryNeeds {
                 quantified: false,
                 mutual_rec: false,
                 datatypes: false,
+                fp: false,
             }),
             "ALL" => Ok(QueryNeeds {
                 lia: true,
@@ -254,12 +262,32 @@ impl QueryNeeds {
                 quantified: true,
                 mutual_rec: false,
                 datatypes: false,
+                fp: false,
+            }),
+            "QF_FP" => Ok(QueryNeeds {
+                lia: false,
+                bv: false,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+                fp: true,
+            }),
+            "QF_BVFP" => Ok(QueryNeeds {
+                lia: false,
+                bv: true,
+                quantified: false,
+                mutual_rec: false,
+                datatypes: false,
+                fp: true,
             }),
             other => Err(format!("unknown SMT logic `{other}` (named refusal)")),
         }
     }
 
     pub fn logic_name(self) -> &'static str {
+        if self.fp {
+            return if self.bv { "QF_BVFP" } else { "QF_FP" };
+        }
         if self.datatypes || self.quantified {
             return "ALL";
         }
@@ -270,6 +298,13 @@ impl QueryNeeds {
         }
     }
     fn describe(self) -> String {
+        if self.fp {
+            return if self.bv {
+                "floating-point + bitvector (QF_BVFP)".into()
+            } else {
+                "floating-point (QF_FP)".into()
+            };
+        }
         if self.datatypes {
             return "inductive datatype (declare-datatypes, ALL)".into();
         }
@@ -301,11 +336,15 @@ pub struct EngineCapabilities {
     pub quantified: bool,
     pub mutual_rec: bool,
     pub datatypes: bool,
+    pub fp: bool,
     pub detail: String,
 }
 
 impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
+        if needs.fp {
+            return self.fp;
+        }
         if needs.datatypes {
             return self.datatypes;
         }
@@ -582,6 +621,7 @@ impl SolverConfig {
                 quantified: false,
                 mutual_rec: false,
                 datatypes: false,
+                fp: false,
                 detail: format!(
                     "{} not found (set {} or PATH)",
                     e.kind.name(),
@@ -623,6 +663,7 @@ impl SolverConfig {
             quantified: false,
             mutual_rec: false,
             datatypes: false,
+            fp: false,
         });
         let qf_lia = run(QueryNeeds {
             lia: true,
@@ -630,6 +671,7 @@ impl SolverConfig {
             quantified: false,
             mutual_rec: false,
             datatypes: false,
+            fp: false,
         });
         let mixed = run(QueryNeeds {
             lia: true,
@@ -637,6 +679,7 @@ impl SolverConfig {
             quantified: false,
             mutual_rec: false,
             datatypes: false,
+            fp: false,
         });
         let quantified = run(QueryNeeds {
             lia: false,
@@ -644,6 +687,7 @@ impl SolverConfig {
             quantified: true,
             mutual_rec: false,
             datatypes: false,
+            fp: false,
         });
         let mutual_rec = run(QueryNeeds {
             lia: false,
@@ -651,6 +695,7 @@ impl SolverConfig {
             quantified: true,
             mutual_rec: true,
             datatypes: false,
+            fp: false,
         });
         let datatypes = run(QueryNeeds {
             lia: false,
@@ -658,7 +703,53 @@ impl SolverConfig {
             quantified: true,
             mutual_rec: false,
             datatypes: true,
+            fp: false,
         });
+        // FP probe: raw SMT-LIB text (the Query AST has no
+        // FP sort; crate::float emits its own text). The
+        // representative pair covers QF_BVFP -- FP arithmetic
+        // plus a BV reinterpret conversion -- so a pass
+        // covers both QF_FP and the mixed logic. SAT leg:
+        // commutativity instance; UNSAT leg: +0/-0 are
+        // SMT-distinct, so asserting their SMT equality is
+        // unsatisfiable in a correct FP theory.
+        let fp = {
+            let sat_text = "(set-logic QF_BVFP)\n\
+                (declare-const probe_fx (_ FloatingPoint 8 24))\n\
+                (declare-const probe_fb (_ BitVec 32))\n\
+                (assert (fp.eq (fp.add RNE probe_fx ((_ to_fp 8 24) probe_fb)) \
+                                 (fp.add RNE ((_ to_fp 8 24) probe_fb) probe_fx)))\n\
+                (check-sat)\n(get-model)\n";
+            let unsat_text = "(set-logic QF_FP)\n\
+                (assert (= (_ +zero 8 24) (_ -zero 8 24)))\n\
+                (check-sat)\n(get-model)\n";
+            let mut ok = true;
+            for (text, want_sat) in [(sat_text, true), (unsat_text, false)] {
+                match solver.check_smtlib(text) {
+                    Ok(r) if want_sat && r.is_sat() => {}
+                    Ok(r) if !want_sat && r.is_unsat() => {}
+                    Ok(r) => {
+                        detail = format!(
+                            "{} QF_BVFP probe: expected {}, got {:?}",
+                            e.kind.name(),
+                            if want_sat { "sat" } else { "unsat" },
+                            r.verdict
+                        );
+                        ok = false;
+                        break;
+                    }
+                    Err(msg) => {
+                        detail = format!(
+                            "{} QF_BVFP probe refused: {msg}",
+                            e.kind.name()
+                        );
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        };
         EngineCapabilities {
             kind: e.kind,
             program: e.program.clone(),
@@ -669,6 +760,7 @@ impl SolverConfig {
             quantified,
             mutual_rec,
             datatypes,
+            fp,
             detail,
         }
     }

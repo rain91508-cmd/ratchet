@@ -1449,6 +1449,65 @@ quantified assumption expressions refuse by name;
 bounded verdicts are within-depth, only the unwinding
 step is all-lengths.
 
+## Floating point (`crate::float`)
+
+IEEE 754 arithmetic as a formal surface, via the SMT-LIB
+floating-point theory (`QF_FP`, or `QF_BVFP` when bit
+patterns cross over). The encoder is bitvector/Int -- an
+FP unit carries operands as `Bits` -- so "this pattern is
+the correctly rounded quotient" is stated here:
+`FpExpr`/`FpPred` over arbitrary formats (`FpFormat::F16/
+BF16/F32/F64`, or `FpFormat::new(eb, sb)`, significand
+including the hidden bit), all five rounding modes
+(`Rne/Rna/Rtp/Rtn/Rtz`), add/sub/mul/div/fma/sqrt/rem/
+round-to-integral/min/max/abs/neg, format and BV
+conversions both ways (`from_bits` reinterprets a pattern,
+`to_sbv_eq`/`to_ubv_eq` observe an integer result),
+IEEE comparisons, and classification
+(`is_nan/is_infinite/is_zero/is_normal/is_subnormal/
+is_negative/is_positive`). `prove_fp(assumptions, goal)`
+discharges the negation pair-required under the usual
+solver configuration, capability gate, and proof cache;
+assumptions are named in the report. z3/cvc5/bitwuzla
+probe FP-capable; yices has no FP theory and refuses by
+name at the gate. Custom formats are engine-dependent:
+cvc5 default mode supports only binary32/binary64 (its
+experimental fp-exp mode is not enabled) and bitwuzla
+supports binary16/32/64/128, so a binary16 proof counts
+on the z3+bitwuzla pair -- any two engines, named in the
+report -- while bfloat16 is z3-only among the supported
+engines and pair-required honestly reports `Unknown`
+rather than counting a single leg.
+
+```rust
+let x = FpExpr::var("x", FpFormat::F32);
+let goal = FpPred::smt_eq(
+    FpExpr::add(RoundingMode::Rne, x.clone(), FpExpr::var("y", FpFormat::F32)),
+    FpExpr::add(RoundingMode::Rne, FpExpr::var("y", FpFormat::F32), x));
+let report = prove_fp(&[], &goal)?;
+assert!(report.proven(), "{}", report.summary());
+```
+
+Two equalities, kept distinct: `FpPred::eq` is IEEE
+`fp.eq` (NaN unequal to everything, `+0 == -0`);
+`FpPred::smt_eq` is SMT `=` (NaN equal to NaN,
+`+0 != -0`) -- commutativity above needs the SMT form.
+Boundaries, named: SMT-LIB NaN is a single value, so NaN
+payload and signaling/quiet contracts are bit-level
+statements outside this surface; there is no FP-to-bits
+operator in SMT-LIB (`fp.to_ieee_bv` is a z3 extension),
+so patterns enter via `from_bits` and results are
+observed through predicates/classification/BV conversion;
+`fp.to_sbv`/`fp.to_ubv` of NaN/infinity/out-of-range is
+unspecified, so range assumptions are the caller's to
+state. Counterexamples carry bit-pattern assignments and
+replay concretely (`report.replay`) whenever the
+predicates are in the evaluator fragment: binary32/64
+RNE arithmetic plus format-generic classification,
+comparison, and min/max over patterns. Other rounding
+modes and formats are solver-only; the evaluator refuses
+them by name rather than approximating.
+
 ## Contracts
 
 On `#[callee]` methods (corpus form, stdlib):
