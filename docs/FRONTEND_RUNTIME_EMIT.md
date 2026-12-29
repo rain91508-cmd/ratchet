@@ -1512,6 +1512,82 @@ Alloc family is done modulo that one Debug shim;
 remaining surface is runtime 758 (arena flip, 7a
 blocker) + host 3.
 
+### 8d: arena flip — precise blocker (alloc done, runtime coupled)
+
+Batch 8 landed alloc (8a-8c): Nova imports 894 -> 762,
+alloc 136 -> 1 (Debug of `io::Error`), host 3
+(`__cl_alloc`/`__cl_realloc`/`__cl_free`), driver 0,
+0 fallbacks. Runtime remains 758: bind 370, call 129,
+rdy 114, try_call 82, add_named 51, declare_external
+5, elaborate 1, trace_finish 1, caller_unbound_into 1,
+`ratchet_sim_*` 4. No verified sub-batch of the arena
+flip was landed; the coupling is exact, not a matter
+of sequencing:
+
+1. **Bind cannot go inline alone.** A compiled bind
+   would write a binding-table entry (instance,
+   trampoline, descriptor, target ids), but typed
+   `bind` also registers the caller in the thread-local
+   `BOUND_CALLERS` list and installs `declared` /
+   `contract` / `trace_meta` objects on `CallerInner`;
+   typed `Sim::elaborate` verifies every live bound
+   caller against registered caller fields through that
+   list. Skipping registration makes elaboration fail;
+   keeping it means bind still calls typed code.
+2. **Dispatch cannot bypass `CallerInner` alone.**
+   Trace (`CallerState::install_trace` wraps `call_fn`),
+   taps (`CallerInner::taps`), and latency response
+   state live on the typed call path. Inline dispatch
+   through a table entry needs pre/post hook fields on
+   the entry, installed by Sim/tap registration, plus
+   per-(component, action, family-index) trampolines
+   unpacking the caller arg tuple into the action's
+   split-argument ABI (a generic indirect call cannot
+   match wasm signatures). Trampoline generation is new
+   frontend machinery (synthetic jobs), not a lowering
+   tweak.
+3. **CompHandle/Caller representation flip is
+   crate-wide.** `CompHandle` 24/8 Rc-based -> 16/8
+   `{entry, epoch}` and arena instance storage touch
+   `crates/ratchet` (Sim, summary/registration,
+   snapshot, trace layout), `ratchet-derive` hooks, and
+   every typed consumer in the stub/driver; typed and
+   arena handles cannot mix during the transition.
+4. **add_named is registration.** The 51 imports are
+   per-component because `Sim::add_named` runs
+   derive-generated `cl_register`/`cl_register_actions`
+   (fields, hooks, action/method/probe/latency records
+   as typed closures). A synthetic add_named needs the
+   registrar to become table-driven from the exported
+   registration metadata (5b step 2) plus hook/action
+   function pointers — the same table the tick loop
+   then executes.
+5. **Sim tick/elaborate/trace** execute over those
+   typed records (phases, latency advance, probe
+   forces, FST sampling through `TraceState`); emitting
+   tick requires the table-driven registrar of (4) and
+   a host I/O contract for trace output
+   (`__cl_host_*`), and must not regress the
+   pre-existing FST leaf-count failure (sampled
+   175,078 leaves for 198,044 signals at base and at
+   every 8x checkpoint; plain-rustc Nova passes 4/4).
+
+Design that unblocks, in order: (a) repr(C) binding
+entry in `crates/ratchet` carrying both raw dispatch
+fields (instance, trampoline, rdy, descriptor, bound
+flag, target ids, trace/tap/latency hooks) and the
+typed fields, with `Caller` staying 16/8
+`{entry, epoch}`; (b) frontend trampoline synthetic
+jobs per bind site; (c) table-driven registrar from
+registration metadata, dual-registered against the
+typed Sim for differential verification; (d) CompHandle
+flip + arena instance storage; (e) Sim
+tick/elaborate/declare_external/trace emission over
+the tables. Each step is verifiable against the Nova
+driver differential (3/4, FST failure identical) and
+the summary/registration/schedule differentials, all
+green at 8c.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
