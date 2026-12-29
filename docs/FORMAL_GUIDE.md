@@ -1503,9 +1503,9 @@ id, enabled, samples, illegal_hits) rides `userAttr`;
 `g.export_ucis_xml_to(path)` writes it to a file.
 Boundary: not validated against `ucis.xsd` (no schema or
 UCIS consumer on the build host); element/attribute
-shapes follow the UCIS 1.0 XML schema chapter, and no
-code-coverage (statement/branch/toggle/FSM/assertion)
-sections are emitted.
+shapes follow the UCIS 1.0 XML schema chapter.
+Code-coverage sections are emitted separately by the
+code-coverage collector below.
 
 Multiple runs of the same covergroup consolidate into one
 full test-run report: samples/illegal_hits and every
@@ -1542,6 +1542,53 @@ g.export_json_to("coverage.json")?;
 let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
 g.export_ucis_xml_to("coverage.xml")?;
 ```
+
+
+Code coverage (`crate::code_coverage`) is the structural
+complement of covergroups: the census is derived from the
+transition system itself, never hand-listed. Statement =
+one point per SSA step / next-state / output assignment
+(the transition system carries no source spans, so there
+is no source-line mapping); branch = both arms of every
+`ite` in a design expression, counted only when reached
+(an `ite` in an untaken arm is not reached that tick);
+condition = true/false outcome of every `and`/`or`/
+`implies` operand under the same reachability rule
+(operand outcomes, not full MC/DC); toggle = per-bit
+0->1 / 1->0 of state/input/output signals between
+consecutive sampled ticks; FSM = visited values and taken
+transitions of Bool / narrow-bitvector state
+(`fsm_max_width`, default 4, explicit `fsm_vars`
+selection refuses Int/datatype/too-wide by name);
+assertion = pass/fail of every encoder obligation class
+per tick (SVA attempt coverage is the vacuity checker).
+Int/datatype signals have no finite toggle/FSM census and
+are listed in `excluded` with reasons, never silently
+dropped. Spec-application, datatype, and quantified
+design expressions refuse by name at census time.
+
+```rust
+let mut cc = CodeCoverage::new(ts)?;
+cc.sample_trace(&input_rows)?;
+let report = cc.report();
+report.category(CodeCoverageKind::Branch); // (hit, total)
+report.uncovered();                        // never-hit points
+let json = report.to_json();               // ratchet.code-coverage/1
+let ucis = report.to_ucis_xml();           // UCIS code-coverage sections
+```
+
+Collection is a runtime option like covergroups (default
+on; off counts nothing and clears toggle continuity so a
+gap never fabricates a transition; `begin_run` resets
+continuity between runs). `sample_tick(state, inputs)`
+returns next state/outputs exactly as `eval_tick`;
+missing or out-of-range values refuse by name. Runs over
+the identical census consolidate with
+`merge_code_coverage_reports` (mismatch refuses by name).
+UCIS export emits `statementCoverage` / `branchCoverage` /
+`conditionCoverage` / `toggleCoverage` / `fsmCoverage` /
+`assertionCoverage` with every point count including
+zeros; same not-XSD-validated boundary as above.
 
 ## Register-mapped two-design equivalence (SV<->SV)
 

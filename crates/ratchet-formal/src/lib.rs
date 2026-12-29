@@ -5,6 +5,7 @@
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
 pub mod buchi;
+pub mod code_coverage;
 pub mod cex;
 pub mod compose_gate;
 pub mod contract;
@@ -34,6 +35,10 @@ pub mod ts;
 pub mod vacuity;
 pub mod vcgen;
 
+pub use code_coverage::{
+    merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
+    CodeCoveragePoint, CodeCoverageReport,
+};
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use contract::Contract;
 pub use ic3::{

@@ -1118,3 +1118,43 @@ fn guide_protocol_example() {
     assert_eq!(pack.covers().len(), 2);
     assert!(pack.assumptions().is_empty(), "liveness never silently assumed");
 }
+
+#[test]
+fn guide_code_coverage_example() {
+    // docs/FORMAL_GUIDE.md code coverage paragraph.
+    use ratchet_formal::code_coverage::{CodeCoverage, CodeCoverageKind};
+    let ts = TransitionSystem {
+        name: "guide-code-coverage".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Bv(3) }],
+        inputs: vec![Var { name: "en".into(), sort: Sort::Bool }],
+        init: vec![("count".into(), Expr::bv(0, 3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![(
+            "count".into(),
+            Expr::ite(
+                Expr::bool_var("en"),
+                Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3)),
+                Expr::bv_var("count", 3),
+            ),
+        )],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let input_rows = vec![
+        BTreeMap::from([("en".to_string(), 1u128)]),
+        BTreeMap::from([("en".to_string(), 0u128)]),
+    ];
+    let mut cc = CodeCoverage::new(ts).unwrap();
+    cc.sample_trace(&input_rows).unwrap();
+    let report = cc.report();
+    assert_eq!(report.category(CodeCoverageKind::Branch), (2, 2));
+    assert!(report.to_json().contains("ratchet.code-coverage/1"));
+    assert!(report.to_ucis_xml().contains("branchCoverage"));
+}
