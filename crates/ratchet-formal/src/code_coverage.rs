@@ -6,10 +6,16 @@
 //! The census is derived from the transition system itself,
 //! never hand-listed, so it cannot drift from the design:
 //!   - statement: one point per SSA step assignment,
-//!     next-state assignment, and output assignment (the
-//!     transition system carries no source spans, so the
-//!     assignment site is the statement; there is no
-//!     source-line mapping to report against);
+//!     next-state assignment, and output assignment. When
+//!     the collector is built with the encoder source map
+//!     (`CodeCoverage::from_encoded` /
+//!     `with_source_map`), statement/branch/condition
+//!     points carry the source span of the statement or
+//!     expression they were lowered from and the report
+//!     rolls up per-source-line coverage; without a map
+//!     (hand-built transition system) points are SSA sites
+//!     only and that absence is listed in `excluded`,
+//!     never silent;
 //!   - branch: both arms of every `ite` in a design
 //!     expression (step / next-state / output), counted
 //!     only when the `ite` is reached -- an `ite` nested in
@@ -49,8 +55,9 @@
 //! they have no concrete evaluation to instrument.
 
 use crate::crg::CrgError;
+use crate::encode::Encoded;
 use crate::smt::{Expr, Sort};
-use crate::ts::TransitionSystem;
+use crate::ts::{SourceMap, SourceSpan, TransitionSystem};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Res<T> = Result<T, CrgError>;
@@ -132,6 +139,25 @@ pub struct CodeCoveragePoint {
     pub kind: CodeCoverageKind,
     pub name: String,
     pub count: u64,
+    /// Source span of the statement/expression this point
+    /// was lowered from (statement/branch/condition points
+    /// built with an encoder source map); `None` for
+    /// signal-level points (toggle/FSM/assertion) and for
+    /// synthetic encoder assignments.
+    pub span: Option<SourceSpan>,
+}
+
+/// Per-source-line rollup over spanned statement points:
+/// a line is hit when any statement point starting on it
+/// was sampled. Branch/condition points refine within
+/// the line and are not double-counted here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLineCoverage {
+    pub source: usize,
+    pub source_name: String,
+    pub line: u32,
+    pub hit: usize,
+    pub total: usize,
 }
 
 impl CodeCoveragePoint {
@@ -146,6 +172,9 @@ pub struct CodeCoverageReport {
     pub design: String,
     pub samples: u64,
     pub enabled: bool,
+    /// Labels for point-span source indices; empty when
+    /// the census was built without a source map.
+    pub source_names: Vec<String>,
     pub points: Vec<CodeCoveragePoint>,
     /// Signals/variables with no finite census in a
     /// category, each with its reason. Never silent.
@@ -195,6 +224,49 @@ impl CodeCoverageReport {
     pub fn point(&self, id: &str) -> Option<&CodeCoveragePoint> {
         self.points.iter().find(|p| p.id == id)
     }
+    pub fn source_name(&self, source: usize) -> String {
+        self.source_names
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| format!("source#{source}"))
+    }
+    /// Per-source-line rollup over spanned statement
+    /// points, sorted by (source, line). Empty when the
+    /// census carries no spans.
+    pub fn source_lines(&self) -> Vec<SourceLineCoverage> {
+        let mut by_line: BTreeMap<(usize, u32), (usize, usize)> = BTreeMap::new();
+        for p in &self.points {
+            if p.kind != CodeCoverageKind::Statement {
+                continue;
+            }
+            if let Some(span) = p.span {
+                let e = by_line
+                    .entry((span.source, span.start_line))
+                    .or_default();
+                e.1 += 1;
+                if p.hit() {
+                    e.0 += 1;
+                }
+            }
+        }
+        by_line
+            .into_iter()
+            .map(|((source, line), (hit, total))| SourceLineCoverage {
+                source,
+                source_name: self.source_name(source),
+                line,
+                hit,
+                total,
+            })
+            .collect()
+    }
+    /// Lines with no hit statement point.
+    pub fn uncovered_lines(&self) -> Vec<SourceLineCoverage> {
+        self.source_lines()
+            .into_iter()
+            .filter(|l| l.hit == 0)
+            .collect()
+    }
     pub fn render(&self) -> String {
         let mut s = format!(
             "code coverage {}: {}/{} points ({:.1}%) over {} samples\n",
@@ -211,6 +283,21 @@ impl CodeCoverageReport {
                     "  {}: {hit}/{total} ({:.1}%)\n",
                     kind.name(),
                     self.category_pct(kind)
+                ));
+            }
+        }
+        let lines = self.source_lines();
+        if !lines.is_empty() {
+            let hit_lines = lines.iter().filter(|l| l.hit > 0).count();
+            s.push_str(&format!(
+                "  source lines: {hit_lines}/{} ({:.1}%)\n",
+                lines.len(),
+                hit_lines as f64 * 100.0 / lines.len() as f64
+            ));
+            for l in lines.iter().filter(|l| l.hit == 0) {
+                s.push_str(&format!(
+                    "  uncovered line: {}:{}\n",
+                    l.source_name, l.line
                 ));
             }
         }
@@ -251,7 +338,14 @@ impl CodeCoverageReport {
                 self.category_pct(*kind)
             ));
         }
-        out.push_str("},\"points\":[");
+        out.push_str("},\"source_names\":[");
+        for (i, name) in self.source_names.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_escape(name, &mut out);
+        }
+        out.push_str("],\"points\":[");
         for (i, p) in self.points.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -260,7 +354,26 @@ impl CodeCoverageReport {
             json_escape(&p.id, &mut out);
             out.push_str(&format!(",\"kind\":\"{}\",\"name\":", p.kind.name()));
             json_escape(&p.name, &mut out);
-            out.push_str(&format!(",\"count\":{}}}", p.count));
+            out.push_str(&format!(",\"count\":{}", p.count));
+            match p.span {
+                Some(span) => out.push_str(&format!(
+                    ",\"span\":{{\"source\":{},\"start_line\":{},\"start_col\":{},\"end_line\":{},\"end_col\":{}}}}}",
+                    span.source, span.start_line, span.start_col, span.end_line, span.end_col
+                )),
+                None => out.push_str(",\"span\":null}"),
+            }
+        }
+        out.push_str("],\"lines\":[");
+        for (i, l) in self.source_lines().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"source\":");
+            json_escape(&l.source_name, &mut out);
+            out.push_str(&format!(
+                ",\"line\":{},\"hit\":{},\"total\":{}}}",
+                l.line, l.hit, l.total
+            ));
         }
         out.push_str("],\"excluded\":[");
         for (i, e) in self.excluded.iter().enumerate() {
@@ -287,7 +400,17 @@ impl CodeCoverageReport {
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         out.push_str("<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n");
         out.push_str("  <sourceFiles>\n");
-        out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
+        if self.source_names.is_empty() {
+            out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
+        } else {
+            for (i, name) in self.source_names.iter().enumerate() {
+                out.push_str(&format!(
+                    "    <sourceFile id=\"{}\" fileName=\"{}\"/>\n",
+                    i + 1,
+                    xml_attr(name)
+                ));
+            }
+        }
         out.push_str("  </sourceFiles>\n");
         out.push_str("  <historyNodes>\n");
         out.push_str("    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n");
@@ -351,6 +474,14 @@ impl CodeCoverageReport {
                     p.count
                 ));
                 xml_user_attr(&mut out, "        ", "ratchet_id", &p.id);
+                if let Some(span) = p.span {
+                    xml_user_attr(
+                        &mut out,
+                        "        ",
+                        "ratchet_span",
+                        &span.render(&self.source_name(span.source)),
+                    );
+                }
                 out.push_str(&format!("      </{elem}>\n"));
             }
             if kind != CodeCoverageKind::FsmState {
@@ -396,11 +527,11 @@ pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCo
     for r in &reports[1..] {
         if r.design != merged.design
             || r.excluded != merged.excluded
+            || r.source_names != merged.source_names
             || r.points.len() != merged.points.len()
-            || r.points
-                .iter()
-                .zip(merged.points.iter())
-                .any(|(a, b)| a.id != b.id || a.kind != b.kind || a.name != b.name)
+            || r.points.iter().zip(merged.points.iter()).any(|(a, b)| {
+                a.id != b.id || a.kind != b.kind || a.name != b.name || a.span != b.span
+            })
         {
             return refused(format!(
                 "code coverage merge: census mismatch between `{}` and `{}` (design, point set, or exclusions differ)",
@@ -476,6 +607,7 @@ struct ToggleSignal {
 /// census.
 pub struct CodeCoverage {
     ts: TransitionSystem,
+    source_names: Vec<String>,
     points: Vec<CodeCoveragePoint>,
     index: BTreeMap<String, usize>,
     excluded: Vec<String>,
@@ -495,7 +627,33 @@ impl CodeCoverage {
         Self::with_options(ts, CodeCoverageOptions::default())
     }
 
+    /// Collector over an encoded design, with source-span
+    /// attribution from `Encoded::source_map`.
+    pub fn from_encoded(enc: &Encoded) -> Res<CodeCoverage> {
+        Self::with_source_map(
+            enc.ts.clone(),
+            CodeCoverageOptions::default(),
+            &enc.source_map,
+        )
+    }
+
+    pub fn with_source_map(
+        ts: TransitionSystem,
+        options: CodeCoverageOptions,
+        source_map: &SourceMap,
+    ) -> Res<CodeCoverage> {
+        Self::build(ts, options, Some(source_map))
+    }
+
     pub fn with_options(ts: TransitionSystem, options: CodeCoverageOptions) -> Res<CodeCoverage> {
+        Self::build(ts, options, None)
+    }
+
+    fn build(
+        ts: TransitionSystem,
+        options: CodeCoverageOptions,
+        source_map: Option<&SourceMap>,
+    ) -> Res<CodeCoverage> {
         if options.fsm_max_width > 6 {
             return refused(format!(
                 "code coverage: fsm_max_width {} > 6 (transition census would exceed 4096 points per variable)",
@@ -508,7 +666,8 @@ impl CodeCoverage {
         let mut add = |points: &mut Vec<CodeCoveragePoint>,
                        kind: CodeCoverageKind,
                        id: String,
-                       name: String|
+                       name: String,
+                       span: Option<SourceSpan>|
          -> Res<()> {
             if !seen.insert(id.clone()) {
                 return refused(format!(
@@ -521,20 +680,75 @@ impl CodeCoverage {
                 kind,
                 name,
                 count: 0,
+                span,
             });
             Ok(())
         };
 
+        // Source-map validation: span vectors parallel to
+        // the transition system, span sources named. Drift
+        // refuses by name instead of misattributing lines.
+        let source_names: Vec<String> = match source_map {
+            Some(map) => {
+                for (what, spans, total) in [
+                    ("step", &map.step_spans, ts.step.len()),
+                    ("next_state", &map.next_state_spans, ts.next_state.len()),
+                    ("outputs", &map.output_spans, ts.outputs.len()),
+                ] {
+                    if spans.len() != total {
+                        return refused(format!(
+                            "code coverage census of {}: source map {what} spans {} for {total} sites (drifted source map; rebuild from the same encoding)",
+                            ts.name,
+                            spans.len()
+                        ));
+                    }
+                    for span in spans.iter().flatten() {
+                        if span.source >= map.source_names.len() {
+                            return refused(format!(
+                                "code coverage census of {}: source span names source {} but the map labels {} sources",
+                                ts.name,
+                                span.source,
+                                map.source_names.len()
+                            ));
+                        }
+                        if span.start_line == 0 {
+                            return refused(format!(
+                                "code coverage census of {}: source span with line 0 (synthesized location; encoder maps those to no span)",
+                                ts.name
+                            ));
+                        }
+                    }
+                }
+                map.source_names.clone()
+            }
+            None => Vec::new(),
+        };
+        let span_at = |spans: Option<&Vec<Option<SourceSpan>>>, i: usize| {
+            spans.and_then(|v| v.get(i).copied()).flatten()
+        };
+
         // Design expression sites, in execution order.
-        let mut sites: Vec<(String, &Expr)> = Vec::new();
-        for a in &ts.step {
-            sites.push((format!("step:{}", a.target), &a.expr));
+        let mut sites: Vec<(String, &Expr, Option<SourceSpan>)> = Vec::new();
+        for (i, a) in ts.step.iter().enumerate() {
+            sites.push((
+                format!("step:{}", a.target),
+                &a.expr,
+                span_at(source_map.map(|m| &m.step_spans), i),
+            ));
         }
-        for (name, e) in &ts.next_state {
-            sites.push((format!("next:{name}"), e));
+        for (i, (name, e)) in ts.next_state.iter().enumerate() {
+            sites.push((
+                format!("next:{name}"),
+                e,
+                span_at(source_map.map(|m| &m.next_state_spans), i),
+            ));
         }
-        for (name, e) in &ts.outputs {
-            sites.push((format!("output:{name}"), e));
+        for (i, (name, e)) in ts.outputs.iter().enumerate() {
+            sites.push((
+                format!("output:{name}"),
+                e,
+                span_at(source_map.map(|m| &m.output_spans), i),
+            ));
         }
 
         // Census validation: concrete-evaluable expressions
@@ -547,21 +761,39 @@ impl CodeCoverage {
             validate_expr(&ts.name, &format!("step:{}", a.target), &a.expr, &defined)?;
             defined.insert(a.target.clone());
         }
-        for (site, e) in sites.iter().skip(ts.step.len()) {
+        for (site, e, _) in sites.iter().skip(ts.step.len()) {
             validate_expr(&ts.name, site, e, &defined)?;
         }
         for (class, e) in &ts.obligations {
             validate_expr(&ts.name, &format!("obligation:{class}"), e, &defined)?;
         }
 
-        for (site, e) in &sites {
+        let mut spanned_statements = 0usize;
+        for (site, e, span) in &sites {
+            if span.is_some() {
+                spanned_statements += 1;
+            }
             add(
                 &mut points,
                 CodeCoverageKind::Statement,
                 format!("statement:{site}"),
                 site.clone(),
+                *span,
             )?;
-            census_expr(site, e, "root", &mut points, &mut add)?;
+            census_expr(site, e, "root", *span, &mut points, &mut add)?;
+        }
+        // Source-span attribution census, never silent.
+        match source_map {
+            None => excluded.push(
+                "source-span: no encoder source map (hand-built transition system); statement points are SSA sites with no source-line mapping"
+                    .to_string(),
+            ),
+            Some(_) if spanned_statements < sites.len() => excluded.push(format!(
+                "source-span: {}/{} statement points carry a source span; the rest are synthetic encoder assignments outside any source statement",
+                spanned_statements,
+                sites.len()
+            )),
+            Some(_) => {}
         }
 
         // Toggle census.
@@ -602,6 +834,7 @@ impl CodeCoverage {
                         CodeCoverageKind::Toggle,
                         format!("toggle:{category}:{name}[{bit}]:{dir}"),
                         format!("{category}:{name}[{bit}] {dir}"),
+                        None,
                     )?;
                 }
             }
@@ -697,6 +930,7 @@ impl CodeCoverage {
                     CodeCoverageKind::FsmState,
                     format!("fsm-state:{name}={value}"),
                     format!("{name}={value}"),
+                    None,
                 )?;
             }
             for from in 0..domain {
@@ -706,6 +940,7 @@ impl CodeCoverage {
                         CodeCoverageKind::FsmTransition,
                         format!("fsm-transition:{name}:{from}->{to}"),
                         format!("{name} {from}->{to}"),
+                        None,
                     )?;
                 }
             }
@@ -726,6 +961,7 @@ impl CodeCoverage {
                     CodeCoverageKind::Assertion,
                     format!("assertion:{class}:{outcome}"),
                     format!("{class} {outcome}"),
+                    None,
                 )?;
             }
         }
@@ -737,6 +973,7 @@ impl CodeCoverage {
             .collect();
         Ok(CodeCoverage {
             ts,
+            source_names,
             points,
             index,
             excluded,
@@ -776,6 +1013,7 @@ impl CodeCoverage {
             design: self.ts.name.clone(),
             samples: self.samples,
             enabled: self.enabled,
+            source_names: self.source_names.clone(),
             points: self.points.clone(),
             excluded: self.excluded.clone(),
         }
@@ -1014,8 +1252,15 @@ fn census_expr(
     site: &str,
     expr: &Expr,
     path: &str,
+    span: Option<SourceSpan>,
     points: &mut Vec<CodeCoveragePoint>,
-    add: &mut dyn FnMut(&mut Vec<CodeCoveragePoint>, CodeCoverageKind, String, String) -> Res<()>,
+    add: &mut dyn FnMut(
+        &mut Vec<CodeCoveragePoint>,
+        CodeCoverageKind,
+        String,
+        String,
+        Option<SourceSpan>,
+    ) -> Res<()>,
 ) -> Res<()> {
     match expr {
         Expr::Ite(_, _, _) => {
@@ -1025,6 +1270,7 @@ fn census_expr(
                     CodeCoverageKind::Branch,
                     format!("branch:{site}:{path}:{arm}"),
                     format!("{site} ite@{path} {arm}"),
+                    span,
                 )?;
             }
         }
@@ -1036,6 +1282,7 @@ fn census_expr(
                         CodeCoverageKind::Condition,
                         format!("condition:{site}:{path}:op{i}:{outcome}"),
                         format!("{site} cond@{path} op{i} {outcome}"),
+                        span,
                     )?;
                 }
             }
@@ -1048,6 +1295,7 @@ fn census_expr(
                         CodeCoverageKind::Condition,
                         format!("condition:{site}:{path}:op{i}:{outcome}"),
                         format!("{site} cond@{path} op{i} {outcome}"),
+                        span,
                     )?;
                 }
             }
@@ -1055,7 +1303,7 @@ fn census_expr(
         _ => {}
     }
     for (i, sub) in children(expr).iter().enumerate() {
-        census_expr(site, sub, &child(path, i), points, add)?;
+        census_expr(site, sub, &child(path, i), span, points, add)?;
     }
     Ok(())
 }

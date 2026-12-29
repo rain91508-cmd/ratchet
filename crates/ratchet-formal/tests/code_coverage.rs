@@ -148,9 +148,17 @@ fn census_categories_and_exclusions() {
     assert_eq!(report.category(CodeCoverageKind::FsmTransition), (0, 84));
     // Assertion: 2 classes x pass/fail.
     assert_eq!(report.category(CodeCoverageKind::Assertion), (0, 4));
-    // big (Int) excluded from toggle and FSM, by name.
-    assert_eq!(report.excluded.len(), 2, "{:?}", report.excluded);
-    assert!(report.excluded.iter().all(|e| e.contains("big")));
+    // big (Int) excluded from toggle and FSM, by name;
+    // hand-built fixture also names its missing source map.
+    assert_eq!(report.excluded.len(), 3, "{:?}", report.excluded);
+    assert_eq!(
+        report.excluded.iter().filter(|e| e.contains("big")).count(),
+        2
+    );
+    assert!(report
+        .excluded
+        .iter()
+        .any(|e| e.contains("source-span: no encoder source map")));
     assert!(report.render().contains("code coverage"));
 }
 
