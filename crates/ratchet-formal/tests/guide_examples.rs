@@ -1176,6 +1176,63 @@ fn guide_mutation_example() {
 }
 
 #[test]
+fn guide_fault_example() {
+    // docs/FORMAL_GUIDE.md formal fault injection
+    // paragraph: bounded campaign classification.
+    use ratchet_formal::fault::check_fault_campaign;
+    if !solver_gate("guide_fault_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q")] {
+        leaves.insert(name.to_string(), Expr::bool_var(var));
+    }
+    leaves.insert("count".to_string(), Expr::bv_var("count", 3));
+    let ts = TransitionSystem {
+        name: "guide-fault".into(),
+        state: vec![
+            Var { name: "count".into(), sort: Sort::Bv(3) },
+            Var { name: "grant_q".into(), sort: Sort::Bool },
+        ],
+        inputs: vec![Var { name: "req".into(), sort: Sort::Bool }],
+        init: vec![
+            ("count".into(), Expr::bv(0, 3)),
+            ("grant_q".into(), Expr::Bool(false)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "count".into(),
+                Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3)),
+            ),
+            ("grant_q".into(), Expr::bool_var("req")),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let correctness = ratchet::sva! {
+        census(req, grant, count);
+        resp: assert property (@(posedge clk) req |=> grant);
+        bound: assert property (@(posedge clk) count <= 7);
+    };
+    let detection = ratchet::sva! {
+        census(req, grant, count);
+        over: assert property (@(posedge clk) count > 3);
+    };
+    let report = check_fault_campaign(&ts, &correctness, &detection, 4).unwrap();
+    assert!(report.silent() > 0, "{}", report.render());
+    assert!(report.detected() > 0, "{}", report.render());
+    assert!(report.summary().contains("fault campaign"));
+}
+
+#[test]
 fn guide_protocol_example() {
     // docs/FORMAL_GUIDE.md protocol packs paragraph.
     use ratchet_formal::protocol::{ready_valid, ReadyValid};
