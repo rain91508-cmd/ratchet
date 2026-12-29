@@ -1643,9 +1643,14 @@ impl Campaign {
         group.validate(&self.ts)?;
         for _ in 0..max_cycles {
             let targets = group.uncovered_targets(&self.ts)?;
-            if targets.is_empty() {
+            if targets.is_empty() && !group.has_uncovered_temporal() {
                 break;
             }
+            // Temporal bins are sampled every cycle but
+            // multi-cycle stimulus toward them is not
+            // planned here (named boundary): with no value
+            // target reachable, plain cycles still sample
+            // toward temporal closure until max_cycles.
             let mut stepped = false;
             for target in targets {
                 match self.step_directed(Some((target.label.clone(), target.expr))) {

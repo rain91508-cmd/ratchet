@@ -1705,6 +1705,61 @@ Illegal bins are checked before ignore bins; overlapping
 regular bins and duplicate labels/values refuse by name.
 Cover-directed campaigns close bins by construction.
 
+Temporal coverpoints add sequence bins — bounded SVA
+sequences attempted every sampled cycle, counted once
+per attempt at the deciding (first-match) cycle:
+
+```rust
+let mut g = Covergroup::new("handshake_cg");
+g.add_point(Coverpoint::new("state_cp", "state")
+    .bin(Bin::value("idle", 0))
+    .bin(Bin::value("busy", 1)))?;
+g.add_temporal_point(TemporalCoverpoint::new("handshake_tp")
+    .bin(SequenceBin::latency("grant_1", "req", "grant", 1, 1))
+    .bin(SequenceBin::latency("grant_2_3", "req", "grant", 2, 3))
+    .bin(SequenceBin::transition("state_walk", "state", &[0, 1]))
+    .illegal_bin(SequenceBin::transition("state_skip", "state", &[1, 0, 1])))?;
+g.add_temporal_cross(TemporalCross::new(
+    "grant_x_state", "handshake_tp", "state_cp"))?;
+g.sample_trace(&rows)?;
+g.begin_run(); // next independent trace: no attempt spans
+```
+
+`SequenceBin::transition` is the SV transition bin
+(`0 => 1 => 2`, optionally with a delay range between
+values), `latency` is `start ##[lo:hi] end`, and
+`SequenceBin::new(name, description, prop)` takes any
+bounded sequence `Prop` (e.g. from `sva!` `cover
+sequence`); the description spells the sequence and is
+its merge identity. Property forms (implication,
+disable iff, strong/weak), liveness/unbounded sequences,
+empty-match sequences, and windows over 128 cycles
+refuse by name. Several sequence bins may hit on one
+cycle; an illegal sequence hit is a named failure and
+takes precedence over regular hits deciding that cycle;
+ignore sequence bins are outside the goal and never
+counted. A temporal cross combination
+`[sequence_bin, value_bin]` hits when the sequence
+matches and the value coverpoint classified into
+`value_bin` on the attempt-start cycle. Sampling is
+streaming (`sample` per cycle retains bounded history
+and in-flight attempts); `begin_run()` drops history
+between independent traces, and disabling collection
+breaks continuity so no sequence spans the gap.
+Temporal bins join report totals/weights, the
+`ratchet.coverage/1` JSON (`temporal_coverpoints` /
+`temporal_crosses`, additive; older exports without
+them merge only with temporal-free runs), UCIS export
+(sequence definition in `userAttr`), run merge, and
+coverage closure (bounded discharge: reachable with a
+replay-verified witness, or unreachable-within-bound —
+no unbounded temporal proof route yet, so a bounded
+verdict never closes). Cover-directed campaigns sample
+temporal bins every cycle but do not yet plan
+multi-cycle stimulus toward them;
+`uncovered_temporal_targets()` exposes them for
+transaction-mode generation.
+
 Collection is a runtime option, on by default
 (`g.set_enabled(false)` / `Covergroup::new(..).with_enabled(false)`,
 `g.enabled()` reads it). While off, `sample`/`sample_trace`

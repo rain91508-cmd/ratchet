@@ -22,6 +22,17 @@
 //!   per-leg refusal (datatype leaf, out-of-domain bin,
 //!   unsupported leaf expression).
 //!
+//! Temporal sequence bins/crosses discharge boundedly:
+//! the hit condition is the sequence attempted at every
+//! fitting cycle (`Prop::compile_hit_at`; a temporal
+//! cross additionally requires the value bin classified
+//! at the attempt-start cycle, exactly as sampling
+//! counts it). SAT is `Reachable` with a replay-verified
+//! witness; UNSAT is `UnreachableWithinBound` -- there
+//! is no unbounded temporal unreachability route yet
+//! (named boundary), so an unhit temporal leg never
+//! closes on a bounded verdict.
+//!
 //! A report is `closed()` when every regular leg is hit
 //! or proven unreachable and every illegal leg is proven
 //! unreachable (and no illegal hit was ever sampled).
@@ -52,6 +63,7 @@
 
 use crate::coverage::{stable_id, Bin, Covergroup, Coverpoint};
 use crate::ic3::{prove_safety_ic3_with, Ic3Options, Ic3Verdict};
+use crate::prop::Prop;
 use crate::smt::{Expr, Query, SolverResult, Sort};
 use crate::solver::{AgreementPolicy, SolverConfig};
 use crate::ts::TransitionSystem;
@@ -64,6 +76,10 @@ pub enum ClosureKind {
     Cross,
     IllegalBin,
     IllegalCross,
+    TemporalBin,
+    IllegalTemporalBin,
+    TemporalCross,
+    IllegalTemporalCross,
 }
 
 impl ClosureKind {
@@ -73,10 +89,20 @@ impl ClosureKind {
             ClosureKind::Cross => "cross",
             ClosureKind::IllegalBin => "illegal-bin",
             ClosureKind::IllegalCross => "illegal-cross",
+            ClosureKind::TemporalBin => "temporal-bin",
+            ClosureKind::IllegalTemporalBin => "illegal-temporal-bin",
+            ClosureKind::TemporalCross => "temporal-cross",
+            ClosureKind::IllegalTemporalCross => "illegal-temporal-cross",
         }
     }
     pub fn is_illegal(self) -> bool {
-        matches!(self, ClosureKind::IllegalBin | ClosureKind::IllegalCross)
+        matches!(
+            self,
+            ClosureKind::IllegalBin
+                | ClosureKind::IllegalCross
+                | ClosureKind::IllegalTemporalBin
+                | ClosureKind::IllegalTemporalCross
+        )
     }
 }
 
@@ -459,6 +485,14 @@ fn classified_expr(ts: &TransitionSystem, point: &Coverpoint, bin: &Bin) -> Resu
     Ok(Expr::and(parts))
 }
 
+struct TemporalTarget {
+    prop: Prop,
+    description: String,
+    /// Temporal cross: value classification required at
+    /// the attempt-start cycle (the target `expr`).
+    cross_value: bool,
+}
+
 struct Target {
     id: String,
     path: Vec<String>,
@@ -466,13 +500,14 @@ struct Target {
     kind: ClosureKind,
     count: u64,
     expr: Result<Expr, String>,
+    temporal: Option<TemporalTarget>,
 }
 
 fn enumerate_targets(
     ts: &TransitionSystem,
     group: &Covergroup,
 ) -> Result<(Vec<Target>, usize), String> {
-    if group.points().is_empty() {
+    if group.points().is_empty() && group.temporal_points().is_empty() {
         return Err(format!(
             "closure: covergroup `{}` has no coverpoints (refused by name; closure of nothing proves nothing)",
             group.name
@@ -528,6 +563,46 @@ fn enumerate_targets(
         }
     }
 
+    for p in group.temporal_points() {
+        if !names.insert(p.name.clone()) {
+            return Err(format!(
+                "closure: temporal coverpoint `{}` name collides with a coverpoint/cross (refused by name; report paths would alias)",
+                p.name
+            ));
+        }
+        let mut bins = BTreeSet::new();
+        for b in p
+            .bins
+            .iter()
+            .chain(p.ignore_bins.iter())
+            .chain(p.illegal_bins.iter())
+        {
+            if !bins.insert(b.name.clone()) {
+                return Err(format!(
+                    "closure: temporal coverpoint `{}` declares sequence bin `{}` more than once across regular/ignore/illegal (refused by name; sampled counts would alias)",
+                    p.name, b.name
+                ));
+            }
+        }
+    }
+    for c in group.temporal_crosses() {
+        if !names.insert(c.name.clone()) {
+            return Err(format!(
+                "closure: temporal cross `{}` name collides with a coverpoint/cross (refused by name; report paths would alias)",
+                c.name
+            ));
+        }
+        let mut combos = BTreeSet::new();
+        for combo in c.ignore_combos.iter().chain(c.illegal_combos.iter()) {
+            if !combos.insert(combo.clone()) {
+                return Err(format!(
+                    "closure: temporal cross `{}` declares combination {combo:?} more than once across ignore/illegal (refused by name)",
+                    c.name
+                ));
+            }
+        }
+    }
+
     let report = group.report();
     let mut targets = Vec::new();
     let mut excluded_ignore = 0usize;
@@ -552,6 +627,7 @@ fn enumerate_targets(
                 kind: ClosureKind::Bin,
                 count,
                 expr: classified_expr(ts, point, bin),
+                temporal: None,
             });
         }
         for bin in &point.illegal_bins {
@@ -562,6 +638,7 @@ fn enumerate_targets(
                 kind: ClosureKind::IllegalBin,
                 count: 0,
                 expr: range_expr(ts, point, bin),
+                temporal: None,
             });
         }
     }
@@ -632,7 +709,108 @@ fn enumerate_targets(
                 },
                 count,
                 expr,
+                temporal: None,
             });
+        }
+    }
+    for point in group.temporal_points() {
+        excluded_ignore += point.ignore_bins.len();
+        let detail = report
+            .temporal_point_details
+            .iter()
+            .find(|d| d.name == point.name)
+            .expect("temporal point detail");
+        for bin in &point.bins {
+            let count = detail
+                .bins
+                .iter()
+                .find(|b| b.name == bin.name)
+                .map(|b| b.count)
+                .unwrap_or(0);
+            targets.push(Target {
+                id: stable_id(&[&group.name, &point.name, &bin.name]),
+                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
+                label: format!("{}.{}", point.name, bin.name),
+                kind: ClosureKind::TemporalBin,
+                count,
+                expr: Ok(Expr::Bool(true)),
+                temporal: Some(TemporalTarget {
+                    prop: bin.prop.clone(),
+                    description: bin.description.clone(),
+                    cross_value: false,
+                }),
+            });
+        }
+        for bin in &point.illegal_bins {
+            targets.push(Target {
+                id: stable_id(&[&group.name, &point.name, &bin.name]),
+                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
+                label: format!("{}.{}", point.name, bin.name),
+                kind: ClosureKind::IllegalTemporalBin,
+                count: 0,
+                expr: Ok(Expr::Bool(true)),
+                temporal: Some(TemporalTarget {
+                    prop: bin.prop.clone(),
+                    description: bin.description.clone(),
+                    cross_value: false,
+                }),
+            });
+        }
+    }
+    for cross in group.temporal_crosses() {
+        excluded_ignore += cross.ignore_combos.len();
+        let detail = report
+            .temporal_cross_details
+            .iter()
+            .find(|d| d.name == cross.name)
+            .expect("temporal cross detail");
+        let tpoint = group
+            .temporal_points()
+            .iter()
+            .find(|p| p.name == cross.temporal_point)
+            .expect("temporal cross point validated at add");
+        let point = group
+            .points()
+            .iter()
+            .find(|p| p.name == cross.point)
+            .expect("temporal cross value point validated at add");
+        for sb in &tpoint.bins {
+            for vb in &point.bins {
+                let bin_names = vec![sb.name.clone(), vb.name.clone()];
+                let illegal = cross.illegal_combos.contains(&bin_names);
+                if cross.ignore_combos.contains(&bin_names) {
+                    continue;
+                }
+                let count = if illegal {
+                    0
+                } else {
+                    detail
+                        .combos
+                        .iter()
+                        .find(|c| c.bins == bin_names)
+                        .map(|c| c.count)
+                        .unwrap_or(0)
+                };
+                let mut path = vec![group.name.clone(), cross.name.clone()];
+                path.extend(bin_names.iter().cloned());
+                targets.push(Target {
+                    id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
+                    path,
+                    label: format!("{}[{}]", cross.name, bin_names.join(",")),
+                    kind: if illegal {
+                        ClosureKind::IllegalTemporalCross
+                    } else {
+                        ClosureKind::TemporalCross
+                    },
+                    count,
+                    expr: classified_expr(ts, point, vb),
+                    temporal: Some(TemporalTarget {
+                        prop: sb.prop.clone(),
+                        description: sb.description.clone(),
+                        cross_value: true,
+                    }),
+                });
+            }
         }
     }
     Ok((targets, excluded_ignore))
@@ -725,6 +903,55 @@ fn replay(
             });
         }
         state = next;
+    }
+    None
+}
+
+/// Replay concrete inputs for a temporal target: the
+/// first attempt whose sequence matches (and, for a
+/// temporal cross, whose attempt-start cycle classifies
+/// into the value bin), with leaf rows for every census
+/// leaf ready to feed `sample_trace`.
+fn replay_temporal(
+    ts: &TransitionSystem,
+    temporal: &TemporalTarget,
+    value_expr: Option<&Expr>,
+    assumptions: &[Expr],
+    inputs: &[BTreeMap<String, u128>],
+) -> Option<ClosureWitness> {
+    let mut state = ts.initial_state();
+    let mut rows = Vec::new();
+    let mut envs = Vec::new();
+    for tick_inputs in inputs {
+        let (env, next, _outputs, legal, _violated) = ts.eval_tick(&state, tick_inputs);
+        if !legal || assumptions.iter().any(|a| a.eval(&env) == 0) {
+            return None;
+        }
+        rows.push(
+            ts.leaves
+                .iter()
+                .map(|(n, e)| (n.clone(), e.eval(&env)))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        envs.push(env);
+        state = next;
+    }
+    let bound = temporal.prop.bind_leaf_widths(&Prop::ts_leaf_widths(ts));
+    for t in 0..rows.len() {
+        if bound.eval(&rows, t) != Some(true) {
+            continue;
+        }
+        if let Some(expr) = value_expr {
+            if expr.eval(&envs[t]) == 0 {
+                continue;
+            }
+        }
+        let cycle = bound.decision_cycle(&rows, t).map(|(d, _)| d).unwrap_or(t);
+        return Some(ClosureWitness {
+            cycle,
+            inputs: inputs[..=cycle].to_vec(),
+            rows: rows[..=cycle].to_vec(),
+        });
     }
     None
 }
@@ -859,7 +1086,119 @@ pub fn check_coverage_closure_with(
         };
         if target.count > 0 && !target.kind.is_illegal() {
             leg.status = ClosureStatus::Hit;
-            leg.expr = target.expr.ok();
+            leg.expr = if target.temporal.is_some() {
+                None
+            } else {
+                target.expr.ok()
+            };
+            if let Some(t) = &target.temporal {
+                leg.notes.push(format!("sequence: {}", t.description));
+            }
+            legs.push(leg);
+            continue;
+        }
+        if let Some(temporal) = &target.temporal {
+            leg.notes
+                .push(format!("sequence: {}", temporal.description));
+            let value_expr = if temporal.cross_value {
+                match &target.expr {
+                    Ok(e) => {
+                        if let Err(e) = validate_bool(e, &vars, &format!("target `{}`", leg.label))
+                        {
+                            leg.status = ClosureStatus::Refused(e);
+                            legs.push(leg);
+                            continue;
+                        }
+                        leg.expr = Some(e.clone());
+                        Some(e.clone())
+                    }
+                    Err(e) => {
+                        leg.status = ClosureStatus::Refused(e.clone());
+                        legs.push(leg);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let window = match temporal.prop.window() {
+                Some(w) => w as usize,
+                None => {
+                    leg.status = ClosureStatus::Refused(
+                        "temporal sequence is liveness/unbounded (refused by name)".into(),
+                    );
+                    legs.push(leg);
+                    continue;
+                }
+            };
+            let first = crate::vacuity::history_need(&temporal.prop);
+            if window >= options.depth || first >= options.depth - window {
+                leg.status = ClosureStatus::Refused(format!(
+                    "temporal sequence window {window} (history need {first}) does not fit unroll depth {} (refused by name; increase depth)",
+                    options.depth
+                ));
+                legs.push(leg);
+                continue;
+            }
+            let hits: Result<Vec<Expr>, String> = (first..options.depth - window)
+                .map(|t| {
+                    let hit = temporal.prop.compile_hit_at(ts, t, options.depth)?;
+                    Ok(match &value_expr {
+                        Some(e) => Expr::and(vec![hit, ts.at_cycle(e, t)]),
+                        None => hit,
+                    })
+                })
+                .collect();
+            let hits = match hits {
+                Ok(h) => h,
+                Err(e) => {
+                    leg.status = ClosureStatus::Refused(e);
+                    legs.push(leg);
+                    continue;
+                }
+            };
+            let mut q = Query::new();
+            ts.unroll(&mut q, options.depth);
+            for t in 0..options.depth {
+                for a in &options.assumptions {
+                    q.assert(ts.at_cycle(a, t));
+                }
+            }
+            q.assert(Expr::or(hits));
+            let results = options.solver.check(&q)?;
+            let bounded = counted(&options.solver, &results);
+            leg.bounded_results = results;
+            leg.status = match bounded {
+                Counted::Sat => ClosureStatus::Reachable,
+                Counted::Unsat => ClosureStatus::UnreachableWithinBound,
+                Counted::Unknown => ClosureStatus::Unknown,
+            };
+            if bounded == Counted::Sat {
+                leg.witness = leg
+                    .bounded_results
+                    .iter()
+                    .filter_map(|r| r.model())
+                    .find_map(|m| {
+                        replay_temporal(
+                            ts,
+                            temporal,
+                            value_expr.as_ref(),
+                            &options.assumptions,
+                            &ts.witness_inputs(m, options.depth),
+                        )
+                    });
+                if leg.witness.is_none() {
+                    leg.notes.push(
+                        "bounded SAT witness did not replay concretely (don't-care model); reachable verdict stands, no verified witness claimed"
+                            .into(),
+                    );
+                }
+            } else if bounded == Counted::Unsat {
+                leg.notes.push(
+                    "no unbounded temporal unreachability route yet (named boundary); bounded verdict is not closure"
+                        .into(),
+                );
+            }
             legs.push(leg);
             continue;
         }
