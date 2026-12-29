@@ -6,9 +6,11 @@ use crate::design::{
     ScheduleStep,
 };
 use crate::summary::{
-    ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
-    Summary, Vis,
+    ActionKind, ActionRecord, CallForm, CallSite, CallerFieldRecord, CallerState,
+    CompRecord, Elem, EmbeddedRef, FieldClass, FieldInfo, MethodRecord, Registrar, Shape,
+    SlotRef, Summary, Vis,
 };
+use crate::trace::FieldTrace;
 use crate::trace::{
     leaf_bool, leaf_x, trace_excluded, CallCapture, MethodTraceMeta, SharedCapture,
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
@@ -273,6 +275,110 @@ fn register_bound_caller(cell: &Rc<dyn CallerState>) {
             reg.1.push(weak);
         }
     });
+}
+
+fn read_u64(addr: u64) -> u64 {
+    // SAFETY: descriptor offsets into a live instance /
+    // caller handle, per __cl_add_raw_named contract.
+    unsafe { *(addr as *const u64) }
+}
+
+fn parse_field_class(s: &str) -> Result<FieldClass, String> {
+    Ok(match s {
+        "state" => FieldClass::State,
+        "pending" => FieldClass::Pending,
+        "next" => FieldClass::Next,
+        "caller" => FieldClass::Caller,
+        "plain" => FieldClass::Plain,
+        "probe" => FieldClass::Probe,
+        "ghost" => FieldClass::Ghost,
+        "latency" => FieldClass::Latency,
+        other => return Err(format!("unknown field class {other}")),
+    })
+}
+
+fn parse_vis(v: Option<&str>) -> Result<Option<Vis>, String> {
+    Ok(match v {
+        None => None,
+        Some("bypass") => Some(Vis::Bypass),
+        Some("pipe") => Some(Vis::Pipe),
+        Some(other) => return Err(format!("unknown vis {other}")),
+    })
+}
+
+/// Decode descriptor summary refs (batch 9c encoding)
+/// back into a `Summary` (batch 10d). `batch_check`
+/// refs have no typed-Summary field and are dropped,
+/// as typed registration drops them; `helper_call`
+/// refs are unresolved by construction and are an
+/// error — the frontend must charge helper ops into
+/// the refs before raw registration can replace the
+/// derive summary code.
+fn decode_summary(refs: &[&str]) -> Result<Summary, String> {
+    fn slot(s: &str) -> SlotRef {
+        match s.rsplit_once('@') {
+            Some((field, "family")) => SlotRef::new(field, Elem::Family),
+            Some((field, idx)) => match idx.parse::<usize>() {
+                Ok(i) => SlotRef::new(field, Elem::Index(i)),
+                Err(_) => SlotRef::new(s, Elem::Whole),
+            },
+            None => SlotRef::new(s, Elem::Whole),
+        }
+    }
+    let mut sm = Summary::default();
+    for r in refs {
+        let (kind, rest) = r
+            .split_once(':')
+            .ok_or_else(|| format!("bad summary ref {r}"))?;
+        match kind {
+            "valid_tests" => sm.valid_tests.push(slot(rest)),
+            "peeks" => sm.peeks.push(slot(rest)),
+            "consumed_tests" => sm.consumed_tests.push(slot(rest)),
+            "control_tests" => sm.control_tests.push(slot(rest)),
+            "batch_pushes" => sm.batch_pushes.push(slot(rest)),
+            "set_writes" => sm.set_writes.push(slot(rest)),
+            "consume_writes" => sm.consume_writes.push(slot(rest)),
+            "payload_writes" => sm.payload_writes.push(slot(rest)),
+            "takes" => sm.takes.push(slot(rest)),
+            "gets" => sm.gets.push(slot(rest)),
+            "consume_before_set" => sm.consume_before_set.push(slot(rest)),
+            "helper_mut_fields" => sm.helper_mut_fields.push(slot(rest)),
+            "helper_writes" => sm.helper_writes.push(slot(rest)),
+            "field_reads" => sm.field_reads.push(rest.to_string()),
+            "const_reads" => sm.const_reads.push(rest.to_string()),
+            "field_writes" => sm.field_writes.push(rest.to_string()),
+            "helper_mut" => sm.helper_mut.push(rest.to_string()),
+            "helper_ref" => sm.helper_ref.push(rest.to_string()),
+            "batch_check" => {}
+            "helper_call" => {
+                return Err(format!(
+                    "unresolved helper_call summary ref {r}: frontend must charge helpers into descriptor refs"
+                ))
+            }
+            "call" => {
+                let (field, form) = rest
+                    .rsplit_once(':')
+                    .ok_or_else(|| format!("bad call summary ref {r}"))?;
+                let sr = slot(field);
+                sm.calls.push(CallSite {
+                    caller_field: sr.field,
+                    elem: sr.elem,
+                    form: match form {
+                        "Call" => CallForm::Call,
+                        "TryCall" => CallForm::TryCall,
+                        "Rdy" => CallForm::Rdy,
+                        "RespValid" => CallForm::RespValid,
+                        "Resp" => CallForm::Resp,
+                        other => {
+                            return Err(format!("unknown call form {other}"))
+                        }
+                    },
+                });
+            }
+            other => return Err(format!("unknown summary ref kind {other}")),
+        }
+    }
+    Ok(sm)
 }
 
 fn bound_caller_generation() -> u64 {
@@ -1223,6 +1329,379 @@ impl Sim {
         desc: &'static crate::RawCompDesc,
     ) {
         self.raw_comps.push(RawCompRecord { comp, instance, layouts, desc });
+    }
+
+    /// Register a component purely from its descriptor
+    /// table (batch 10d): the table form of derive
+    /// `cl_register` + `cl_register_actions`. Fields,
+    /// actions (exec trampolines + decoded summaries),
+    /// methods, caller fields (cells read from the
+    /// instance handles), hooks (trampolines), and
+    /// trace fields (leaf tables) all come from the
+    /// descriptor; no derive registration closure
+    /// runs. Returns the component id. Unsupported
+    /// descriptor content is a named error, never a
+    /// partial registration: probes (no type/cell
+    /// table yet), latency methods (no state-offset
+    /// table yet), unresolved helper-call summary
+    /// refs (frontend must charge helpers into the
+    /// refs before the wiring flip), missing exec/hook
+    /// trampolines.
+    #[doc(hidden)]
+    pub fn __cl_add_raw_named(
+        &mut self,
+        name: &str,
+        instance: u64,
+        layouts: u64,
+        desc: &'static crate::RawCompDesc,
+    ) -> Result<usize, String> {
+        if self.schedule.is_some() {
+            return Err("add_raw_named after elaborate()".to_string());
+        }
+        if !desc.probes.is_empty() {
+            return Err(format!(
+                "{}: probe registration has no descriptor table form yet",
+                desc.mangled
+            ));
+        }
+        if desc.methods.iter().any(|m| m.latency_kind.is_some()) {
+            return Err(format!(
+                "{}: latency registration has no descriptor state-offset table yet",
+                desc.mangled
+            ));
+        }
+        let comp_id = self.reg.comps.len();
+        let wrap_exec = |f: crate::RawExecFn| {
+            let fault_panic = desc.fault_panic;
+            Rc::new(move || {
+                let fault = unsafe { f(instance, layouts) };
+                if fault != 0 {
+                    match fault_panic {
+                        Some(fp) => unsafe { fp(fault) },
+                        None => panic!("CL fault {fault} in raw trampoline"),
+                    }
+                }
+            }) as Rc<dyn Fn()>
+        };
+        let hook = |ops: &[crate::RawHookDesc],
+                    f: Option<crate::RawExecFn>,
+                    kind: &str|
+         -> Result<Rc<dyn Fn()>, String> {
+            match f {
+                Some(f) => Ok(wrap_exec(f)),
+                None if ops.is_empty() => Ok(Rc::new(|| {})),
+                None => Err(format!(
+                    "{}: {kind} hook trampoline missing",
+                    desc.mangled
+                )),
+            }
+        };
+        let fields: Vec<FieldInfo> = desc
+            .fields
+            .iter()
+            .map(|f| {
+                Ok(FieldInfo {
+                    name: f.name.to_string(),
+                    class: parse_field_class(f.class)?,
+                    vis: parse_vis(f.vis)?,
+                    shape: match f.shape {
+                        "single" => Shape::Single,
+                        "array" => Shape::Array(f.shape_len as usize),
+                        "vec" => Shape::Vec(f.shape_len as usize),
+                        other => {
+                            return Err(format!(
+                                "{}: unknown field shape {other}",
+                                desc.mangled
+                            ))
+                        }
+                    },
+                    paired_state: f.paired_state.map(|s| s.to_string()),
+                    batch: f.batch,
+                    embedded: Vec::new(),
+                    handle: false,
+                    layout: None,
+                    probe_layer: None,
+                    probe_target: None,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        // Trace fields from leaf sections, grouped by
+        // field in descriptor order. Describe freezes
+        // vec counts into the shared cell sample reads.
+        let mut trace_fields: Vec<FieldTrace> = Vec::new();
+        for f in desc.fields {
+            let sections: Vec<&'static crate::RawTraceField> = desc
+                .trace_fields
+                .iter()
+                .filter(|sec| sec.name == f.name)
+                .collect();
+            if sections.is_empty() {
+                continue;
+            }
+            let frozen: Rc<RefCell<Vec<Vec<u64>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let frozen_d = frozen.clone();
+            let sections_d = sections.clone();
+            let describe = Rc::new(
+                move |path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>| {
+                    let mut counts = Vec::new();
+                    for sec in &sections_d {
+                        let c =
+                            crate::trace::raw_section_counts(sec, instance);
+                        crate::trace::raw_section_describe(sec, path, &c, out);
+                        counts.push(c);
+                    }
+                    *frozen_d.borrow_mut() = counts;
+                },
+            );
+            let sample = Rc::new(move |out: &mut Vec<TraceLeaf>| {
+                let counts = frozen.borrow();
+                for (sec, c) in sections.iter().zip(counts.iter()) {
+                    crate::trace::raw_section_sample(sec, instance, c, out);
+                }
+            });
+            trace_fields.push(FieldTrace {
+                name: f.name.to_string(),
+                class: parse_field_class(f.class)?,
+                describe,
+                sample,
+            });
+        }
+        self.reg.comps.push(CompRecord {
+            name: desc.name.to_string(),
+            synth: match desc.synth {
+                "synth" => SynthClass::Synth,
+                "blackbox" => SynthClass::Blackbox,
+                _ => SynthClass::None,
+            },
+            instance_name: Some(name.to_string()),
+            interfaces: Vec::new(),
+            fields,
+            trace_fields,
+            reset: hook(desc.reset, desc.reset_fn, "reset")?,
+            auto_commit: hook(desc.auto_commit, desc.auto_commit_fn, "auto_commit")?,
+            clear: hook(desc.clear, desc.clear_fn, "clear")?,
+        });
+        for a in desc.actions {
+            let exec = a.exec.ok_or_else(|| {
+                format!("{}.{}: exec trampoline missing", desc.mangled, a.name)
+            })?;
+            self.reg.actions.push(ActionRecord {
+                comp: comp_id,
+                name: a.name.to_string(),
+                kind: match a.kind {
+                    "once" => ActionKind::Once,
+                    "commit" => ActionKind::Commit,
+                    other => {
+                        return Err(format!(
+                            "{}.{}: unknown action kind {other}",
+                            desc.mangled, a.name
+                        ))
+                    }
+                },
+                summary: decode_summary(a.summary)?,
+                divmod: Vec::new(),
+                sv_notes: Vec::new(),
+                exec: wrap_exec(exec),
+            });
+        }
+        for m in desc.methods {
+            self.reg.methods.push(MethodRecord {
+                comp: comp_id,
+                name: m.name.to_string(),
+                latency: None,
+                summary: decode_summary(m.summary)?,
+                guard: decode_summary(m.guard_summary)?,
+                vis: parse_vis(m.vis)?,
+                family: m.family,
+                divmod: Vec::new(),
+                sv_notes: Vec::new(),
+            });
+        }
+        // Caller fields: cells already allocated by
+        // construction (cl_new); read the handle words
+        // from the instance and take a strong ref.
+        for cf in desc.caller_fields {
+            let (ptr, count) = if cf.elems == 0 {
+                // Vec header {cap, ptr, len}.
+                let data = read_u64(instance + cf.offset + 8);
+                let len = read_u64(instance + cf.offset + 16);
+                (data, len)
+            } else {
+                (instance + cf.offset, cf.elems)
+            };
+            for i in 0..count {
+                let cell_word = read_u64(ptr + i * cf.stride);
+                if cell_word == 0 {
+                    return Err(format!(
+                        "{}.{}: caller cell {i} not constructed",
+                        desc.mangled, cf.name
+                    ));
+                }
+                // SAFETY: cell_word is the Rc allocation
+                // pointer construction wrote into the
+                // handle; bump the strong count and
+                // reconstruct one Rc. The entry type is
+                // erased to ((), ()): raw bind/dispatch
+                // and elaboration only touch the raw
+                // prefix + target/declared/contract,
+                // whose layout is A/R-independent.
+                // Handle cell word is the Rc allocation
+                // base; the RefCell data sits at +16
+                // (strong/weak counters), entry at +24.
+                let cell = unsafe {
+                    Rc::increment_strong_count(
+                        (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+                    );
+                    Rc::from_raw(
+                        (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+                    )
+                };
+                self.reg.caller_fields.push(CallerFieldRecord {
+                    comp: comp_id,
+                    name: cf.name.to_string(),
+                    elem: if count == 1 && cf.elems == 1 {
+                        None
+                    } else {
+                        Some(i as usize)
+                    },
+                    state: cell as Rc<dyn CallerState>,
+                });
+            }
+        }
+        self.raw_comps.push(RawCompRecord {
+            comp: comp_id,
+            instance,
+            layouts,
+            desc,
+        });
+        Ok(comp_id)
+    }
+
+    /// Bind a caller cell to a descriptor method
+    /// (batch 10d): the table form of typed `bind`.
+    /// `caller` points at the 16-byte caller handle;
+    /// the target component must have been registered
+    /// with `__cl_add_raw_named` (or dual-registered).
+    /// Installs target, trampolines, descriptor, and
+    /// arg/ret sizes into the binding entry and
+    /// registers the cell for elaboration checks.
+    /// Declared/contract binds have no table form yet.
+    #[doc(hidden)]
+    pub fn __cl_bind_raw(
+        &mut self,
+        caller: u64,
+        comp: usize,
+        method: &str,
+        index: Option<usize>,
+        arg_size: u64,
+        ret_size: u64,
+    ) -> Result<(), String> {
+        let raw = self
+            .raw_comps
+            .iter()
+            .find(|r| r.comp == comp)
+            .ok_or_else(|| format!("bind_raw: comp {comp} has no descriptor"))?;
+        let (instance, layouts, desc) = (raw.instance, raw.layouts, raw.desc);
+        let md = desc
+            .methods
+            .iter()
+            .find(|m| m.name == method)
+            .ok_or_else(|| {
+                format!("bind_raw: {}.{method} not in descriptor", desc.mangled)
+            })?;
+        let (call, rdy) = match (md.call, md.rdy) {
+            (Some(c), Some(r)) => (c, r),
+            _ => {
+                return Err(format!(
+                    "bind_raw: {}.{method} trampolines missing",
+                    desc.mangled
+                ))
+            }
+        };
+        let cell_word = read_u64(caller);
+        if cell_word == 0 {
+            return Err("bind_raw: caller cell not constructed".to_string());
+        }
+        // SAFETY: see __cl_add_raw_named caller cells.
+        let cell = unsafe {
+            Rc::increment_strong_count(
+                (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+            );
+            Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+        };
+        register_bound_caller(&(cell.clone() as Rc<dyn CallerState>));
+        {
+            let mut inner = cell.borrow_mut();
+            assert!(
+                inner.taps.is_empty(),
+                "bind: rebinding a tapped caller interface; drop the TapReceiver first"
+            );
+            let epoch = inner.raw.epoch + 1;
+            inner.raw = crate::RawBinding {
+                bound: 1,
+                epoch,
+                instance,
+                call_trampoline: call as *const () as usize as u64,
+                rdy_trampoline: rdy as *const () as usize as u64,
+                desc: layouts,
+                sim: self.id,
+                comp: comp as u64,
+                index: index.map(|i| i as i64).unwrap_or(-1),
+                arg_size,
+                ret_size,
+                descriptor: desc as *const crate::RawCompDesc as u64,
+                flags: crate::RAW_FLAG_FRONTEND_TRAMPOLINE,
+                ..crate::RawBinding::default()
+            };
+            inner.target = Some(Target {
+                sim: self.id,
+                comp,
+                method: method.to_string(),
+                index,
+            });
+            inner.rdy_fn = None;
+            inner.call_fn = None;
+            inner.declared = None;
+            inner.contract = None;
+            // Trace metadata from the leaf tables
+            // (batch 10c/10d): describe expands, sample
+            // interprets over the value bytes.
+            let arg_leaves = md.arg_leaves;
+            let ret_leaves = md.ret_leaves;
+            inner.trace_meta = Some(MethodTraceMeta {
+                arg_describe: Rc::new(move |path, out| {
+                    crate::trace::raw_leaves_describe(arg_leaves, path, &[], out)
+                }),
+                ret_describe: Rc::new(move |path, out| {
+                    crate::trace::raw_leaves_describe(ret_leaves, path, &[], out)
+                }),
+                arg_sample: Rc::new(move |a: &(), out| {
+                    for leaf in arg_leaves {
+                        crate::trace::raw_leaf_sample(
+                            leaf,
+                            a as *const () as u64,
+                            out,
+                        );
+                    }
+                }),
+                ret_sample: Rc::new(move |r: &(), out| {
+                    for leaf in ret_leaves {
+                        crate::trace::raw_leaf_sample(
+                            leaf,
+                            r as *const () as u64,
+                            out,
+                        );
+                    }
+                }),
+            });
+            inner.trace_hook_ctx = None;
+            // Caller handle epoch word.
+            unsafe {
+                *((caller + 8) as *mut u64) = epoch;
+            }
+        }
+        Ok(())
     }
 
     /// Once/commit actions executing through raw exec

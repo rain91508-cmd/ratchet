@@ -2030,6 +2030,56 @@ Nova TB shim path (elaborate error not propagated
 there), not a clean error — the eprintln in
 `defs_eq` names the leaf before returning.
 
+### 10d: arena Sim layout + descriptor-only registration/bind (implemented, runtime half)
+
+Batch 10 steps (4)+(5), runtime half. `RawSimHeader`
+/ `RawArenaComp` (repr(C), all-u64 words) define the
+arena layout a host driver constructs and ticks:
+component rows (instance/descriptor/layouts/name),
+serial schedule as action indices into the
+concatenated descriptor action tables, cycle, seed.
+Elaborate runs in the frontend over the same tables
+(pure elab core); the host executes phases.
+
+`Sim::__cl_add_raw_named(name, instance, layouts,
+desc)` registers a component purely from its
+descriptor — fields, actions (exec trampolines +
+summaries decoded from the 9c refs), methods, caller
+fields (cells read from instance handle words, entry
+type-erased to `((), ())`; raw prefix + target layout
+is A/R-independent), hook trampolines, trace fields
+from leaf sections — with no derive registration
+closure. `Sim::__cl_bind_raw(caller, comp, method,
+index, arg_size, ret_size)` is the table form of
+typed `bind`: target/trampolines/descriptor/sizes
+into the binding entry, trace metadata from the leaf
+tables, cell registered for elaboration checks.
+Unsupported content is a named error, never partial:
+probes (no type/cell table), latency methods (no
+state-offset table), unresolved `helper_call`
+summary refs (frontend must charge helper ops into
+descriptor refs — the wiring-flip prerequisite),
+missing trampolines, declared/contract binds (no
+table form yet), interface contracts (descriptor
+carries none).
+
+`crates/ratchet/tests/raw_register.rs` pins it end
+to end: two components registered descriptor-only,
+bound raw, elaborated, ticked (COMMIT consumes the
+previous cycle's pending; val 41 -> 82, count 1 -> 2),
+FST trace finishes; helper-ref rejection pinned.
+Full `cargo test -p ratchet` green; Nova driver
+differential 4/4 byte-identical incl. FST (5
+timestamp bytes). Imports unchanged at 437 — the
+frontend wiring flip to two generic host imports
+(`add_named`/`bind` over descriptor tables) is the
+next batch, gated on helper charging in descriptor
+summary refs plus declared/contract/interface table
+forms. Remaining rustc share: bind 370 + add_named
+51 shims, declare_external 5, elaborate/trace_finish/
+sim facade 6, format shim 1; typed Sim tick/elaborate
+still executes the phases the arena header describes.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

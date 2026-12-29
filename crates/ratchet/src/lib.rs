@@ -1033,6 +1033,52 @@ pub struct RawTraceField {
     pub leaves: &'static [RawTraceLeaf],
 }
 
+/// Arena Sim header (batch 10d): the repr(C) layout a
+/// host driver (JS wasm / C-ld native) constructs and
+/// ticks without the typed `Sim` facade. All words
+/// u64. `comps` points at `comp_count` `RawArenaComp`
+/// rows; `schedule` at `schedule_len` action indices
+/// (into the concatenated descriptor action tables,
+/// in registration order) for the serial tick;
+/// `cycle` is the tick counter. Elaborate (schedule
+/// construction + checks) runs in the frontend over
+/// the same descriptor tables (pure elab core), so
+/// the host only executes: reset hooks, then per
+/// cycle the scheduled exec trampolines with
+/// auto-commit/clear phases, probe/latency
+/// trampolines at their phase points, and trace
+/// sampling from the leaf tables.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RawSimHeader {
+    pub magic: u64,
+    pub version: u64,
+    pub cycle: u64,
+    pub comp_count: u64,
+    pub comps: u64,
+    pub schedule_len: u64,
+    pub schedule: u64,
+    pub seed: u64,
+}
+
+/// One arena component row: instance pointer,
+/// descriptor pointer, layout descriptor pointer,
+/// instance-name string (ptr/len).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RawArenaComp {
+    pub instance: u64,
+    pub descriptor: u64,
+    pub layouts: u64,
+    pub name_ptr: u64,
+    pub name_len: u64,
+}
+
+pub const RAW_SIM_MAGIC: u64 = 0x5241_5443_4845_5401; // "RATCHET\x01"
+pub const RAW_SIM_VERSION: u64 = 1;
+
 /// Table-driven registration descriptor for one
 /// component (batch 9c): the frontend-metadata form of
 /// what derive-generated `cl_register` /
