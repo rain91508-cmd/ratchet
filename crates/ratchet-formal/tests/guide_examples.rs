@@ -1411,3 +1411,61 @@ fn guide_info_flow_example() {
     let report = prove_info_flow_step(&ts, &policy).unwrap();
     assert!(report.proven(), "{}", report.summary());
 }
+
+#[test]
+fn guide_parametric_example() {
+    // docs/FORMAL_GUIDE.md "Parametric proofs, all N":
+    // capacity counter proved for every N >= 1 at once.
+    use ratchet_formal::parametric::{prove_safety_parametric, ParametricSystem};
+    if !solver_gate("guide_parametric_example") {
+        return;
+    }
+    let count = Expr::int_var("count");
+    let n = Expr::int_var("N");
+    let push = Expr::bool_var("push");
+    let pop = Expr::bool_var("pop");
+    let next = Expr::ite(
+        Expr::and(vec![push, Expr::ult(count.clone(), n.clone())]),
+        Expr::add(count.clone(), Expr::int(1)),
+        Expr::ite(
+            Expr::and(vec![pop, Expr::ugt(count.clone(), Expr::int(0))]),
+            Expr::sub(count.clone(), Expr::int(1)),
+            count,
+        ),
+    );
+    let ts = TransitionSystem {
+        name: "guide-capacity".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Int }],
+        inputs: vec![
+            Var { name: "push".into(), sort: Sort::Bool },
+            Var { name: "pop".into(), sort: Sort::Bool },
+        ],
+        init: vec![("count".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("count".into(), next)],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let invariant = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int_var("N")),
+    ]);
+    let bad = Expr::or(vec![
+        Expr::ult(Expr::int_var("count"), Expr::int(0)),
+        Expr::ugt(Expr::int_var("count"), Expr::int_var("N")),
+    ]);
+    let sys = ParametricSystem::new(ts, vec![Var {
+        name: "N".into(), sort: Sort::Int,
+    }], Expr::uge(Expr::int_var("N"), Expr::int(1))).unwrap();
+    let report = prove_safety_parametric(&sys, &invariant, &bad).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)])).unwrap();
+    assert_eq!(inst.name, "guide-capacity[N=4]");
+}

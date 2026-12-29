@@ -23,6 +23,7 @@ pub mod lean_scanner;
 pub mod leanspec;
 pub mod ltl;
 pub mod mutation;
+pub mod parametric;
 pub mod proof_cache;
 pub mod prop;
 pub mod protocol;
@@ -81,6 +82,12 @@ pub use mutation::{
     check_mutation_score, check_mutation_score_with, generate_mutants, Mutant,
     MutationBaseline, MutationKind, MutationLeg, MutationOptions, MutationReport,
     MutationSiteKind, MutationStatus,
+};
+pub use parametric::{
+    check_parametric_bmc, check_parametric_bmc_with, prove_safety_parametric,
+    prove_safety_parametric_with, ParametricBmcReport, ParametricBmcVerdict,
+    ParametricCounterexample, ParametricObligation, ParametricOptions, ParametricReport,
+    ParametricSystem, ParametricVerdict, ParametricWitness,
 };
 pub use proof_cache::{ProofCache, ProofCacheInspect, ProofCacheStats};
 pub use prop::Prop;

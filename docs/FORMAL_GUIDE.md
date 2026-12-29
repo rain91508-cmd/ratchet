@@ -1313,6 +1313,62 @@ assert!(report.proven(), "{}", report.summary());
 assert!(!report.tracked.iter().any(|n| n == "noise"));
 ```
 
+## Parametric proofs, all N (`crate::parametric`)
+
+A design family proved one instantiation at a time --
+capacity 4, then 8, then 16 -- has no theorem about the
+family. A `ParametricSystem` keeps named scalar
+parameters (`Int` / `BV` / `Bool` values: capacity,
+threshold, limit) symbolic in the init, step,
+constraints, next-state, invariant, and bad
+expressions, under a domain predicate over the
+parameters alone (`1 <= N`, `N <= M`, `limit <= 200`).
+The parameter is the same value at every cycle: tick
+unrolling renames state, inputs, and step internals per
+cycle and never renames a parameter.
+`prove_safety_parametric(sys, &invariant, &bad)`
+discharges, pair-required, the induction for every
+parameter value in the domain at once: `domain`
+(satisfiable -- an empty domain reports `VacuousDomain`,
+never a vacuous proof), `base`
+(`domain /\ init(N) => invariant(N)`), `safety`
+(`domain /\ invariant(N) /\ tick(N) => !bad(N)`), and
+`step` (`domain /\ invariant(N) /\ tick(N) /\ !bad(N)
+=> invariant-next(N)`). A SAT leg is an induction
+witness at a named parameter value, replayed concretely
+against that instantiation before `NotProven` is
+reported; it is not a reachable counterexample (a weak
+invariant fails `safety` on a state no instantiation
+reaches). `check_parametric_bmc(sys, depth, &bad)` is
+the bounded companion: UNSAT proves no bad tick within
+the depth for any parameter in the domain, SAT returns
+a replayed counterexample naming the parameter values.
+`sys.instantiate(&values)` substitutes concrete values
+(refusing values outside the domain) to recover an
+ordinary transition system for differential checking
+and every existing per-instance route.
+
+Boundaries, named: parameters are values in
+expressions. A parameter that changes the shape of the
+system -- a bit width (a sort), a family length (the
+state census), a batch capacity that unrolls slots --
+is structural, not a parametric proof here; the encoder
+still specializes those from config and each such
+instantiation is proved as before. Quantifiers, spec
+applications, and datatype applications in the
+template, domain, invariant, or bad refuse by name.
+The invariant is over boundary state and parameters;
+`bad` may also read inputs and step internals.
+
+```rust
+let sys = ParametricSystem::new(ts, vec![Var {
+    name: "N".into(), sort: Sort::Int,
+}], Expr::uge(Expr::int_var("N"), Expr::int(1)))?;
+let report = prove_safety_parametric(&sys, &invariant, &bad)?;
+assert!(report.proven(), "{}", report.summary());
+let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)]))?;
+```
+
 ## Protocol property packs (`crate::protocol`)
 
 Ready/valid, AXI channel, credit, APB, and req/ack
