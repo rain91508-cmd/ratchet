@@ -1435,6 +1435,53 @@ format shim: header words were written `{ptr, cap,
 len}`; std is `{cap, ptr, len}`. Fixed in codegen,
 layout descriptor, and both differential harnesses.
 
+### 8b: canonical ClVecDeque/ClHashMap + inline ops (implemented)
+
+Nova imports 838 -> 815 (alloc 78 -> 54, all remaining
+alloc is format; host 2 -> 3 as `__cl_free` is now
+referenced; runtime 758 unchanged), 0 fallbacks.
+`VecDeque<T>`/`HashMap<K, V>` in model state are now
+`::ratchet::ClVecDeque`/`ClHashMap` in the stub (same
+rewriting machinery as ClOpt/ClRes/ClTupleN, including
+`VecDeque::new()` path rewriting in retained bodies and
+std<->canonical conversion via collect at retained-body
+boundaries), repr(C) headers `{cap, ptr, len, head}`
+and `{cap, ptr, len, tomb}` (32/8; HashMap shrinks
+from the 48-byte transition blob). Algorithms are the
+contract both sides implement: power-of-two cap,
+VecDeque head-index ring (grow 0 -> 4 -> doubling, copy
+in ring order, free old), HashMap open addressing with
+linear probing from `(hash | 2) & (cap - 1)`, stored
+hash word 0 = empty / 1 = tombstone / else `hash | 2`,
+grow when `(len + tomb + 1) * 2 > cap` (rehash in
+place when tombstones dominate), entry slot
+`{hash, key, val}` repr(C). Hashing is a fixed
+FxHash-style `ClHasher`, never SipHash, so tables are
+interchangeable between compiled and typed code.
+
+Compiled inline: VecDeque new/push_back/push_front/
+pop_front/front/len/is_empty/clear (plain-data elem;
+non-plain clear keeps the shim) and plain-data clone
+(push-order, matching typed Clone cap sequence);
+HashMap new/len/is_empty/clear (plain key+val),
+plain-data clone (verbatim table copy), and
+get/get_mut/contains_key/remove/insert/
+entry().or_insert_with for scalar keys (int/bool/char,
+replicating the Hash `write_*` sequence). Non-scalar
+keys keep the stub shim, which now operates on the
+canonical table through the typed API. Element/key
+drop glue is not run on the inline paths (same caveat
+as 8a).
+
+Verification: canon unit tests (layout + ops incl.
+rehash/remove/entry/clone), bench `--verify`, oracle
+`--split` 13 states byte-identical, wasm differential
+9/9, layout differential migrated/known values match
+(canonical vs rustc size totals equal), Nova driver
+3/4 with the pre-existing FST trace_finish leaf-count
+failure unchanged. Remaining alloc: format 54 (8c);
+arena flip blocker (7a) unchanged.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

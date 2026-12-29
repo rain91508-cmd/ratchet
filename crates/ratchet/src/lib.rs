@@ -34,7 +34,8 @@ pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
 pub use canon::{
-    ClOpt, ClRes, ClTuple1, ClTuple2, ClTuple3, ClTuple4, ClTuple5, ClTuple6, ClTuple7, ClTuple8,
+    ClEntry, ClHashMap, ClHasher, ClOccupiedEntry, ClOpt, ClRes, ClTuple1, ClTuple2, ClTuple3,
+    ClTuple4, ClTuple5, ClTuple6, ClTuple7, ClTuple8, ClVacantEntry, ClVecDeque,
 };
 pub use latency::{
     bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,

@@ -1221,7 +1221,7 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::CompHandle(_) => 24,
         Ty::String => 24,
         Ty::Box(_) => 8,
-        Ty::HashMap(_, _) => 48,
+        Ty::HashMap(_, _) => 32,
         Ty::VecDeque(_) => 32,
         Ty::Result(a, b) => tagged_size(
             approx_size(a, model).max(approx_size(b, model)),
@@ -2910,6 +2910,66 @@ fn clone_inline(
             store_word(builder, len, out, 16);
             Ok(true)
         }
+        Ty::VecDeque(elem) => {
+            if !ty_is_plain_data(elem, &shared.model, 0) {
+                return Ok(false);
+            }
+            // Clone through push_back growth (cap sequence
+            // matches the typed Clone, which pushes in order).
+            container_new_inline(builder, shared, state, elem, out)?;
+            let len = load_word(builder, src, 16);
+            let idx_ty = Ty::Int(IntTy::usize());
+            let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+            let zero = builder.ins().iconst(types::I64, 0);
+            store_word(builder, zero, idx_addr, 0);
+            let loop_b = new_block(builder, state);
+            let body_b = new_block(builder, state);
+            let done_b = new_block(builder, state);
+            builder.ins().jump(loop_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, loop_b);
+            let idx = load_word(builder, idx_addr, 0);
+            let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+            builder.ins().brif(cond, body_b, &[], done_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, body_b);
+            let cap = load_word(builder, src, 0);
+            let ptr = load_word(builder, src, 8);
+            let head = load_word(builder, src, 24);
+            let mask = builder.ins().iadd_imm_s(cap, -1);
+            let ring = builder.ins().iadd(head, idx);
+            let ring = builder.ins().band(ring, mask);
+            let esize = size_of_ty(builder, shared, state, elem)?;
+            let off = builder.ins().imul(ring, esize);
+            let elem_ptr = builder.ins().iadd(ptr, off);
+            vd_push_inline(builder, module, shared, state, elem, out, elem_ptr, false)?;
+            let idx1 = builder.ins().iadd_imm_s(idx, 1);
+            store_word(builder, idx1, idx_addr, 0);
+            builder.ins().jump(loop_b, &[]);
+            state.terminated = true;
+            switch_block(builder, state, done_b);
+            Ok(true)
+        }
+        Ty::HashMap(k, v) => {
+            if !ty_is_plain_data(k, &shared.model, 0) || !ty_is_plain_data(v, &shared.model, 0) {
+                return Ok(false);
+            }
+            // Verbatim table copy (typed Clone preserves
+            // cap/tomb/slot order).
+            let cap = load_word(builder, src, 0);
+            let lay = hm_layout(builder, shared, state, k, v)?;
+            let bytes = builder.ins().imul(cap, lay.stride);
+            let zero = builder.ins().iconst(types::I64, 0);
+            let is_empty = builder.ins().icmp(IntCC::Equal, bytes, zero);
+            let alloc_size = builder.ins().select(is_empty, lay.align, bytes);
+            let ptr = heap_alloc(builder, module, shared, alloc_size, lay.align)?;
+            let data = load_word(builder, src, 8);
+            emit_copy(builder, state, ptr, data, bytes)?;
+            let n = builder.ins().iconst(types::I64, 32);
+            emit_copy(builder, state, out, src, n)?;
+            store_word(builder, ptr, out, 8);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -2928,6 +2988,570 @@ fn refcount_bump(builder: &mut FunctionBuilder, state: &mut State, cell: Value) 
     builder.ins().jump(done_block, &[]);
     state.terminated = true;
     switch_block(builder, state, done_block);
+}
+
+
+// ---- canonical containers inline (batch 8b) ----
+//
+// ClVecDeque<T> / ClHashMap<K, V> (crates/ratchet/src/
+// canon.rs) repr(C) headers {cap, ptr, len, head|tomb}
+// (32/8). Ring/table algorithms mirror the typed types
+// exactly: power-of-two cap, head index ring, linear
+// probing from (hash | 2) & (cap - 1), stored hash word
+// 0 = empty, 1 = tombstone, else hash | 2, FxHash-style
+// ClHasher. Compiled hash/probe inline only for scalar
+// keys (int/bool/char, replicating the Hash write_*
+// sequence); other key types keep the stub shim, which
+// now operates on the canonical table through the typed
+// API, so tables stay interchangeable.
+
+fn heap_free(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    ptr: Value,
+    size: Value,
+    align: Value,
+) -> Result<(), String> {
+    let _ = call_extern(
+        builder,
+        module,
+        shared,
+        "__cl_free",
+        &[types::I64, types::I64, types::I64],
+        &[],
+        &[ptr, size, align],
+    )?;
+    Ok(())
+}
+
+/// Zeroed 32-byte container header with dangling ptr word.
+fn container_new_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    elem: &Ty,
+    out: Value,
+) -> Result<(), String> {
+    let align = align_of_ty(builder, shared, state, elem)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    store_word(builder, zero, out, 0);
+    store_word(builder, align, out, 8);
+    store_word(builder, zero, out, 16);
+    store_word(builder, zero, out, 24);
+    Ok(())
+}
+
+fn vd_grow_if_full(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+) -> Result<(), String> {
+    let len = load_word(builder, addr, 16);
+    let cap = load_word(builder, addr, 0);
+    let full = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+    let grow_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    builder.ins().brif(full, grow_block, &[], done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, grow_block);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let ealign = align_of_ty(builder, shared, state, elem)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let four = builder.ins().iconst(types::I64, 4);
+    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+    let doubled = builder.ins().iadd(cap, cap);
+    let new_cap = builder.ins().select(cap_zero, four, doubled);
+    let new_bytes = builder.ins().imul(new_cap, esize);
+    let one = builder.ins().iconst(types::I64, 1);
+    let bytes_zero = builder.ins().icmp(IntCC::Equal, new_bytes, zero);
+    let alloc_bytes = builder.ins().select(bytes_zero, one, new_bytes);
+    let new_ptr = heap_alloc(builder, module, shared, alloc_bytes, ealign)?;
+    // Copy live elements in ring order to the new buffer.
+    let old_ptr = load_word(builder, addr, 8);
+    let head = load_word(builder, addr, 24);
+    let mask = builder.ins().iadd_imm_s(cap, -1);
+    let idx_ty = Ty::Int(IntTy::usize());
+    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    store_word(builder, zero, idx_addr, 0);
+    let loop_b = new_block(builder, state);
+    let body_b = new_block(builder, state);
+    let after_b = new_block(builder, state);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, loop_b);
+    let idx = load_word(builder, idx_addr, 0);
+    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    builder.ins().brif(cond, body_b, &[], after_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body_b);
+    let ring = builder.ins().iadd(head, idx);
+    let ring = builder.ins().band(ring, mask);
+    let src_off = builder.ins().imul(ring, esize);
+    let src = builder.ins().iadd(old_ptr, src_off);
+    let dst_off = builder.ins().imul(idx, esize);
+    let dst = builder.ins().iadd(new_ptr, dst_off);
+    emit_copy(builder, state, dst, src, esize)?;
+    let idx1 = builder.ins().iadd_imm_s(idx, 1);
+    store_word(builder, idx1, idx_addr, 0);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, after_b);
+    // Free the old buffer when there was one.
+    let has_old = builder.ins().icmp(IntCC::NotEqual, cap, zero);
+    let free_b = new_block(builder, state);
+    let store_b = new_block(builder, state);
+    builder.ins().brif(has_old, free_b, &[], store_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, free_b);
+    let old_bytes = builder.ins().imul(cap, esize);
+    heap_free(builder, module, shared, old_ptr, old_bytes, ealign)?;
+    builder.ins().jump(store_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, store_b);
+    store_word(builder, new_cap, addr, 0);
+    store_word(builder, new_ptr, addr, 8);
+    store_word(builder, zero, addr, 24);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+    Ok(())
+}
+
+fn vd_push_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+    payload: Value,
+    front: bool,
+) -> Result<(), String> {
+    vd_grow_if_full(builder, module, shared, state, elem, addr)?;
+    let cap = load_word(builder, addr, 0);
+    let ptr = load_word(builder, addr, 8);
+    let len = load_word(builder, addr, 16);
+    let head = load_word(builder, addr, 24);
+    let mask = builder.ins().iadd_imm_s(cap, -1);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let ring = if front {
+        let h = builder.ins().iadd_imm_s(head, -1);
+        let h = builder.ins().band(h, mask);
+        store_word(builder, h, addr, 24);
+        h
+    } else {
+        let r = builder.ins().iadd(head, len);
+        builder.ins().band(r, mask)
+    };
+    let off = builder.ins().imul(ring, esize);
+    let dst = builder.ins().iadd(ptr, off);
+    emit_copy(builder, state, dst, payload, esize)?;
+    let len1 = builder.ins().iadd_imm_s(len, 1);
+    store_word(builder, len1, addr, 16);
+    Ok(())
+}
+
+/// Option<T> out: tag u32 at +0, payload at
+/// align_up(4, elem_align) (canonical ClOpt layout).
+fn opt_payload_off(builder: &mut FunctionBuilder, shared: &Shared, state: &State, elem: &Ty) -> Result<Value, String> {
+    let ealign = align_of_ty(builder, shared, state, elem)?;
+    let four = builder.ins().iconst(types::I64, 4);
+    let gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, ealign, four);
+    Ok(builder.ins().select(gt, ealign, four))
+}
+
+fn vd_pop_front_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+    out: Value,
+) -> Result<(), String> {
+    let len = load_word(builder, addr, 16);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let empty = builder.ins().icmp(IntCC::Equal, len, zero);
+    let none_b = new_block(builder, state);
+    let some_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().brif(empty, none_b, &[], some_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, none_b);
+    let tag0 = builder.ins().iconst(types::I32, 0);
+    builder.ins().store(MemFlagsData::trusted(), tag0, out, 0);
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, some_b);
+    let cap = load_word(builder, addr, 0);
+    let ptr = load_word(builder, addr, 8);
+    let head = load_word(builder, addr, 24);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let off = builder.ins().imul(head, esize);
+    let src = builder.ins().iadd(ptr, off);
+    let poff = opt_payload_off(builder, shared, state, elem)?;
+    let dst = builder.ins().iadd(out, poff);
+    emit_copy(builder, state, dst, src, esize)?;
+    let tag1 = builder.ins().iconst(types::I32, 1);
+    builder.ins().store(MemFlagsData::trusted(), tag1, out, 0);
+    let mask = builder.ins().iadd_imm_s(cap, -1);
+    let head1 = builder.ins().iadd_imm_s(head, 1);
+    let head1 = builder.ins().band(head1, mask);
+    store_word(builder, head1, addr, 24);
+    let len1 = builder.ins().iadd_imm_s(len, -1);
+    store_word(builder, len1, addr, 16);
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    Ok(())
+}
+
+/// Option<&T> out (front): payload is the element pointer.
+fn vd_front_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+    out: Value,
+) -> Result<(), String> {
+    let len = load_word(builder, addr, 16);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let empty = builder.ins().icmp(IntCC::Equal, len, zero);
+    let none_b = new_block(builder, state);
+    let some_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().brif(empty, none_b, &[], some_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, none_b);
+    let tag0 = builder.ins().iconst(types::I32, 0);
+    builder.ins().store(MemFlagsData::trusted(), tag0, out, 0);
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, some_b);
+    let ptr = load_word(builder, addr, 8);
+    let head = load_word(builder, addr, 24);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let off = builder.ins().imul(head, esize);
+    let elem_ptr = builder.ins().iadd(ptr, off);
+    store_word(builder, elem_ptr, out, 8);
+    let tag1 = builder.ins().iconst(types::I32, 1);
+    builder.ins().store(MemFlagsData::trusted(), tag1, out, 0);
+    let _ = shared;
+    let _ = state;
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    Ok(())
+}
+
+/// Scalar key hash replicating ClHasher + the std Hash
+/// write_* sequence for int/bool/char keys. None for
+/// other key types (shim fallback).
+fn scalar_key_hash(builder: &mut FunctionBuilder, key_ty: &Ty, key_ptr: Value) -> Option<Value> {
+    let word = match key_ty {
+        Ty::Bool => {
+            let v = builder.ins().load(types::I8, MemFlagsData::trusted(), key_ptr, 0);
+            builder.ins().uextend(types::I64, v)
+        }
+        Ty::Int(i) => {
+            let bits = i.bits;
+            if bits >= 64 {
+                builder.ins().load(types::I64, MemFlagsData::trusted(), key_ptr, 0)
+            } else {
+                let ty = match bits {
+                    8 => types::I8,
+                    16 => types::I16,
+                    _ => types::I32,
+                };
+                let v = builder.ins().load(ty, MemFlagsData::trusted(), key_ptr, 0);
+                if i.signed {
+                    builder.ins().sextend(types::I64, v)
+                } else {
+                    builder.ins().uextend(types::I64, v)
+                }
+            }
+        }
+        _ => return None,
+    };
+    // h = (0.rotate_left(5) ^ word) * SEED
+    let seed = builder.ins().iconst(types::I64, 0x517c_c1b7_2722_0a95u64 as i64);
+    Some(builder.ins().imul(word, seed))
+}
+
+fn scalar_key_eq(builder: &mut FunctionBuilder, key_ty: &Ty, a: Value, b: Value) -> Option<Value> {
+    let (ty, _bits) = match key_ty {
+        Ty::Bool => (types::I8, 8),
+        Ty::Int(i) => (
+            match i.bits {
+                8 => types::I8,
+                16 => types::I16,
+                32 => types::I32,
+                _ => types::I64,
+            },
+            i.bits,
+        ),
+        _ => return None,
+    };
+    let va = builder.ins().load(ty, MemFlagsData::trusted(), a, 0);
+    let vb = builder.ins().load(ty, MemFlagsData::trusted(), b, 0);
+    Some(builder.ins().icmp(IntCC::Equal, va, vb))
+}
+
+struct HmLayout {
+    stride: Value,
+    koff: Value,
+    voff: Value,
+    align: Value,
+}
+
+fn align_up_val(builder: &mut FunctionBuilder, x: Value, a: Value) -> Value {
+    let one = builder.ins().iconst(types::I64, 1);
+    let am1 = builder.ins().isub(a, one);
+    let y = builder.ins().iadd(x, am1);
+    let not_am1 = builder.ins().bnot(am1);
+    builder.ins().band(y, not_am1)
+}
+
+/// Entry slot layout: {hash u64, key, val} repr(C).
+fn hm_layout(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    key_ty: &Ty,
+    val_ty: &Ty,
+) -> Result<HmLayout, String> {
+    let ksize = size_of_ty(builder, shared, state, key_ty)?;
+    let kalign = align_of_ty(builder, shared, state, key_ty)?;
+    let vsize = size_of_ty(builder, shared, state, val_ty)?;
+    let valign = align_of_ty(builder, shared, state, val_ty)?;
+    let eight = builder.ins().iconst(types::I64, 8);
+    let koff = align_up_val(builder, eight, kalign);
+    let kend = builder.ins().iadd(koff, ksize);
+    let voff = align_up_val(builder, kend, valign);
+    let vend = builder.ins().iadd(voff, vsize);
+    let ka_gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, kalign, eight);
+    let align1 = builder.ins().select(ka_gt, kalign, eight);
+    let va_gt = builder.ins().icmp(IntCC::UnsignedGreaterThan, valign, align1);
+    let align = builder.ins().select(va_gt, valign, align1);
+    let stride = align_up_val(builder, vend, align);
+    Ok(HmLayout { stride, koff, voff, align })
+}
+
+/// Probe the table at `addr` (cap > 0) for a scalar key.
+/// Returns (found 0/1, slot address): the matching slot,
+/// or the first reusable (tombstone/empty) slot.
+fn hm_probe_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    key_ty: &Ty,
+    val_ty: &Ty,
+    addr: Value,
+    key_ptr: Value,
+    stored: Value,
+) -> Result<(Value, Value), String> {
+    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+    let cap = load_word(builder, addr, 0);
+    let ptr = load_word(builder, addr, 8);
+    let mask = builder.ins().iadd_imm_s(cap, -1);
+    let start = builder.ins().band(stored, mask);
+    let idx_ty = Ty::Int(IntTy::usize());
+    let i_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let reuse_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let found_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let slot_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let neg1 = builder.ins().iconst(types::I64, -1);
+    store_word(builder, start, i_addr, 0);
+    store_word(builder, neg1, reuse_addr, 0);
+    store_word(builder, zero, found_addr, 0);
+    let loop_b = new_block(builder, state);
+    let check_b = new_block(builder, state);
+    let tomb_b = new_block(builder, state);
+    let match_b = new_block(builder, state);
+    let next_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, loop_b);
+    let i = load_word(builder, i_addr, 0);
+    let off = builder.ins().imul(i, lay.stride);
+    let slot = builder.ins().iadd(ptr, off);
+    store_word(builder, slot, slot_addr, 0);
+    let h = load_word(builder, slot, 0);
+    let is_empty = builder.ins().icmp(IntCC::Equal, h, zero);
+    builder.ins().brif(is_empty, done_b, &[], check_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, check_b);
+    let one = builder.ins().iconst(types::I64, 1);
+    let is_tomb = builder.ins().icmp(IntCC::Equal, h, one);
+    builder.ins().brif(is_tomb, tomb_b, &[], match_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, tomb_b);
+    let reuse = load_word(builder, reuse_addr, 0);
+    let no_reuse = builder.ins().icmp(IntCC::Equal, reuse, neg1);
+    let reuse_slot = builder.ins().select(no_reuse, slot, reuse);
+    store_word(builder, reuse_slot, reuse_addr, 0);
+    builder.ins().jump(next_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, match_b);
+    let same_hash = builder.ins().icmp(IntCC::Equal, h, stored);
+    let key_at = builder.ins().iadd(slot, lay.koff);
+    let same_key = scalar_key_eq(builder, key_ty, key_at, key_ptr)
+        .ok_or("hashmap probe: non-scalar key")?;
+    let hit = builder.ins().band(same_hash, same_key);
+    let hit_b = new_block(builder, state);
+    builder.ins().brif(hit, hit_b, &[], next_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, hit_b);
+    store_word(builder, one, found_addr, 0);
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, next_b);
+    let i1 = builder.ins().iadd_imm_s(i, 1);
+    let i1 = builder.ins().band(i1, mask);
+    store_word(builder, i1, i_addr, 0);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    let found = load_word(builder, found_addr, 0);
+    let slot = load_word(builder, slot_addr, 0);
+    let reuse = load_word(builder, reuse_addr, 0);
+    let has_reuse = builder.ins().icmp(IntCC::NotEqual, reuse, neg1);
+    let not_found = builder.ins().icmp(IntCC::Equal, found, zero);
+    let use_reuse = builder.ins().band(has_reuse, not_found);
+    let result_slot = builder.ins().select(use_reuse, reuse, slot);
+    Ok((found, result_slot))
+}
+
+/// Grow/rehash when (len + tomb + 1) * 2 > cap, mirroring
+/// ClHashMap::grow_for_insert.
+fn hm_grow_for_insert(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    key_ty: &Ty,
+    val_ty: &Ty,
+    addr: Value,
+) -> Result<(), String> {
+    let cap = load_word(builder, addr, 0);
+    let len = load_word(builder, addr, 16);
+    let tomb = load_word(builder, addr, 24);
+    let used1 = builder.ins().iadd(len, tomb);
+    let used1 = builder.ins().iadd_imm_s(used1, 1);
+    let used2 = builder.ins().iadd(used1, used1);
+    let need = builder.ins().icmp(IntCC::UnsignedGreaterThan, used2, cap);
+    let grow_b = new_block(builder, state);
+    let done_b = new_block(builder, state);
+    builder.ins().brif(need, grow_b, &[], done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, grow_b);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let eight = builder.ins().iconst(types::I64, 8);
+    let len1 = builder.ins().iadd_imm_s(len, 1);
+    let len2 = builder.ins().iadd(len1, len1);
+    let must_double = builder.ins().icmp(IntCC::UnsignedGreaterThan, len2, cap);
+    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+    let doubled = builder.ins().iadd(cap, cap);
+    let grown = builder.ins().select(cap_zero, eight, doubled);
+    let new_cap = builder.ins().select(must_double, grown, cap);
+    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+    let new_bytes = builder.ins().imul(new_cap, lay.stride);
+    let new_ptr = heap_alloc(builder, module, shared, new_bytes, lay.align)?;
+    emit_zero(builder, state, new_ptr, new_bytes)?;
+    let old_ptr = load_word(builder, addr, 8);
+    // Install the new table first (len unchanged), then
+    // move live entries by probing it.
+    store_word(builder, new_cap, addr, 0);
+    store_word(builder, new_ptr, addr, 8);
+    store_word(builder, zero, addr, 24);
+    let idx_ty = Ty::Int(IntTy::usize());
+    let i_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    store_word(builder, zero, i_addr, 0);
+    let loop_b = new_block(builder, state);
+    let body_b = new_block(builder, state);
+    let next_b = new_block(builder, state);
+    let after_b = new_block(builder, state);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, loop_b);
+    let i = load_word(builder, i_addr, 0);
+    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, i, cap);
+    builder.ins().brif(cond, body_b, &[], after_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body_b);
+    let off = builder.ins().imul(i, lay.stride);
+    let slot = builder.ins().iadd(old_ptr, off);
+    let h = load_word(builder, slot, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let live = builder.ins().icmp(IntCC::UnsignedGreaterThan, h, one);
+    let move_b = new_block(builder, state);
+    builder.ins().brif(live, move_b, &[], next_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, move_b);
+    let key_at = builder.ins().iadd(slot, lay.koff);
+    let (_found, dst) = hm_probe_inline(builder, shared, state, key_ty, val_ty, addr, key_at, h)?;
+    emit_copy(builder, state, dst, slot, lay.stride)?;
+    builder.ins().jump(next_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, next_b);
+    let i = load_word(builder, i_addr, 0);
+    let i1 = builder.ins().iadd_imm_s(i, 1);
+    store_word(builder, i1, i_addr, 0);
+    builder.ins().jump(loop_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, after_b);
+    let has_old = builder.ins().icmp(IntCC::NotEqual, cap, zero);
+    let free_b = new_block(builder, state);
+    builder.ins().brif(has_old, free_b, &[], done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, free_b);
+    let old_bytes = builder.ins().imul(cap, lay.stride);
+    heap_free(builder, module, shared, old_ptr, old_bytes, lay.align)?;
+    builder.ins().jump(done_b, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_b);
+    Ok(())
+}
+
+/// Insert into a probed vacant slot: writes hash/key/val,
+/// fixes len/tomb. `slot` from hm_probe_inline after grow.
+fn hm_write_slot(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &mut State,
+    key_ty: &Ty,
+    val_ty: &Ty,
+    addr: Value,
+    slot: Value,
+    stored: Value,
+    key_ptr: Value,
+    val_ptr: Value,
+) -> Result<(), String> {
+    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+    let h = load_word(builder, slot, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let was_tomb = builder.ins().icmp(IntCC::Equal, h, one);
+    let tomb = load_word(builder, addr, 24);
+    let tomb1 = builder.ins().isub(tomb, one);
+    let new_tomb = builder.ins().select(was_tomb, tomb1, tomb);
+    store_word(builder, new_tomb, addr, 24);
+    store_word(builder, stored, slot, 0);
+    let ksize = size_of_ty(builder, shared, state, key_ty)?;
+    let key_at = builder.ins().iadd(slot, lay.koff);
+    emit_copy(builder, state, key_at, key_ptr, ksize)?;
+    let vsize = size_of_ty(builder, shared, state, val_ty)?;
+    let val_at = builder.ins().iadd(slot, lay.voff);
+    emit_copy(builder, state, val_at, val_ptr, vsize)?;
+    let len = load_word(builder, addr, 16);
+    let len1 = builder.ins().iadd_imm_s(len, 1);
+    store_word(builder, len1, addr, 16);
+    Ok(())
 }
 
 /// Materialize a `&'static str` fat pair {ptr, len} for a
@@ -8393,14 +9017,13 @@ fn lower_call(
                         return Ok(Val { ty: box_ty, kind: ValKind::Addr(out_addr) });
                     }
                     "HashMap" => {
-                        let Some(Ty::HashMap(_, _)) = expected else {
+                        let Some(Ty::HashMap(k, _)) = expected else {
                             return Err("HashMap::new needs an expected HashMap type".to_string());
                         };
+                        let k = (**k).clone();
                         let ty = expected.unwrap().clone();
                         let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                        request_std_shim(shared, "hashmap_new", &ty);
-                        let fname = format!("__cl_hashmap_new_{}", ty.key());
-                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        container_new_inline(builder, shared, state, &k, out_addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                     "Vec" => {
@@ -8414,14 +9037,13 @@ fn lower_call(
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                     "VecDeque" => {
-                        let Some(Ty::VecDeque(_)) = expected else {
+                        let Some(Ty::VecDeque(elem)) = expected else {
                             return Err("VecDeque::new needs an expected VecDeque type".to_string());
                         };
+                        let elem = (**elem).clone();
                         let ty = expected.unwrap().clone();
                         let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                        request_std_shim(shared, "vecdeque_new", &ty);
-                        let fname = format!("__cl_vecdeque_new_{}", ty.key());
-                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        container_new_inline(builder, shared, state, &elem, out_addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                     "Sim" => {
@@ -9481,17 +10103,78 @@ fn lower_method_call(
                 let faddr = builder.ins().func_addr(types::I64, local);
                 let out_ty = Ty::RefMut(Box::new((*v).clone()));
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                request_std_shim(shared, "hashmap_entry_or_insert_with", &map_val.ty);
-                let fname = format!("__cl_hashmap_entry_or_insert_with_{}", map_val.ty.key());
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64, types::I64, types::I64, types::I64, types::I64],
-                    &[],
-                    &[map_addr, key_ptr, faddr, ctx_addr, out_addr],
-                )?;
+                if let Some(hash) = scalar_key_hash(builder, &k, key_ptr) {
+                    // Inline entry (batch 8b): probe, grow +
+                    // probe + init closure on vacant.
+                    let stored = builder.ins().bor_imm_s(hash, 2);
+                    let cap = load_word(builder, map_addr, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+                    let idx_ty = Ty::Int(IntTy::usize());
+                    let found_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    let slot_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    store_word(builder, zero, found_addr, 0);
+                    store_word(builder, zero, slot_addr, 0);
+                    let probe_b = new_block(builder, state);
+                    let have_b = new_block(builder, state);
+                    builder.ins().brif(cap_zero, have_b, &[], probe_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, probe_b);
+                    let (found, slot) = hm_probe_inline(
+                        builder, shared, state, &k, &v, map_addr, key_ptr, stored,
+                    )?;
+                    store_word(builder, found, found_addr, 0);
+                    store_word(builder, slot, slot_addr, 0);
+                    builder.ins().jump(have_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, have_b);
+                    let found = load_word(builder, found_addr, 0);
+                    let is_found = builder.ins().icmp(IntCC::NotEqual, found, zero);
+                    let occupied_b = new_block(builder, state);
+                    let vacant_b = new_block(builder, state);
+                    let done_b = new_block(builder, state);
+                    builder.ins().brif(is_found, occupied_b, &[], vacant_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, occupied_b);
+                    let slot = load_word(builder, slot_addr, 0);
+                    let lay = hm_layout(builder, shared, state, &k, &v)?;
+                    let val_at = builder.ins().iadd(slot, lay.voff);
+                    store_word(builder, val_at, out_addr, 0);
+                    builder.ins().jump(done_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, vacant_b);
+                    hm_grow_for_insert(builder, module, shared, state, &k, &v, map_addr)?;
+                    let (_f, slot) = hm_probe_inline(
+                        builder, shared, state, &k, &v, map_addr, key_ptr, stored,
+                    )?;
+                    let tmp_addr = alloc_local(builder, state, &v, shared.model)?;
+                    let sig = sysv_sig(&[types::I64, types::I64], &[types::I32]);
+                    let sig_ref = builder.import_signature(sig);
+                    let call = builder.ins().call_indirect(sig_ref, faddr, &[ctx_addr, tmp_addr]);
+                    let fault = builder.inst_results(call)[0];
+                    emit_dynamic_fault(builder, state, fault);
+                    hm_write_slot(
+                        builder, shared, state, &k, &v, map_addr, slot, stored, key_ptr, tmp_addr,
+                    )?;
+                    let lay = hm_layout(builder, shared, state, &k, &v)?;
+                    let val_at = builder.ins().iadd(slot, lay.voff);
+                    store_word(builder, val_at, out_addr, 0);
+                    builder.ins().jump(done_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, done_b);
+                } else {
+                    request_std_shim(shared, "hashmap_entry_or_insert_with", &map_val.ty);
+                    let fname = format!("__cl_hashmap_entry_or_insert_with_{}", map_val.ty.key());
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64, types::I64, types::I64],
+                        &[],
+                        &[map_addr, key_ptr, faddr, ctx_addr, out_addr],
+                    )?;
+                }
                 let ptr = builder
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), out_addr, 0);
@@ -10869,26 +11552,26 @@ fn lower_method_call(
         },
         Ty::VecDeque(elem) => match method.as_str() {
             "clear" => {
-                let key = recv_ty.key();
-                request_std_shim(shared, "vecdeque_clear", &recv_ty);
-                let fname = format!("__cl_vecdeque_clear_{key}");
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[recv_addr])?;
+                if ty_is_plain_data(elem, &shared.model, 0) {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    store_word(builder, zero, recv_addr, 16);
+                    store_word(builder, zero, recv_addr, 24);
+                } else {
+                    let key = recv_ty.key();
+                    request_std_shim(shared, "vecdeque_clear", &recv_ty);
+                    let fname = format!("__cl_vecdeque_clear_{key}");
+                    let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[recv_addr])?;
+                }
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             "len" => {
-                let key = recv_ty.key();
-                request_std_shim(shared, "vecdeque_len", &recv_ty);
-                let fname = format!("__cl_vecdeque_len_{key}");
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I64], &[recv_addr])?;
-                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+                let len = load_word(builder, recv_addr, 16);
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(len) })
             }
             "is_empty" => {
-                let key = recv_ty.key();
-                request_std_shim(shared, "vecdeque_len", &recv_ty);
-                let fname = format!("__cl_vecdeque_len_{key}");
-                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I64], &[recv_addr])?;
+                let len = load_word(builder, recv_addr, 16);
                 let zero = builder.ins().iconst(types::I64, 0);
-                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                let b = builder.ins().icmp(IntCC::Equal, len, zero);
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "push_back" | "push_front" => {
@@ -10897,29 +11580,19 @@ fn lower_method_call(
                 }
                 let av = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                 let ap = val_ptr(builder, module, shared, state, &av)?;
-                let key = recv_ty.key();
-                let kind = if method == "push_back" { "vecdeque_push_back" } else { "vecdeque_push_front" };
-                request_std_shim(shared, kind, &recv_ty);
-                let fname = format!("__cl_{kind}_{key}");
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, ap])?;
+                vd_push_inline(builder, module, shared, state, elem, recv_addr, ap, method == "push_front")?;
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             "pop_front" => {
                 let out_ty = Ty::Option(elem.clone());
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                let key = recv_ty.key();
-                request_std_shim(shared, "vecdeque_pop_front", &recv_ty);
-                let fname = format!("__cl_vecdeque_pop_front_{key}");
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                vd_pop_front_inline(builder, shared, state, elem, recv_addr, out_addr)?;
                 Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             "front" => {
                 let out_ty = Ty::Option(Box::new(Ty::Ref(elem.clone())));
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                let key = recv_ty.key();
-                request_std_shim(shared, "vecdeque_front", &recv_ty);
-                let fname = format!("__cl_vecdeque_front_{key}");
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                vd_front_inline(builder, shared, state, elem, recv_addr, out_addr)?;
                 Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             _ => Err(format!("unsupported VecDeque method `{method}`")),
@@ -10931,8 +11604,8 @@ fn lower_method_call(
                 }
                 let arg = lower_expr(builder, module, shared, state, &m.args[0], None)?;
                 // `get(&k)`: the reference value's address is
-                // the key address the shim reads. A bare key
-                // value is materialized instead (arg_ptr, so a
+                // the key address. A bare key value is
+                // materialized instead (arg_ptr, so a
                 // reference-typed key is stored as a pointer,
                 // not read through).
                 let key_ptr = match (&arg.ty, &arg.kind) {
@@ -10943,55 +11616,133 @@ fn lower_method_call(
                     }
                     _ => arg_ptr(builder, module, shared, state, &arg)?,
                 };
-                let _ = key_ty;
-                request_std_shim(shared, &format!("hashmap_{method}"), &recv_ty);
-                let fname = format!("__cl_hashmap_{method}_{}", recv_ty.key());
-                match method.as_str() {
-                    "contains_key" => {
-                        let res = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64, types::I64],
-                            &[types::I32],
-                            &[recv_addr, key_ptr],
-                        )?;
-                        let b = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
-                        Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                if let Some(hash) = scalar_key_hash(builder, key_ty, key_ptr) {
+                    // Inline probe (batch 8b); cap 0 = absent.
+                    let stored = builder.ins().bor_imm_s(hash, 2);
+                    let cap = load_word(builder, recv_addr, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+                    let idx_ty = Ty::Int(IntTy::usize());
+                    let found_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    let slot_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    store_word(builder, zero, found_addr, 0);
+                    store_word(builder, zero, slot_addr, 0);
+                    let probe_b = new_block(builder, state);
+                    let have_b = new_block(builder, state);
+                    builder.ins().brif(cap_zero, have_b, &[], probe_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, probe_b);
+                    let (found, slot) = hm_probe_inline(
+                        builder, shared, state, key_ty, val_ty, recv_addr, key_ptr, stored,
+                    )?;
+                    store_word(builder, found, found_addr, 0);
+                    store_word(builder, slot, slot_addr, 0);
+                    builder.ins().jump(have_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, have_b);
+                    let found = load_word(builder, found_addr, 0);
+                    let slot = load_word(builder, slot_addr, 0);
+                    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+                    match method.as_str() {
+                        "contains_key" => {
+                            let b = builder.ins().icmp(IntCC::NotEqual, found, zero);
+                            Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                        }
+                        "get" | "get_mut" => {
+                            let out_ty = Ty::Option(Box::new(if method == "get" {
+                                Ty::Ref(val_ty.clone())
+                            } else {
+                                Ty::RefMut(val_ty.clone())
+                            }));
+                            let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                            let val_at = builder.ins().iadd(slot, lay.voff);
+                            store_word(builder, val_at, out_addr, 8);
+                            let tag = builder.ins().ireduce(types::I32, found);
+                            builder.ins().store(MemFlagsData::trusted(), tag, out_addr, 0);
+                            Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                        }
+                        _ => {
+                            // remove -> Option<V>; tombstone the
+                            // slot when present. Key drop glue
+                            // not run (scalar key).
+                            let out_ty = Ty::Option(val_ty.clone());
+                            let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                            let val_at = builder.ins().iadd(slot, lay.voff);
+                            let poff = opt_payload_off(builder, shared, state, val_ty)?;
+                            let dst = builder.ins().iadd(out_addr, poff);
+                            let vsize = size_of_ty(builder, shared, state, val_ty)?;
+                            let is_found = builder.ins().icmp(IntCC::NotEqual, found, zero);
+                            let copy_b = new_block(builder, state);
+                            let done_b = new_block(builder, state);
+                            builder.ins().brif(is_found, copy_b, &[], done_b, &[]);
+                            state.terminated = true;
+                            switch_block(builder, state, copy_b);
+                            emit_copy(builder, state, dst, val_at, vsize)?;
+                            let one = builder.ins().iconst(types::I64, 1);
+                            store_word(builder, one, slot, 0);
+                            let len = load_word(builder, recv_addr, 16);
+                            let len1 = builder.ins().iadd_imm_s(len, -1);
+                            store_word(builder, len1, recv_addr, 16);
+                            let tomb = load_word(builder, recv_addr, 24);
+                            let tomb1 = builder.ins().iadd_imm_s(tomb, 1);
+                            store_word(builder, tomb1, recv_addr, 24);
+                            builder.ins().jump(done_b, &[]);
+                            state.terminated = true;
+                            switch_block(builder, state, done_b);
+                            let tag = builder.ins().ireduce(types::I32, found);
+                            builder.ins().store(MemFlagsData::trusted(), tag, out_addr, 0);
+                            Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                        }
                     }
-                    "get" | "get_mut" => {
-                        let out_ty = Ty::Option(Box::new(if method == "get" {
-                            Ty::Ref(val_ty.clone())
-                        } else {
-                            Ty::RefMut(val_ty.clone())
-                        }));
-                        let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                        let _ = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64, types::I64, types::I64],
-                            &[],
-                            &[recv_addr, key_ptr, out_addr],
-                        )?;
-                        Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
-                    }
-                    _ => {
-                        // remove -> Option<V>
-                        let out_ty = Ty::Option(val_ty.clone());
-                        let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                        let _ = call_extern(
-                            builder,
-                            module,
-                            shared,
-                            &fname,
-                            &[types::I64, types::I64, types::I64],
-                            &[],
-                            &[recv_addr, key_ptr, out_addr],
-                        )?;
-                        Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                } else {
+                    request_std_shim(shared, &format!("hashmap_{method}"), &recv_ty);
+                    let fname = format!("__cl_hashmap_{method}_{}", recv_ty.key());
+                    match method.as_str() {
+                        "contains_key" => {
+                            let res = call_extern(
+                                builder,
+                                module,
+                                shared,
+                                &fname,
+                                &[types::I64, types::I64],
+                                &[types::I32],
+                                &[recv_addr, key_ptr],
+                            )?;
+                            let b = builder.ins().icmp_imm_s(IntCC::NotEqual, res[0], 0);
+                            Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                        }
+                        "get" | "get_mut" => {
+                            let out_ty = Ty::Option(Box::new(if method == "get" {
+                                Ty::Ref(val_ty.clone())
+                            } else {
+                                Ty::RefMut(val_ty.clone())
+                            }));
+                            let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                            let _ = call_extern(
+                                builder,
+                                module,
+                                shared,
+                                &fname,
+                                &[types::I64, types::I64, types::I64],
+                                &[],
+                                &[recv_addr, key_ptr, out_addr],
+                            )?;
+                            Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                        }
+                        _ => {
+                            let out_ty = Ty::Option(val_ty.clone());
+                            let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                            let _ = call_extern(
+                                builder,
+                                module,
+                                shared,
+                                &fname,
+                                &[types::I64, types::I64, types::I64],
+                                &[],
+                                &[recv_addr, key_ptr, out_addr],
+                            )?;
+                            Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                        }
                     }
                 }
             }
@@ -11001,61 +11752,142 @@ fn lower_method_call(
                 }
                 let kv = lower_expr(builder, module, shared, state, &m.args[0], Some(key_ty))?;
                 let kv = coerce_val_state(builder, module, shared, state, &kv, key_ty)?;
-                // arg_ptr: the shim ptr::reads the key/value, so
-                // a reference-typed key/value must be stored as
-                // a pointer in a slot, not passed as the pointee.
                 let kptr = arg_ptr(builder, module, shared, state, &kv)?;
                 let vv = lower_expr(builder, module, shared, state, &m.args[1], Some(val_ty))?;
                 let vv = coerce_val_state(builder, module, shared, state, &vv, val_ty)?;
                 let vptr = arg_ptr(builder, module, shared, state, &vv)?;
-                request_std_shim(shared, "hashmap_insert", &recv_ty);
                 let out_ty = Ty::Option(val_ty.clone());
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &format!("__cl_hashmap_insert_{}", recv_ty.key()),
-                    &[types::I64, types::I64, types::I64, types::I64],
-                    &[],
-                    &[recv_addr, kptr, vptr, out_addr],
-                )?;
+                if let Some(hash) = scalar_key_hash(builder, key_ty, kptr) {
+                    let stored = builder.ins().bor_imm_s(hash, 2);
+                    let cap = load_word(builder, recv_addr, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+                    let idx_ty = Ty::Int(IntTy::usize());
+                    let found_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    let slot_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    store_word(builder, zero, found_addr, 0);
+                    store_word(builder, zero, slot_addr, 0);
+                    let probe_b = new_block(builder, state);
+                    let have_b = new_block(builder, state);
+                    builder.ins().brif(cap_zero, have_b, &[], probe_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, probe_b);
+                    let (found, slot) = hm_probe_inline(
+                        builder, shared, state, key_ty, val_ty, recv_addr, kptr, stored,
+                    )?;
+                    store_word(builder, found, found_addr, 0);
+                    store_word(builder, slot, slot_addr, 0);
+                    builder.ins().jump(have_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, have_b);
+                    let found = load_word(builder, found_addr, 0);
+                    let is_found = builder.ins().icmp(IntCC::NotEqual, found, zero);
+                    let replace_b = new_block(builder, state);
+                    let insert_b = new_block(builder, state);
+                    let done_b = new_block(builder, state);
+                    builder.ins().brif(is_found, replace_b, &[], insert_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, replace_b);
+                    let slot = load_word(builder, slot_addr, 0);
+                    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+                    let val_at = builder.ins().iadd(slot, lay.voff);
+                    let poff = opt_payload_off(builder, shared, state, val_ty)?;
+                    let dst = builder.ins().iadd(out_addr, poff);
+                    let vsize = size_of_ty(builder, shared, state, val_ty)?;
+                    emit_copy(builder, state, dst, val_at, vsize)?;
+                    emit_copy(builder, state, val_at, vptr, vsize)?;
+                    let tag1 = builder.ins().iconst(types::I32, 1);
+                    builder.ins().store(MemFlagsData::trusted(), tag1, out_addr, 0);
+                    builder.ins().jump(done_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, insert_b);
+                    hm_grow_for_insert(builder, module, shared, state, key_ty, val_ty, recv_addr)?;
+                    let (_f, slot) = hm_probe_inline(
+                        builder, shared, state, key_ty, val_ty, recv_addr, kptr, stored,
+                    )?;
+                    hm_write_slot(
+                        builder, shared, state, key_ty, val_ty, recv_addr, slot, stored, kptr, vptr,
+                    )?;
+                    let tag0 = builder.ins().iconst(types::I32, 0);
+                    builder.ins().store(MemFlagsData::trusted(), tag0, out_addr, 0);
+                    builder.ins().jump(done_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, done_b);
+                } else {
+                    request_std_shim(shared, "hashmap_insert", &recv_ty);
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &format!("__cl_hashmap_insert_{}", recv_ty.key()),
+                        &[types::I64, types::I64, types::I64, types::I64],
+                        &[],
+                        &[recv_addr, kptr, vptr, out_addr],
+                    )?;
+                }
                 Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             "len" | "is_empty" => {
-                request_std_shim(shared, "hashmap_len", &recv_ty);
-                let fname = format!("__cl_hashmap_len_{}", recv_ty.key());
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
+                let len = load_word(builder, recv_addr, 16);
                 if method == "len" {
                     Ok(Val {
                         ty: Ty::Int(IntTy::usize()),
-                        kind: ValKind::Scalar(res[0]),
+                        kind: ValKind::Scalar(len),
                     })
                 } else {
-                    let b = builder.ins().icmp_imm_s(IntCC::Equal, res[0], 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let b = builder.ins().icmp(IntCC::Equal, len, zero);
                     Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
                 }
             }
             "clear" => {
-                request_std_shim(shared, "hashmap_clear", &recv_ty);
-                let fname = format!("__cl_hashmap_clear_{}", recv_ty.key());
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[],
-                    &[recv_addr],
-                )?;
+                if ty_is_plain_data(key_ty, &shared.model, 0)
+                    && ty_is_plain_data(val_ty, &shared.model, 0)
+                {
+                    // Zero every slot hash word (typed clear
+                    // keeps cap); drop glue not run.
+                    let cap = load_word(builder, recv_addr, 0);
+                    let ptr = load_word(builder, recv_addr, 8);
+                    let lay = hm_layout(builder, shared, state, key_ty, val_ty)?;
+                    let idx_ty = Ty::Int(IntTy::usize());
+                    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    store_word(builder, zero, idx_addr, 0);
+                    let loop_b = new_block(builder, state);
+                    let body_b = new_block(builder, state);
+                    let done_b = new_block(builder, state);
+                    builder.ins().jump(loop_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, loop_b);
+                    let idx = load_word(builder, idx_addr, 0);
+                    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, cap);
+                    builder.ins().brif(cond, body_b, &[], done_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, body_b);
+                    let off = builder.ins().imul(idx, lay.stride);
+                    let slot = builder.ins().iadd(ptr, off);
+                    store_word(builder, zero, slot, 0);
+                    let idx1 = builder.ins().iadd_imm_s(idx, 1);
+                    store_word(builder, idx1, idx_addr, 0);
+                    builder.ins().jump(loop_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, done_b);
+                    store_word(builder, zero, recv_addr, 16);
+                    store_word(builder, zero, recv_addr, 24);
+                } else {
+                    request_std_shim(shared, "hashmap_clear", &recv_ty);
+                    let fname = format!("__cl_hashmap_clear_{}", recv_ty.key());
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[],
+                        &[recv_addr],
+                    )?;
+                }
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             _ => Err(format!("unsupported HashMap method `{method}`")),
@@ -15634,7 +16466,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "51";
+pub(crate) const CACHE_VERSION: &str = "52";
 
 
 

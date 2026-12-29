@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "45";
+const STUB_MODULE_CACHE_VERSION: &str = "46";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2710,6 +2710,8 @@ impl syn::visit_mut::VisitMut for CanonTypeRewrite {
                     let (name, arity) = match seg.ident.to_string().as_str() {
                         "Option" => ("ClOpt", 1),
                         "Result" => ("ClRes", 2),
+                        "VecDeque" => ("ClVecDeque", 1),
+                        "HashMap" => ("ClHashMap", 2),
                         _ => return None,
                     };
                     let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
@@ -2796,6 +2798,33 @@ impl syn::visit_mut::VisitMut for CanonExprRewrite {
                     proc_macro2::Span::call_site(),
                 );
                 *expr = syn::parse_quote!(::ratchet::#name(#(#elems),*));
+            }
+            // `VecDeque::new()` / `HashMap::default()` (any
+            // prefix path) -> canonical container (batch 8b).
+            syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() >= 2 => {
+                let n = p.path.segments.len();
+                let canon = match p.path.segments[n - 2].ident.to_string().as_str() {
+                    "VecDeque" => Some("ClVecDeque"),
+                    "HashMap" => Some("ClHashMap"),
+                    _ => None,
+                };
+                match canon {
+                    Some(name) => {
+                        let mut args = p.path.segments[n - 2].arguments.clone();
+                        if let syn::PathArguments::AngleBracketed(ab) = &mut args {
+                            for a in &mut ab.args {
+                                if let syn::GenericArgument::Type(t) = a {
+                                    rewrite_canon_type(t);
+                                }
+                            }
+                        }
+                        let last = p.path.segments[n - 1].clone();
+                        let ident =
+                            syn::Ident::new(name, proc_macro2::Span::call_site());
+                        *expr = syn::parse_quote!(::ratchet::#ident #args :: #last);
+                    }
+                    None => syn::visit_mut::visit_expr_mut(self, expr),
+                }
             }
             _ => syn::visit_mut::visit_expr_mut(self, expr),
         }
@@ -3304,12 +3333,13 @@ fn rewrite_canon_attr_default(attr: &mut syn::Attribute) {
 fn ty_needs_conv(ty: &Ty) -> bool {
     match ty {
         Ty::Option(_) | Ty::Result(_, _) | Ty::Tuple(_) => true,
+        // Canonical containers (batch 8b) always convert at
+        // a std boundary, even with plain elements.
+        Ty::VecDeque(_) | Ty::HashMap(_, _) => true,
         Ty::Array(e, _)
         | Ty::Vec(e)
-        | Ty::VecDeque(e)
         | Ty::Box(e)
         | Ty::Slice(e) => ty_needs_conv(e),
-        Ty::HashMap(k, v) => ty_needs_conv(k) || ty_needs_conv(v),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
             ty_needs_conv(a) || ty_needs_conv(r)
         }
@@ -5711,7 +5741,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
         match kind {
             "hashmap_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::default()); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, <{rty}>::default()); }}\n}}\n\n"
                 ));
             }
             "hashmap_get" => {
@@ -5801,7 +5831,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
             }
             "vecdeque_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::VecDeque::new()); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, <{rty}>::new()); }}\n}}\n\n"
                 ));
             }
             "vecdeque_push_back" | "vecdeque_push_front" => {
@@ -5938,7 +5968,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 34;
+const STUB_SIGNATURE_VERSION: u64 = 35;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -8390,7 +8420,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 57;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 58;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
