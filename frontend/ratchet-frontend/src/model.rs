@@ -2335,6 +2335,50 @@ fn set_module_map(module_maps: &FastMap<Vec<String>, std::rc::Rc<FastMap<String,
     crate::types::set_name_map(map);
 }
 
+/// Name map for a free helper's module, mirroring codegen's
+/// merged_name_map: a `pure` submodule sees its parent
+/// module's names overlaid with its own imports (which win).
+/// Helper signatures must resolve in this map — without it a
+/// duplicate-named type imported by the pure module (Nova
+/// `cl::types::TranslateReq`, also defined in
+/// `cl::dtlb_probe`) resolved to `Ty::Opaque` and every
+/// field access in the body fell back. Foreign
+/// ratchet-stdlib helpers get an empty map.
+fn set_helper_module_map(
+    module_maps: &FastMap<Vec<String>, std::rc::Rc<FastMap<String, String>>>,
+    module: Option<&str>,
+) {
+    let path: Vec<String> = match module {
+        None => Vec::new(),
+        Some(m) if m.starts_with("ratchet_stdlib") => {
+            crate::types::set_name_map(std::rc::Rc::new(FastMap::default()));
+            return;
+        }
+        Some(m) => m
+            .trim_start_matches("crate::")
+            .split("::")
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_string())
+            .collect(),
+    };
+    if path.last().map(|x| x.as_str()) != Some("pure") {
+        set_module_map(module_maps, &path);
+        return;
+    }
+    let mut merged: FastMap<String, String> = FastMap::default();
+    if let Some(parent) = module_maps.get(&path[..path.len() - 1]) {
+        for (k, v) in parent.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(own) = module_maps.get(&path) {
+        for (k, v) in own.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    crate::types::set_name_map(std::rc::Rc::new(merged));
+}
+
 /// Full parse (no fragment cache, bodies present) but with
 /// the instantiation-collection cache in `cache_dir`: the
 /// signature-miss stub render re-parses fully, and collect
@@ -4690,6 +4734,7 @@ fn parse_model_inner(
     let mut helper_fns: BTreeMap<String, HelperDef> = BTreeMap::new();
     let mut helper_overloads: BTreeMap<String, Vec<HelperDef>> = BTreeMap::new();
     for (module, f) in &raw_helpers {
+        set_helper_module_map(&module_maps, module.as_deref());
         let name = f.sig.ident.to_string();
         let (tps, cps) = generic_params(&f.sig.generics);
         let tp_set: FastSet<String> = tps.iter().cloned().collect();
@@ -4849,6 +4894,9 @@ fn parse_model_inner(
         if !itps.is_empty() || !icps.is_empty() {
             continue;
         }
+        if let Some(p) = item_paths.get(&tname) {
+            set_module_map(&module_maps, p);
+        }
         for ii in &imp.items {
             let syn::ImplItem::Fn(f) = ii else {
                 continue;
@@ -4911,6 +4959,9 @@ fn parse_model_inner(
         let Some(tname) = type_name(&imp.self_ty) else {
             continue;
         };
+        if let Some(p) = item_paths.get(&tname) {
+            set_module_map(&module_maps, p);
+        }
         let tp_set: FastSet<String> = generic_params(&imp.generics).0.into_iter().collect();
         let cp_set: FastSet<String> = generic_params(&imp.generics).1.into_iter().collect();
         for ii in &imp.items {

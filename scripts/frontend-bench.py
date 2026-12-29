@@ -245,6 +245,45 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], generic_out, env)
             print(f"verify generic-method: objects+cargo test ok ({dt:.3f}s)")
 
+            # Pure-duplicate fixture: a #[cl_pure] module
+            # importing a duplicate-named struct (Nova
+            # cl::types::TranslateReq) must resolve helper
+            # signatures in the pure module's name map, not
+            # to an opaque type. Helper objects must exist.
+            pure_dup_out = tmp / "pure-dup"
+            pure_dup_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/pure_dup.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(pure_dup_fixture), str(pure_dup_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_helper___cl_helper_pure_eff_1.o",
+                "model_helper___cl_helper_pure_build_2.o",
+            ):
+                if not (pure_dup_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: pure-dup object {obj} missing "
+                        "(pure helper fell back on opaque duplicate type)"
+                    )
+            (pure_dup_out / "tests").mkdir(exist_ok=True)
+            (pure_dup_out / "tests" / "pure_dup.rs").write_text(
+                """
+use retire_m0::ProbeCL;
+#[test]
+fn pure_dup_probe() {
+    let mut c = ProbeCL::cl_new();
+    // build(tag, 3) sets mprv/mpp=0, so eff == 0.
+    assert_eq!(c.probe(7), 7);
+    assert_eq!(c.probe(5), 12);
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q"], pure_dup_out, env)
+            print(f"verify pure-dup: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over
