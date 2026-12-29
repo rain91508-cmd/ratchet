@@ -269,6 +269,12 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
         "bind: rebinding a tapped caller interface; drop the TapReceiver first \
          (a tap's event stream must never be silently retargeted)"
     );
+    // Raw entry (batch 9a): bound flag, target ids,
+    // generation, typed adapter trampolines. The stub
+    // bind shim replaces the adapters with frontend
+    // trampolines via `__cl_install_raw`.
+    inner.__cl_raw_bind(comp.sim, comp.id, m.index);
+    inner.raw.instance = comp.__cl_raw_ptr() as u64;
     inner.target = Some(Target {
         sim: comp.sim,
         comp: comp.id,
@@ -280,6 +286,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.declared = declared;
     inner.contract = contract;
     inner.trace_meta = Some(m.trace_meta);
+    caller.epoch = inner.raw.epoch;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -554,6 +561,15 @@ pub struct ExternalId {
     idx: usize,
 }
 
+/// One dual-registered raw descriptor (batch 9c).
+struct RawCompRecord {
+    comp: usize,
+    /// Instance pointer for tick-over-tables (9f).
+    #[allow(dead_code)]
+    instance: u64,
+    desc: &'static crate::RawCompDesc,
+}
+
 pub struct Sim {
     /// Process-unique identity token; handles and bound targets
     /// carry it so cross-`Sim` wiring is an elaboration error.
@@ -562,6 +578,9 @@ pub struct Sim {
     /// elaboration/tick.
     bound_gen_checked: u64,
     reg: Registrar,
+    /// Dual-registered table-driven descriptors (batch
+    /// 9c); empty for purely typed registration.
+    raw_comps: Vec<RawCompRecord>,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -595,6 +614,9 @@ pub struct Sim {
     /// Gate applied to a trace started later / mirrored into the
     /// active trace's call-capture gate.
     trace_gate: bool,
+    /// Declarative ROI windows `[start, stop)`; empty = unrestricted.
+    /// Normalized (sorted, overlapping/adjacent merged) on set.
+    trace_ranges: Vec<(u64, u64)>,
     /// Probe layer toggles (§1 probe layers, Q9 flat registry):
     /// layer name -> sampling enabled. Absent = enabled (default);
     /// `set_layer` validates against the declared registry.
@@ -740,6 +762,7 @@ impl Sim {
             id: NEXT_SIM_ID.fetch_add(1, Ordering::Relaxed),
             bound_gen_checked: 0,
             reg: Registrar::new(),
+            raw_comps: Vec::new(),
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -757,6 +780,7 @@ impl Sim {
             cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
+            trace_ranges: Vec::new(),
             layers: HashMap::new(),
             ticking: Rc::new(Cell::new(false)),
         }
@@ -927,7 +951,17 @@ impl Sim {
                 }) as Box<dyn FnOnce(&R)>
             })
         };
-        caller.inner.borrow_mut().taps.push(recorder.clone());
+        {
+            let mut inner = caller.inner.borrow_mut();
+            inner.taps.push(recorder.clone());
+            // Raw tap hook (batch 9a): compiled dispatch
+            // records taps through the entry hook; the
+            // typed path records through `begin_taps`.
+            // Exactly one of the two runs per call.
+            inner.raw.tap_pre = crate::raw_tap_pre::<A, R> as *const () as usize as u64;
+            inner.raw.tap_post = crate::raw_tap_post::<A, R> as *const () as usize as u64;
+            inner.raw.tap_ctx = 0;
+        }
         TapReceiver::new(
             name.to_string(),
             queue,
@@ -1115,12 +1149,285 @@ impl Sim {
         &self.reg.comps[comp].name
     }
 
+    /// Dual-register a table-driven descriptor beside the
+    /// typed registrar (batch 9c, stub add_named shim).
+    /// Elaborate differentially checks it against the
+    /// typed record for `comp`.
+    #[doc(hidden)]
+    pub fn __cl_register_raw(
+        &mut self,
+        comp: usize,
+        instance: u64,
+        desc: &'static crate::RawCompDesc,
+    ) {
+        self.raw_comps.push(RawCompRecord { comp, instance, desc });
+    }
+
+    /// Number of dual-registered raw descriptors.
+    #[doc(hidden)]
+    pub fn __cl_raw_comp_count(&self) -> usize {
+        self.raw_comps.len()
+    }
+
+    /// Differential check of dual-registered descriptors
+    /// against the typed registrar (batch 9c). Structural
+    /// fields compare exactly (descriptor fields/actions/
+    /// methods are a subset of typed where the typed side
+    /// adds synthetic latency fields); summary refs
+    /// compare as subsets because the typed summary has
+    /// helper charges merged in (full equality is the
+    /// frontend summary differential's job).
+    fn check_raw_registration(&self) -> Result<(), ElabError> {
+        fn elem(e: &Elem) -> String {
+            match e {
+                Elem::Whole => String::new(),
+                Elem::Index(i) => format!("@{i}"),
+                Elem::Family => "@family".to_string(),
+            }
+        }
+        fn summary_set(s: &Summary) -> HashSet<String> {
+            let mut out = HashSet::new();
+            for (kind, v) in [
+                ("valid_tests", &s.valid_tests),
+                ("peeks", &s.peeks),
+                ("consumed_tests", &s.consumed_tests),
+                ("control_tests", &s.control_tests),
+                ("batch_pushes", &s.batch_pushes),
+                ("set_writes", &s.set_writes),
+                ("consume_writes", &s.consume_writes),
+                ("payload_writes", &s.payload_writes),
+                ("takes", &s.takes),
+                ("gets", &s.gets),
+                ("consume_before_set", &s.consume_before_set),
+                ("helper_mut_fields", &s.helper_mut_fields),
+                ("helper_writes", &s.helper_writes),
+            ] {
+                for r in v {
+                    out.insert(format!("{kind}:{}{}", r.field, elem(&r.elem)));
+                }
+            }
+            for (kind, v) in [
+                ("field_reads", &s.field_reads),
+                ("const_reads", &s.const_reads),
+                ("field_writes", &s.field_writes),
+                ("helper_mut", &s.helper_mut),
+                ("helper_ref", &s.helper_ref),
+            ] {
+                for f in v {
+                    out.insert(format!("{kind}:{f}"));
+                }
+            }
+            for c in &s.calls {
+                out.insert(format!(
+                    "call:{}{}:{:?}",
+                    c.caller_field,
+                    elem(&c.elem),
+                    c.form
+                ));
+            }
+            out
+        }
+        fn check_summary(
+            ctx: &str,
+            desc_refs: &[&str],
+            typed: &Summary,
+        ) -> Result<(), ElabError> {
+            let set = summary_set(typed);
+            for r in desc_refs {
+                if r.starts_with("batch_check:") {
+                    continue;
+                }
+                if let Some(rest) = r.strip_prefix("helper_call:") {
+                    // rest = field[@elem]:descriptor-path;
+                    // typed side charged it into
+                    // helper_mut_fields.
+                    let field_elem = rest.split(':').next().unwrap_or("");
+                    if !set.contains(&format!("helper_mut_fields:{field_elem}")) {
+                        return err(format!(
+                            "raw registrar differential: {ctx} helper call {field_elem} not charged in typed summary"
+                        ));
+                    }
+                    continue;
+                }
+                if !set.contains(*r) {
+                    return err(format!(
+                        "raw registrar differential: {ctx} summary ref {r} absent from typed summary"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        for raw in &self.raw_comps {
+            let desc = raw.desc;
+            let Some(comp) = self.reg.comps.get(raw.comp) else {
+                return err(format!(
+                    "raw registrar differential: descriptor {} for unknown comp {}",
+                    desc.mangled, raw.comp
+                ));
+            };
+            if comp.name != desc.name {
+                return err(format!(
+                    "raw registrar differential: comp {} typed name {} != descriptor {} ({})",
+                    raw.comp, comp.name, desc.name, desc.mangled
+                ));
+            }
+            let synth = match comp.synth {
+                SynthClass::None => "none",
+                SynthClass::Synth => "synth",
+                SynthClass::Blackbox => "blackbox",
+            };
+            if synth != desc.synth {
+                return err(format!(
+                    "raw registrar differential: {} synth {synth} != descriptor {}",
+                    desc.mangled, desc.synth
+                ));
+            }
+            for f in desc.fields {
+                let Some(tf) = comp.fields.iter().find(|x| x.name == f.name) else {
+                    return err(format!(
+                        "raw registrar differential: {} field {} absent from typed registrar",
+                        desc.mangled, f.name
+                    ));
+                };
+                let class = match tf.class {
+                    FieldClass::State => "state",
+                    FieldClass::Pending => "pending",
+                    FieldClass::Next => "next",
+                    FieldClass::Caller => "caller",
+                    FieldClass::Plain => "plain",
+                    FieldClass::Probe => "probe",
+                    FieldClass::Latency => "latency",
+                    FieldClass::Ghost => "ghost",
+                };
+                let (shape, shape_len) = match tf.shape {
+                    crate::summary::Shape::Single => ("single", 1u64),
+                    crate::summary::Shape::Array(n) => ("array", n as u64),
+                    crate::summary::Shape::Vec(n) => ("vec", n as u64),
+                };
+                if class != f.class
+                    || shape != f.shape
+                    || (f.shape_len != 0 && f.shape_len != shape_len)
+                    || tf.batch != f.batch
+                    || tf.vis.map(|v| v.name()) != f.vis
+                    || tf.paired_state.as_deref() != f.paired_state
+                {
+                    return err(format!(
+                        "raw registrar differential: {}.{} typed {class}/{shape}[{shape_len}] batch={} vis={:?} paired={:?} != descriptor {}/{}[{}] batch={} vis={:?} paired={:?}",
+                        desc.mangled, f.name, tf.batch, tf.vis.map(|v| v.name()),
+                        tf.paired_state, f.class, f.shape, f.shape_len, f.batch,
+                        f.vis, f.paired_state
+                    ));
+                }
+            }
+            for a in desc.actions {
+                let Some(ta) = self
+                    .reg
+                    .actions
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == a.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} action {} absent from typed registrar",
+                        desc.mangled, a.name
+                    ));
+                };
+                let kind = match ta.kind {
+                    ActionKind::Once => "once",
+                    ActionKind::Commit => "commit",
+                };
+                if kind != a.kind {
+                    return err(format!(
+                        "raw registrar differential: {}.{} kind {kind} != descriptor {}",
+                        desc.mangled, a.name, a.kind
+                    ));
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, a.name),
+                    a.summary,
+                    &ta.summary,
+                )?;
+            }
+            for m in desc.methods {
+                let Some(tm) = self
+                    .reg
+                    .methods
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == m.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} method {} absent from typed registrar",
+                        desc.mangled, m.name
+                    ));
+                };
+                if tm.family != m.family || tm.vis.map(|v| v.name()) != m.vis {
+                    return err(format!(
+                        "raw registrar differential: {}.{} family/vis mismatch",
+                        desc.mangled, m.name
+                    ));
+                }
+                match (&tm.latency, m.latency_kind) {
+                    (None, None) => {}
+                    (Some(info), Some(kind))
+                        if info.cycles as u64 == m.latency_cycles
+                            && info.kind.name() == kind => {}
+                    _ => {
+                        return err(format!(
+                            "raw registrar differential: {}.{} latency mismatch",
+                            desc.mangled, m.name
+                        ));
+                    }
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, m.name),
+                    m.summary,
+                    &tm.summary,
+                )?;
+                check_summary(
+                    &format!("{}.{} guard", desc.mangled, m.name),
+                    m.guard_summary,
+                    &tm.guard,
+                )?;
+            }
+            for cf in desc.caller_fields {
+                let count = self
+                    .reg
+                    .caller_fields
+                    .iter()
+                    .filter(|x| x.comp == raw.comp && x.name == cf.name)
+                    .count() as u64;
+                if count == 0 || (cf.elems != 0 && cf.elems != count) {
+                    return err(format!(
+                        "raw registrar differential: {}.{} caller elems typed {count} != descriptor {}",
+                        desc.mangled, cf.name, cf.elems
+                    ));
+                }
+            }
+            let typed_probes: Vec<&str> = self
+                .reg
+                .probes
+                .iter()
+                .filter(|x| x.comp == raw.comp)
+                .map(|x| x.name.as_str())
+                .collect();
+            if typed_probes.len() != desc.probes.len()
+                || !desc.probes.iter().all(|p| typed_probes.contains(p))
+            {
+                return err(format!(
+                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {:?}",
+                    desc.mangled, desc.probes
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn elaborate(&mut self) -> Result<(), ElabError> {
         if self.trace.is_some() {
             return err(
                 "elaborate() while an FST trace is active; trace_finish() first".to_string(),
             );
         }
+        self.check_raw_registration()?;
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();
@@ -1516,6 +1823,7 @@ impl Sim {
         }
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // COMMIT
         for comp in &self.reg.comps {
             (comp.auto_commit)();
@@ -1612,6 +1920,7 @@ impl Sim {
         let _ticking = TickingGuard::new(&self.ticking);
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // Reset clears every held probe force (Q7): error
         // injection does not persist across reinitialization;
         // re-force after reset if wanted.
@@ -2129,7 +2438,7 @@ impl Sim {
         let TraceLayout { scope_component, defs, field_samples, cells, interfaces: iface_layouts, .. } =
             layout;
 
-        let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
+        let gate: TraceGate = Rc::new(Cell::new(self.trace_effective(self.cycle)));
         let mut interfaces: Vec<IfaceTrace> = Vec::new();
         let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
         for iface in &iface_layouts {
@@ -2272,8 +2581,136 @@ impl Sim {
     /// gated off.
     pub fn trace_enable(&mut self, on: bool) {
         self.trace_gate = on;
+        self.trace_refresh_gate();
+    }
+
+    /// Declarative ROI: dump only cycles in `[start_cycle, stop_cycle)`
+    /// (stop is the first cycle NOT dumped), composing with
+    /// [`Sim::trace_enable`] as AND. May be set before `trace_fst` or
+    /// changed mid-run (applies to cycles not yet ticked; timestamps
+    /// jump across excluded spans, signals hold across the gap).
+    /// Replaces any windows set earlier; [`Sim::trace_range_clear`]
+    /// restores unrestricted dumping. Outside the window no samples
+    /// are taken and no call strobes captured, so ROI dumping saves
+    /// both file size and per-cycle sampling cost. (FST artifact: an
+    /// initial all-x frame at the trace-start timestamp precedes the
+    /// first ROI sample; no sampled values appear outside the ROI.)
+    pub fn trace_range(&mut self, start_cycle: u64, stop_cycle: u64) {
+        self.trace_set_ranges(&[(start_cycle, stop_cycle)]);
+    }
+
+    /// Multiple ROI windows, each `[start, stop)`; overlapping or
+    /// adjacent windows merge. Empty slice = unrestricted.
+    pub fn trace_set_ranges(&mut self, ranges: &[(u64, u64)]) {
+        let mut rs: Vec<(u64, u64)> = ranges.to_vec();
+        for &(start, stop) in &rs {
+            assert!(
+                start < stop,
+                "trace_range: start_cycle {start} must be < stop_cycle {stop} \
+                 (window is [start, stop); use trace_range_clear() for unrestricted)"
+            );
+        }
+        rs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
+        for (start, stop) in rs {
+            match merged.last_mut() {
+                Some((_, last_stop)) if start <= *last_stop => {
+                    *last_stop = (*last_stop).max(stop);
+                }
+                _ => merged.push((start, stop)),
+            }
+        }
+        self.trace_ranges = merged;
+        self.trace_refresh_gate();
+    }
+
+    /// Remove all ROI windows: dump every cycle (subject to
+    /// [`Sim::trace_enable`]).
+    pub fn trace_range_clear(&mut self) {
+        self.trace_ranges.clear();
+        self.trace_refresh_gate();
+    }
+
+    /// Current normalized ROI windows; empty = unrestricted.
+    pub fn trace_ranges(&self) -> &[(u64, u64)] {
+        &self.trace_ranges
+    }
+
+    /// Apply an ROI spec string: `start:stop[,start:stop...]`, each
+    /// window `[start, stop)`; either bound may be omitted (`100:`
+    /// to end of run, `:200` from cycle 0). Whitespace tolerated;
+    /// overlapping windows merge. Empty spec clears the ROI.
+    /// Returns a named error on malformed input, leaving the
+    /// previous windows untouched.
+    pub fn trace_ranges_from_spec(&mut self, spec: &str) -> Result<(), String> {
+        let ranges = parse_trace_range_spec(spec)?;
+        self.trace_set_ranges(&ranges);
+        Ok(())
+    }
+
+    /// Apply `$RATCHET_TRACE_RANGE` (same syntax as
+    /// [`Sim::trace_ranges_from_spec`]) if set. `Ok(true)` = applied,
+    /// `Ok(false)` = variable unset. Call before or after `trace_fst`.
+    pub fn trace_range_from_env(&mut self) -> Result<bool, String> {
+        match std::env::var("RATCHET_TRACE_RANGE") {
+            Ok(spec) => {
+                self.trace_ranges_from_spec(&spec)
+                    .map_err(|e| format!("RATCHET_TRACE_RANGE: {e}"))?;
+                Ok(true)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(false),
+            Err(e) => Err(format!("RATCHET_TRACE_RANGE: {e}")),
+        }
+    }
+
+    /// CLI helper: apply `--trace-range=SPEC` or `--trace-range SPEC`
+    /// from `args` if present, else fall back to
+    /// `$RATCHET_TRACE_RANGE`. `Ok(true)` = a range was applied.
+    pub fn trace_range_from_env_or_args<I, S>(&mut self, args: I) -> Result<bool, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let arg = arg.as_ref();
+            if let Some(spec) = arg.strip_prefix("--trace-range=") {
+                self.trace_ranges_from_spec(spec)?;
+                return Ok(true);
+            }
+            if arg == "--trace-range" {
+                let spec = it
+                    .next()
+                    .ok_or_else(|| "--trace-range needs a SPEC argument".to_string())?;
+                self.trace_ranges_from_spec(spec.as_ref())?;
+                return Ok(true);
+            }
+        }
+        self.trace_range_from_env()
+    }
+
+    /// Is `cycle` inside the ROI (or unrestricted)?
+    fn trace_in_range(&self, cycle: u64) -> bool {
+        self.trace_ranges.is_empty()
+            || self
+                .trace_ranges
+                .iter()
+                .any(|&(start, stop)| start <= cycle && cycle < stop)
+    }
+
+    /// Effective capture/sample gate for `cycle`: enable AND ROI.
+    fn trace_effective(&self, cycle: u64) -> bool {
+        self.trace_gate && self.trace_in_range(cycle)
+    }
+
+    /// Mirror the effective gate for the upcoming cycle into the
+    /// active trace's call-capture gate. Refreshed at tick/reset
+    /// start and whenever enable/range changes between ticks, so
+    /// call strobes are captured exactly in dumped cycles.
+    fn trace_refresh_gate(&self) {
         if let Some(ts) = &self.trace {
-            ts.gate.set(on);
+            ts.gate
+                .set(ts.error.is_none() && self.trace_effective(self.cycle));
         }
     }
 
@@ -2318,10 +2755,11 @@ impl Sim {
     /// (call strobes are still cleared so they cannot leak into a
     /// later enabled sample).
     fn trace_sample(&mut self, cycle: u64) {
+        let effective = self.trace_effective(cycle);
         let Some(ts) = &mut self.trace else {
             return;
         };
-        if ts.error.is_some() || !ts.gate.get() {
+        if ts.error.is_some() || !effective {
             for iface in &ts.interfaces {
                 iface.capture.borrow_mut().fired = false;
             }
@@ -2417,6 +2855,40 @@ impl Sim {
     }
 }
 
+/// Parse an ROI spec: `start:stop[,start:stop...]`, windows
+/// `[start, stop)`, either bound omittable (`100:`, `:200`).
+/// Empty spec parses to no windows (unrestricted).
+pub fn parse_trace_range_spec(spec: &str) -> Result<Vec<(u64, u64)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (start_s, stop_s) = part
+            .split_once(':')
+            .ok_or_else(|| format!("trace range {part:?}: expected start:stop"))?;
+        let parse_bound = |s: &str, default: u64| -> Result<u64, String> {
+            let s = s.trim();
+            if s.is_empty() {
+                Ok(default)
+            } else {
+                s.parse::<u64>()
+                    .map_err(|_| format!("trace range {part:?}: bad cycle number {s:?}"))
+            }
+        };
+        let start = parse_bound(start_s, 0)?;
+        let stop = parse_bound(stop_s, u64::MAX)?;
+        if start >= stop {
+            return Err(format!(
+                "trace range {part:?}: start {start} must be < stop {stop} ([start, stop))"
+            ));
+        }
+        ranges.push((start, stop));
+    }
+    Ok(ranges)
+}
+
 impl Drop for Sim {
     fn drop(&mut self) {
         let _ = self.trace_finish();
@@ -2426,5 +2898,17 @@ impl Drop for Sim {
 impl Default for Sim {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod sim_size_tests {
+    #[test]
+    fn sim_size_within_frontend_approx() {
+        assert!(
+            std::mem::size_of::<super::Sim>() <= 2048,
+            "Sim size {} exceeds frontend approx_size 2048",
+            std::mem::size_of::<super::Sim>()
+        );
     }
 }

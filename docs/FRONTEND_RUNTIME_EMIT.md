@@ -1588,6 +1588,140 @@ driver differential (3/4, FST failure identical) and
 the summary/registration/schedule differentials, all
 green at 8c.
 
+### 9a: repr(C) binding entry (implemented)
+
+Batch 9 step (1) (§8d unblock order (a)). Nova imports
+unchanged at 762 (runtime 758, alloc 1, host 3), 0
+fallbacks: this is the entry the trampoline/dispatch
+steps consume, not an import flip yet.
+
+`CallerInner` is now `BindingEntry<A, R>`, `#[repr(C)]`
+with a raw prefix (`RawBinding`, 176/8, all-u64 words:
+bound, epoch, instance, call/rdy trampoline, desc,
+sim, comp, family index, arg/ret sizes, trace/tap/
+latency hook ctx+pre+post triples, registration
+descriptor, flags) followed by the typed fields
+(target, declared, contract, trace meta, taps, latency
+state) elaboration/trace/tap still consume. `Caller`
+stays 16/8 `{cell, epoch}`; the entry sits at cell+24
+(RcInner counters + RefCell borrow cell), the same
+Rc/RefCell layout computation CompHandle borrow
+already relies on, unit-tested against the stored Rc
+word. `bind` (and the ratchet-abi raw bind) stamps
+bound/sim/comp/index, bumps the entry epoch (and the
+`Caller` epoch word), clears stale hook/descriptor
+words, and installs typed adapter trampolines
+(`RawCallTrampoline`/`RawRdyTrampoline` ABI:
+`(instance, index, args, out, desc, entry) -> i32`
+fault code; rdy `(instance, index, desc, entry) ->
+i32` 1/0/negative-fault) that invoke the typed
+`call_fn`/`rdy_fn`, so a caller bound only through
+the typed path already dispatches through the raw
+entry. `Caller::__cl_install_raw` replaces the
+adapters with frontend trampolines and sets
+`RAW_FLAG_FRONTEND_TRAMPOLINE` (step (2)).
+
+Hooks: `Sim::tap` installs the raw tap hook (pre
+clones args into per-tap finishers, post records the
+return; cleared when the last receiver drops), and
+trace installation installs the raw trace hook
+(pre/post arg/ret leaf capture) only when the
+trampoline is frontend-emitted — adapter dispatch
+goes through the `call_fn` trace wrapper, so exactly
+one capture path runs per call. Latency hook words
+are reserved; `bind_latency` still installs the
+typed adapter and resp state stays typed.
+
+Verification: `ratchet`/`ratchet-abi` unit tests
+(entry offsets, cell+24 address, adapter dispatch
+through raw words, install/rebind clearing), plus
+the standard gates below at each 9x checkpoint.
+
+
+### 9b: frontend dispatch trampolines (implemented)
+
+Batch 9 step (2). One call + one rdy trampoline per
+callee action — `__cl_tramp_<Comp>_<action>` /
+`__cl_rdytramp_<Comp>_<action>`, one
+`model_tramp_<Comp>_<action>.o` object — rather than
+per-(comp, action, index): the family index arrives at
+runtime in the binding entry, so per-index objects
+would only multiply code. The call trampoline unpacks
+the caller argument (unit / single / canonical
+ClTupleN declaration-order offsets, computed on demand
+from the canonical layout computer) into the compiled
+action's per-arg pointers (family index via a stack
+slot); the rdy trampoline wraps the derived-rdy
+function, mapping fault `c` to `-c` and the bool
+out-param to 1/0. Synthetic `JobKind::Tramp` in both
+emit paths, cached by comp/action/family/arg/ret keys;
+failures land in `tramp_fallbacks` (sidecar
+`tramp_compiled`/`tramp_fallback` per action), never
+the action fallback set. The stub bind shim installs
+the trampolines into the raw entry after the typed
+bind (`__cl_install_raw`, descriptor word 0 until the
+registrar batch); a caller bound from a retained
+(rustc) wiring body keeps the typed adapter
+trampolines, which dispatch identically. Dispatch
+itself still goes through the typed caller shims
+until the flip (9e), so Nova imports are unchanged
+at 762 (runtime 758, alloc 1, host 3), 0 fallbacks;
+defined wasm functions 3,270 -> 4,222 (+952 = 476
+callees x call+rdy, 476/476 trampolines compiled,
+0 tramp fallbacks).
+
+Verification: fixture differential invoking the
+trampolines directly through the raw ABI (multi-arg
+canonical tuple offsets `(u64, u8, u32)`, family index
+2, rdy free/full transitions, tick totals equal to
+the typed path), plus the standard gates.
+
+### 9c: table-driven registrar, dual-registered (implemented)
+
+Batch 9 step (3). `RawCompDesc` (ratchet crate) is the
+table form of derive registration: base+mangled name,
+synth class, fields (class/vis/shape/length/canonical
+offset+size/batch/paired state), once/commit actions
+(kind, exec trampoline, encoded summary refs),
+callee/latency methods (family/vis/latency, call+rdy
+trampolines, summary + guard refs), caller fields
+(offset/elems/stride 16), reset/auto-commit/clear
+hook ops, probe names. Summary refs encode as
+`kind:field[@elem]` / `kind:name` /
+`helper_call:field[@elem]:path` /
+`batch_check:field[@elem]:initial:segment_max` /
+`call:field[@elem]:Form` (ghost updates omitted: no
+typed-summary counterpart). Exec trampolines
+(`__cl_exectramp_<Comp>_<action>(instance, desc) ->
+i32`, synthetic `JobKind::ExecTramp`, dummy return
+slot) give once/commit actions the uniform exec ABI
+tick-over-tables needs; Nova 95/95 compiled, 0
+fallbacks, defined 4,222 -> 4,317.
+
+The stub generates one descriptor static per
+component added or bound through a compiled shim
+(from frontend registration metadata; the statics are
+rustc-compiled stub data for now — the shape is what
+frontend data emission will produce), the add_named
+shim dual-registers it (`Sim::__cl_register_raw`
+with comp id + instance pointer), and the bind shim
+stamps the descriptor address into the binding
+entry. `Sim::elaborate` differentially checks every
+dual-registered descriptor against the typed
+registrar before elaborating: name/synth, field
+class/shape/length/batch/vis/paired, action/method
+presence+kind/family/vis/latency, caller-field
+element counts, probe names exact; summary refs as
+subsets (typed summaries have helper charges merged
+in; helper calls check against the charged
+`helper_mut_fields`; full summary equality remains
+the summary differential gate). Components added
+only through retained typed bodies have no raw
+record yet — coverage is exactly the compiled
+add_named sites. Nova imports unchanged at 762,
+0 fallbacks. `Sim` approx size in codegen bumped
+920 -> 2048 (unit test pins `size_of::<Sim>()`).
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the
