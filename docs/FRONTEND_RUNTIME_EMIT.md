@@ -2098,6 +2098,35 @@ imports unchanged at 437, 0 fallbacks, wasm defined
 4,629 / 27,464,244 bytes; summary/registration/
 schedule differentials green.
 
+### 10f prep: descriptor instance size (implemented); wiring flip blocker
+
+`RawCompDesc.instance_size` (canonical instance
+bytes) + `Sim::__cl_id` land as flip prep: generic
+`__cl_host_add_named` copies the constructed value
+into arena storage of that size and stamps the arena
+entry (instance/sim/id/descriptor/epoch).
+
+The wiring flip itself does not land in this batch,
+precisely: codegen must emit the two generic host
+imports (add_named by mangled-name string, bind by
+method-name string + family index + canonical
+arg/ret sizes) gated on descriptor completeness
+(registration metadata, no probes, no latency
+actions, migrated instance layout), the stub must
+emit the descriptor table + generic shims and drop
+per-component/per-bind shims only where the gate
+holds, and the wasm side needs descriptor tables in
+module data/sidecar for a host to resolve names —
+none of which is verified yet. Handle-entry
+allocation (Rc-count words, dummy typed tail) and
+compiled CompHandle clone/drop interaction are the
+sharp edges to pin with the driver differential.
+Until then imports stay 437 and bind/add_named shims
+remain the wiring path; everything they need
+(hooks, probe/latency, trace tables, charged
+summaries, raw registration/bind runtime, arena
+layout) is in place and differentially verified.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

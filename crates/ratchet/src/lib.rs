@@ -1093,6 +1093,11 @@ pub struct RawCompDesc {
     pub name: &'static str,
     pub mangled: &'static str,
     pub synth: &'static str,
+    /// Canonical instance size in bytes (batch 10f:
+    /// generic add_named copies the constructed value
+    /// into arena storage of this size; 0 = uncovered,
+    /// per-component shim serves).
+    pub instance_size: u64,
     pub fields: &'static [RawFieldDesc],
     pub actions: &'static [RawActionDesc],
     pub methods: &'static [RawMethodDesc],

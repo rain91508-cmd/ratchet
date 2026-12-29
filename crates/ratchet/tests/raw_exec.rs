@@ -38,6 +38,7 @@ static DESC: RawCompDesc = RawCompDesc {
     name: "Counter",
     mangled: "Counter",
     synth: "none",
+    instance_size: 0,
     fields: &[],
     actions: &[RawActionDesc {
         name: "inc",

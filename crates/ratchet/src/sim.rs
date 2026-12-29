@@ -1331,6 +1331,12 @@ impl Sim {
         self.raw_comps.push(RawCompRecord { comp, instance, layouts, desc });
     }
 
+    /// Sim identity token (arena entry stamp).
+    #[doc(hidden)]
+    pub fn __cl_id(&self) -> u64 {
+        self.id
+    }
+
     /// Register a component purely from its descriptor
     /// table (batch 10d): the table form of derive
     /// `cl_register` + `cl_register_actions`. Fields,

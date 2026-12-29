@@ -168,6 +168,7 @@ static SINK_DESC: RawCompDesc = RawCompDesc {
     name: "Sink",
     mangled: "Sink",
     synth: "none",
+    instance_size: 0,
     fields: &[
         RawFieldDesc {
             name: "val",
@@ -238,6 +239,7 @@ static SOURCE_DESC: RawCompDesc = RawCompDesc {
     name: "Source",
     mangled: "Source",
     synth: "none",
+    instance_size: 0,
     fields: &[
         RawFieldDesc {
             name: "count",

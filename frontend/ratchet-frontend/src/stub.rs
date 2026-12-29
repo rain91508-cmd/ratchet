@@ -6000,11 +6000,12 @@ fn raw_desc_source(
         .map(|secs| crate::trace_table::sections_source(&secs))
         .unwrap_or_default();
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    instance_size: {},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
         reg.synth,
+        canon.map(|c| c.size).unwrap_or(0),
         fields.join(", "),
         actions.join(", "),
         methods.join(", "),

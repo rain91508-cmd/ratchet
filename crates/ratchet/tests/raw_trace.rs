@@ -63,6 +63,7 @@ static DESC: RawCompDesc = RawCompDesc {
     name: "Stage",
     mangled: "Stage",
     synth: "none",
+    instance_size: 0,
     fields: &[],
     actions: &[],
     methods: &[],
