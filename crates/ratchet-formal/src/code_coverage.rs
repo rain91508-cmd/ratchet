@@ -16,8 +16,19 @@
 //!     an untaken arm is not reached that tick;
 //!   - condition: true/false outcome of every operand of a
 //!     boolean `and` / `or` / `implies` in a design
-//!     expression, under the same reachability rule
-//!     (operand outcomes, not full MC/DC independence);
+//!     expression, under the same reachability rule;
+//!   - mcdc: unique-cause MC/DC independence of every such
+//!     operand -- hit when two sampled evaluations of the
+//!     same decision differ only in that operand and the
+//!     decision outcome flips. The point count is the
+//!     number of distinct independence pattern pairs
+//!     observed; reports carry the sampled pattern sets, so
+//!     merging runs recomputes pairs over the union and
+//!     equals a single collector exactly. Masking MC/DC is
+//!     not claimed: a
+//!     coupled condition that can only show independence
+//!     under masking stays uncovered here, as does one
+//!     whose independence pattern is unreachable;
 //!   - toggle: per-bit 0->1 and 1->0 transitions of state,
 //!     input, and output signals between consecutive
 //!     sampled ticks (Bool and bitvector signals; Int and
@@ -65,6 +76,7 @@ pub enum CodeCoverageKind {
     Statement,
     Branch,
     Condition,
+    McDc,
     Toggle,
     FsmState,
     FsmTransition,
@@ -77,6 +89,7 @@ impl CodeCoverageKind {
             CodeCoverageKind::Statement => "statement",
             CodeCoverageKind::Branch => "branch",
             CodeCoverageKind::Condition => "condition",
+            CodeCoverageKind::McDc => "mcdc",
             CodeCoverageKind::Toggle => "toggle",
             CodeCoverageKind::FsmState => "fsm-state",
             CodeCoverageKind::FsmTransition => "fsm-transition",
@@ -88,6 +101,7 @@ impl CodeCoverageKind {
             CodeCoverageKind::Statement,
             CodeCoverageKind::Branch,
             CodeCoverageKind::Condition,
+            CodeCoverageKind::McDc,
             CodeCoverageKind::Toggle,
             CodeCoverageKind::FsmState,
             CodeCoverageKind::FsmTransition,
@@ -150,6 +164,18 @@ pub struct CodeCoverageReport {
     /// Signals/variables with no finite census in a
     /// category, each with its reason. Never silent.
     pub excluded: Vec<String>,
+    /// Sampled operand patterns per MC/DC decision, keyed
+    /// `mcdc:{site}:{path}`. Carried so merging runs
+    /// recomputes independence pairs over the union.
+    pub mcdc_patterns: BTreeMap<String, McDcDecisionPatterns>,
+}
+
+/// Sampled patterns of one MC/DC decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McDcDecisionPatterns {
+    /// `and`, `or`, or `implies`.
+    pub op: String,
+    pub patterns: Vec<Vec<bool>>,
 }
 
 impl CodeCoverageReport {
@@ -194,6 +220,38 @@ impl CodeCoverageReport {
     }
     pub fn point(&self, id: &str) -> Option<&CodeCoveragePoint> {
         self.points.iter().find(|p| p.id == id)
+    }
+    /// First independence witness per hit MC/DC point, in
+    /// point-id order, derived from the pattern sets.
+    pub fn mcdc_witnesses(&self) -> Vec<McDcWitness> {
+        let mut out = Vec::new();
+        for (key, decision) in &self.mcdc_patterns {
+            let Some(op) = DecisionOp::from_name(&decision.op) else {
+                continue;
+            };
+            let set: BTreeSet<&Vec<bool>> = decision.patterns.iter().collect();
+            let width = decision.patterns.first().map_or(0, |p| p.len());
+            for i in 0..width {
+                for pattern in &decision.patterns {
+                    if !pattern[i] {
+                        continue;
+                    }
+                    let mut flipped = pattern.clone();
+                    flipped[i] = false;
+                    if set.contains(&flipped) && op.outcome(pattern) != op.outcome(&flipped) {
+                        out.push(McDcWitness {
+                            point_id: format!("{key}:op{i}"),
+                            operand: i,
+                            pattern_with_true: pattern.clone(),
+                            pattern_with_false: flipped,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.point_id.cmp(&b.point_id));
+        out
     }
     pub fn render(&self) -> String {
         let mut s = format!(
@@ -262,7 +320,31 @@ impl CodeCoverageReport {
             json_escape(&p.name, &mut out);
             out.push_str(&format!(",\"count\":{}}}", p.count));
         }
-        out.push_str("],\"excluded\":[");
+        out.push_str("],\"mcdcPatterns\":{");
+        for (i, (key, decision)) in self.mcdc_patterns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_escape(key, &mut out);
+            out.push_str(":{\"op\":");
+            json_escape(&decision.op, &mut out);
+            out.push_str(",\"patterns\":[");
+            for (j, pattern) in decision.patterns.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                for (k, bit) in pattern.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(if *bit { "true" } else { "false" });
+                }
+                out.push(']');
+            }
+            out.push_str("]}");
+        }
+        out.push_str("},\"excluded\":[");
         for (i, e) in self.excluded.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -296,7 +378,7 @@ impl CodeCoverageReport {
             "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
             xml_attr(&self.design)
         ));
-        let sections: [(CodeCoverageKind, &str, &str); 7] = [
+        let sections: [(CodeCoverageKind, &str, &str); 8] = [
             (
                 CodeCoverageKind::Statement,
                 "statementCoverage",
@@ -308,6 +390,10 @@ impl CodeCoverageReport {
                 "conditionCoverage",
                 "conditionBin",
             ),
+            // MC/DC independence rides conditionCoverage;
+            // the ratchet_id distinguishes it from operand
+            // outcome bins.
+            (CodeCoverageKind::McDc, "conditionCoverage", "conditionBin"),
             (CodeCoverageKind::Toggle, "toggleCoverage", "toggleBin"),
             (CodeCoverageKind::FsmState, "fsmCoverage", "fsmState"),
             (
@@ -385,7 +471,10 @@ impl CodeCoverageReport {
 }
 
 /// Merge runs over the identical census: counts and samples
-/// sum, `enabled` is true when any run collected. Design,
+/// sum, `enabled` is true when any run collected. MC/DC
+/// pattern sets union and pair counts recompute over the
+/// union, so a merged report equals one collector that
+/// sampled every run. Design,
 /// point set, or exclusion mismatch refuses by name --
 /// never a partial merge.
 pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCoverageReport> {
@@ -411,6 +500,67 @@ pub fn merge_code_coverage_reports(reports: &[CodeCoverageReport]) -> Res<CodeCo
         merged.enabled = merged.enabled || r.enabled;
         for (a, b) in r.points.iter().zip(merged.points.iter_mut()) {
             b.count += a.count;
+        }
+        for (key, decision) in &r.mcdc_patterns {
+            match merged.mcdc_patterns.get_mut(key) {
+                Some(existing) => {
+                    if existing.op != decision.op {
+                        return refused(format!(
+                            "code coverage merge: MC/DC decision `{key}` op mismatch (`{}` vs `{}`)",
+                            existing.op, decision.op
+                        ));
+                    }
+                    for pattern in &decision.patterns {
+                        if !existing.patterns.contains(pattern) {
+                            existing.patterns.push(pattern.clone());
+                        }
+                    }
+                    existing.patterns.sort();
+                }
+                None => {
+                    merged.mcdc_patterns.insert(key.clone(), decision.clone());
+                }
+            }
+        }
+    }
+    // Recompute MC/DC pair counts over the unioned patterns
+    // (the summed counts above would miss pairs split
+    // across runs and double-count pairs seen in two runs).
+    for point in merged.points.iter_mut() {
+        if point.kind == CodeCoverageKind::McDc {
+            point.count = 0;
+        }
+    }
+    let decisions: Vec<(String, McDcDecisionPatterns)> = merged
+        .mcdc_patterns
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (key, decision) in &decisions {
+        let Some(op) = DecisionOp::from_name(&decision.op) else {
+            return refused(format!(
+                "code coverage merge: MC/DC decision `{key}` has unknown op `{}`",
+                decision.op
+            ));
+        };
+        let set: BTreeSet<&Vec<bool>> = decision.patterns.iter().collect();
+        let width = decision.patterns.first().map_or(0, |p| p.len());
+        for i in 0..width {
+            let mut pairs = 0u64;
+            for pattern in &decision.patterns {
+                if !pattern[i] {
+                    continue;
+                }
+                let mut flipped = pattern.clone();
+                flipped[i] = false;
+                if set.contains(&flipped) && op.outcome(pattern) != op.outcome(&flipped) {
+                    pairs += 1;
+                }
+            }
+            let id = format!("{key}:op{i}");
+            if let Some(point) = merged.points.iter_mut().find(|p| p.id == id) {
+                point.count = pairs;
+            }
         }
     }
     Ok(merged)
@@ -472,6 +622,18 @@ struct ToggleSignal {
     width: u32,
 }
 
+/// First unique-cause MC/DC independence witness for one
+/// operand: the two sampled operand patterns of its
+/// decision, differing only in that operand, with opposite
+/// decision outcomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McDcWitness {
+    pub point_id: String,
+    pub operand: usize,
+    pub pattern_with_true: Vec<bool>,
+    pub pattern_with_false: Vec<bool>,
+}
+
 /// Code-coverage collector bound to one transition system
 /// census.
 pub struct CodeCoverage {
@@ -483,6 +645,12 @@ pub struct CodeCoverage {
     fsm_vars: Vec<String>,
     samples: u64,
     enabled: bool,
+    /// Distinct sampled operand patterns per decision,
+    /// keyed `mcdc:{site}:{path}`. Persists across
+    /// `begin_run` and disabled gaps: an independence pair
+    /// is two evaluations, not a continuity claim.
+    mcdc_patterns: BTreeMap<String, (DecisionOp, BTreeSet<Vec<bool>>)>,
+    mcdc_witnesses: BTreeMap<String, McDcWitness>,
     /// Previous tick's toggle signal values, keyed
     /// `category:name`. Cleared by `begin_run` and by
     /// turning collection off, so a discontinuity never
@@ -744,6 +912,8 @@ impl CodeCoverage {
             fsm_vars,
             samples: 0,
             enabled: true,
+            mcdc_patterns: BTreeMap::new(),
+            mcdc_witnesses: BTreeMap::new(),
             prev: BTreeMap::new(),
         })
     }
@@ -771,6 +941,56 @@ impl CodeCoverage {
     pub fn samples(&self) -> u64 {
         self.samples
     }
+    /// First independence witness per hit MC/DC point, in
+    /// point-id order.
+    pub fn mcdc_witnesses(&self) -> Vec<McDcWitness> {
+        self.mcdc_witnesses.values().cloned().collect()
+    }
+
+    /// Record one reached decision evaluation for MC/DC.
+    /// A repeated pattern adds nothing; a new pattern pairs
+    /// with each already-seen pattern differing in exactly
+    /// one operand whose flip changes the outcome.
+    fn record_mcdc(&mut self, site: &str, path: &str, op: DecisionOp, pattern: Vec<bool>) {
+        let key = format!("mcdc:{site}:{path}");
+        let seen = &mut self
+            .mcdc_patterns
+            .entry(key.clone())
+            .or_insert_with(|| (op, BTreeSet::new()))
+            .1;
+        if seen.contains(&pattern) {
+            return;
+        }
+        let outcome = op.outcome(&pattern);
+        let mut hits: Vec<(usize, Vec<bool>)> = Vec::new();
+        for i in 0..pattern.len() {
+            let mut flipped = pattern.clone();
+            flipped[i] = !flipped[i];
+            if seen.contains(&flipped) && op.outcome(&flipped) != outcome {
+                hits.push((i, flipped));
+            }
+        }
+        seen.insert(pattern.clone());
+        for (i, flipped) in hits {
+            let point_id = format!("{key}:op{i}");
+            self.bump(&point_id);
+            self.mcdc_witnesses
+                .entry(point_id.clone())
+                .or_insert_with(|| {
+                    let (pattern_with_true, pattern_with_false) = if pattern[i] {
+                        (pattern.clone(), flipped)
+                    } else {
+                        (flipped, pattern.clone())
+                    };
+                    McDcWitness {
+                        point_id,
+                        operand: i,
+                        pattern_with_true,
+                        pattern_with_false,
+                    }
+                });
+        }
+    }
     pub fn report(&self) -> CodeCoverageReport {
         CodeCoverageReport {
             design: self.ts.name.clone(),
@@ -778,6 +998,19 @@ impl CodeCoverage {
             enabled: self.enabled,
             points: self.points.clone(),
             excluded: self.excluded.clone(),
+            mcdc_patterns: self
+                .mcdc_patterns
+                .iter()
+                .map(|(key, (op, patterns))| {
+                    (
+                        key.clone(),
+                        McDcDecisionPatterns {
+                            op: op.name().to_string(),
+                            patterns: patterns.iter().cloned().collect(),
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -951,32 +1184,68 @@ impl CodeCoverage {
                 }
             }
             Expr::And(operands) | Expr::Or(operands) => {
+                let op = if matches!(expr, Expr::And(_)) {
+                    DecisionOp::And
+                } else {
+                    DecisionOp::Or
+                };
+                let pattern: Vec<bool> = operands.iter().map(|o| o.eval(env) != 0).collect();
                 for (i, operand) in operands.iter().enumerate() {
-                    let outcome = if operand.eval(env) != 0 {
-                        "true"
-                    } else {
-                        "false"
-                    };
+                    let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
                     self.instrument(site, operand, &child(path, i), env);
                 }
+                self.record_mcdc(site, path, op, pattern);
             }
             Expr::Implies(a, b) => {
+                let pattern: Vec<bool> = [a.as_ref(), b.as_ref()]
+                    .iter()
+                    .map(|o| o.eval(env) != 0)
+                    .collect();
                 for (i, operand) in [a.as_ref(), b.as_ref()].iter().enumerate() {
-                    let outcome = if operand.eval(env) != 0 {
-                        "true"
-                    } else {
-                        "false"
-                    };
+                    let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
                     self.instrument(site, operand, &child(path, i), env);
                 }
+                self.record_mcdc(site, path, DecisionOp::Implies, pattern);
             }
             _ => {
                 for (i, sub) in children(expr).iter().enumerate() {
                     self.instrument(site, sub, &child(path, i), env);
                 }
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecisionOp {
+    And,
+    Or,
+    Implies,
+}
+
+impl DecisionOp {
+    fn name(self) -> &'static str {
+        match self {
+            DecisionOp::And => "and",
+            DecisionOp::Or => "or",
+            DecisionOp::Implies => "implies",
+        }
+    }
+    fn from_name(name: &str) -> Option<DecisionOp> {
+        match name {
+            "and" => Some(DecisionOp::And),
+            "or" => Some(DecisionOp::Or),
+            "implies" => Some(DecisionOp::Implies),
+            _ => None,
+        }
+    }
+    fn outcome(self, pattern: &[bool]) -> bool {
+        match self {
+            DecisionOp::And => pattern.iter().all(|&b| b),
+            DecisionOp::Or => pattern.iter().any(|&b| b),
+            DecisionOp::Implies => !pattern[0] || pattern[1],
         }
     }
 }
@@ -1038,6 +1307,12 @@ fn census_expr(
                         format!("{site} cond@{path} op{i} {outcome}"),
                     )?;
                 }
+                add(
+                    points,
+                    CodeCoverageKind::McDc,
+                    format!("mcdc:{site}:{path}:op{i}"),
+                    format!("{site} mcdc@{path} op{i} independence"),
+                )?;
             }
         }
         Expr::Implies(_, _) => {
@@ -1050,6 +1325,12 @@ fn census_expr(
                         format!("{site} cond@{path} op{i} {outcome}"),
                     )?;
                 }
+                add(
+                    points,
+                    CodeCoverageKind::McDc,
+                    format!("mcdc:{site}:{path}:op{i}"),
+                    format!("{site} mcdc@{path} op{i} independence"),
+                )?;
             }
         }
         _ => {}

@@ -48,7 +48,7 @@ pub use cegar::{
 };
 pub use code_coverage::{
     merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
-    CodeCoveragePoint, CodeCoverageReport,
+    CodeCoveragePoint, CodeCoverageReport, McDcDecisionPatterns, McDcWitness,
 };
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use closure::{

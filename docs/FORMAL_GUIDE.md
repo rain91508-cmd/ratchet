@@ -1932,8 +1932,15 @@ is no source-line mapping); branch = both arms of every
 `ite` in a design expression, counted only when reached
 (an `ite` in an untaken arm is not reached that tick);
 condition = true/false outcome of every `and`/`or`/
-`implies` operand under the same reachability rule
-(operand outcomes, not full MC/DC); toggle = per-bit
+`implies` operand under the same reachability rule;
+mcdc = unique-cause MC/DC independence of every such
+operand (hit when two sampled evaluations of the same
+decision differ only in that operand and the outcome
+flips; the count is distinct independence pattern pairs
+observed, `mcdc_witnesses()` names the first pair per
+point, and reports carry the pattern sets so merging
+runs recomputes pairs over the union exactly; masking MC/DC is not
+claimed, so a coupled condition may stay uncovered); toggle = per-bit
 0->1 / 1->0 of state/input/output signals between
 consecutive sampled ticks; FSM = visited values and taken
 transitions of Bool / narrow-bitvector state
@@ -1965,9 +1972,11 @@ missing or out-of-range values refuse by name. Runs over
 the identical census consolidate with
 `merge_code_coverage_reports` (mismatch refuses by name).
 UCIS export emits `statementCoverage` / `branchCoverage` /
-`conditionCoverage` / `toggleCoverage` / `fsmCoverage` /
-`assertionCoverage` with every point count including
-zeros; same not-XSD-validated boundary as above.
+`conditionCoverage` (operand outcomes and MC/DC
+independence, distinguished by `ratchet_id`) /
+`toggleCoverage` / `fsmCoverage` / `assertionCoverage`
+with every point count including zeros; same
+not-XSD-validated boundary as above.
 
 ## Register-mapped two-design equivalence (SV<->SV)
 
