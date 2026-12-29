@@ -218,6 +218,33 @@ def main():
             dt, _ = run(["cargo", "test", "-q"], deferred_out, env)
             print(f"verify deferred-let: objects+cargo test ok ({dt:.3f}s)")
 
+            # Generic plain-method fixture: build/bind_bank
+            # with method const generics monomorphize per
+            # call site (plaincall instances), inferred from
+            # CompHandle<BankCL<SETS, WAYS>> argument types.
+            generic_out = tmp / "generic-method"
+            generic_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/generic_method.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(generic_fixture), str(generic_out)],
+                root,
+                env,
+            )
+            for pat in (
+                "model_plaincall_*PairCL_build__g4__2__1.o",
+                "model_plaincall_*PairCL_build_inferred__g8__2.o",
+                "model_plaincall_*PairCL_bind_bank__g4__2.o",
+                "model_plaincall_*PairCL_bind_bank__g8__2.o",
+            ):
+                if not list(generic_out.glob(pat)):
+                    raise SystemExit(
+                        f"verify FAIL: generic-method object {pat} missing "
+                        "(generic plain method fell back to rustc body)"
+                    )
+            dt, _ = run(["cargo", "test", "-q"], generic_out, env)
+            print(f"verify generic-method: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over

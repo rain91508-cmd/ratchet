@@ -2006,6 +2006,11 @@ fn method_decl_items(model: &Model, cg: &codegen::CodegenOutput) -> Vec<DeclItem
                 continue;
             }
         }
+        if codegen::pm_is_generic(pm) {
+            // Monomorphized per call site as a plaincall
+            // instance; no __cl_method_ symbol exists.
+            continue;
+        }
         if cg
             .fallback_plain_methods
             .contains(&format!("{cname}::{mname}"))
@@ -4989,7 +4994,48 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
             continue;
         }
         let mut params = vec!["self_ptr: *mut u8".to_string()];
-        let mut lets = vec!["let _ = self_ptr;".to_string()];
+        // A generic plain method with a receiver is called
+        // on the self value at self_ptr; an associated
+        // function (and every generic-struct plaincall)
+        // ignores it.
+        let generic_pm = if shim.generic_method {
+            model
+                .plain_methods
+                .get(&(shim.base.clone(), shim.method.clone()))
+        } else {
+            None
+        };
+        let self_kind = generic_pm.map(|pm| pm.self_kind);
+        let mut lets: Vec<String> = Vec::new();
+        let mut write_back = String::new();
+        match self_kind {
+            Some(SelfKind::Ref) | Some(SelfKind::MutRef) | Some(SelfKind::Value) => {
+                let cty = if let Some(comp) = model.components.get(&shim.base) {
+                    comp.rust_path.clone()
+                } else if let Some(sd) = model.structs.get(&shim.base) {
+                    sd.rust_path.clone()
+                } else {
+                    shim.base.clone()
+                };
+                match self_kind {
+                    Some(SelfKind::Ref) => lets.push(format!(
+                        "let s = unsafe {{ &*(self_ptr as *const {cty}) }};"
+                    )),
+                    Some(SelfKind::MutRef) => lets.push(format!(
+                        "let s = unsafe {{ &mut *(self_ptr as *mut {cty}) }};"
+                    )),
+                    _ => {
+                        lets.push(format!(
+                            "let mut s = unsafe {{ std::ptr::read(self_ptr as *const {cty}) }};"
+                        ));
+                        write_back = format!(
+                            "    unsafe {{ std::ptr::write(self_ptr as *mut {cty}, s); }}\n"
+                        );
+                    }
+                }
+            }
+            _ => lets.push("let _ = self_ptr;".to_string()),
+        }
         let mut call_args = Vec::new();
         for (i, ty) in shim.args.iter().enumerate() {
             match ty {
@@ -5028,13 +5074,64 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
             params.push("out: *mut u8".to_string());
         }
         params.push("_desc: *const u8".to_string());
-        let call = format!("{}({})", shim.call_expr, call_args.join(", "));
+        let call = match self_kind {
+            Some(SelfKind::Ref) | Some(SelfKind::MutRef) | Some(SelfKind::Value) => {
+                // s.method::<exact generic args>(args); the
+                // generic arguments were validated at the
+                // call site and are recorded in the shim.
+                let mut generic_strs: Vec<String> = Vec::new();
+                if let Some(pm) = generic_pm {
+                    let mut ti = 0;
+                    let mut ci = 0;
+                    for param in &pm.sig.generics.params {
+                        match param {
+                            syn::GenericParam::Type(_) => {
+                                if let Some(t) = shim.type_args.get(ti) {
+                                    generic_strs.push(rust_type(t, &model.structs));
+                                }
+                                ti += 1;
+                            }
+                            syn::GenericParam::Const(cp) => {
+                                if let Some(v) = shim.const_args.get(ci) {
+                                    let is_bool = matches!(
+                                        &cp.ty,
+                                        syn::Type::Path(tp) if tp.path.is_ident("bool")
+                                    );
+                                    generic_strs.push(if is_bool {
+                                        if *v != 0 {
+                                            "true".to_string()
+                                        } else {
+                                            "false".to_string()
+                                        }
+                                    } else {
+                                        v.to_string()
+                                    });
+                                }
+                                ci += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if generic_strs.is_empty() {
+                    format!("s.{}({})", shim.method, call_args.join(", "))
+                } else {
+                    format!(
+                        "s.{}::<{}>({})",
+                        shim.method,
+                        generic_strs.join(", "),
+                        call_args.join(", ")
+                    )
+                }
+            }
+            _ => format!("{}({})", shim.call_expr, call_args.join(", ")),
+        };
         let body = if is_unit {
-            format!("    {call};")
+            format!("    {call};\n{write_back}")
         } else {
             let rt = rust_type(&shim.ret, &model.structs);
             let conv = conv_expr("r", &shim.ret, true, model);
-            format!("    let r = {call};\n    let r = {conv};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+            format!("    let r = {call};\n{write_back}    let r = {conv};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {fname}({}) -> i32 {{\n{}\n{}\n    0\n}}\n\n",
@@ -5334,7 +5431,14 @@ fn concrete_wrappers(
     }
     // Plaincall shims (exact-instantiation associated fns
     // whose body stays in rustc, e.g. O3Core::build).
+    // Generic-method instances are skipped: their call
+    // expression carries the method turbofish (and possibly
+    // a self receiver), which the concrete-wrapper form
+    // does not express.
     for (fname, shim) in &cg.plain_call_shims {
+        if shim.generic_method {
+            continue;
+        }
         let Some(rest) = shim.call_expr.strip_prefix("crate::") else {
             continue;
         };
@@ -8177,11 +8281,15 @@ fn runtime_abi_sidecar(
     let plain_methods: Vec<serde_json::Value> = model
         .plain_methods
         .iter()
-        .filter(|((cname, mname), _)| {
-            // Generic-base and fallback plain methods are
-            // not compiled objects (mirrors
-            // method_decl_items); listing them would make
-            // the C host table reference missing symbols.
+        .filter(|((cname, mname), pm)| {
+            // Generic-base, generic-method, and fallback
+            // plain methods are not compiled objects
+            // (mirrors method_decl_items); listing them
+            // would make the C host table reference
+            // missing symbols.
+            if codegen::pm_is_generic(pm) {
+                return false;
+            }
             if let Some(comp) = model.components.get(cname) {
                 if comp.is_generic {
                     return false;

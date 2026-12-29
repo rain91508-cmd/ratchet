@@ -555,6 +555,14 @@ pub struct PlainCallShim {
     pub type_args: Vec<Ty>,
     #[serde(default)]
     pub const_args: Vec<i128>,
+    /// True when this instance is a generic plain method
+    /// monomorphized per call site: `base`/`mangled` name
+    /// the (possibly specialized) owning component/struct
+    /// and type/const args are the method's own generic
+    /// arguments. False for a generic composite struct's
+    /// associated function at one instantiation.
+    #[serde(default)]
+    pub generic_method: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -9218,6 +9226,991 @@ fn eval_assoc_generic_args(
     Ok((type_args, const_args))
 }
 
+// ---- generic plain methods: monomorphize per call site ----
+//
+// A plain method with its own type/const generic parameters
+// (Nova `BTBTargetedClearPair::build<const L1_SETS, ...>` and
+// `bind_bank<const SETS, ...>`) cannot compile once as
+// `__cl_method_<Comp>_<method>`: the body names the method
+// consts and binds ports on the exact bank instantiation.
+// Like generic helpers and generic composite structs, it is
+// monomorphized per call site instead: infer the generic
+// arguments from the turbofish and by unifying the signature
+// types against the actual argument types (a
+// `&[CompHandle<BTBBankV2<L1_SETS, ...>>]` parameter against
+// `&[CompHandle<BTBBankV2__16__16__...>]` fixes every const),
+// then compile the body as a plaincall instance
+// `__cl_plaincall_<Comp>_<method>__g<args>` with the method
+// consts in scope. The generic body itself is never swept
+// as a fallback; an instance that fails to compile keeps
+// the stub shim (native) / import (wasm), exactly like a
+// generic-struct plaincall. Inference that cannot fix every
+// parameter is an honest
+// error at the call site, never a guessed instantiation.
+
+pub(crate) fn pm_generic_params(pm: &PlainMethodDef) -> (Vec<String>, Vec<String>) {
+    let mut tps = Vec::new();
+    let mut cps = Vec::new();
+    for p in &pm.sig.generics.params {
+        match p {
+            syn::GenericParam::Type(t) => tps.push(t.ident.to_string()),
+            syn::GenericParam::Const(c) => cps.push(c.ident.to_string()),
+            _ => {}
+        }
+    }
+    (tps, cps)
+}
+
+pub(crate) fn pm_is_generic(pm: &PlainMethodDef) -> bool {
+    let (tps, cps) = pm_generic_params(pm);
+    !tps.is_empty() || !cps.is_empty()
+}
+
+/// One generic argument of a collected instantiation, in
+/// declaration order.
+#[derive(Clone, Debug)]
+enum GenericArgValue {
+    Type(Ty),
+    Const(i128),
+}
+
+#[derive(Default)]
+struct GenericInfer {
+    consts: FastMap<String, i128>,
+    types: FastMap<String, Ty>,
+    ok: bool,
+}
+
+impl GenericInfer {
+    fn new() -> Self {
+        GenericInfer {
+            consts: FastMap::default(),
+            types: FastMap::default(),
+            ok: true,
+        }
+    }
+    fn record_const(&mut self, name: &str, v: i128) {
+        match self.consts.get(name) {
+            Some(old) if *old != v => self.ok = false,
+            _ => {
+                self.consts.insert(name.to_string(), v);
+            }
+        }
+    }
+    fn record_type(&mut self, name: &str, ty: Ty) {
+        if crate::model::ty_has_param(&ty) || matches!(ty, Ty::Unknown) {
+            return;
+        }
+        match self.types.get(name) {
+            Some(old) if *old != ty => self.ok = false,
+            _ => {
+                self.types.insert(name.to_string(), ty);
+            }
+        }
+    }
+}
+
+/// Generic arguments of the collected instantiation named
+/// `mangled` whose base is spelled `base` in the signature
+/// (bare or module-qualified), in declaration order.
+fn instantiation_generic_args(
+    model: &Model,
+    mangled: &str,
+    base: &str,
+) -> Option<Vec<GenericArgValue>> {
+    let base_matches = |comp_name: &str| {
+        comp_name == base
+            || comp_name.ends_with(&format!("::{base}"))
+            || crate::types::resolve_name(base) == comp_name
+    };
+    for inst in &model.instantiations {
+        if inst.mangled == mangled && base_matches(&inst.comp_name) {
+            let generics = model
+                .components
+                .get(&inst.comp_name)
+                .map(|c| c.generics.clone())?;
+            let mut out = Vec::new();
+            let mut ti = 0;
+            let mut ci = 0;
+            for p in &generics.params {
+                match p {
+                    syn::GenericParam::Type(_) => {
+                        out.push(GenericArgValue::Type(inst.type_args.get(ti)?.clone()));
+                        ti += 1;
+                    }
+                    syn::GenericParam::Const(_) => {
+                        out.push(GenericArgValue::Const(inst.const_args.get(ci)?.2));
+                        ci += 1;
+                    }
+                    _ => {}
+                }
+            }
+            return Some(out);
+        }
+    }
+    for si in &model.struct_instantiations {
+        if si.mangled == mangled && base_matches(&si.base) {
+            let generics = model.structs.get(&si.base).map(|s| s.generics.clone())?;
+            let mut out = Vec::new();
+            let mut ti = 0;
+            let mut ci = 0;
+            for p in &generics.params {
+                match p {
+                    syn::GenericParam::Type(_) => {
+                        out.push(GenericArgValue::Type(si.type_args.get(ti)?.clone()));
+                        ti += 1;
+                    }
+                    syn::GenericParam::Const(_) => {
+                        out.push(GenericArgValue::Const(*si.const_args.get(ci)?));
+                        ci += 1;
+                    }
+                    _ => {}
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// The collected instantiation of `base` at exactly these
+/// generic arguments, if one exists.
+fn find_instantiation_mangled(
+    model: &Model,
+    base: &str,
+    type_args: &[Ty],
+    const_args: &[i128],
+) -> Option<String> {
+    let base_matches = |comp_name: &str| {
+        comp_name == base
+            || comp_name.ends_with(&format!("::{base}"))
+            || crate::types::resolve_name(base) == comp_name
+    };
+    for inst in &model.instantiations {
+        if base_matches(&inst.comp_name)
+            && inst.type_args == type_args
+            && inst
+                .const_args
+                .iter()
+                .map(|(_, _, v)| *v)
+                .collect::<Vec<_>>()
+                == const_args
+        {
+            return Some(inst.mangled.clone());
+        }
+    }
+    for si in &model.struct_instantiations {
+        if base_matches(&si.base) && si.type_args == type_args && si.const_args == const_args {
+            return Some(si.mangled.clone());
+        }
+    }
+    None
+}
+
+/// Unify a signature type (syn, naming the method generic
+/// parameters) against an actual argument type, recording
+/// inferred parameters. `lookup(mangled, base)` yields a
+/// collected instantiation's generic arguments;
+/// `const_eval` evaluates a concrete const-generic argument
+/// expression in the caller's scope when it can.
+#[allow(clippy::too_many_arguments)]
+fn unify_syn_ty(
+    syn_ty: &syn::Type,
+    actual: &Ty,
+    method_consts: &FastSet<String>,
+    method_types: &FastSet<String>,
+    lookup: &dyn Fn(&str, &str) -> Option<Vec<GenericArgValue>>,
+    const_eval: &dyn Fn(&syn::Expr) -> Option<i128>,
+    infer: &mut GenericInfer,
+) {
+    match syn_ty {
+        syn::Type::Reference(r) => {
+            let inner = match actual {
+                Ty::Ref(i) | Ty::RefMut(i) => (**i).clone(),
+                t => t.clone(),
+            };
+            unify_syn_ty(&r.elem, &inner, method_consts, method_types, lookup, const_eval, infer);
+        }
+        syn::Type::Slice(s) => {
+            let elem = match actual {
+                Ty::Slice(e) | Ty::Array(e, _) | Ty::Vec(e) => Some((**e).clone()),
+                _ => None,
+            };
+            if let Some(elem) = elem {
+                unify_syn_ty(&s.elem, &elem, method_consts, method_types, lookup, const_eval, infer);
+            }
+        }
+        syn::Type::Array(a) => {
+            if let Ty::Array(elem, len) = actual {
+                unify_syn_ty(&a.elem, elem, method_consts, method_types, lookup, const_eval, infer);
+                if let (syn::Expr::Path(p), ArrayLen::Const(n)) = (&a.len, len) {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        if method_consts.contains(&name) {
+                            infer.record_const(&name, *n as i128);
+                        }
+                    }
+                }
+            }
+        }
+        syn::Type::Tuple(t) => {
+            if let Ty::Tuple(elems) = actual {
+                if t.elems.len() == elems.len() {
+                    for (st, at) in t.elems.iter().zip(elems.iter()) {
+                        unify_syn_ty(st, at, method_consts, method_types, lookup, const_eval, infer);
+                    }
+                }
+            }
+        }
+        syn::Type::Paren(p) => {
+            unify_syn_ty(&p.elem, actual, method_consts, method_types, lookup, const_eval, infer)
+        }
+        syn::Type::Group(g) => {
+            unify_syn_ty(&g.elem, actual, method_consts, method_types, lookup, const_eval, infer)
+        }
+        syn::Type::Path(tp) => {
+            let Some(seg) = tp.path.segments.last() else {
+                return;
+            };
+            let name = seg.ident.to_string();
+            if tp.path.segments.len() == 1 && method_types.contains(&name) {
+                infer.record_type(&name, actual.clone());
+                return;
+            }
+            let syn_args: Vec<&syn::GenericArgument> = match &seg.arguments {
+                syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+                _ => Vec::new(),
+            };
+            if name == "CompHandle" {
+                // CompHandle<Generic<...>> against
+                // CompHandle(mangled): the instantiation's
+                // exact arguments fix the parameters named
+                // in the signature.
+                let (Ty::CompHandle(mangled), Some(syn::GenericArgument::Type(inner))) =
+                    (actual, syn_args.first().copied())
+                else {
+                    return;
+                };
+                let syn::Type::Path(itp) = inner else {
+                    return;
+                };
+                let Some(iseg) = itp.path.segments.last() else {
+                    return;
+                };
+                let base = iseg.ident.to_string();
+                let Some(values) = lookup(mangled, &base) else {
+                    return;
+                };
+                let inner_args: Vec<&syn::GenericArgument> = match &iseg.arguments {
+                    syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+                    _ => Vec::new(),
+                };
+                unify_generic_args(
+                    &inner_args,
+                    &values,
+                    method_consts,
+                    method_types,
+                    lookup,
+                    const_eval,
+                    infer,
+                );
+                return;
+            }
+            if name == "Bits" {
+                if let (Ty::Bits(ArrayLen::Const(n)), Some(arg)) = (actual, syn_args.first()) {
+                    unify_const_arg(arg, *n as i128, method_consts, const_eval, infer);
+                }
+                return;
+            }
+            // Container types: recurse into the element(s).
+            let container_elems: Option<Vec<Ty>> = match (name.as_str(), actual) {
+                ("Option", Ty::Option(e))
+                | ("Vec", Ty::Vec(e))
+                | ("VecDeque", Ty::VecDeque(e))
+                | ("Box", Ty::Box(e))
+                | ("Pending", Ty::Pending(e))
+                | ("Next", Ty::Next(e))
+                | ("Poison", Ty::Poison(e))
+                | ("Probe", Ty::Probe(e)) => Some(vec![(**e).clone()]),
+                ("Caller", Ty::Caller(a, r))
+                | ("LatencyCaller", Ty::LatencyCaller(a, r))
+                | ("HashMap", Ty::HashMap(a, r))
+                | ("Result", Ty::Result(a, r)) => {
+                    Some(vec![(**a).clone(), (**r).clone()])
+                }
+                _ => None,
+            };
+            if let Some(elems) = container_elems {
+                let type_args: Vec<&syn::Type> = syn_args
+                    .iter()
+                    .filter_map(|a| match a {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                for (st, at) in type_args.iter().zip(elems.iter()) {
+                    unify_syn_ty(st, at, method_consts, method_types, lookup, const_eval, infer);
+                }
+                return;
+            }
+            // Generic struct/component type against its
+            // specialized (mangled) name or StructInst.
+            if !syn_args.is_empty() {
+                let values = match actual {
+                    Ty::Struct(mangled) | Ty::CompHandle(mangled) => {
+                        lookup(mangled, &name)
+                    }
+                    Ty::StructInst(base, ts, cs) if *base == name => {
+                        let mut v: Vec<GenericArgValue> =
+                            ts.iter().cloned().map(GenericArgValue::Type).collect();
+                        for c in cs {
+                            match c {
+                                ArrayLen::Const(n) => {
+                                    v.push(GenericArgValue::Const(*n as i128))
+                                }
+                                ArrayLen::Param(_) => return,
+                            }
+                        }
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                if let Some(values) = values {
+                    unify_generic_args(
+                        &syn_args,
+                        &values,
+                        method_consts,
+                        method_types,
+                        lookup,
+                        const_eval,
+                        infer,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unify_generic_args(
+    syn_args: &[&syn::GenericArgument],
+    values: &[GenericArgValue],
+    method_consts: &FastSet<String>,
+    method_types: &FastSet<String>,
+    lookup: &dyn Fn(&str, &str) -> Option<Vec<GenericArgValue>>,
+    const_eval: &dyn Fn(&syn::Expr) -> Option<i128>,
+    infer: &mut GenericInfer,
+) {
+    if syn_args.len() != values.len() {
+        return;
+    }
+    for (arg, value) in syn_args.iter().zip(values.iter()) {
+        match (arg, value) {
+            (syn::GenericArgument::Type(t), GenericArgValue::Type(at)) => {
+                unify_syn_ty(t, at, method_consts, method_types, lookup, const_eval, infer)
+            }
+            (_, GenericArgValue::Const(v)) => {
+                unify_const_arg(arg, *v, method_consts, const_eval, infer)
+            }
+            (syn::GenericArgument::Const(e), GenericArgValue::Type(_)) => {
+                let _ = e;
+                infer.ok = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unify_const_arg(
+    arg: &syn::GenericArgument,
+    value: i128,
+    method_consts: &FastSet<String>,
+    const_eval: &dyn Fn(&syn::Expr) -> Option<i128>,
+    infer: &mut GenericInfer,
+) {
+    // A bare method const parameter parses as a type path
+    // or a const path depending on position.
+    let ident = match arg {
+        syn::GenericArgument::Type(syn::Type::Path(tp))
+            if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+        {
+            Some(tp.path.segments[0].ident.to_string())
+        }
+        syn::GenericArgument::Const(syn::Expr::Path(p)) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        _ => None,
+    };
+    if let Some(name) = ident {
+        if method_consts.contains(&name) {
+            infer.record_const(&name, value);
+            return;
+        }
+    }
+    // Concrete argument: it must agree with the actual
+    // instantiation when it evaluates in the caller's scope.
+    let expr = match arg {
+        syn::GenericArgument::Const(e) => Some(e.clone()),
+        syn::GenericArgument::Type(syn::Type::Path(tp))
+            if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+        {
+            Some(syn::Expr::Path(syn::ExprPath {
+                attrs: Vec::new(),
+                qself: None,
+                path: tp.path.clone(),
+            }))
+        }
+        _ => None,
+    };
+    if let Some(e) = expr {
+        if let Some(v) = const_eval(&e) {
+            if v != value {
+                infer.ok = false;
+            }
+        }
+    }
+}
+
+/// Evaluate the generic arguments written in a signature
+/// type segment (`BTBBankV2<L1_SETS, ..., 17, 1>`) at the
+/// inferred method parameters. None when any argument does
+/// not evaluate exactly.
+fn eval_syn_generic_args(
+    shared: &Shared,
+    state: &State,
+    seg: &syn::PathSegment,
+    const_map: &FastMap<String, i128>,
+    type_map: &FastMap<String, Ty>,
+) -> Option<(Vec<Ty>, Vec<i128>)> {
+    let syn_args: Vec<&syn::GenericArgument> = match &seg.arguments {
+        syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+        _ => return Some((Vec::new(), Vec::new())),
+    };
+    let mut consts = (*state_const_vals(shared, state)).clone();
+    for (k, v) in const_map {
+        consts.insert(k.clone(), *v);
+    }
+    let mut type_args = Vec::new();
+    let mut const_args = Vec::new();
+    for arg in syn_args {
+        match arg {
+            syn::GenericArgument::Const(e) => {
+                const_args.push(eval_const_int(e, &consts).ok()?);
+            }
+            syn::GenericArgument::Type(t) => {
+                if let syn::Type::Path(tp) = t {
+                    if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                        let id = tp.path.segments[0].ident.to_string();
+                        if let Some(v) = const_map.get(&id) {
+                            const_args.push(*v);
+                            continue;
+                        }
+                        if let Some(ty) = type_map.get(&id) {
+                            type_args.push(ty.clone());
+                            continue;
+                        }
+                    }
+                }
+                let resolved = resolve_state_ty(t, shared, state).ok()?;
+                let substituted = subst_ty(&resolved, type_map, const_map);
+                if crate::model::ty_has_param(&substituted) {
+                    return None;
+                }
+                type_args.push(substituted);
+            }
+            _ => return None,
+        }
+    }
+    Some((type_args, const_args))
+}
+
+/// Rewrite a substituted signature type's
+/// `CompHandle<Generic<...>>` / generic-struct leaves to the
+/// exact collected instantiation name, guided by the syn
+/// signature type (the Ty alone collapsed the generic
+/// arguments to the base name at parse time). Without this
+/// `bind` inside the body cannot resolve the handle's
+/// component ("not uniquely specialized").
+fn specialize_syn_ty(
+    shared: &Shared,
+    state: &State,
+    syn_ty: &syn::Type,
+    ty: &Ty,
+    const_map: &FastMap<String, i128>,
+    type_map: &FastMap<String, Ty>,
+) -> Ty {
+    match syn_ty {
+        syn::Type::Reference(r) => match ty {
+            Ty::Ref(e) => Ty::Ref(Box::new(specialize_syn_ty(
+                shared, state, &r.elem, e, const_map, type_map,
+            ))),
+            Ty::RefMut(e) => Ty::RefMut(Box::new(specialize_syn_ty(
+                shared, state, &r.elem, e, const_map, type_map,
+            ))),
+            _ => ty.clone(),
+        },
+        syn::Type::Slice(s) => match ty {
+            Ty::Slice(e) => Ty::Slice(Box::new(specialize_syn_ty(
+                shared, state, &s.elem, e, const_map, type_map,
+            ))),
+            Ty::Array(e, n) => Ty::Array(
+                Box::new(specialize_syn_ty(shared, state, &s.elem, e, const_map, type_map)),
+                n.clone(),
+            ),
+            _ => ty.clone(),
+        },
+        syn::Type::Array(a) => match ty {
+            Ty::Array(e, n) => Ty::Array(
+                Box::new(specialize_syn_ty(shared, state, &a.elem, e, const_map, type_map)),
+                n.clone(),
+            ),
+            _ => ty.clone(),
+        },
+        syn::Type::Tuple(t) => match ty {
+            Ty::Tuple(elems) if t.elems.len() == elems.len() => Ty::Tuple(
+                t.elems
+                    .iter()
+                    .zip(elems.iter())
+                    .map(|(st, at)| {
+                        specialize_syn_ty(shared, state, st, at, const_map, type_map)
+                    })
+                    .collect(),
+            ),
+            _ => ty.clone(),
+        },
+        syn::Type::Paren(p) => {
+            specialize_syn_ty(shared, state, &p.elem, ty, const_map, type_map)
+        }
+        syn::Type::Group(g) => {
+            specialize_syn_ty(shared, state, &g.elem, ty, const_map, type_map)
+        }
+        syn::Type::Path(tp) => {
+            let Some(seg) = tp.path.segments.last() else {
+                return ty.clone();
+            };
+            let name = seg.ident.to_string();
+            let syn_args: Vec<&syn::GenericArgument> = match &seg.arguments {
+                syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+                _ => Vec::new(),
+            };
+            if name == "CompHandle" {
+                if let (Ty::CompHandle(_), Some(syn::GenericArgument::Type(inner))) =
+                    (ty, syn_args.first().copied())
+                {
+                    if let syn::Type::Path(itp) = inner {
+                        if let Some(iseg) = itp.path.segments.last() {
+                            if let Some((tas, cas)) = eval_syn_generic_args(
+                                shared, state, iseg, const_map, type_map,
+                            ) {
+                                if let Some(mangled) = find_instantiation_mangled(
+                                    shared.model,
+                                    &iseg.ident.to_string(),
+                                    &tas,
+                                    &cas,
+                                ) {
+                                    return Ty::CompHandle(mangled);
+                                }
+                            }
+                        }
+                    }
+                }
+                return ty.clone();
+            }
+            // Container leaves.
+            let type_syn_args: Vec<&syn::Type> = syn_args
+                .iter()
+                .filter_map(|a| match a {
+                    syn::GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            let one = |st: &syn::Type, e: &Ty| {
+                Box::new(specialize_syn_ty(shared, state, st, e, const_map, type_map))
+            };
+            match (name.as_str(), ty) {
+                ("Option", Ty::Option(e)) if type_syn_args.len() == 1 => {
+                    Ty::Option(one(type_syn_args[0], e))
+                }
+                ("Vec", Ty::Vec(e)) if type_syn_args.len() == 1 => {
+                    Ty::Vec(one(type_syn_args[0], e))
+                }
+                ("VecDeque", Ty::VecDeque(e)) if type_syn_args.len() == 1 => {
+                    Ty::VecDeque(one(type_syn_args[0], e))
+                }
+                ("Box", Ty::Box(e)) if type_syn_args.len() == 1 => {
+                    Ty::Box(one(type_syn_args[0], e))
+                }
+                ("Caller", Ty::Caller(a, r)) if type_syn_args.len() == 2 => Ty::Caller(
+                    one(type_syn_args[0], a),
+                    one(type_syn_args[1], r),
+                ),
+                ("LatencyCaller", Ty::LatencyCaller(a, r)) if type_syn_args.len() == 2 => {
+                    Ty::LatencyCaller(one(type_syn_args[0], a), one(type_syn_args[1], r))
+                }
+                ("Result", Ty::Result(a, r)) if type_syn_args.len() == 2 => Ty::Result(
+                    one(type_syn_args[0], a),
+                    one(type_syn_args[1], r),
+                ),
+                ("HashMap", Ty::HashMap(a, r)) if type_syn_args.len() == 2 => Ty::HashMap(
+                    one(type_syn_args[0], a),
+                    one(type_syn_args[1], r),
+                ),
+                _ => {
+                    // Generic struct/component leaf.
+                    if !syn_args.is_empty() && matches!(ty, Ty::Struct(_) | Ty::StructInst(..)) {
+                        if let Some((tas, cas)) =
+                            eval_syn_generic_args(shared, state, seg, const_map, type_map)
+                        {
+                            if let Some(mangled) =
+                                find_instantiation_mangled(shared.model, &name, &tas, &cas)
+                            {
+                                return Ty::Struct(mangled);
+                            }
+                        }
+                    }
+                    ty.clone()
+                }
+            }
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Lower a call to a generic plain method as a monomorphized
+/// plaincall instance. `self_addr` is None for an associated
+/// function.
+#[allow(clippy::too_many_arguments)]
+fn lower_generic_plain_method_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    base: &str,
+    pm: &PlainMethodDef,
+    self_addr: Option<Value>,
+    args: &[syn::Expr],
+    turbofish: Option<&syn::AngleBracketedGenericArguments>,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if args.len() != pm.args.len() {
+        return Err(format!("method {base}::{} arity mismatch", pm.name));
+    }
+    let (type_params, const_params) = pm_generic_params(pm);
+    let method_types: FastSet<String> = type_params.iter().cloned().collect();
+    let method_consts: FastSet<String> = const_params.iter().cloned().collect();
+    let mut infer = GenericInfer::new();
+    // Turbofish first (positional, possibly partial).
+    if let Some(tf) = turbofish {
+        let params: Vec<&syn::GenericParam> = pm.sig.generics.params.iter().collect();
+        if tf.args.len() > params.len() {
+            return Err(format!(
+                "{base}::{}: too many generic arguments",
+                pm.name
+            ));
+        }
+        let consts = state_const_vals(shared, state);
+        for (arg, param) in tf.args.iter().zip(params.iter()) {
+            match param {
+                syn::GenericParam::Type(tp) => match arg {
+                    syn::GenericArgument::Type(t) => {
+                        if matches!(t, syn::Type::Infer(_)) {
+                            continue;
+                        }
+                        let ty = resolve_state_ty(t, shared, state)?;
+                        infer.record_type(&tp.ident.to_string(), ty);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{base}::{}: generic argument kind mismatch",
+                            pm.name
+                        ))
+                    }
+                },
+                syn::GenericParam::Const(cp) => {
+                    let v = match arg {
+                        syn::GenericArgument::Const(e) => {
+                            eval_const_int(e, &consts).map_err(|e| {
+                                format!("{base}::{} const argument {}: {e}", pm.name, cp.ident)
+                            })?
+                        }
+                        syn::GenericArgument::Type(syn::Type::Path(tp))
+                            if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+                        {
+                            let id = tp.path.segments[0].ident.to_string();
+                            *consts.get(&id).ok_or_else(|| {
+                                format!("{base}::{}: unknown const `{id}`", pm.name)
+                            })?
+                        }
+                        syn::GenericArgument::Type(syn::Type::Infer(_)) => continue,
+                        _ => {
+                            return Err(format!(
+                                "{base}::{}: generic argument kind mismatch",
+                                pm.name
+                            ))
+                        }
+                    };
+                    infer.record_const(&cp.ident.to_string(), v);
+                }
+                _ => {}
+            }
+        }
+    }
+    // Unify signature types against actual argument types,
+    // and the return type against the expected type.
+    let model = shared.model;
+    let lookup = |mangled: &str, b: &str| instantiation_generic_args(model, mangled, b);
+    let caller_consts = state_const_vals(shared, state);
+    let const_eval = |e: &syn::Expr| eval_const_int(e, &caller_consts).ok();
+    let sig_arg_tys: Vec<Option<&syn::Type>> = pm
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            syn::FnArg::Typed(pt) => Some(Some(&*pt.ty)),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    for (i, arg) in args.iter().enumerate() {
+        if let (Some(Some(syn_ty)), Some(actual)) =
+            (sig_arg_tys.get(i), infer_expr_ty(shared, state, arg))
+        {
+            unify_syn_ty(
+                syn_ty,
+                &actual,
+                &method_consts,
+                &method_types,
+                &lookup,
+                &const_eval,
+                &mut infer,
+            );
+        }
+    }
+    if let (syn::ReturnType::Type(_, syn_ret), Some(exp)) = (&pm.sig.output, expected) {
+        unify_syn_ty(
+            syn_ret,
+            exp,
+            &method_consts,
+            &method_types,
+            &lookup,
+            &const_eval,
+            &mut infer,
+        );
+    }
+    if !infer.ok {
+        return Err(format!(
+            "{base}::{}: conflicting generic argument inference",
+            pm.name
+        ));
+    }
+    // Every parameter must be fixed by turbofish or
+    // inference: generic parameter defaults are not
+    // applied to function calls in Rust, so there is no
+    // default to fall back to.
+    for name in &const_params {
+        if !infer.consts.contains_key(name) {
+            return Err(format!(
+                "{base}::{}: cannot infer const generic `{name}`",
+                pm.name
+            ));
+        }
+    }
+    for name in &type_params {
+        if !infer.types.contains_key(name) {
+            return Err(format!(
+                "{base}::{}: cannot infer type generic `{name}`",
+                pm.name
+            ));
+        }
+    }
+    let const_args: Vec<i128> = const_params
+        .iter()
+        .map(|n| infer.consts[n])
+        .collect();
+    let type_args: Vec<Ty> = type_params
+        .iter()
+        .map(|n| infer.types[n].clone())
+        .collect();
+    // Substituted signature types, with CompHandle/generic
+    // leaves rewritten to the exact instantiation.
+    let arg_tys: Vec<Ty> = pm
+        .args
+        .iter()
+        .enumerate()
+        .map(|(i, (_, t))| {
+            let substituted = subst_ty(t, &infer.types, &infer.consts);
+            let substituted = rewrite_ty_struct_insts(&substituted, &shared.model.structs);
+            match sig_arg_tys.get(i) {
+                Some(Some(syn_ty)) => specialize_syn_ty(
+                    shared,
+                    state,
+                    syn_ty,
+                    &substituted,
+                    &infer.consts,
+                    &infer.types,
+                ),
+                _ => substituted,
+            }
+        })
+        .collect();
+    let ret_ty = {
+        let substituted = subst_ty(&pm.ret, &infer.types, &infer.consts);
+        let substituted = rewrite_ty_struct_insts(&substituted, &shared.model.structs);
+        match &pm.sig.output {
+            syn::ReturnType::Type(_, syn_ret) => specialize_syn_ty(
+                shared,
+                state,
+                syn_ret,
+                &substituted,
+                &infer.consts,
+                &infer.types,
+            ),
+            _ => substituted,
+        }
+    };
+    if arg_tys.iter().any(crate::model::ty_has_param)
+        || crate::model::ty_has_param(&ret_ty)
+        || arg_tys.iter().any(|t| matches!(t, Ty::Unknown))
+        || matches!(ret_ty, Ty::Unknown)
+    {
+        return Err(format!(
+            "{base}::{}: specialized signature is not concrete",
+            pm.name
+        ));
+    }
+    // Instance identity + stub-shim call expression.
+    let mut parts: Vec<String> = Vec::new();
+    let mut generic_strs: Vec<String> = Vec::new();
+    let mut ti = 0;
+    let mut ci = 0;
+    for param in &pm.sig.generics.params {
+        match param {
+            syn::GenericParam::Type(_) => {
+                parts.push(type_args[ti].key());
+                generic_strs.push(rust_type(&type_args[ti], &shared.model.structs));
+                ti += 1;
+            }
+            syn::GenericParam::Const(cp) => {
+                let v = const_args[ci];
+                parts.push(if v < 0 {
+                    format!("n{}", v.unsigned_abs())
+                } else {
+                    v.to_string()
+                });
+                let is_bool =
+                    matches!(&cp.ty, syn::Type::Path(tp) if tp.path.is_ident("bool"));
+                generic_strs.push(if is_bool {
+                    if v != 0 { "true".to_string() } else { "false".to_string() }
+                } else {
+                    v.to_string()
+                });
+                ci += 1;
+            }
+            _ => {}
+        }
+    }
+    let fname = format!(
+        "__cl_plaincall_{base}_{}__g{}",
+        pm.name,
+        parts.join("__")
+    );
+    let base_path = if let Some(comp) = shared.model.components.get(base) {
+        comp.rust_path.clone()
+    } else if let Some(sd) = shared.model.structs.get(base) {
+        sd.rust_path.clone()
+    } else {
+        base.to_string()
+    };
+    // A specialized owner's rust_path already carries its
+    // generic arguments (`...::BTBBankV2<16, ...>`); in
+    // expression position they need the turbofish `::`.
+    let base_expr = match base_path.find('<') {
+        Some(pos) if !base_path[..pos].ends_with(':') => {
+            format!("{}::{}", &base_path[..pos], &base_path[pos..])
+        }
+        _ => base_path.clone(),
+    };
+    let call_expr = if generic_strs.is_empty() {
+        format!("{base_expr}::{}", pm.name)
+    } else {
+        format!("{base_expr}::{}::<{}>", pm.name, generic_strs.join(", "))
+    };
+    match shared.plain_call_shims.get(&fname) {
+        Some(existing) => {
+            if existing.args != arg_tys || existing.ret != ret_ty {
+                return Err(format!(
+                    "{base}::{}: generic instance {fname} signature collision",
+                    pm.name
+                ));
+            }
+        }
+        None => {
+            shared.plain_call_shims.insert(
+                fname.clone(),
+                PlainCallShim {
+                    call_expr,
+                    args: arg_tys.clone(),
+                    ret: ret_ty.clone(),
+                    base: base.to_string(),
+                    method: pm.name.clone(),
+                    mangled: base.to_string(),
+                    type_args: type_args.clone(),
+                    const_args: const_args.clone(),
+                    generic_method: true,
+                },
+            );
+        }
+    }
+    let mut ptrs = vec![self_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0))];
+    for (i, aty) in arg_tys.iter().enumerate() {
+        let av = lower_expr(builder, module, shared, state, &args[i], Some(aty))?;
+        let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
+        ptrs.push(arg_ptr(builder, module, shared, state, &av)?);
+    }
+    let is_unit = matches!(ret_ty, Ty::Unit);
+    let out_addr = if is_unit {
+        None
+    } else {
+        Some(alloc_local(builder, state, &ret_ty, shared.model)?)
+    };
+    if let Some(o) = out_addr {
+        ptrs.push(o);
+    }
+    ptrs.push(state.desc);
+    let params = vec![types::I64; ptrs.len()];
+    let res = call_extern(builder, module, shared, &fname, &params, &[types::I32], &ptrs)?;
+    emit_dynamic_fault(builder, state, res[0]);
+    if is_unit {
+        return Ok(Val {
+            ty: Ty::Unit,
+            kind: ValKind::Unit,
+        });
+    }
+    let out = out_addr.unwrap();
+    if ret_ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(&ret_ty)?, MemFlagsData::trusted(), out, 0);
+        return Ok(Val {
+            ty: ret_ty,
+            kind: ValKind::Scalar(v),
+        });
+    }
+    if matches!(ret_ty, Ty::Ref(_) | Ty::RefMut(_)) && !is_fat_ref(&ret_ty) {
+        let ptr = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), out, 0);
+        return Ok(Val {
+            ty: ret_ty,
+            kind: ValKind::Addr(ptr),
+        });
+    }
+    Ok(Val {
+        ty: ret_ty,
+        kind: ValKind::Addr(out),
+    })
+}
+
 /// Resolve an associated call `T::<args>::m(...)` where T is a
 /// type alias, a generic component, or a generic composite
 /// struct. Returns Some(val) on exact resolution, None when the
@@ -9349,6 +10342,32 @@ fn lower_generic_assoc_call(
             })?;
         if !matches!(pm.self_kind, SelfKind::None) {
             return Err(format!("{}::{mname} is not an associated function", inst.mangled));
+        }
+        if pm_is_generic(&pm) {
+            let turbofish = match &*c.func {
+                syn::Expr::Path(p) => match p.path.segments.last() {
+                    Some(seg) => match &seg.arguments {
+                        syn::PathArguments::AngleBracketed(ab) => Some(ab.clone()),
+                        _ => None,
+                    },
+                    None => None,
+                },
+                _ => None,
+            };
+            let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
+            let v = lower_generic_plain_method_call(
+                builder,
+                module,
+                shared,
+                state,
+                &inst.mangled.clone(),
+                &pm,
+                None,
+                &call_args,
+                turbofish.as_ref(),
+                expected,
+            )?;
+            return Ok(Some(v));
         }
         if c.args.len() != pm.args.len() {
             return Err(format!("method {}::{mname} arity mismatch", inst.mangled));
@@ -9563,6 +10582,7 @@ fn lower_generic_assoc_call(
             mangled: mangled.clone(),
             type_args: type_args.clone(),
             const_args: const_args.clone(),
+            generic_method: false,
         });
         let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
         for (i, aty) in arg_tys.iter().enumerate() {
@@ -10281,6 +11301,30 @@ fn lower_call(
                     .get(&(tname.clone(), mname.clone()))
                     .cloned()
             } {
+                if pm_is_generic(&pm) {
+                    if !matches!(pm.self_kind, SelfKind::None) {
+                        return Err(format!(
+                            "generic plain method {tname}::{mname} called in UFCS form"
+                        ));
+                    }
+                    let turbofish = match &p.path.segments[1].arguments {
+                        syn::PathArguments::AngleBracketed(ab) => Some(ab),
+                        _ => None,
+                    };
+                    let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
+                    return lower_generic_plain_method_call(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &tname,
+                        &pm,
+                        None,
+                        &call_args,
+                        turbofish,
+                        expected,
+                    );
+                }
                 if matches!(pm.self_kind, SelfKind::None) {
                     if c.args.len() != pm.args.len() {
                         return Err(format!("method {tname}::{mname} arity mismatch"));
@@ -12290,6 +13334,21 @@ fn lower_method_call(
     }
     if let Ty::Struct(cname) = &recv_ty {
         if let Some(pm) = shared.model.plain_methods.get(&(cname.clone(), method.clone())).cloned() {
+            if pm_is_generic(&pm) {
+                let call_args: Vec<syn::Expr> = m.args.iter().cloned().collect();
+                return lower_generic_plain_method_call(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    cname,
+                    &pm,
+                    Some(recv_addr),
+                    &call_args,
+                    m.turbofish.as_ref(),
+                    expected,
+                );
+            }
             if m.args.len() != pm.args.len() {
                 return Err(format!("method {cname}::{method} arity mismatch"));
             }
@@ -20905,27 +21964,42 @@ fn plaincall_cache_key(dep: &DepCtx, model: &Model, fname: &str, shim: &PlainCal
     let mut s = String::new();
     let _ = write!(
         s,
-        "plaincall|{}|{}|{}|{}|{:?}|{:?}",
+        "plaincall|{}|{}|{}|{}|{}|{:?}|{:?}",
         cache_version_tag(),
         fname,
         shim.base,
         shim.method,
+        shim.generic_method,
         shim.type_args.iter().map(|t| t.key()).collect::<Vec<_>>(),
         shim.const_args
     );
     let mut module_path: Vec<String> = Vec::new();
-    if let Some(sd) = model.structs.get(&shim.base) {
-        let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
-        if segs.len() >= 2 && segs[0] == "crate" {
-            module_path = segs[1..segs.len() - 1].to_vec();
-        } else if !segs.is_empty() {
-            module_path = segs[..segs.len() - 1].to_vec();
+    if shim.generic_method {
+        if let Some(comp) = model.components.get(&shim.base) {
+            module_path = comp.module_path.clone();
         }
     }
-    if let Some(pm) = model
-        .generic_plain_methods
-        .get(&(shim.base.clone(), shim.method.clone()))
-    {
+    if module_path.is_empty() {
+        if let Some(sd) = model.structs.get(&shim.base) {
+            let segs: Vec<String> =
+                sd.rust_path.split("::").map(|x| x.to_string()).collect();
+            if segs.len() >= 2 && segs[0] == "crate" {
+                module_path = segs[1..segs.len() - 1].to_vec();
+            } else if !segs.is_empty() {
+                module_path = segs[..segs.len() - 1].to_vec();
+            }
+        }
+    }
+    let pm = if shim.generic_method {
+        model
+            .plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+    } else {
+        model
+            .generic_plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+    };
+    if let Some(pm) = pm {
         names.extend(body_idents(&pm.body_info, &pm.body));
         let _ = write!(s, "|{:016x}", body_hash(&pm.body_info, &pm.body));
     }
@@ -21222,6 +22296,11 @@ pub fn capture_model(
             if comp.is_generic {
                 continue;
             }
+        }
+        if pm_is_generic(pm) {
+            // Monomorphized per call site as a plaincall
+            // instance; the generic body is not a fallback.
+            continue;
         }
         let _ = pm;
         let job = Job {
@@ -25024,74 +26103,178 @@ fn compile_one_plaincall(
     if shim.base.is_empty() {
         return Err(format!("plaincall {fname}: no instantiation identity"));
     }
-    let sd = model
-        .structs
-        .get(&shim.base)
-        .ok_or_else(|| format!("plaincall {fname}: unknown struct {}", shim.base))?
-        .clone();
-    let pm = model
-        .generic_plain_methods
-        .get(&(shim.base.clone(), shim.method.clone()))
-        .ok_or_else(|| {
-            format!("plaincall {fname}: no generic plain method {}::{}", shim.base, shim.method)
-        })?
-        .clone();
-    if pm.args.len() != shim.args.len() {
-        return Err(format!("plaincall {fname}: arity mismatch"));
-    }
-    let module_path = {
-        let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
-        if segs.len() >= 2 && segs[0] == "crate" {
-            segs[1..segs.len() - 1].to_vec()
-        } else if !segs.is_empty() {
-            segs[..segs.len() - 1].to_vec()
-        } else {
-            Vec::new()
+    let (pm, comp) = if shim.generic_method {
+        // Generic plain method monomorphized per call site:
+        // the owning component/struct is already specialized
+        // (or non-generic); the method's own generic
+        // arguments are appended to its const/type args so
+        // the body sees them in scope, shadowing any
+        // same-named component parameters.
+        let pm = model
+            .plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "plaincall {fname}: no generic plain method {}::{}",
+                    shim.base, shim.method
+                )
+            })?
+            .clone();
+        if pm.args.len() != shim.args.len() {
+            return Err(format!("plaincall {fname}: arity mismatch"));
         }
-    };
-    let fields: Vec<FieldDef> = model
-        .structs
-        .get(&shim.mangled)
-        .map(|msd| msd.fields.clone())
-        .unwrap_or_else(|| sd.fields.clone());
-    let comp = ComponentDef {
-        name: shim.mangled.clone(),
-        module_path,
-        rust_path: sd.rust_path.clone(),
-        fields: fields
-            .iter()
-            .map(|f| FieldDef {
-                name: f.name.clone(),
-                ty: f.ty.clone(),
-                class: FieldClass::Plain,
-                probe_expr: None,
-                probe_target: None,
-            })
-            .collect(),
-        actions: Vec::new(),
-        synth: false,
-        rust_name: sd.rust_name.clone(),
-        is_generic: false,
-        generics: sd.generics.clone(),
-        type_params: Vec::new(),
-        const_params: Vec::new(),
-        const_param_types: Vec::new(),
-        const_args: sd
-            .const_params
-            .iter()
-            .cloned()
-            .zip(shim.const_args.iter().copied())
-            .map(|(n, v)| (n, Ty::Int(crate::types::IntTy::new(false, 64)), v))
-            .collect(),
-        type_args: sd
-            .type_params
-            .iter()
-            .cloned()
-            .zip(shim.type_args.iter().cloned())
-            .collect(),
-        method_kinds: Vec::new(),
-        registration: None,
-        registration_error: None,
+        let (type_params, const_params) = pm_generic_params(&pm);
+        if type_params.len() != shim.type_args.len()
+            || const_params.len() != shim.const_args.len()
+        {
+            return Err(format!("plaincall {fname}: generic arity mismatch"));
+        }
+        let const_param_ty = |name: &str| -> Ty {
+            for param in &pm.sig.generics.params {
+                if let syn::GenericParam::Const(cp) = param {
+                    if cp.ident == name {
+                        if let syn::Type::Path(tp) = &cp.ty {
+                            if let Some(seg) = tp.path.segments.last() {
+                                let id = seg.ident.to_string();
+                                if id == "bool" {
+                                    return Ty::Bool;
+                                }
+                                if let Some(ty) = int_ty_from_suffix(&id) {
+                                    return ty;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ty::Int(IntTy::usize())
+        };
+        let mut comp = if let Some(c) = model.components.get(&shim.base) {
+            let mut c = c.clone();
+            c.actions.clear();
+            c
+        } else {
+            let sd = model.structs.get(&shim.base).ok_or_else(|| {
+                format!("plaincall {fname}: unknown struct {}", shim.base)
+            })?;
+            ComponentDef {
+                name: sd.name.clone(),
+                module_path: {
+                    let segs: Vec<String> =
+                        sd.rust_path.split("::").map(|x| x.to_string()).collect();
+                    if segs.len() >= 2 && segs[0] == "crate" {
+                        segs[1..segs.len() - 1].to_vec()
+                    } else if !segs.is_empty() {
+                        segs[..segs.len() - 1].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                },
+                rust_path: sd.rust_path.clone(),
+                fields: sd
+                    .fields
+                    .iter()
+                    .map(|f| FieldDef {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        class: FieldClass::Plain,
+                        probe_expr: None,
+                        probe_target: None,
+                    })
+                    .collect(),
+                actions: Vec::new(),
+                synth: false,
+                rust_name: sd.rust_name.clone(),
+                is_generic: false,
+                generics: sd.generics.clone(),
+                type_params: Vec::new(),
+                const_params: Vec::new(),
+                const_param_types: Vec::new(),
+                const_args: Vec::new(),
+                type_args: Vec::new(),
+                method_kinds: Vec::new(),
+                registration: None,
+                registration_error: None,
+            }
+        };
+        for (name, v) in const_params.iter().zip(shim.const_args.iter().copied()) {
+            comp.const_args.push((name.clone(), const_param_ty(name), v));
+        }
+        for (name, ty) in type_params.iter().zip(shim.type_args.iter().cloned()) {
+            comp.type_args.push((name.clone(), ty));
+        }
+        (pm, comp)
+    } else {
+        let sd = model
+            .structs
+            .get(&shim.base)
+            .ok_or_else(|| format!("plaincall {fname}: unknown struct {}", shim.base))?
+            .clone();
+        let pm = model
+            .generic_plain_methods
+            .get(&(shim.base.clone(), shim.method.clone()))
+            .ok_or_else(|| {
+                format!("plaincall {fname}: no generic plain method {}::{}", shim.base, shim.method)
+            })?
+            .clone();
+        if pm.args.len() != shim.args.len() {
+            return Err(format!("plaincall {fname}: arity mismatch"));
+        }
+        let module_path = {
+            let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
+            if segs.len() >= 2 && segs[0] == "crate" {
+                segs[1..segs.len() - 1].to_vec()
+            } else if !segs.is_empty() {
+                segs[..segs.len() - 1].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        let fields: Vec<FieldDef> = model
+            .structs
+            .get(&shim.mangled)
+            .map(|msd| msd.fields.clone())
+            .unwrap_or_else(|| sd.fields.clone());
+        let comp = ComponentDef {
+            name: shim.mangled.clone(),
+            module_path,
+            rust_path: sd.rust_path.clone(),
+            fields: fields
+                .iter()
+                .map(|f| FieldDef {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    class: FieldClass::Plain,
+                    probe_expr: None,
+                    probe_target: None,
+                })
+                .collect(),
+            actions: Vec::new(),
+            synth: false,
+            rust_name: sd.rust_name.clone(),
+            is_generic: false,
+            generics: sd.generics.clone(),
+            type_params: Vec::new(),
+            const_params: Vec::new(),
+            const_param_types: Vec::new(),
+            const_args: sd
+                .const_params
+                .iter()
+                .cloned()
+                .zip(shim.const_args.iter().copied())
+                .map(|(n, v)| (n, Ty::Int(crate::types::IntTy::new(false, 64)), v))
+                .collect(),
+            type_args: sd
+                .type_params
+                .iter()
+                .cloned()
+                .zip(shim.type_args.iter().cloned())
+                .collect(),
+            method_kinds: Vec::new(),
+            registration: None,
+            registration_error: None,
+        };
+        (pm, comp)
     };
     let action = ActionDef {
         name: pm.name.clone(),
@@ -26797,6 +27980,9 @@ pub fn emit_object(
                 continue;
             }
         }
+        if pm_is_generic(pm) {
+            continue;
+        }
         let name = format!("{cname}::{mname}");
         if force_fallback.contains(&name) {
             entries.push(Entry {
@@ -27440,5 +28626,135 @@ mod deferred_let_tests {
             Box::new(Ty::Bool),
             ArrayLen::Param("N".to_string())
         )));
+    }
+}
+
+#[cfg(test)]
+mod generic_method_tests {
+    use super::*;
+
+    fn unify(
+        syn_src: &str,
+        actual: Ty,
+        consts: &[&str],
+        types: &[&str],
+    ) -> GenericInfer {
+        let syn_ty: syn::Type = syn::parse_str(syn_src).unwrap();
+        let method_consts: FastSet<String> =
+            consts.iter().map(|s| s.to_string()).collect();
+        let method_types: FastSet<String> =
+            types.iter().map(|s| s.to_string()).collect();
+        // Bank__4__2 is Bank<4, 2>; Bank__8__2 is Bank<8, 2>.
+        let lookup = |mangled: &str, base: &str| -> Option<Vec<GenericArgValue>> {
+            if base != "Bank" {
+                return None;
+            }
+            match mangled {
+                "Bank__4__2" => Some(vec![
+                    GenericArgValue::Const(4),
+                    GenericArgValue::Const(2),
+                ]),
+                "Bank__8__2" => Some(vec![
+                    GenericArgValue::Const(8),
+                    GenericArgValue::Const(2),
+                ]),
+                _ => None,
+            }
+        };
+        let const_eval = |e: &syn::Expr| -> Option<i128> {
+            match e {
+                syn::Expr::Lit(l) => match &l.lit {
+                    syn::Lit::Int(i) => i.base10_parse::<i128>().ok(),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut infer = GenericInfer::new();
+        unify_syn_ty(
+            &syn_ty,
+            &actual,
+            &method_consts,
+            &method_types,
+            &lookup,
+            &const_eval,
+            &mut infer,
+        );
+        infer
+    }
+
+    #[test]
+    fn comp_handle_slice_fixes_consts() {
+        // Nova build shape: &[CompHandle<Bank<SETS, WAYS>>]
+        // against &[bank.clone()] (array of mangled handle).
+        let actual = Ty::Ref(Box::new(Ty::Array(
+            Box::new(Ty::CompHandle("Bank__4__2".to_string())),
+            ArrayLen::Const(1),
+        )));
+        let infer = unify(
+            "&[CompHandle<Bank<SETS, WAYS>>]",
+            actual,
+            &["SETS", "WAYS"],
+            &[],
+        );
+        assert!(infer.ok);
+        assert_eq!(infer.consts["SETS"], 4);
+        assert_eq!(infer.consts["WAYS"], 2);
+    }
+
+    #[test]
+    fn conflicting_evidence_is_not_ok() {
+        // Same parameter fixed to two values by two banks.
+        let mut infer = unify(
+            "&CompHandle<Bank<SETS, WAYS>>",
+            Ty::Ref(Box::new(Ty::CompHandle("Bank__4__2".to_string()))),
+            &["SETS", "WAYS"],
+            &[],
+        );
+        assert!(infer.ok);
+        infer.record_const("SETS", 8);
+        assert!(!infer.ok);
+        // A concrete signature argument that disagrees with
+        // the actual instantiation is a conflict, not a
+        // silent re-interpretation.
+        let infer = unify(
+            "&CompHandle<Bank<SETS, 3>>",
+            Ty::Ref(Box::new(Ty::CompHandle("Bank__4__2".to_string()))),
+            &["SETS"],
+            &[],
+        );
+        assert!(!infer.ok);
+    }
+
+    #[test]
+    fn array_bits_and_type_params() {
+        let infer = unify(
+            "[u64; N]",
+            Ty::Array(
+                Box::new(Ty::Int(IntTy::new(false, 64))),
+                ArrayLen::Const(7),
+            ),
+            &["N"],
+            &[],
+        );
+        assert!(infer.ok);
+        assert_eq!(infer.consts["N"], 7);
+        let infer = unify(
+            "Bits<W>",
+            Ty::Bits(ArrayLen::Const(40)),
+            &["W"],
+            &[],
+        );
+        assert_eq!(infer.consts["W"], 40);
+        let infer = unify(
+            "Option<T>",
+            Ty::Option(Box::new(Ty::Int(IntTy::new(false, 32)))),
+            &[],
+            &["T"],
+        );
+        assert_eq!(
+            infer.types["T"],
+            Ty::Int(IntTy::new(false, 32))
+        );
     }
 }

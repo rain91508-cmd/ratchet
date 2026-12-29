@@ -1335,48 +1335,46 @@ pub fn subst_ty(
     type_map: &FastMap<String, Ty>,
     const_map: &FastMap<String, i128>,
 ) -> Ty {
+    // A const parameter absent from the map stays a
+    // parameter (e.g. a generic plain method's own const
+    // params when the enclosing component is specialized):
+    // substituting 0 would silently change array/Bits
+    // sizes. Callers that need a concrete type check
+    // `ty_has_param` and fall back honestly.
+    fn subst_len(len: &ArrayLen, const_map: &FastMap<String, i128>) -> ArrayLen {
+        match len {
+            ArrayLen::Const(n) => ArrayLen::Const(*n),
+            ArrayLen::Param(p) => match const_map.get(p) {
+                Some(v) => ArrayLen::Const(*v as usize),
+                None => ArrayLen::Param(p.clone()),
+            },
+        }
+    }
     match ty {
         Ty::Param(n) => type_map.get(n).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::Array(e, len) => {
-            let e2 = subst_ty(e, type_map, const_map);
-            let l2 = match len {
-                ArrayLen::Const(n) => ArrayLen::Const(*n),
-                ArrayLen::Param(p) => {
-                    ArrayLen::Const(*const_map.get(p).unwrap_or(&0) as usize)
-                }
-            };
-            Ty::Array(Box::new(e2), l2)
-        }
+        Ty::Array(e, len) => Ty::Array(
+            Box::new(subst_ty(e, type_map, const_map)),
+            subst_len(len, const_map),
+        ),
         Ty::StructInst(n, ts, cs) => Ty::StructInst(
             n.clone(),
             ts.iter().map(|t| subst_ty(t, type_map, const_map)).collect(),
-            cs.iter()
-                .map(|c| match c {
-                    ArrayLen::Const(v) => ArrayLen::Const(*v),
-                    ArrayLen::Param(p) => {
-                        ArrayLen::Const(*const_map.get(p).unwrap_or(&0) as usize)
-                    }
-                })
-                .collect(),
+            cs.iter().map(|c| subst_len(c, const_map)).collect(),
+        ),
+        Ty::EnumInst(n, ts) => Ty::EnumInst(
+            n.clone(),
+            ts.iter().map(|t| subst_ty(t, type_map, const_map)).collect(),
         ),
         Ty::Option(e) => Ty::Option(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Slice(e) => Ty::Slice(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Vec(e) => Ty::Vec(Box::new(subst_ty(e, type_map, const_map))),
-        Ty::PendingBatch(e, n) => {
-            let e2 = subst_ty(e, type_map, const_map);
-            let n2 = match n {
-                ArrayLen::Const(v) => ArrayLen::Const(*v),
-                ArrayLen::Param(p) => ArrayLen::Const(*const_map.get(p).unwrap_or(&0) as usize),
-            };
-            Ty::PendingBatch(Box::new(e2), n2)
-        }
-        Ty::Bits(n) => {
-            let n2 = match n {
-                ArrayLen::Const(v) => ArrayLen::Const(*v),
-                ArrayLen::Param(p) => ArrayLen::Const(*const_map.get(p).unwrap_or(&0) as usize),
-            };
-            Ty::Bits(n2)
-        }
+        Ty::VecDeque(e) => Ty::VecDeque(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::Box(e) => Ty::Box(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::PendingBatch(e, n) => Ty::PendingBatch(
+            Box::new(subst_ty(e, type_map, const_map)),
+            subst_len(n, const_map),
+        ),
+        Ty::Bits(n) => Ty::Bits(subst_len(n, const_map)),
         Ty::Pending(e) => Ty::Pending(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Next(e) => Ty::Next(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Poison(e) => Ty::Poison(Box::new(subst_ty(e, type_map, const_map))),
@@ -1386,6 +1384,14 @@ pub fn subst_ty(
             Box::new(subst_ty(r, type_map, const_map)),
         ),
         Ty::LatencyCaller(a, r) => Ty::LatencyCaller(
+            Box::new(subst_ty(a, type_map, const_map)),
+            Box::new(subst_ty(r, type_map, const_map)),
+        ),
+        Ty::HashMap(a, r) => Ty::HashMap(
+            Box::new(subst_ty(a, type_map, const_map)),
+            Box::new(subst_ty(r, type_map, const_map)),
+        ),
+        Ty::Result(a, r) => Ty::Result(
             Box::new(subst_ty(a, type_map, const_map)),
             Box::new(subst_ty(r, type_map, const_map)),
         ),
@@ -4428,8 +4434,8 @@ fn parse_model_inner(
             continue;
         };
         set_module_map(&module_maps, &comp.module_path);
-        let tp_set: FastSet<String> = comp.type_params.iter().cloned().collect();
-        let cp_set: FastSet<String> = comp.const_params.iter().cloned().collect();
+        let base_tp_set: FastSet<String> = comp.type_params.iter().cloned().collect();
+        let base_cp_set: FastSet<String> = comp.const_params.iter().cloned().collect();
         for ii in &imp.items {
             let syn::ImplItem::Fn(f) = ii else {
                 continue;
@@ -4441,6 +4447,15 @@ fn parse_model_inner(
             if f.attrs.iter().any(|a| a.path().is_ident("latency")) {
                 continue;
             }
+            // A generic plain method's own type/const
+            // parameters are in scope for its signature
+            // (Nova BTBTargetedClearPair::build/bind_bank);
+            // the method is monomorphized per call site.
+            let (mtp, mcp) = generic_params(&f.sig.generics);
+            let tp_set: FastSet<String> =
+                base_tp_set.iter().cloned().chain(mtp).collect();
+            let cp_set: FastSet<String> =
+                base_cp_set.iter().cloned().chain(mcp).collect();
             let self_kind = parse_self_kind(&f.sig);
             let args = match parse_args(
                 &f.sig,
@@ -4503,16 +4518,24 @@ fn parse_model_inner(
         if let Some(p) = item_paths.get(&cname) {
             set_module_map(&module_maps, p);
         }
-        let tp_set: FastSet<String> = sd.type_params.iter().cloned().collect();
-        let cp_set: FastSet<String> = sd.const_params.iter().cloned().collect();
+        let base_tp_set: FastSet<String> = sd.type_params.iter().cloned().collect();
+        let base_cp_set: FastSet<String> = sd.const_params.iter().cloned().collect();
         for ii in &imp.items {
             let syn::ImplItem::Fn(f) = ii else {
                 continue;
             };
             let mname = f.sig.ident.to_string();
-            if !f.sig.generics.params.is_empty() {
+            let (mtp, mcp) = generic_params(&f.sig.generics);
+            if sd_generic && (!mtp.is_empty() || !mcp.is_empty()) {
+                // Generic struct + generic method: two
+                // instantiation axes; not collected (the
+                // caller falls back honestly).
                 continue;
             }
+            let tp_set: FastSet<String> =
+                base_tp_set.iter().cloned().chain(mtp).collect();
+            let cp_set: FastSet<String> =
+                base_cp_set.iter().cloned().chain(mcp).collect();
             let self_kind = parse_self_kind(&f.sig);
             let args = match parse_args(
                 &f.sig,
