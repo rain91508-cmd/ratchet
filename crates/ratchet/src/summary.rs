@@ -379,6 +379,11 @@ pub struct FieldInfo {
     /// written (`pc`, `regs[3]`); `None` for read probes and
     /// every other class (probe force/release, spec probe Q7).
     pub probe_target: Option<String>,
+    /// This `#[probe]` field is a stateful accumulator
+    /// (`#[probe(state, layer = "...", default = ..)]`
+    /// `ProbeState<T>`, written only through `probe!(..)`);
+    /// false for computed/`rw` probes and every other class.
+    pub probe_state: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,7 +680,15 @@ pub struct ProbeRecord {
     pub is_forced: Rc<dyn Fn() -> bool>,
     pub clear_force: Rc<dyn Fn()>,
     /// Shared sampling toggle driven by `Sim::set_layer`.
+    /// For a stateful probe this is the field's own layer
+    /// cell, so disabling the layer also skips `probe!(..)`
+    /// updates in design code.
     pub layer_on: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Stateful accumulator probe (`#[probe(state, ..)]`):
+    /// no end-of-tick sampling (the value is maintained by
+    /// `probe!(..)` updates at their program points), no
+    /// force target.
+    pub state: bool,
 }
 
 /// One registered latency unit: tick-boundary advance and
@@ -840,6 +853,7 @@ impl Registrar {
                 layout: None,
                 probe_layer: None,
                 probe_target: None,
+                probe_state: false,
             });
         }
         if let Some(m) = self
@@ -889,6 +903,8 @@ impl Registrar {
         forced_cell: Rc<dyn std::any::Any>,
         is_forced: Rc<dyn Fn() -> bool>,
         clear_force: Rc<dyn Fn()>,
+        state: bool,
+        layer_on: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     ) {
         self.probes.push(ProbeRecord {
             comp,
@@ -904,7 +920,12 @@ impl Registrar {
             forced_cell,
             is_forced,
             clear_force,
-            layer_on: std::rc::Rc::new(std::cell::Cell::new(true)),
+            // A stateful probe passes its field's layer cell
+            // so `Sim::set_layer` gates `probe!(..)` updates;
+            // computed/`rw` probes get a fresh sampling toggle.
+            layer_on: layer_on
+                .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(true))),
+            state,
         });
     }
 }

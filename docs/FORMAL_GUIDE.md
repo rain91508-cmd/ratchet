@@ -2206,14 +2206,23 @@ observation only for design code: formal encoding strips
 every probe layer from the transition system (no
 state/input/output/obligation; strip-asserted
 differentially; the shape ledger records
-`probe-field`/`probe-rw` plus `probe-layer:<layer>`). The
+`probe-field`/`probe-rw`/`probe-state` plus
+`probe-layer:<layer>`). The
 stripped fields are listed, not silently dropped:
 
 ```rust
 for p in &encoded.probe_layers {
-    // p.field, p.layer, p.rw
+    // p.field, p.layer, p.rw, p.state
 }
 ```
+
+A stateful probe (`#[probe(state, layer, default)]`
+`ProbeState<T>` accumulator, written through `probe!(..)`)
+strips the same way — updates included, shape
+`probe-state-update` — but gets no derived leaf: there is
+no expression to derive one from, and reading it in a
+contract/assertion refuses by name. Formal history is
+`#[ghost]`, whose updates are encoded.
 
 A **read probe can be read in assertions** (probe-in-
 assertion): its `expr = ...` becomes a derived property

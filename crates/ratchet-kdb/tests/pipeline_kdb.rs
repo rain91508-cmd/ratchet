@@ -569,3 +569,69 @@ fn compose_edges_named_in_listing_not_signals() {
     }
     assert!(sig_names.iter().all(|n| !n.contains("compose")), "{sig_names:?}");
 }
+
+#[test]
+fn stateful_probe_named_in_listing_not_a_signal() {
+    // Stateful probe: KDB listing names the accumulator and
+    // its layer with the `state` marker; signals remain
+    // exactly the FST set (no accumulator signal).
+    use ratchet::{cl_component, cl_impl, probe, Next, ProbeState};
+    #[cl_component]
+    pub struct Fetch {
+        #[state(default = 0)]
+        pub pc: u64,
+        #[next]
+        pub pc_next: Next<u64>,
+        #[probe(state, layer = "perf", default = 0)]
+        pub cycles: ProbeState<u64>,
+    }
+    impl Fetch {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl Fetch {
+        #[once]
+        pub fn step(&mut self) {
+            probe!(self.cycles += 1);
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+    let mut sim = Sim::new();
+    sim.add_named("fetch", Fetch::construct());
+    sim.elaborate().expect("elaborate");
+    let cycles = sim.probe::<u64>("fetch.cycles");
+    assert!(cycles.is_state());
+    sim.tick_reset();
+    sim.tick();
+    assert_eq!(cycles.sample(), Some(1));
+    let kdb = ratchet_kdb::emit_kdb(&sim, "fetch");
+    let payload = zstd_raw_decode(&kdb[8..]);
+    let kb = parse_msg(&payload);
+    let contents = get_msgs(&kb, 3);
+    let listing = match get(&contents[0], 1).first() {
+        Some(Val::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+        _ => panic!("file content present"),
+    };
+    assert!(
+        listing.contains("probe fetch.cycles layer=perf state"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("field cycles") && listing.contains("state"),
+        "{listing}"
+    );
+    let modules = get_msgs(&kb, 4);
+    let mut sig_names: Vec<String> = Vec::new();
+    for m in &modules {
+        for sd in get_msgs(m, 4) {
+            sig_names.push(get_str(&sd, 2));
+        }
+    }
+    assert!(sig_names.iter().any(|n| n == "pc"), "{sig_names:?}");
+    assert!(
+        sig_names.iter().all(|n| !n.contains("cycles")),
+        "{sig_names:?}"
+    );
+}

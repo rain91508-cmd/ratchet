@@ -397,6 +397,7 @@ impl ClComponent for DynComponent {
                     layout: None,
                     probe_layer: None,
                     probe_target: None,
+                    probe_state: false,
                 });
             }
         }

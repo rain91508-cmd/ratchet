@@ -422,6 +422,10 @@ export class RatchetHost {
           Number(out), Number(mPtr), Number(mLen)),
       __cl_host_bind: (...a) => host.hostBind(false, ...a.map(Number)),
       __cl_host_bind_latency: (...a) => host.hostBind(true, ...a.map(Number)),
+      __cl_host_bind_declared: (...a) =>
+        host.hostBind(false, ...a.map(Number), 'declared'),
+      __cl_host_bind_contract: (...a) =>
+        host.hostBind(false, ...a.map(Number), 'contract'),
       __cl_host_declare_external: (sim, caller) =>
         host.hostDeclareExternal(Number(sim), Number(caller)),
       __cl_host_elaborate: (sim, out) =>
@@ -577,10 +581,9 @@ export class RatchetHost {
     const mangled = new TextDecoder().decode(this.readBytes(mPtr, mLen));
     const desc = this.descriptors.get(mangled);
     if (!desc) throw new Error(`__cl_host_add_named: unknown component ${mangled}`);
-    if (!desc.complete && desc.probes.length === 0) {
-      // Probes are host-supported via trampolines even
-      // though the stub gate excludes them; anything
-      // else incomplete has no host registration form.
+    if (!desc.complete) {
+      // Batch 13d: probes/contracts are descriptor
+      // content; incomplete has no host form.
       const missing = [];
       if (!desc.hook_compiled) missing.push('hook trampolines');
       if (!desc.trace_covered) missing.push('trace sections');
@@ -617,7 +620,7 @@ export class RatchetHost {
   }
 
   hostBind(latency, caller, handle, compPtr, compLen, methPtr, methLen,
-           index, argSize, retSize, keyPtr, keyLen) {
+           index, argSize, retSize, keyPtr, keyLen, bindKind = null) {
     const compName = new TextDecoder().decode(this.readBytes(compPtr, compLen));
     const method = new TextDecoder().decode(this.readBytes(methPtr, methLen));
     const desc = this.descriptors.get(compName);
@@ -662,11 +665,48 @@ export class RatchetHost {
     words.forEach((w, i) => this.writeI64(entry + i * 8, w));
     this.writeU64(caller + 8, epoch);
     this.boundGeneration += 1;
+    // Batch 13d: declared/contract info rides the key
+    // string slot (encodings in codegen generic_bind_info).
+    let declared = null;
+    let contract = null;
+    if (bindKind) {
+      const info = new TextDecoder().decode(this.readBytes(keyPtr, keyLen));
+      if (bindKind === 'declared') {
+        declared = {
+          set_writes: [], consume_writes: [], payload_writes: [], reads: [],
+        };
+        for (const part of info.split(';')) {
+          const eq = part.indexOf('=');
+          if (eq < 0) continue;
+          const list = part.slice(eq + 1);
+          const names = list ? list.split(',') : [];
+          const key = part.slice(0, eq);
+          if (key === 'set') declared.set_writes = names;
+          else if (key === 'consume') declared.consume_writes = names;
+          else if (key === 'payload') declared.payload_writes = names;
+          else if (key === 'reads') declared.reads = names;
+        }
+      } else {
+        const [iface, cmethod, boundStr = ''] = info.split('|');
+        if (cmethod !== method) {
+          throw new Error(
+            `bind: contract caller for ${iface}.${cmethod} bound to method \`${method}\` (contract method name must match) (§3 API/impl)`);
+        }
+        contract = {
+          interface: iface,
+          method: cmethod,
+          bound: boundStr ? boundStr.split(',').map((kv) => {
+            const eq = kv.indexOf('=');
+            return [kv.slice(0, eq), kv.slice(eq + 1)];
+          }) : [],
+        };
+      }
+    }
     this.bindRecords.set(cell, {
       cell,
       target: { sim: simId, comp: compId, method, index: index < 0 ? null : index },
       desc: compName,
-      argSize, retSize, latency,
+      argSize, retSize, latency, declared, contract,
     });
   }
 
@@ -784,7 +824,7 @@ export class RatchetHost {
           });
         }
       }
-      const contracts = this.componentsByName.get(desc.mangled)?.contracts ?? [];
+      const contracts = desc.contracts ?? this.componentsByName.get(desc.mangled)?.contracts ?? [];
       comps.push({
         name: desc.name,
         synth: desc.synth ?? 'none',
@@ -813,7 +853,8 @@ export class RatchetHost {
         callerFields.push({
           comp: ci, name: cf.name, elem: cf.elem,
           target: rec ? { ...rec.target } : null,
-          declared: null, contract: null,
+          declared: rec?.declared ?? null,
+          contract: rec?.contract ?? null,
         });
       }
     });
@@ -822,7 +863,7 @@ export class RatchetHost {
       comps, actions, methods,
       caller_fields: callerFields,
       externals: sim.externals.map((e) => ({ ...e.target })),
-      external_declared: sim.externals.map(() => null),
+      external_declared: sim.externals.map((e) => this.bindRecords.get(e.cell)?.declared ?? null),
       witnesses: sim.witnesses,
       seed: sim.seed,
     };

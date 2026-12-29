@@ -418,3 +418,414 @@ fn snapshot_exports_rw_target() {
         .iter()
         .all(|d| d.path.last().map(|s| s.as_str()) != Some("pc_force")));
 }
+
+// ---- Stateful probes (accumulators) ----
+//
+// `#[probe(state, layer, default)] ProbeState<T>`: written only
+// through `probe!(self.x <op> expr)` in checked code, read only
+// from the testbench (handle sample / borrow get), excluded
+// from SV/formal/FST/KDB signals. A disabled layer skips the
+// update whole, RHS included.
+
+use ratchet::{probe, FieldClass, ProbeState};
+
+#[cl_component]
+pub struct Perf {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    pub divisor: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 100)]
+    pub budget: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 1)]
+    pub scale: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub ratio: ProbeState<u64>,
+    #[probe(layer = "perf", expr = self.pc)]
+    pub pc_probe: Probe<u64>,
+}
+
+impl Perf {
+    pub fn construct(divisor: u64) -> Self {
+        Self::cl_new(divisor)
+    }
+}
+
+#[cl_impl]
+impl Perf {
+    #[callee(vis = bypass)]
+    pub fn bump(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        probe!(self.budget -= 1);
+        probe!(self.scale *= 3);
+    }
+
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        probe!(self.ratio += 100 / self.divisor);
+        self.pc_next.set(self.pc + 4);
+    }
+
+    #[commit]
+    pub fn commit_pc(&mut self) {
+        // Commit-phase updates run at the commit program point.
+        probe!(self.cycles += 10);
+    }
+}
+
+fn perf_sim(divisor: u64) -> (Sim, ratchet::CompHandle<Perf>, Caller<u64, ()>) {
+    let mut sim = Sim::new();
+    let p = sim.add_named("perf", Perf::construct(divisor));
+    let mut bump = Caller::unbound();
+    bind(&mut bump, &p, Perf::bump_ref());
+    sim.declare_external(&bump);
+    sim.elaborate().expect("elaborate");
+    (sim, p, bump)
+}
+
+#[test]
+fn stateful_probe_accumulates_and_reads_from_testbench() {
+    let (mut sim, perf, mut bump) = perf_sim(4);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    assert!(cycles.is_state());
+    assert!(!cycles.is_rw());
+    assert_eq!(cycles.target(), None);
+    assert_eq!(cycles.layer(), "perf");
+    // Always Some: the accumulator exists before any tick.
+    assert_eq!(cycles.sample(), Some(0));
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    assert_eq!(perf.borrow().budget.get(), 100);
+    assert_eq!(perf.borrow().scale.sample(), Some(1));
+
+    sim.tick_reset();
+    // Reset tick: accumulator at default (commit/once updates
+    // do not run on the reset tick).
+    assert_eq!(cycles.sample(), Some(0));
+    sim.tick();
+    // once += 1, commit += 10.
+    assert_eq!(cycles.sample(), Some(11));
+    assert_eq!(perf.borrow().ratio.get(), 25);
+    sim.tick_with(|| assert!(bump.try_call(7).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 7);
+    assert_eq!(perf.borrow().budget.get(), 99);
+    assert_eq!(perf.borrow().scale.get(), 3);
+    sim.tick_with(|| assert!(bump.try_call(3).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 7, "max accumulation keeps peak");
+    assert_eq!(perf.borrow().budget.get(), 98);
+    assert_eq!(perf.borrow().scale.get(), 9);
+    // cycles: 11 per tick, 3 ticks since reset.
+    assert_eq!(cycles.sample(), Some(33));
+    // Computed probe on the same layer still samples end-of-tick.
+    let pc_probe = sim.probe::<u64>("perf.pc_probe");
+    assert!(!pc_probe.is_state());
+    assert_eq!(pc_probe.sample(), Some(perf.borrow().pc));
+}
+
+#[test]
+fn stateful_probe_layer_toggle_skips_updates_and_rhs() {
+    // divisor = 0: the ratio RHS would divide by zero if
+    // evaluated. With `debug` disabled the update is skipped
+    // whole, RHS included, so ticks run clean.
+    let (mut sim, perf, _bump) = perf_sim(0);
+    sim.set_layer("debug", false);
+    sim.tick_reset();
+    sim.tick();
+    sim.tick();
+    assert_eq!(perf.borrow().ratio.get(), 0);
+    // The perf layer is unaffected.
+    assert_eq!(perf.borrow().cycles.get(), 22);
+
+    // Disabling perf retains the accumulated value; updates
+    // resume from it on re-enable.
+    sim.set_layer("perf", false);
+    sim.tick();
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 22, "disabled: retained, not cleared");
+    sim.set_layer("perf", true);
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 33);
+}
+
+#[test]
+fn stateful_probe_reset_restores_default_even_disabled() {
+    let (mut sim, perf, mut bump) = perf_sim(2);
+    sim.tick_reset();
+    sim.tick_with(|| assert!(bump.try_call(9).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 9);
+    assert_eq!(perf.borrow().budget.get(), 99);
+    sim.set_layer("perf", false);
+    sim.tick_reset();
+    assert_eq!(perf.borrow().peak.get(), 0, "reset restarts the accumulator");
+    assert_eq!(perf.borrow().budget.get(), 100);
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    // Still disabled: updates stay skipped after reset.
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    sim.set_layer("perf", true);
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 11);
+}
+
+#[test]
+fn stateful_probe_snapshot_and_trace_exclusion() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let snap = sim.design_snapshot();
+    let p = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "perf.cycles")
+        .expect("cycles probe snapshot");
+    assert!(p.state);
+    assert_eq!(p.layer, "perf");
+    assert_eq!(p.target, None);
+    assert_eq!(p.leaves.len(), 1);
+    assert_eq!(p.leaves[0].width, 64);
+    let computed = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "perf.pc_probe")
+        .expect("pc_probe snapshot");
+    assert!(!computed.state);
+    // No FST signal for the accumulator; field info names it.
+    assert!(snap
+        .trace_signals
+        .iter()
+        .all(|d| !d.path.iter().any(|seg| seg == "cycles")));
+    let f = snap.components[0]
+        .fields
+        .iter()
+        .find(|f| f.info.name == "cycles")
+        .expect("cycles snapshot field");
+    assert_eq!(f.info.class, FieldClass::Probe);
+    assert!(f.info.probe_state);
+    assert_eq!(f.info.probe_layer.as_deref(), Some("perf"));
+    assert!(f.trace_defs.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "force on stateful probe")]
+fn force_stateful_probe_is_named_error() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    cycles.force(5);
+}
+
+#[test]
+#[should_panic(expected = "release on stateful probe")]
+fn release_stateful_probe_is_named_error() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    cycles.release();
+}
+
+// ---- Probe payload values (ProbeVal<T>) ----
+//
+// `ProbeVal<T>` rides inside ordinary payload/state/next data:
+// design code stamps, propagates, and transforms it
+// (wrapping_add/wrapping_sub) but cannot read it back
+// (.probe_value() is banned in checked bodies, macro scan);
+// the testbench reads it via probe_value(). Zero-width in
+// layout/FST/KDB: the tag leaf never appears.
+
+use ratchet::{ClTrace, ProbeVal, SvLayout};
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct TaggedEntry {
+    pub data: u64,
+    pub tag: ProbeVal<u64>,
+}
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct TaggedDelta {
+    pub seqnum: ProbeVal<u64>,
+    pub value: u64,
+}
+
+#[cl_component]
+pub struct TagPipe {
+    // Probe payload as a #[state] counter (Nova seq_ctr shape).
+    #[state(default = ProbeVal::new(0))]
+    pub seq_ctr: ProbeVal<u64>,
+    #[next]
+    pub seq_ctr_next: Next<ProbeVal<u64>>,
+    // Array of probe payload state (per-entry seqnums).
+    #[state(default = [ProbeVal::new(0); 4])]
+    pub entry_seqnum: [ProbeVal<u64>; 4],
+    #[next]
+    pub entry_seqnum_next: Next<[ProbeVal<u64>; 4]>,
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<TaggedEntry>,
+    #[pending(vis = bypass)]
+    pub delta: Pending<TaggedDelta>,
+    #[caller]
+    pub send: Caller<TaggedEntry, ()>,
+}
+
+impl TagPipe {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl TagPipe {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, data: u64) {
+        // Stamp from the counter (advance in step, below).
+        let entry = TaggedEntry { data, tag: self.seq_ctr };
+        self.req.set(entry);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn recv_delta(&mut self, d: TaggedDelta) {
+        self.delta.set(d);
+    }
+
+    #[once]
+    pub fn step(&mut self) {
+        if self.req.valid() {
+            let entry = self.req.consume();
+            // Offset transform without read (decode shape), and
+            // record into the seqnum array state via next.
+            let mut seqs = self.entry_seqnum;
+            seqs[1] = entry.tag.wrapping_add(16);
+            seqs[2] = entry.tag.wrapping_sub(1);
+            self.entry_seqnum_next.set(seqs);
+            // Advance the counter transform-only.
+            self.seq_ctr_next.set(entry.tag.wrapping_add(1));
+            self.acc_next.set(self.acc + entry.data);
+            let _ = self.send.try_call(entry);
+        }
+        if self.delta.valid() {
+            let d = self.delta.consume();
+            let mut seqs = self.entry_seqnum;
+            seqs[3] = d.seqnum;
+            self.entry_seqnum_next.set(seqs);
+        }
+    }
+}
+
+#[cl_component]
+pub struct TagSink {
+    #[pending]
+    pub req: Pending<TaggedEntry>,
+    #[state(default = 0)]
+    pub seen: u64,
+}
+
+impl TagSink {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl TagSink {
+    #[callee]
+    pub fn recv(&mut self, e: TaggedEntry) {
+        self.req.set(e);
+    }
+    #[commit]
+    pub fn up(&mut self) {
+        if self.req.valid() {
+            let e = self.req.consume();
+            self.seen = self.seen + e.data;
+        }
+    }
+}
+
+#[test]
+fn probe_val_propagates_and_reads_from_testbench() {
+    // Value surface: new/From/Default, opaque Debug, wrapping.
+    assert_eq!(ProbeVal::new(7u64).probe_value(), 7);
+    assert_eq!(ProbeVal::<u64>::from(8).probe_value(), 8);
+    assert_eq!(ProbeVal::<u64>::default().probe_value(), 0);
+    assert_eq!(ProbeVal::new(u64::MAX).wrapping_add(1).probe_value(), 0);
+    assert_eq!(ProbeVal::new(0u64).wrapping_sub(1).probe_value(), u64::MAX);
+    assert_eq!(ProbeVal::new(3usize).wrapping_add(2).probe_value(), 5);
+    assert_eq!(ProbeVal::new(-1i64).wrapping_sub(1).probe_value(), -2);
+    assert_eq!(format!("{:?}", ProbeVal::new(42u64)), "ProbeVal(..)");
+    let entry_dbg = format!(
+        "{:?}",
+        TaggedEntry { data: 1, tag: ProbeVal::new(42) }
+    );
+    assert!(entry_dbg.contains("ProbeVal(..)"), "{entry_dbg}");
+    assert!(!entry_dbg.contains("42"), "tag must not leak: {entry_dbg}");
+
+    // Layout: tag is zero-width; entry packs as data alone.
+    let layout = TaggedEntry::sv_layout().expect("entry layout");
+    assert_eq!(layout.width, 64);
+    assert_eq!(
+        layout.describe(),
+        "struct TaggedEntry<64>{data:u64@0,tag:probe-val<0>(u64)@64}"
+    );
+    assert_eq!(
+        <[ProbeVal<u64>; 4] as SvLayout>::sv_layout().unwrap().width,
+        0
+    );
+
+    let mut sim = Sim::new();
+    let pipe = sim.add_named("pipe", TagPipe::construct());
+    let sink = sim.add_named("sink", TagSink::construct());
+    bind(&mut pipe.borrow_mut().send, &sink, TagSink::recv_ref());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &pipe, TagPipe::recv_ref());
+    let mut dprod = Caller::unbound();
+    bind(&mut dprod, &pipe, TagPipe::recv_delta_ref());
+    sim.declare_external(&prod);
+    sim.declare_external(&dprod);
+    sim.elaborate().expect("elaborate");
+
+    // FST/KDB trace leaves exclude every probe payload leaf:
+    // no tag/seqnum/seq_ctr/entry_seqnum signal, data present.
+    let snap = sim.design_snapshot();
+    for seg in ["tag", "seqnum", "seq_ctr", "entry_seqnum"] {
+        assert!(
+            snap.trace_signals
+                .iter()
+                .all(|d| !d.path.iter().any(|s| s == seg || s.starts_with(&format!("{seg}[")))),
+            "probe payload leaf {seg} in trace signals: {:?}",
+            snap.trace_signals.iter().map(|d| d.dotted()).collect::<Vec<_>>()
+        );
+    }
+    assert!(snap
+        .trace_signals
+        .iter()
+        .any(|d| d.path == vec!["pipe", "req", "payload", "data"]));
+
+    sim.tick_reset();
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 0);
+    // Stamp tag 0, counter advances to 1 (next commits next tick).
+    sim.tick_with(|| assert!(prod.try_call(10).is_some()));
+    sim.tick(); // req consumed in step; entry forwarded to sink
+    sim.tick(); // next values committed
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 1);
+    assert_eq!(pipe.borrow().entry_seqnum[1].probe_value(), 16, "tag 0 + 16");
+    assert_eq!(pipe.borrow().entry_seqnum[2].probe_value(), u64::MAX, "tag 0 - 1 wraps");
+    assert_eq!(pipe.borrow().acc, 10);
+    // Delta payload propagates its seqnum into array state.
+    sim.tick_with(|| {
+        assert!(dprod
+            .try_call(TaggedDelta { seqnum: ProbeVal::new(99), value: 5 })
+            .is_some())
+    });
+    sim.tick();
+    sim.tick();
+    assert_eq!(pipe.borrow().entry_seqnum[3].probe_value(), 99);
+    // Second entry stamps tag 1.
+    sim.tick_with(|| assert!(prod.try_call(20).is_some()));
+    sim.tick();
+    sim.tick();
+    assert_eq!(pipe.borrow().entry_seqnum[1].probe_value(), 17, "tag 1 + 16");
+    assert_eq!(pipe.borrow().seq_ctr.probe_value(), 2);
+}

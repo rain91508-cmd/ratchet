@@ -1184,6 +1184,10 @@ fn frontend_version() -> String {
         std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_NO_DECL_CHUNK").is_some(),
         crate::codegen::fault_collision_test(),
+    ) + &format!(
+        ":{}:{}",
+        std::env::var_os("RATCHET_FRONTEND_C_HOST").is_some(),
+        std::env::var_os("RATCHET_FRONTEND_NO_STUB").is_some(),
     )
 }
 
@@ -2443,6 +2447,7 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
         (3006, "attempt to calculate the remainder with a divisor of zero"),
         (3007, "attempt to calculate the remainder with overflow"),
         (3008, "attempt to negate with overflow"),
+        (3009, "attempt to compute with overflow in an integer method"),
         (5001, "called `Option::unwrap()` on a `None` value"),
         (6001, "CL hard error: push() on a full PendingBatch (len == capacity; entry would be lost)"),
         (7001, "Bits::get: index out of range"),
@@ -6280,13 +6285,28 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
     // 11a/11c): descriptor-table bind for complete
     // components (identity from the handle arena
     // entry), typed arms otherwise.
-    for (is_latency, host_fn) in
-        [(false, "__cl_host_bind"), (true, "__cl_host_bind_latency")]
-    {
+    for (bind_kind, host_fn) in [
+        ("", "__cl_host_bind"),
+        ("latency", "__cl_host_bind_latency"),
+        ("declared", "__cl_host_bind_declared"),
+        ("contract", "__cl_host_bind_contract"),
+    ] {
+        let is_latency = bind_kind == "latency";
         let binds: Vec<&String> = cg
             .generic_binds
             .iter()
             .filter(|name| {
+                let info_kind = cg
+                    .generic_bind_info
+                    .get(*name)
+                    .map(|(k, _)| k.as_str())
+                    .unwrap_or("");
+                if bind_kind == "declared" || bind_kind == "contract" {
+                    return info_kind == bind_kind;
+                }
+                if !info_kind.is_empty() {
+                    return false;
+                }
                 cg.bind_shims.get(*name).map(|v| {
                     matches!(v.0, crate::types::Ty::LatencyCaller(_, _))
                         == is_latency
@@ -6333,18 +6353,32 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
             } else {
                 (inner.to_string(), ref_expr.clone())
             };
+            let arm_key = cg
+                .generic_bind_info
+                .get(*name)
+                .map(|(_, info)| info.clone())
+                .unwrap_or_else(|| caller_ty.key());
+            let set_info = match bind_kind {
+                "declared" => "                ::ratchet::__cl_set_caller_declared(caller as u64, key);\n",
+                "contract" => "                ::ratchet::__cl_set_caller_contract(caller as u64, key, method);\n",
+                _ => "",
+            };
             arms.push_str(&format!(
-                "            ({:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                {bind_fn}(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}            }}\n",
-                caller_ty.key()
+                "            ({arm_key:?}, {comp_name:?}, {action_name:?}, {index_pat}) => {{\n                {bind_fn}(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_typed});\n{install}{set_info}            }}\n"
             ));
         }
+        let raw_set_info = match bind_kind {
+            "declared" => "            ::ratchet::__cl_set_caller_declared(caller as u64, key);\n",
+            "contract" => "            ::ratchet::__cl_set_caller_contract(caller as u64, key, method);\n",
+            _ => "",
+        };
         let raw_call = if is_latency {
             "::ratchet::__cl_bind_latency_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, arg_size, ret_size)"
         } else {
             "::ratchet::__cl_bind_raw_entry(caller as u64, instance, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, desc, sim_id, comp_id as usize, method, if index < 0 { None } else { Some(index as usize) }, arg_size, ret_size)"
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn {host_fn}(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            {raw_call}.unwrap_or_else(|e| panic!(\"{host_fn} {{comp_name}}.{{method}}: {{e}}\"));\n            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"{host_fn}: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn {host_fn}(caller: *mut u8, handle: *const u8, comp_ptr: *const u8, comp_len: u64, meth_ptr: *const u8, meth_len: u64, index: i64, arg_size: u64, ret_size: u64, key_ptr: *const u8, key_len: u64) {{\n    unsafe {{\n        let comp_name = std::str::from_utf8(std::slice::from_raw_parts(comp_ptr, comp_len as usize)).unwrap_or(\"\");\n        let method = std::str::from_utf8(std::slice::from_raw_parts(meth_ptr, meth_len as usize)).unwrap_or(\"\");\n        let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len as usize)).unwrap_or(\"\");\n        if let Some((_, desc)) = __CL_DESC_TABLE.iter().find(|(n, _)| *n == comp_name) {{\n            let entry = *(handle as *const u64);\n            let instance = *((entry + 16) as *const u64);\n            let sim_id = *((entry + 24) as *const u64);\n            let comp_id = *((entry + 32) as *const u64);\n            {raw_call}.unwrap_or_else(|e| panic!(\"{host_fn} {{comp_name}}.{{method}}: {{e}}\"));\n{raw_set_info}            return;\n        }}\n        match (key, comp_name, method, index) {{\n{arms}            other => panic!(\"{host_fn}: unknown bind {{other:?}}\"),\n        }}\n    }}\n}}\n\n"
         ));
     }
     // Generic host elaborate/trace_finish (batch 11b):
@@ -7617,6 +7651,7 @@ fn runtime_abi_sidecar(
             }).collect::<Vec<_>>(),
             "consume_before_set": slot_json(&sm.consume_before_set),
             "ghost_updates": sm.ghost_updates,
+            "probe_updates": sm.probe_updates,
         })
     };
     let mut actions: Vec<serde_json::Value> = Vec::new();
@@ -7824,6 +7859,9 @@ fn runtime_abi_sidecar(
                     "target_kind": pr.target_kind,
                     "apply_at_end": pr.apply_at_end,
                     "inner_ty": pr.inner_ty,
+                    "state": pr.state,
+                    "default": pr.default.as_ref()
+                        .map(|e| e.to_token_stream().to_string()),
                 })
             }).collect::<Vec<_>>()),
             "reset": reg.map(|r| hook_json(&r.reset)),
@@ -7933,9 +7971,11 @@ fn runtime_abi_sidecar(
                         .iter()
                         .any(|r| r.starts_with("helper_call:"))
             });
+            // Batch 13d: probes/contracts are descriptor
+            // content (probe trampolines, contracts
+            // table), not completeness exclusions.
             let complete = reg.is_some()
                 && hook_compiled
-                && reg.map(|r| r.probes.is_empty() && r.implements.is_empty()).unwrap_or(false)
                 && canon.map(|c| c.size > 0).unwrap_or(false)
                 && reg
                     .map(|r| r.caller_fields.iter().all(|n| offset_of(n).is_some()))
@@ -8106,6 +8146,21 @@ fn runtime_abi_sidecar(
                     "leaves": sec.leaves.iter().map(&leaf_json).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>()).unwrap_or_default(),
                 "trace_covered": trace_sections.is_ok(),
+                "contracts": reg.map(|r| r.implements.clone()).unwrap_or_default()
+                    .iter()
+                    .chain(impl_implements.get(&comp.name).map(|v| v.iter()).into_iter().flatten())
+                    .flat_map(|t| {
+                        let head = t
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .find(|x| !x.is_empty())
+                            .unwrap_or("")
+                            .to_string();
+                        contracts_by_iface
+                            .get(&head)
+                            .map(|cs| cs.iter().map(&contract_json).collect::<Vec<_>>())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -8125,8 +8180,21 @@ fn runtime_abi_sidecar(
         .collect();
     let plain_methods: Vec<serde_json::Value> = model
         .plain_methods
-        .values()
-        .map(|pm| {
+        .iter()
+        .filter(|((cname, mname), _)| {
+            // Generic-base and fallback plain methods are
+            // not compiled objects (mirrors
+            // method_decl_items); listing them would make
+            // the C host table reference missing symbols.
+            if let Some(comp) = model.components.get(cname) {
+                if comp.is_generic {
+                    return false;
+                }
+            }
+            !cg.fallback_plain_methods
+                .contains(&format!("{cname}::{mname}"))
+        })
+        .map(|(_, pm)| {
             serde_json::json!({
                 "comp": pm.comp, "name": pm.name,
                 "self_kind": format!("{:?}", pm.self_kind),
@@ -10712,7 +10780,13 @@ fn emit_crate_with(
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
-    if !force_render && manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+    let no_stub = std::env::var_os("RATCHET_FRONTEND_NO_STUB").is_some();
+    let want_c_host =
+        no_stub || std::env::var_os("RATCHET_FRONTEND_C_HOST").is_some();
+    if !force_render
+        && !(want_c_host && !out_dir.join("descriptors.c").exists())
+        && manifest_fast_path(out_dir, tree, tb_mode, &path_strings)
+    {
         crate::resident::note_manifest_hit();
         if timing {
             eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
@@ -10738,10 +10812,12 @@ fn emit_crate_with(
     if timing {
         eprintln!("timing layouts: {:.3}s", t1.elapsed().as_secs_f64());
     }
-    std::fs::create_dir_all(out_dir.join("src"))
-        .map_err(|e| format!("mkdir src: {e}"))?;
-    std::fs::create_dir_all(out_dir.join("tests"))
-        .map_err(|e| format!("mkdir tests: {e}"))?;
+    if !no_stub {
+        std::fs::create_dir_all(out_dir.join("src"))
+            .map_err(|e| format!("mkdir src: {e}"))?;
+        std::fs::create_dir_all(out_dir.join("tests"))
+            .map_err(|e| format!("mkdir tests: {e}"))?;
+    }
     let t2 = Instant::now();
     let source = codegen::ModelSource {
         paths: model_paths.iter().map(|p| p.to_path_buf()).collect(),
@@ -10751,6 +10827,75 @@ fn emit_crate_with(
     let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir, Some(&source))?;
     if timing {
         eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
+    }
+    if want_c_host {
+        // Batch 13b: descriptor tables as C data next to
+        // the objects, for the C host driver
+        // (frontend/host/ratchet-host.h). Same runtime
+        // block as the wasm sidecar (batch 12a).
+        let runtime = runtime_abi_sidecar(&model, &layouts, &cg);
+        let text = crate::chost::descriptors_c(&runtime, &cg.faults);
+        write_if_changed(&out_dir.join("descriptors.c"), &text)?;
+        if no_stub {
+            // Batch 13e: objects + descriptors.c only;
+            // no stub crate render, no Cargo.toml /
+            // build.rs / tests. Link with cc/ld against
+            // frontend/host/*.c. Manifest records the
+            // C-host generated set so the fast path and
+            // mode switches stay exact.
+            let cache_dir = out_dir.join(".ratchet-cache");
+            std::fs::create_dir_all(&cache_dir)
+                .map_err(|e| format!("mkdir cache: {e}"))?;
+            let mut object_names: Vec<String> = Vec::new();
+            let mut objects: Vec<(String, u64)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(out_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("model_") && name.ends_with(".o") {
+                        if let Ok(md) = e.metadata() {
+                            objects.push((name.clone(), md.len()));
+                        }
+                        object_names.push(name);
+                    }
+                }
+            }
+            object_names.sort();
+            objects.sort();
+            let out_abs = out_dir
+                .canonicalize()
+                .unwrap_or_else(|_| out_dir.to_path_buf());
+            let rsp: String = object_names
+                .iter()
+                .map(|name| rsp_quote(&out_abs.join(name)))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + if object_names.is_empty() { "" } else { "\n" };
+            write_if_changed(&out_dir.join("objects.rsp"), &rsp)?;
+            let manifest = SourceManifest {
+                version: MANIFEST_VERSION,
+                tree,
+                tb: tb_mode,
+                paths: path_strings,
+                files: model.source_files.clone(),
+                generated: vec![
+                    (
+                        "descriptors.c".to_string(),
+                        crate::hash::fast_hash(text.as_bytes()),
+                    ),
+                    (
+                        "objects.rsp".to_string(),
+                        crate::hash::fast_hash(rsp.as_bytes()),
+                    ),
+                ],
+                objects,
+                frontend_version: frontend_version(),
+            };
+            let manifest_json = serde_json::to_string(&manifest)
+                .map_err(|e| format!("serialize source manifest: {e}"))?;
+            write_if_changed(&cache_dir.join("source_manifest.json"), &manifest_json)?;
+            crate::model::stash_resident_model(model);
+            return Ok(());
+        }
     }
     let t3 = Instant::now();
     let cache_dir = out_dir.join(".ratchet-cache");
@@ -12532,6 +12677,10 @@ pub fn registration_differential(
                 "reset_default" | "ghost_default" => {
                     let d = h.default.as_ref().unwrap();
                     quote::quote!(self.#f = #d;)
+                }
+                "probe_state_default" => {
+                    let d = h.default.as_ref().unwrap();
+                    quote::quote!(self.#f.__cl_reset_to(#d);)
                 }
                 "reset_uninit_clear" if h.shape == "single" => {
                     quote::quote!(self.#f.__cl_clear();)
