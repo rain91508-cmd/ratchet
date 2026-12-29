@@ -1383,6 +1383,58 @@ elaborate 1, trace_finish 1, caller_unbound_into 1,
 `ratchet_sim_*` 4), alloc 136 (format 55, container
 ops/clone/from_str/as_str the rest), driver 0.
 
+### 8a: alloc inline — Vec/String/Box/clone + host allocator (implemented)
+
+Nova imports 894 -> 838 (alloc 136 -> 78, host 0 -> 2,
+runtime 758 unchanged), 0 fallbacks. Vec new/push/
+len/data/remove/clear, String from_str, `&Vec`/`&String`
+fat-pair coercion, Box::new, and clone (Caller/
+LatencyCaller/CompHandle refcount bump, Vec/String deep
+copy) lower inline against the std header layout
+`{cap, ptr, len}` (24/8; word order verified against
+rustc — the `{ptr, len, cap}` order sketched earlier in
+this doc is not std's and is not adopted, so compiled
+values interop with typed stub/driver values during the
+transition). Growth: cap 0 -> 4 elems (8 for 1-byte
+elems), then doubling, matching std's minimum
+allocation; `remove` bounds failure is a dynamic fault
+code. Element drop/clone glue is not run: clear/remove/
+clone inline only where elements are plain data
+(non-plain clear and VecDeque/HashMap clone keep their
+shims until 8b), and heap buffers leak into the arena
+as before.
+
+Allocation itself is the fixed host import set
+`__cl_alloc(size, align)`, `__cl_realloc(ptr, old_size,
+new_size, align)` (old_size 0 = fresh alloc, so a
+dangling empty-Vec pointer never reaches the
+allocator), `__cl_free(ptr, size, align)` (defined,
+not yet referenced), classified `host`, not `alloc`.
+The native stub defines them over the std allocator in
+the fault crate, so buffers interop with typed
+Vec/String; wasm hosts provide them over linear memory
+(the differential harness bump-allocates and its
+invented Vec shims are deleted, so a regression import
+fails loudly). Literal `add_named` names no longer go
+through a format shim (format 55 -> 54).
+
+Remaining alloc 78: format 54, VecDeque 21 (new 4,
+push_back 4, push_front 1, pop_front 4, front 4,
+clear 4), HashMap 3 (new, get,
+entry_or_insert_with). Next: 8b canonical
+ClVecDeque/ClHashMap + inline ops, 8c format emission,
+then the arena flip (7a blocker unchanged).
+
+Verification: bench `--verify`, oracle, oracle
+`--split` (13 states byte-identical each), wasm
+differential 9/9; Nova driver test against a fresh
+native emit 3/4, the failure exactly the pre-existing
+FST trace_finish leaf count (sampled 175,078 leaves
+for 198,044 signals). First Nova run segfaulted in a
+format shim: header words were written `{ptr, cap,
+len}`; std is `{cap, ptr, len}`. Fixed in codegen,
+layout descriptor, and both differential harnesses.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

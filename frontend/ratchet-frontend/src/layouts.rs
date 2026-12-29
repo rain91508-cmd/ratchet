@@ -761,10 +761,13 @@ impl<'m> Canon<'m> {
                 size: 24,
                 align: 8,
                 migrated: true,
+                // std header order {cap, ptr, len}: compiled
+                // alloc ops (batch 8a) read/write these words
+                // directly and interop with typed values.
                 field_offsets: vec![
-                    ("ptr".to_string(), 0),
-                    ("len".to_string(), 8),
-                    ("cap".to_string(), 16),
+                    ("cap".to_string(), 0),
+                    ("ptr".to_string(), 8),
+                    ("len".to_string(), 16),
                 ],
                 variants: Vec::new(),
             }),

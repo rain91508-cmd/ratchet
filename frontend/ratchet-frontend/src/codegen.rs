@@ -2599,6 +2599,382 @@ fn batch_drain_inline(
     Ok(n)
 }
 
+// ---- alloc family inline (batch 8a) ----
+//
+// Vec/String headers are the std layout {cap, ptr, len}
+// (24/8, words at +0/+8/+16; verified against rustc) so compiled code interops
+// with typed stub/driver values of the same type; the
+// canonical descriptor records exactly these offsets.
+// Growth/allocation goes through the fixed host import
+// set `__cl_alloc(size, align) -> ptr`,
+// `__cl_realloc(ptr, old_size, new_size, align) -> ptr`,
+// `__cl_free(ptr, size, align)` (docs/FRONTEND_RUNTIME_EMIT.md
+// import naming): native stub defines them over the std
+// allocator, wasm hosts provide them over linear memory.
+// Element drop glue is not run by clear/remove/clone
+// paths: CL values are plain data (heap containers are
+// leaked into the arena as today); a Vec whose element
+// type is not plain data keeps the stub shim for clear.
+
+fn heap_alloc(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    size: Value,
+    align: Value,
+) -> Result<Value, String> {
+    let res = call_extern(
+        builder,
+        module,
+        shared,
+        "__cl_alloc",
+        &[types::I64, types::I64],
+        &[types::I64],
+        &[size, align],
+    )?;
+    Ok(res[0])
+}
+
+fn heap_realloc(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    ptr: Value,
+    old_size: Value,
+    new_size: Value,
+    align: Value,
+) -> Result<Value, String> {
+    let res = call_extern(
+        builder,
+        module,
+        shared,
+        "__cl_realloc",
+        &[types::I64, types::I64, types::I64, types::I64],
+        &[types::I64],
+        &[ptr, old_size, new_size, align],
+    )?;
+    Ok(res[0])
+}
+
+fn load_word(builder: &mut FunctionBuilder, addr: Value, off: i32) -> Value {
+    builder.ins().load(types::I64, MemFlagsData::trusted(), addr, off)
+}
+
+fn store_word(builder: &mut FunctionBuilder, v: Value, addr: Value, off: i32) {
+    builder.ins().store(MemFlagsData::trusted(), v, addr, off);
+}
+
+/// Vec/String header words: cap +0, ptr +8, len +16.
+fn vec_len_value(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    load_word(builder, addr, 16)
+}
+
+fn vec_data_value(builder: &mut FunctionBuilder, addr: Value) -> Value {
+    load_word(builder, addr, 8)
+}
+
+fn vec_new_inline(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    elem: &Ty,
+    out: Value,
+) -> Result<(), String> {
+    // Dangling non-null ptr = elem align (std NonNull::dangling);
+    // cap 0, or usize::MAX for a ZST element (std reports
+    // that capacity and push never grows).
+    let align = align_of_ty(builder, shared, state, elem)?;
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let is_zst = builder.ins().icmp(IntCC::Equal, esize, zero);
+    let max = builder.ins().iconst(types::I64, -1);
+    let cap = builder.ins().select(is_zst, max, zero);
+    store_word(builder, cap, out, 0);
+    store_word(builder, align, out, 8);
+    store_word(builder, zero, out, 16);
+    Ok(())
+}
+
+/// Grow the buffer when len == cap: new cap is 4 elements
+/// from empty (8 for 1-byte elements, matching std's
+/// minimum allocation), else double. ZST vecs never reach
+/// here (cap is usize::MAX).
+fn vec_grow_if_full(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+) -> Result<(), String> {
+    let len = vec_len_value(builder, addr);
+    let cap = load_word(builder, addr, 0);
+    let full = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+    let grow_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    builder.ins().brif(full, grow_block, &[], done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, grow_block);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let ealign = align_of_ty(builder, shared, state, elem)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let four = builder.ins().iconst(types::I64, 4);
+    let eight = builder.ins().iconst(types::I64, 8);
+    let cap_zero = builder.ins().icmp(IntCC::Equal, cap, zero);
+    let byte_elem = builder.ins().icmp(IntCC::Equal, esize, one);
+    let min_cap = builder.ins().select(byte_elem, eight, four);
+    let doubled = builder.ins().iadd(cap, cap);
+    let new_cap = builder.ins().select(cap_zero, min_cap, doubled);
+    let old_bytes = builder.ins().imul(cap, esize);
+    let new_bytes = builder.ins().imul(new_cap, esize);
+    let old_ptr = vec_data_value(builder, addr);
+    let new_ptr = heap_realloc(builder, module, shared, old_ptr, old_bytes, new_bytes, ealign)?;
+    store_word(builder, new_cap, addr, 0);
+    store_word(builder, new_ptr, addr, 8);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+    Ok(())
+}
+
+fn vec_push_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+    payload: Value,
+) -> Result<(), String> {
+    vec_grow_if_full(builder, module, shared, state, elem, addr)?;
+    let len = vec_len_value(builder, addr);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let off = builder.ins().imul(len, esize);
+    let data = vec_data_value(builder, addr);
+    let dst = builder.ins().iadd(data, off);
+    emit_copy(builder, state, dst, payload, esize)?;
+    let len1 = builder.ins().iadd_imm_s(len, 1);
+    store_word(builder, len1, addr, 16);
+    Ok(())
+}
+
+fn vec_remove_inline(
+    builder: &mut FunctionBuilder,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    addr: Value,
+    idx: Value,
+    out: Value,
+) -> Result<(), String> {
+    let len = vec_len_value(builder, addr);
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    let code = alloc_fault(
+        shared,
+        "vec_remove",
+        "removal index (is out of bounds) should be < len".to_string(),
+    );
+    let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
+    emit_cond_fault(builder, state, not_in_bounds, code);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let data = vec_data_value(builder, addr);
+    let off = builder.ins().imul(idx, esize);
+    let src = builder.ins().iadd(data, off);
+    emit_copy(builder, state, out, src, esize)?;
+    // Shift the tail down by one element (memmove).
+    let one = builder.ins().iconst(types::I64, 1);
+    let tail_n = builder.ins().isub(len, idx);
+    let tail_n = builder.ins().isub(tail_n, one);
+    let tail_bytes = builder.ins().imul(tail_n, esize);
+    let tail_src = builder.ins().iadd(src, esize);
+    emit_copy(builder, state, src, tail_src, tail_bytes)?;
+    let len1 = builder.ins().isub(len, one);
+    store_word(builder, len1, addr, 16);
+    Ok(())
+}
+
+/// `&Vec<T>`/`&String` -> fat pair {ptr, len} at `out`.
+fn heap_as_slice_inline(builder: &mut FunctionBuilder, addr: Value, out: Value) {
+    let ptr = vec_data_value(builder, addr);
+    let len = vec_len_value(builder, addr);
+    store_word(builder, ptr, out, 0);
+    store_word(builder, len, out, 8);
+}
+
+fn string_from_str_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    fat: Value,
+    out: Value,
+) -> Result<(), String> {
+    let src = load_word(builder, fat, 0);
+    let len = load_word(builder, fat, 8);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let is_empty = builder.ins().icmp(IntCC::Equal, len, zero);
+    let alloc_size = builder.ins().select(is_empty, one, len);
+    let ptr = heap_alloc(builder, module, shared, alloc_size, one)?;
+    emit_copy(builder, state, ptr, src, len)?;
+    store_word(builder, len, out, 0);
+    store_word(builder, ptr, out, 8);
+    store_word(builder, len, out, 16);
+    Ok(())
+}
+
+fn box_new_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    inner: &Ty,
+    out: Value,
+    payload: Value,
+) -> Result<(), String> {
+    let size = size_of_ty(builder, shared, state, inner)?;
+    let align = align_of_ty(builder, shared, state, inner)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let is_zst = builder.ins().icmp(IntCC::Equal, size, zero);
+    let alloc_size = builder.ins().select(is_zst, align, size);
+    let ptr = heap_alloc(builder, module, shared, alloc_size, align)?;
+    emit_copy(builder, state, ptr, payload, size)?;
+    store_word(builder, ptr, out, 0);
+    Ok(())
+}
+
+/// Clone inline for the types codegen clones: Caller /
+/// LatencyCaller / CompHandle copy the handle bytes and
+/// bump the shared cell's strong count (RcInner strong
+/// word at the cell pointer; a null cell — the invented
+/// unbound handle in the wasm differential — is copied
+/// without a bump). Vec/String deep-copy the buffer
+/// (cap = len; element clone glue is not run, plain-data
+/// elements only — the caller keeps the shim otherwise).
+/// Returns false when the type keeps the stub shim.
+fn clone_inline(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    ty: &Ty,
+    src: Value,
+    out: Value,
+) -> Result<bool, String> {
+    match ty {
+        Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => {
+            let n = builder.ins().iconst(types::I64, 16);
+            emit_copy(builder, state, out, src, n)?;
+            let cell = load_word(builder, src, 0);
+            refcount_bump(builder, state, cell);
+            Ok(true)
+        }
+        Ty::CompHandle(_) => {
+            let n = builder.ins().iconst(types::I64, 24);
+            emit_copy(builder, state, out, src, n)?;
+            let cell = load_word(builder, src, 16);
+            refcount_bump(builder, state, cell);
+            Ok(true)
+        }
+        Ty::Vec(elem) => {
+            if !ty_is_plain_data(elem, &shared.model, 0) {
+                return Ok(false);
+            }
+            let len = vec_len_value(builder, src);
+            let esize = size_of_ty(builder, shared, state, elem)?;
+            let ealign = align_of_ty(builder, shared, state, elem)?;
+            let bytes = builder.ins().imul(len, esize);
+            let zero = builder.ins().iconst(types::I64, 0);
+            let is_empty = builder.ins().icmp(IntCC::Equal, bytes, zero);
+            let alloc_size = builder.ins().select(is_empty, ealign, bytes);
+            let ptr = heap_alloc(builder, module, shared, alloc_size, ealign)?;
+            let data = vec_data_value(builder, src);
+            emit_copy(builder, state, ptr, data, bytes)?;
+            store_word(builder, len, out, 0);
+            store_word(builder, ptr, out, 8);
+            store_word(builder, len, out, 16);
+            Ok(true)
+        }
+        Ty::String => {
+            let len = vec_len_value(builder, src);
+            let zero = builder.ins().iconst(types::I64, 0);
+            let one = builder.ins().iconst(types::I64, 1);
+            let is_empty = builder.ins().icmp(IntCC::Equal, len, zero);
+            let alloc_size = builder.ins().select(is_empty, one, len);
+            let ptr = heap_alloc(builder, module, shared, alloc_size, one)?;
+            let data = vec_data_value(builder, src);
+            emit_copy(builder, state, ptr, data, len)?;
+            store_word(builder, len, out, 0);
+            store_word(builder, ptr, out, 8);
+            store_word(builder, len, out, 16);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn refcount_bump(builder: &mut FunctionBuilder, state: &mut State, cell: Value) {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let non_null = builder.ins().icmp(IntCC::NotEqual, cell, zero);
+    let bump_block = new_block(builder, state);
+    let done_block = new_block(builder, state);
+    builder.ins().brif(non_null, bump_block, &[], done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, bump_block);
+    let strong = load_word(builder, cell, 0);
+    let strong1 = builder.ins().iadd_imm_s(strong, 1);
+    store_word(builder, strong1, cell, 0);
+    builder.ins().jump(done_block, &[]);
+    state.terminated = true;
+    switch_block(builder, state, done_block);
+}
+
+/// Materialize a `&'static str` fat pair {ptr, len} for a
+/// literal text (bytes in a local data object), returning
+/// the fat slot address. Same representation as the
+/// string-literal lowering in `lower_lit`.
+fn str_lit_fat(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    text: &str,
+) -> Result<Value, String> {
+    let bytes = text.as_bytes();
+    let name = format!(
+        "__cl_strlit_{:016x}_{}",
+        crate::hash::fast_hash_str(text),
+        shared.str_lit_counter
+    );
+    shared.str_lit_counter += 1;
+    let data_id = module
+        .declare_data(&name, Linkage::Local, false, false)
+        .map_err(|e| format!("declare str literal data: {e}"))?;
+    let mut desc = DataDescription::new();
+    let mut init = bytes.to_vec();
+    if init.is_empty() {
+        init.push(0);
+    }
+    desc.define(init.into_boxed_slice());
+    desc.set_align(1);
+    module
+        .define_data(data_id, &desc)
+        .map_err(|e| format!("define str literal data: {e}"))?;
+    shared.data_decls.push((
+        data_id.as_u32(),
+        name.clone(),
+        if bytes.is_empty() { vec![0] } else { bytes.to_vec() },
+    ));
+    let gv = module.declare_data_in_func(data_id, builder.func);
+    let data_ptr = builder.ins().symbol_value(types::I64, gv);
+    let fat = alloc_local(builder, state, &Ty::Str, shared.model)?;
+    store_word(builder, data_ptr, fat, 0);
+    let len = builder.ins().iconst(types::I64, bytes.len() as i64);
+    store_word(builder, len, fat, 8);
+    Ok(fat)
+}
+
 fn load_scalar(builder: &mut FunctionBuilder, val: &Val) -> Result<Value, String> {
     match &val.kind {
         ValKind::Scalar(v) => Ok(*v),
@@ -2709,7 +3085,7 @@ fn is_fat_ref(ty: &Ty) -> bool {
 ///   expected (retype; same slot).
 fn coerce_val_state(
     builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
+    _module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     val: &Val,
@@ -2784,17 +3160,8 @@ fn coerce_val_state(
             _ => return Err("reference coercion source must be an address".to_string()),
         };
         let fat = alloc_local(builder, state, target, shared.model)?;
-        request_std_shim(shared, kind, &shim_ty);
-        let fname = format!("__cl_{kind}_{}", shim_ty.key());
-        let _ = call_extern(
-            builder,
-            module,
-            shared,
-            &fname,
-            &[types::I64, types::I64],
-            &[],
-            &[src, fat],
-        )?;
+        let _ = (kind, shim_ty);
+        heap_as_slice_inline(builder, src, fat);
         return Ok(Val { ty: target.clone(), kind: ValKind::Addr(fat) });
     }
     // Array -> slice.
@@ -4268,36 +4635,15 @@ fn lower_place(
             }
             if let Ty::Vec(elem_ty) = &base_ty {
                 let elem_ty = (**elem_ty).clone();
-                request_std_shim(shared, "vec_len_data", &base_ty);
-                let key = base_ty.key();
-                let len_fname = format!("__cl_vec_{key}_len");
-                let len_res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &len_fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[base_addr],
-                )?;
-                let len = len_res[0];
+                let len = vec_len_value(builder, base_addr);
                 let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
                 let oob_code = get_oob_code(shared, &base_ty);
                 let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
                 emit_cond_fault(builder, state, not_in_bounds, oob_code);
-                let data_fname = format!("__cl_vec_{key}_data");
-                let data_res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &data_fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[base_addr],
-                )?;
+                let data = vec_data_value(builder, base_addr);
                 let esize = size_of_ty(builder, shared, state, &elem_ty)?;
                 let off = builder.ins().imul(idx, esize);
-                let addr = builder.ins().iadd(data_res[0], off);
+                let addr = builder.ins().iadd(data, off);
                 return Ok((addr, elem_ty));
             }
             let (elem_ty, _len) = base_ty
@@ -8043,9 +8389,7 @@ fn lower_call(
                         let av = lower_expr(builder, module, shared, state, &c.args[0], Some(&inner))?;
                         let ap = val_ptr(builder, module, shared, state, &av)?;
                         let out_addr = alloc_local(builder, state, &box_ty, shared.model)?;
-                        request_std_shim(shared, "box_new", &box_ty);
-                        let fname = format!("__cl_box_new_{}", box_ty.key());
-                        let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[out_addr, ap])?;
+                        box_new_inline(builder, module, shared, state, &inner, out_addr, ap)?;
                         return Ok(Val { ty: box_ty, kind: ValKind::Addr(out_addr) });
                     }
                     "HashMap" => {
@@ -8060,14 +8404,13 @@ fn lower_call(
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                     "Vec" => {
-                        let Some(Ty::Vec(_)) = expected else {
+                        let Some(Ty::Vec(elem)) = expected else {
                             return Err("Vec::new needs an expected Vec type".to_string());
                         };
+                        let elem = (**elem).clone();
                         let ty = expected.unwrap().clone();
                         let out_addr = alloc_local(builder, state, &ty, shared.model)?;
-                        request_std_shim(shared, "vec_new", &ty);
-                        let fname = format!("__cl_vec_new_{}", ty.key());
-                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        vec_new_inline(builder, shared, state, &elem, out_addr)?;
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
                     "VecDeque" => {
@@ -8898,10 +9241,8 @@ fn lower_collect_seq(
             (data, len)
         }
         Ty::Vec(_) => {
-            let key = inner_ty.key();
-            request_std_shim(shared, "vec_len_data", &inner_ty);
-            let len = call_extern(builder, module, shared, &format!("__cl_vec_{key}_len"), &[types::I64], &[types::I64], &[base_addr])?[0];
-            let data = call_extern(builder, module, shared, &format!("__cl_vec_{key}_data"), &[types::I64], &[types::I64], &[base_addr])?[0];
+            let len = vec_len_value(builder, base_addr);
+            let data = vec_data_value(builder, base_addr);
             (data, len)
         }
         Ty::Array(_, len) => {
@@ -8924,8 +9265,7 @@ fn lower_collect_seq(
     };
     let vec_ty = Ty::Vec(Box::new(out_elem.clone()));
     let vec_addr = alloc_local(builder, state, &vec_ty, shared.model)?;
-    request_std_shim(shared, "vec_new", &vec_ty);
-    let _ = call_extern(builder, module, shared, &format!("__cl_vec_new_{}", vec_ty.key()), &[types::I64], &[], &[vec_addr])?;
+    vec_new_inline(builder, shared, state, &out_elem, vec_addr)?;
     let idx_ty = Ty::Int(IntTy::usize());
     let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
     let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
@@ -9011,8 +9351,7 @@ fn lower_collect_seq(
         return Err(format!("collect element type mismatch: {} vs {}", cur_ty.key(), out_elem.key()));
     }
     let elem_ptr = val_ptr(builder, module, shared, state, &cur_val)?;
-    request_std_shim(shared, "vec_push", &vec_ty);
-    let _ = call_extern(builder, module, shared, &format!("__cl_vec_push_{}", vec_ty.key()), &[types::I64, types::I64], &[], &[vec_addr, elem_ptr])?;
+    vec_push_inline(builder, module, shared, state, &out_elem, vec_addr, elem_ptr)?;
     state.loops.pop();
     if !state.terminated {
         builder.ins().jump(step, &[]);
@@ -9042,12 +9381,9 @@ fn lower_name_string(
             let syn::Lit::Str(s) = &l.lit else {
                 return Err("add_named name must be a string".to_string());
             };
-            let fmt = s.value().replace('{', "{{").replace('}', "}}");
-            let h = crate::hash::fast_hash_str(&fmt);
-            let fname = format!("__cl_format_{h:016x}");
-            shared.format_shims.entry(fname.clone()).or_insert((fmt, Vec::new()));
+            let fat = str_lit_fat(builder, module, shared, state, &s.value())?;
             let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
-            let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+            string_from_str_inline(builder, module, shared, state, fat, out_addr)?;
             Ok(out_addr)
         }
         _ => {
@@ -9057,16 +9393,14 @@ fn lower_name_string(
                 Ty::Ref(inner) | Ty::RefMut(inner) if matches!(inner.as_ref(), Ty::Str) => {
                     let fat = val_ptr(builder, module, shared, state, &v)?;
                     let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
-                    request_std_shim(shared, "string_from_str", &Ty::String);
-                    let _ = call_extern(builder, module, shared, "__cl_string_from_str_string", &[types::I64, types::I64], &[], &[fat, out_addr])?;
+                    string_from_str_inline(builder, module, shared, state, fat, out_addr)?;
                     Ok(out_addr)
                 }
                 Ty::Str => {
                     // &str local stored as fat pointer.
                     let fat = val_ptr(builder, module, shared, state, &v)?;
                     let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
-                    request_std_shim(shared, "string_from_str", &Ty::String);
-                    let _ = call_extern(builder, module, shared, "__cl_string_from_str_string", &[types::I64, types::I64], &[], &[fat, out_addr])?;
+                    string_from_str_inline(builder, module, shared, state, fat, out_addr)?;
                     Ok(out_addr)
                 }
                 t => Err(format!("add_named name type {} unsupported", t.key())),
@@ -9114,31 +9448,13 @@ fn lower_method_call(
             Ty::Str => {
                 let fat = val_ptr(builder, module, shared, state, &v)?;
                 let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
-                request_std_shim(shared, "string_from_str", &Ty::String);
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    "__cl_string_from_str_string",
-                    &[types::I64, types::I64],
-                    &[],
-                    &[fat, out_addr],
-                )?;
+                string_from_str_inline(builder, module, shared, state, fat, out_addr)?;
                 return Ok(Val { ty: Ty::String, kind: ValKind::Addr(out_addr) });
             }
             Ty::Ref(inner) | Ty::RefMut(inner) if matches!(inner.as_ref(), Ty::Str) => {
                 let fat = val_ptr(builder, module, shared, state, &v)?;
                 let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
-                request_std_shim(shared, "string_from_str", &Ty::String);
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    "__cl_string_from_str_string",
-                    &[types::I64, types::I64],
-                    &[],
-                    &[fat, out_addr],
-                )?;
+                string_from_str_inline(builder, module, shared, state, fat, out_addr)?;
                 return Ok(Val { ty: Ty::String, kind: ValKind::Addr(out_addr) });
             }
             _ => {}
@@ -9194,26 +9510,8 @@ fn lower_method_call(
                 let Ty::Vec(elem) = vec_val.ty.clone() else {
                     return Err("iter() on non-Vec".to_string());
                 };
-                request_std_shim(shared, "vec_len_data", &vec_val.ty);
-                let key = vec_val.ty.key();
-                let len = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &format!("__cl_vec_{key}_len"),
-                    &[types::I64],
-                    &[types::I64],
-                    &[vec_addr],
-                )?[0];
-                let data = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &format!("__cl_vec_{key}_data"),
-                    &[types::I64],
-                    &[types::I64],
-                    &[vec_addr],
-                )?[0];
+                let len = vec_len_value(builder, vec_addr);
+                let data = vec_data_value(builder, vec_addr);
                 let syn::Expr::Closure(closure) = &m.args[0] else {
                     return Err("any expects a closure".to_string());
                 };
@@ -9306,8 +9604,7 @@ fn lower_method_call(
                     let end_v = lower_expr(builder, module, shared, state, to, Some(&idx_ty))?;
                     let vec_ty = Ty::Vec(elem.clone());
                     let vec_addr = alloc_local(builder, state, &vec_ty, shared.model)?;
-                    request_std_shim(shared, "vec_new", &vec_ty);
-                    let _ = call_extern(builder, module, shared, &format!("__cl_vec_new_{}", vec_ty.key()), &[types::I64], &[], &[vec_addr])?;
+                    vec_new_inline(builder, shared, state, &elem, vec_addr)?;
                     let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
                     let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
                     store_value_state(builder, module, shared, state, &start_v, idx_addr)?;
@@ -9329,8 +9626,7 @@ fn lower_method_call(
                     let idx_val = Val { ty: idx_ty.clone(), kind: ValKind::Scalar(idx_v) };
                     let elem_val = apply_closure(builder, module, shared, state, closure, &[idx_val], Some(&elem))?;
                     let elem_ptr = val_ptr(builder, module, shared, state, &elem_val)?;
-                    request_std_shim(shared, "vec_push", &vec_ty);
-                    let _ = call_extern(builder, module, shared, &format!("__cl_vec_push_{}", vec_ty.key()), &[types::I64, types::I64], &[], &[vec_addr, elem_ptr])?;
+                    vec_push_inline(builder, module, shared, state, &elem, vec_addr, elem_ptr)?;
                     state.loops.pop();
                     if !state.terminated {
                         builder.ins().jump(step, &[]);
@@ -9599,9 +9895,11 @@ fn lower_method_call(
         match &recv_ty {
             Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) | Ty::Vec(_) | Ty::VecDeque(_) | Ty::String | Ty::HashMap(_, _) => {
                 let out_addr = alloc_local(builder, state, &recv_ty, shared.model)?;
-                request_std_shim(shared, "clone", &recv_ty);
-                let fname = format!("__cl_clone_{}", recv_ty.key());
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                if !clone_inline(builder, module, shared, state, &recv_ty, recv_addr, out_addr)? {
+                    request_std_shim(shared, "clone", &recv_ty);
+                    let fname = format!("__cl_clone_{}", recv_ty.key());
+                    let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                }
                 return Ok(Val { ty: recv_ty.clone(), kind: ValKind::Addr(out_addr) });
             }
             _ => {}
@@ -10521,42 +10819,17 @@ fn lower_method_call(
                 }
                 let av = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                 let ap = val_ptr(builder, module, shared, state, &av)?;
-                let key = recv_ty.key();
-                request_std_shim(shared, "vec_push", &recv_ty);
-                let fname = format!("__cl_vec_push_{key}");
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, ap])?;
+                vec_push_inline(builder, module, shared, state, elem, recv_addr, ap)?;
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             "len" => {
-                request_std_shim(shared, "vec_len_data", &recv_ty);
-                let key = recv_ty.key();
-                let fname = format!("__cl_vec_{key}_len");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
-                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+                let len = vec_len_value(builder, recv_addr);
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(len) })
             }
             "is_empty" => {
-                request_std_shim(shared, "vec_len_data", &recv_ty);
-                let key = recv_ty.key();
-                let fname = format!("__cl_vec_{key}_len");
-                let res = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[types::I64],
-                    &[recv_addr],
-                )?;
+                let len = vec_len_value(builder, recv_addr);
                 let zero = builder.ins().iconst(types::I64, 0);
-                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                let b = builder.ins().icmp(IntCC::Equal, len, zero);
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "remove" => {
@@ -10565,26 +10838,31 @@ fn lower_method_call(
                 }
                 let idx_ty = Ty::Int(IntTy::usize());
                 let av = lower_expr(builder, module, shared, state, &m.args[0], Some(&idx_ty))?;
-                let ap = val_ptr(builder, module, shared, state, &av)?;
+                let idx = index_i64(builder, &av)?;
                 let out_addr = alloc_local(builder, state, elem, shared.model)?;
-                request_std_shim(shared, "vec_remove", &recv_ty);
-                let fname = format!("__cl_vec_remove_{}", recv_ty.key());
-                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64, types::I64], &[], &[recv_addr, ap, out_addr])?;
+                vec_remove_inline(builder, shared, state, elem, recv_addr, idx, out_addr)?;
                 load_from_addr(builder, elem, out_addr)
             }
             "clear" => {
-                request_std_shim(shared, "vec_len_data", &recv_ty);
-                let key = recv_ty.key();
-                let fname = format!("__cl_vec_{key}_clear");
-                let _ = call_extern(
-                    builder,
-                    module,
-                    shared,
-                    &fname,
-                    &[types::I64],
-                    &[],
-                    &[recv_addr],
-                )?;
+                if ty_is_plain_data(elem, shared.model, 0) {
+                    // Element drop glue is not run (plain
+                    // data); entries retained stale.
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    store_word(builder, zero, recv_addr, 16);
+                } else {
+                    request_std_shim(shared, "vec_len_data", &recv_ty);
+                    let key = recv_ty.key();
+                    let fname = format!("__cl_vec_{key}_clear");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[],
+                        &[recv_addr],
+                    )?;
+                }
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             _ => Err(format!("unsupported Vec method `{method}`")),
@@ -12545,10 +12823,8 @@ fn lower_for_seq(
                     (arr_addr, len_v)
                 }
                 Ty::Vec(_) => {
-                    let key = arr_inner.key();
-                    request_std_shim(shared, "vec_len_data", &arr_inner);
-                    let len = call_extern(builder, module, shared, &format!("__cl_vec_{key}_len"), &[types::I64], &[types::I64], &[arr_addr])?[0];
-                    let data = call_extern(builder, module, shared, &format!("__cl_vec_{key}_data"), &[types::I64], &[types::I64], &[arr_addr])?[0];
+                    let len = vec_len_value(builder, arr_addr);
+                    let data = vec_data_value(builder, arr_addr);
                     (data, len)
                 }
                 Ty::Slice(_) => {
@@ -12595,10 +12871,8 @@ fn lower_for_seq(
             (data, len)
         }
         Ty::Vec(_) => {
-            let key = inner_ty.key();
-            request_std_shim(shared, "vec_len_data", &inner_ty);
-            let len = call_extern(builder, module, shared, &format!("__cl_vec_{key}_len"), &[types::I64], &[types::I64], &[base_addr])?[0];
-            let data = call_extern(builder, module, shared, &format!("__cl_vec_{key}_data"), &[types::I64], &[types::I64], &[base_addr])?[0];
+            let len = vec_len_value(builder, base_addr);
+            let data = vec_data_value(builder, base_addr);
             (data, len)
         }
         Ty::Array(_, len) => {
@@ -15360,7 +15634,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "50";
+pub(crate) const CACHE_VERSION: &str = "51";
 
 
 

@@ -2450,22 +2450,14 @@ pub extern "C" fn __cl_caller_{key}_rdy(ptr: *const u8) -> i32 {{
                 ));
             }
             Ty::Vec(elem) => {
+                // Vec len/data are inline against the std
+                // header (batch 8a); only the non-plain-data
+                // clear fallback (element drop glue) keeps a
+                // shim definition.
                 let key = ty.key();
                 let et = rust_type(elem, &model.structs);
                 s.push_str(&format!(
                     r#"#[no_mangle]
-pub extern "C" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{
-    let v = unsafe {{ &*(ptr as *const Vec<{et}>) }};
-    v.len() as i64
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
-    let v = unsafe {{ &*(ptr as *const Vec<{et}>) }};
-    v.as_ptr() as i64
-}}
-
-#[no_mangle]
 pub extern "C" fn __cl_vec_{key}_clear(ptr: *mut u8) {{
     let v = unsafe {{ &mut *(ptr as *mut Vec<{et}>) }};
     v.clear();
@@ -2542,6 +2534,51 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
 #[export_name = "__cl_fault_panic"]
 pub extern "C-unwind" fn __cl_fault_panic_impl(code: i32) -> ! {{
     panic!("{{}}", __cl_fault_message(code))
+}}
+
+/// Host allocator for the frontend alloc family (batch
+/// 8a): the fixed `__cl_alloc`/`__cl_realloc`/`__cl_free`
+/// import set compiled code grows Vec/String/Box buffers
+/// through. Native stub defines them over the std
+/// allocator (so buffers interop with typed Vec/String
+/// values); wasm hosts provide the same symbols over
+/// linear memory. `old_size == 0` realloc is a fresh
+/// allocation (the dangling empty-Vec pointer is never
+/// passed to the allocator).
+#[no_mangle]
+pub extern "C" fn __cl_alloc(size: usize, align: usize) -> *mut u8 {{
+    let size = size.max(1);
+    let layout = std::alloc::Layout::from_size_align(size, align.max(1))
+        .expect("__cl_alloc layout");
+    let ptr = unsafe {{ std::alloc::alloc(layout) }};
+    if ptr.is_null() {{
+        std::alloc::handle_alloc_error(layout);
+    }}
+    ptr
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {{
+    if old_size == 0 {{
+        return __cl_alloc(new_size, align);
+    }}
+    let layout = std::alloc::Layout::from_size_align(old_size, align.max(1))
+        .expect("__cl_realloc layout");
+    let new_ptr = unsafe {{ std::alloc::realloc(ptr, layout, new_size.max(1)) }};
+    if new_ptr.is_null() {{
+        std::alloc::handle_alloc_error(layout);
+    }}
+    new_ptr
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_free(ptr: *mut u8, size: usize, align: usize) {{
+    if size == 0 || ptr.is_null() {{
+        return;
+    }}
+    let layout = std::alloc::Layout::from_size_align(size, align.max(1))
+        .expect("__cl_free layout");
+    unsafe {{ std::alloc::dealloc(ptr, layout) }};
 }}
 
 "#
@@ -5672,13 +5709,6 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
         }
         let rty = rust_type(ty, &model.structs);
         match kind {
-            "box_new" => {
-                let Ty::Box(inner) = ty else { continue };
-                let irty = rust_type(inner, &model.structs);
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_box_new_{key}(out: *mut u8, value: *const u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::boxed::Box::new(*(value as *const {irty}))); }}\n}}\n\n"
-                ));
-            }
             "hashmap_new" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::default()); }}\n}}\n\n"
@@ -5736,15 +5766,15 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 ));
             }
             "vec_len_data" => {
-                // Layouts source already emits these for types in
-                // the layout plan; only emit for local-only Vecs.
+                // Batch 8a: len/data are inline; this shim
+                // request now only carries the non-plain-data
+                // clear fallback. Wrappers source emits the
+                // clear definition for layout-plan types;
+                // emit it here for local-only Vecs.
                 if !layouts.types.contains_key(key) {
-                    let Ty::Vec(elem) = ty else { continue };
-                    let et = rust_type(elem, &model.structs);
                     s.push_str(&format!(
-                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).len() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).as_ptr() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_clear(ptr: *mut u8) {{\n    unsafe {{ (*(ptr as *mut {rty})).clear(); }}\n}}\n\n"
+                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_clear(ptr: *mut u8) {{\n    unsafe {{ (*(ptr as *mut {rty})).clear(); }}\n}}\n\n"
                     ));
-                    let _ = et;
                 }
             }
             "sim_declare_external" => {
@@ -5764,62 +5794,14 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     "#[no_mangle]\npub extern \"C\" fn __cl_sim_trace_finish_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ let v = (*(sim as *mut Sim)).trace_finish(); let v = {conv}; std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n"
                 ));
             }
-            "vec_remove" => {
-                let Ty::Vec(elem) = ty else { continue };
-                let et = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_remove_{key}(vec: *mut u8, idx: *const u8, out: *mut u8) {{\n    unsafe {{ let v = (*(vec as *mut {rty})).remove(*(idx as *const usize)); std::ptr::write(out as *mut {et}, v); }}\n}}\n\n"
-                ));
-            }
             "clone" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_clone_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(src as *const {rty})).clone()); }}\n}}\n\n"
                 ));
             }
-            "string_from_str" => {
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_string_from_str_{key}(fat: *const u8, out: *mut u8) {{\n    unsafe {{ let s = *(fat as *const &str); std::ptr::write(out as *mut String, s.to_string()); }}\n}}\n\n"
-                ));
-            }
-            "string_as_str" => {
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_str_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &str = &*(src as *const String); std::ptr::write(out as *mut &str, s); }}\n}}\n\n"
-                ));
-            }
-            "string_as_mut_str" => {
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_mut_str_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut str = &mut *(src as *mut String); std::ptr::write(out as *mut &mut str, s); }}\n}}\n\n"
-                ));
-            }
-            "vec_as_slice" => {
-                let Ty::Vec(elem) = ty else { continue };
-                let et = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_slice_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &[{et}] = &*(src as *const {rty}); std::ptr::write(out as *mut &[{et}], s); }}\n}}\n\n"
-                ));
-            }
-            "vec_as_mut_slice" => {
-                let Ty::Vec(elem) = ty else { continue };
-                let et = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_mut_slice_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut [{et}] = &mut *(src as *mut {rty}); std::ptr::write(out as *mut &mut [{et}], s); }}\n}}\n\n"
-                ));
-            }
-            "vec_new" => {
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::vec::Vec::new()); }}\n}}\n\n"
-                ));
-            }
             "vecdeque_new" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::VecDeque::new()); }}\n}}\n\n"
-                ));
-            }
-            "vec_push" => {
-                let Ty::Vec(elem) = ty else { continue };
-                let erty = rust_type(elem, &model.structs);
-                s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_push_{key}(vec: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vec as *mut {rty})).push(std::ptr::read(elem as *const {erty})); }}\n}}\n\n"
                 ));
             }
             "vecdeque_push_back" | "vecdeque_push_front" => {
@@ -5956,7 +5938,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 33;
+const STUB_SIGNATURE_VERSION: u64 = 34;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6600,6 +6582,9 @@ fn classify_import(name: &str) -> (&'static str, String) {
     }
     if name.starts_with("__cl_plaincall_") {
         return ("driver", "plaincall".to_string());
+    }
+    if matches!(name, "__cl_alloc" | "__cl_realloc" | "__cl_free") {
+        return ("host", name["__cl_".len()..].to_string());
     }
     if name.starts_with("__cl_format_") {
         return ("alloc", "format".to_string());
@@ -8405,7 +8390,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 56;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 57;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -11963,6 +11948,8 @@ mod runtime_abi_tests {
             ("__cl_format_0123456789abcdef", "alloc", "format"),
             ("__cl_string_from_str_string", "alloc", "from_str"),
             ("__cl_box_new_box_u8", "alloc", "box_new"),
+            ("__cl_alloc", "host", "alloc"),
+            ("__cl_realloc", "host", "realloc"),
             ("__cl_clone_s_Foo", "alloc", "clone"),
         ];
         for (name, class, op) in cases {
