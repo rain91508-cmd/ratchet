@@ -2261,6 +2261,23 @@ header's end-time is finalized at finish, as the format requires).
   gates windows mid-run: gated-off ticks produce no samples
   (timestamps jump; signals hold across the gap in a viewer) and no
   call capture.
+  Declarative ROI windows compose with it as AND:
+  `sim.trace_range(start, stop)` dumps only cycles in
+  `[start, stop)` (stop = first cycle not dumped);
+  `sim.trace_set_ranges(&[(s, e), ...])` sets multiple windows
+  (overlapping/adjacent merge), `sim.trace_range_clear()` restores
+  unrestricted. Settable before `trace_fst` or changed mid-run for
+  cycles not yet ticked; outside the ROI no sampling or call
+  capture happens, so only the region of interest costs dump time
+  and file size. Runtime spec form `start:stop[,start:stop...]`
+  (either bound omittable: `100:`, `:200`) applies via
+  `sim.trace_ranges_from_spec(spec)`, `$RATCHET_TRACE_RANGE`
+  (`sim.trace_range_from_env()`), or `--trace-range[=]SPEC` CLI
+  arg with env fallback (`sim.trace_range_from_env_or_args(args)`);
+  malformed specs are named errors leaving prior windows intact.
+  FST artifact: an initial all-x frame at the trace-start
+  timestamp precedes the first ROI sample; no sampled values
+  appear outside the ROI.
 - **Hierarchy**: component instance path is the FST scope hierarchy.
   `sim.add_named("fetch", ..)` / `sim.name_comp(id, "top.fetch")`
   name instances (dots nest scopes); unnamed components trace under

@@ -45,7 +45,7 @@ pub use probe::{Probe, ProbeHandle};
 pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
-    ExternalId, MethodRef, Sim,
+    parse_trace_range_spec, ExternalId, MethodRef, Sim,
 };
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
