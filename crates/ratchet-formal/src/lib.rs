@@ -65,8 +65,13 @@ pub use closure::{
 };
 pub use contract::Contract;
 pub use float::{
-    check_fp_sat, check_fp_sat_with, classify_bits, prove_fp, prove_fp_with, FpClass,
-    FpExpr, FpFormat, FpPred, FpReport, FpVerdict, RoundingMode,
+    bits_abs, bits_copysign, bits_exponent, bits_fraction, bits_is_canonical_nan,
+    bits_is_infinite, bits_is_nan, bits_is_normal, bits_is_qnan, bits_is_snan,
+    bits_is_subnormal, bits_is_zero, bits_make_nan, bits_neg, bits_pack, bits_payload,
+    bits_quiet_nan, bits_sign, check_fp_sat, check_fp_sat_with, classify_bits,
+    classify_nan_bits, is_qnan_bits, is_snan_bits, nan_payload_bits, nan_result_bits,
+    prove_fp, prove_fp_with, quiet_nan_bits, FpClass, FpExpr, FpFormat, FpNanKind,
+    FpNanPolicy, FpPred, FpReport, FpVerdict, RoundingMode,
 };
 pub use fault::{
     check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,

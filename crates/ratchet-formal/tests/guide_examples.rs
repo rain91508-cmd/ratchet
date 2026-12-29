@@ -1560,6 +1560,34 @@ fn guide_float_example() {
 }
 
 #[test]
+fn guide_float_bits_example() {
+    // docs/FORMAL_GUIDE.md "Floating point": quieting an
+    // sNaN yields a qNaN with payload preserved.
+    use ratchet_formal::float::{
+        bits_is_qnan, bits_is_snan, bits_payload, bits_quiet_nan, prove_fp, FpFormat, FpPred,
+    };
+    use ratchet_formal::smt::Expr;
+    if !solver_gate("guide_float_bits_example") {
+        return;
+    }
+    let f = FpFormat::F32;
+    let p = Expr::bv_var("p", 32);
+    let quieted = bits_quiet_nan(f, p.clone()).unwrap();
+    let goal = FpPred::implies(
+        FpPred::bv(bits_is_snan(f, p.clone()).unwrap()),
+        FpPred::and(vec![
+            FpPred::bv(bits_is_qnan(f, quieted.clone()).unwrap()),
+            FpPred::bv(Expr::eq(
+                bits_payload(f, quieted).unwrap(),
+                bits_payload(f, p).unwrap(),
+            )),
+        ]),
+    );
+    let report = prove_fp(&[], &goal).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+}
+
+#[test]
 fn guide_signoff_example() {
     // docs/FORMAL_GUIDE.md "Signoff bundle": fold a proven
     // obligation plus a named exclusion into one artifact.
