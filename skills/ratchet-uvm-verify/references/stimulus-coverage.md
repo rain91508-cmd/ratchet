@@ -16,7 +16,11 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
 - Start: `ctx.start_sequence(name, seq, seqr)` (holds objection);
   `ctx.start_reactive_sequence` for reactive slaves (no objection).
 - Virtual sequence = a sequence holding several sequencers; no special
-  mechanism.
+  mechanism. One item on another sequencer while others run:
+  `ctx.send_one(&seqr, item).await -> Rsp` (or `seq.send_one(&other, item)`
+  inside a body); own owner, objection held until response,
+  `send_one_with(SendOneOptions{priority, weight, objection})`;
+  dropping the future withdraws a queued item.
 - Arbitration: priority (`seq.set_priority(n)`, highest first, FIFO
   within), `seq.grab().await` / `seq.lock().await` → RAII `ArbGuard`.
   Hold the guard until the item is **pulled** (response received), not
@@ -77,6 +81,10 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   `matched()` count. Feed via `write_expected/write_actual` or
   analysis subscribers; call `check(ctx)` in env `check`.
 - `TaggedScoreboard<K, T>`: out-of-order across keys, FIFO within key.
+  Epoch/timeout parity with `CmpScoreboard`: `flush_epoch` fence-kills
+  queued expectations across all keys, cross-epoch pair named + stale
+  dropped, `with_timeout_cycles(n)` + `tick/advance_to/expire` reports
+  silent-drop missing with key and age.
 - `Predictor<In, Out>`: stateful observed→expected; `attach` analysis
   in→out, `attach_scoreboard` into expected side. RAL predictor is
   this shape specialized to bus accesses.

@@ -10,6 +10,8 @@ struct FieldInfo {
     class: String,
     probe_exprs: Vec<Expr>,
     probe_targets: Vec<Expr>,
+    probe_state: bool,
+    probe_defaults: Vec<Expr>,
 }
 
 #[derive(Clone)]
@@ -86,7 +88,13 @@ fn field_class(attrs: &[Attribute]) -> String {
     "plain".to_string()
 }
 
-fn parse_probe_attr(attrs: &[Attribute], exprs: &mut Vec<Expr>, targets: &mut Vec<Expr>) {
+fn parse_probe_attr(
+    attrs: &[Attribute],
+    exprs: &mut Vec<Expr>,
+    targets: &mut Vec<Expr>,
+    state: &mut bool,
+    defaults: &mut Vec<Expr>,
+) {
     for a in attrs {
         if attr_name(a).as_deref() != Some("probe") {
             continue;
@@ -99,6 +107,12 @@ fn parse_probe_attr(attrs: &[Attribute], exprs: &mut Vec<Expr>, targets: &mut Ve
             } else if meta.path.is_ident("target") {
                 if let Ok(e) = meta.value().and_then(|v| v.parse::<Expr>()) {
                     targets.push(e);
+                }
+            } else if meta.path.is_ident("state") {
+                *state = true;
+            } else if meta.path.is_ident("default") {
+                if let Ok(e) = meta.value().and_then(|v| v.parse::<Expr>()) {
+                    defaults.push(e);
                 }
             } else if meta.input.peek(syn::Token![=]) {
                 let _ = meta.value().and_then(|v| v.parse::<Expr>());
@@ -202,6 +216,8 @@ fn is_runtime_name(n: &str) -> bool {
             | "CompHandle"
             | "MethodRef"
             | "Probe"
+            | "ProbeState"
+            | "ProbeVal"
             | "ProbeHandle"
             | "Bits"
             | "Const"
@@ -284,13 +300,17 @@ impl Checker {
                                 let class = field_class(&f.attrs);
                                 let mut pe = Vec::new();
                                 let mut pt = Vec::new();
-                                parse_probe_attr(&f.attrs, &mut pe, &mut pt);
+                                let mut ps = false;
+                                let mut pd = Vec::new();
+                                parse_probe_attr(&f.attrs, &mut pe, &mut pt, &mut ps, &mut pd);
                                 fields.push(FieldInfo {
                                     name: fname.clone(),
                                     ty: f.ty.clone(),
                                     class,
                                     probe_exprs: pe,
                                     probe_targets: pt,
+                                    probe_state: ps,
+                                    probe_defaults: pd,
                                 });
                             }
                         }
@@ -616,8 +636,13 @@ impl Checker {
                     return Ok(());
                 }
                 if is_runtime_name(&name) {
+                    // Stateful-probe and probe-payload
+                    // values are excluded from SV/formal/
+                    // FST, so their payload type is not
+                    // synth-restricted.
+                    let inner_synth = synth && name != "ProbeState" && name != "ProbeVal";
                     for a in type_generic_args(&ty) {
-                        self.walk_storage_type(&a, synth, temporary, seen)?;
+                        self.walk_storage_type(&a, inner_synth, temporary, seen)?;
                     }
                     return Ok(());
                 }
@@ -742,6 +767,11 @@ struct BodyCtx<'a> {
     env: FastMap<String, Type>,
     stack: Vec<usize>,
     visited: FastSet<usize>,
+    /// Inside `probe!(self.<field> ..= rhs)`: the bare
+    /// target projection spells the current value and
+    /// is the one legal probe-field touch in checked
+    /// code. (component, field)
+    probe_allow: Option<(String, String)>,
 }
 
 impl<'a> BodyCtx<'a> {
@@ -767,6 +797,7 @@ impl<'a> BodyCtx<'a> {
         let f = self.checker.fns[idx].clone();
         let saved_env = self.env.clone();
         let saved_self = self.self_ty.clone();
+        let saved_allow = self.probe_allow.take();
         if let Some(st) = &f.self_ty {
             self.self_ty = Some(st.clone());
             self.env.insert("self".to_string(), mk_ty(st));
@@ -792,6 +823,7 @@ impl<'a> BodyCtx<'a> {
         self.check_block(&f.block)?;
         self.env = saved_env;
         self.self_ty = saved_self;
+        self.probe_allow = saved_allow;
         self.stack.pop();
         Ok(())
     }
@@ -977,6 +1009,9 @@ impl<'a> BodyCtx<'a> {
                     if name == "ghost" {
                         continue;
                     }
+                    if name == "probe" {
+                        self.check_probe_macro(&m.mac)?;
+                    }
                 }
             }
         }
@@ -1012,16 +1047,50 @@ impl<'a> BodyCtx<'a> {
                 Ok(())
             }
             Expr::MethodCall(m) => {
-                self.check_expr(&m.receiver)?;
-                for a in &m.args {
-                    self.check_expr(a)?;
-                }
                 let method = m.method.to_string();
                 if method == "force" || method == "release" {
                     return Err(self.err("probe force/release is not allowed in checked code"));
                 }
-                if method == "sample" {
-                    return Err(self.err("Probe<T> read in checked code; observation never feeds design logic"));
+                if method == "sample" || method == "forced" {
+                    return Err(self.err(format!(
+                        "probe: `.{method}()` read in checked code is banned; observation never feeds design logic (read from the testbench)"
+                    )));
+                }
+                if method == "probe_value" {
+                    return Err(self.err(
+                        "probe payload: `.probe_value()` read in checked code is banned; ProbeVal is write/transform-only in design code (read from the testbench)",
+                    ));
+                }
+                if matches!(
+                    method.as_str(),
+                    "__cl_probe_current"
+                        | "__cl_probe_layer_on"
+                        | "__cl_cell"
+                        | "__cl_layer_cell"
+                        | "__cl_forced_cell"
+                        | "__cl_store"
+                        | "__cl_store_opt"
+                ) {
+                    return Err(self.err(format!(
+                        "probe: hidden accessor `.{method}()` in checked code is banned; stateful probes are write-only via probe!"
+                    )));
+                }
+                if method == "get" {
+                    let recv_is_probe_state = self
+                        .infer_expr(&m.receiver)
+                        .and_then(|t| type_last_name(&self.checker.expand_alias(&t)))
+                        .as_deref()
+                        == Some("ProbeState")
+                        || self.receiver_is_probe_field(&m.receiver);
+                    if recv_is_probe_state {
+                        return Err(self.err(
+                            "probe: stateful probe `.get()` read in checked code is banned; write-only via probe! (read from the testbench)",
+                        ));
+                    }
+                }
+                self.check_expr(&m.receiver)?;
+                for a in &m.args {
+                    self.check_expr(a)?;
                 }
                 if method == "sum" || method == "product" {
                     return Err(self.err(
@@ -1292,11 +1361,216 @@ impl<'a> BodyCtx<'a> {
                 self.env = saved;
                 Ok(())
             }
-            Expr::Macro(_) => Ok(()),
+            Expr::Macro(m) => {
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if name == "probe" {
+                    self.check_probe_macro(&m.mac)?;
+                }
+                Ok(())
+            }
             Expr::Let(l) => self.check_expr(&l.expr),
             Expr::Unsafe(u) => self.check_block(&u.block),
             _ => Ok(()),
         }
+    }
+
+
+    fn receiver_is_probe_field(&self, recv: &Expr) -> bool {
+        if let Expr::Field(f) = recv {
+            if let syn::Member::Named(n) = &f.member {
+                if let Some(bt) = self.infer_expr(&f.base) {
+                    let bn = type_last_name(&self.checker.expand_alias(&bt))
+                        .unwrap_or_default();
+                    if let Some(comp) = self.checker.components.get(&bn) {
+                        return comp
+                            .fields
+                            .iter()
+                            .any(|x| x.name == n.to_string() && x.class == "probe");
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Validate `probe!(self.<stateful> <op> rhs)` in
+    /// checked code: form, operator, stateful target,
+    /// and the RHS under the probe-read bans with the
+    /// bare target allowed as the current value.
+    fn check_probe_macro(&mut self, mac: &syn::Macro) -> Result<(), String> {
+        if self.probe_allow.is_some() {
+            return Err(self.err("probe!: nested probe! update is not allowed"));
+        }
+        let expr: Expr = syn::parse2(mac.tokens.clone())
+            .map_err(|e| self.err(format!("probe!: parse: {e}")))?;
+        let (lhs, rhs) = match &expr {
+            Expr::Assign(a) => (&*a.left, &*a.right),
+            Expr::Binary(b) => match b.op {
+                syn::BinOp::AddAssign(_)
+                | syn::BinOp::SubAssign(_)
+                | syn::BinOp::MulAssign(_) => (&*b.left, &*b.right),
+                _ => {
+                    return Err(self.err(
+                        "probe!: only `=`, `+=`, `-=`, `*=` updates are supported",
+                    ))
+                }
+            },
+            _ => {
+                return Err(self.err(
+                    "probe!: expected `probe!(self.<stateful-probe> <op> <expr>)`",
+                ))
+            }
+        };
+        let target = match lhs {
+            Expr::Field(f) => match (&*f.base, &f.member) {
+                (Expr::Path(p), syn::Member::Named(n)) if p.path.is_ident("self") => {
+                    n.to_string()
+                }
+                _ => {
+                    return Err(self.err(
+                        "probe!: target must be `self.<stateful-probe-field>`",
+                    ))
+                }
+            },
+            _ => {
+                return Err(
+                    self.err("probe!: target must be `self.<stateful-probe-field>`")
+                )
+            }
+        };
+        let comp_name = self.self_ty.clone().ok_or_else(|| {
+            self.err(format!(
+                "probe!: `self.{target}` outside a component action"
+            ))
+        })?;
+        let comp = self.checker.components.get(&comp_name).ok_or_else(|| {
+            self.err(format!(
+                "probe!: `self.{target}` in `{comp_name}`, which is not a known component"
+            ))
+        })?;
+        let field = comp.fields.iter().find(|f| f.name == target).ok_or_else(|| {
+            self.err(format!("probe!: `{comp_name}` has no field `{target}`"))
+        })?;
+        if field.class != "probe" || !field.probe_state {
+            return Err(self.err(format!(
+                "probe!: `self.{target}` is not a stateful probe field (#[probe(state, ..)] ProbeState<T>)"
+            )));
+        }
+        // RHS: no assignments or slot effects (sink reads
+        // only); the ordinary checked walk bans probe
+        // reads, with the bare target allowed.
+        fn scan(ctx: &BodyCtx, e: &Expr) -> Result<(), String> {
+            match e {
+                Expr::Assign(_) => Err(ctx.err(
+                    "probe!: assignment in probe! right-hand side is not allowed",
+                )),
+                Expr::Binary(b) => {
+                    if matches!(
+                        b.op,
+                        syn::BinOp::AddAssign(_)
+                            | syn::BinOp::SubAssign(_)
+                            | syn::BinOp::MulAssign(_)
+                            | syn::BinOp::ShlAssign(_)
+                            | syn::BinOp::ShrAssign(_)
+                    ) {
+                        return Err(ctx.err(
+                            "probe!: assignment in probe! right-hand side is not allowed",
+                        ));
+                    }
+                    scan(ctx, &b.left)?;
+                    scan(ctx, &b.right)
+                }
+                Expr::MethodCall(m) => {
+                    let method = m.method.to_string();
+                    if matches!(
+                        method.as_str(),
+                        "set" | "consume" | "take" | "call" | "try_call" | "push"
+                    ) {
+                        return Err(ctx.err(format!(
+                            "probe!: slot effect `.{method}()` in probe! right-hand side is not allowed (sink reads only)"
+                        )));
+                    }
+                    scan(ctx, &m.receiver)?;
+                    for a in &m.args {
+                        scan(ctx, a)?;
+                    }
+                    Ok(())
+                }
+                Expr::Call(c) => {
+                    for a in &c.args {
+                        scan(ctx, a)?;
+                    }
+                    Ok(())
+                }
+                Expr::Field(f) => scan(ctx, &f.base),
+                Expr::Index(i) => {
+                    scan(ctx, &i.expr)?;
+                    scan(ctx, &i.index)
+                }
+                Expr::Unary(u) => scan(ctx, &u.expr),
+                Expr::Paren(p) => scan(ctx, &p.expr),
+                Expr::Group(g) => scan(ctx, &g.expr),
+                Expr::Reference(r) => scan(ctx, &r.expr),
+                Expr::Cast(c) => scan(ctx, &c.expr),
+                Expr::Tuple(t) => {
+                    for e in &t.elems {
+                        scan(ctx, e)?;
+                    }
+                    Ok(())
+                }
+                Expr::Array(a) => {
+                    for e in &a.elems {
+                        scan(ctx, e)?;
+                    }
+                    Ok(())
+                }
+                Expr::Struct(st) => {
+                    for f in &st.fields {
+                        scan(ctx, &f.expr)?;
+                    }
+                    Ok(())
+                }
+                Expr::If(i) => {
+                    scan(ctx, &i.cond)?;
+                    for stmt in &i.then_branch.stmts {
+                        if let Stmt::Expr(e, _) = stmt {
+                            scan(ctx, e)?;
+                        }
+                    }
+                    if let Some((_, e)) = &i.else_branch {
+                        scan(ctx, e)?;
+                    }
+                    Ok(())
+                }
+                Expr::Match(m) => {
+                    scan(ctx, &m.expr)?;
+                    for arm in &m.arms {
+                        scan(ctx, &arm.body)?;
+                    }
+                    Ok(())
+                }
+                Expr::Block(b) => {
+                    for stmt in &b.block.stmts {
+                        if let Stmt::Expr(e, _) = stmt {
+                            scan(ctx, e)?;
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        scan(self, rhs)?;
+        let saved = self.probe_allow.replace((comp_name, target));
+        let res = self.check_expr(rhs);
+        self.probe_allow = saved;
+        res
     }
 
     fn check_handle_projection(&self, base: &Expr, member: &syn::Member) -> Result<(), String> {
@@ -1308,6 +1582,14 @@ impl<'a> BodyCtx<'a> {
             let bn = type_last_name(&bt).unwrap_or_default();
             if let Some(comp) = self.checker.components.get(&bn) {
                 if let Some(f) = comp.fields.iter().find(|f| f.name == field) {
+                    if f.class == "probe"
+                        && self.probe_allow.as_ref()
+                            != Some(&(bn.clone(), field.clone()))
+                    {
+                        return Err(self.err(format!(
+                            "probe: probe field `{field}` of `{bn}` touched in checked code; probes are write-only (stateful via probe!, computed/rw by declaration) and read from the testbench"
+                        )));
+                    }
                     if f.class != "caller" {
                         let mut seen = FastSet::default();
                         if self.checker.contains_wiring(&f.ty, &mut seen) {
@@ -1488,11 +1770,29 @@ impl<'a> BodyCtx<'a> {
                 }
                 if method == "get" {
                     if let Some(r) = &rt {
-                        if matches!(type_last_name(r).as_deref(), Some("Const" | "Poison")) {
+                        if matches!(
+                            type_last_name(r).as_deref(),
+                            Some("Const" | "Poison" | "ProbeState")
+                        ) {
                             return type_generic_args(r).into_iter().next();
                         }
                     }
                     return None;
+                }
+                if method == "probe_value" {
+                    if let Some(r) = &rt {
+                        if type_last_name(r).as_deref() == Some("ProbeVal") {
+                            return type_generic_args(r).into_iter().next();
+                        }
+                    }
+                    return None;
+                }
+                if method == "wrapping_add" || method == "wrapping_sub" {
+                    if let Some(r) = &rt {
+                        if type_last_name(r).as_deref() == Some("ProbeVal") {
+                            return rt;
+                        }
+                    }
                 }
                 if method == "resp" || method == "call" || method == "try_call" {
                     if let Some(r) = &rt {
@@ -1536,6 +1836,17 @@ impl<'a> BodyCtx<'a> {
                     }
                     if last == "default" && segs.len() >= 2 && segs[segs.len() - 2] == "Default" {
                         return None;
+                    }
+                    if (last == "new" || last == "from")
+                        && segs.len() >= 2
+                        && segs[segs.len() - 2] == "ProbeVal"
+                    {
+                        let inner = c
+                            .args
+                            .first()
+                            .and_then(|a| self.infer_expr(a))
+                            .unwrap_or_else(|| mk_ty("u64"));
+                        return Some(syn::parse_quote!(ProbeVal<#inner>));
                     }
                     if let Some(idx) = self.resolve_call_path(&segs) {
                         if let Some(rt) = self.checker.fn_return_type(idx) {
@@ -1746,6 +2057,7 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
             env: FastMap::default(),
             stack: Vec::new(),
             visited: FastSet::default(),
+            probe_allow: None,
         };
         ctx.check_fn(idx)?;
     }
@@ -1753,6 +2065,38 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
         for f in &comp.fields {
             if f.class != "probe" {
                 continue;
+            }
+            let ty_name = type_last_name(&checker.expand_alias(&f.ty))
+                .unwrap_or_default();
+            if f.probe_state {
+                if ty_name != "ProbeState" {
+                    return Err(format!(
+                        "ratchet driver: probe `{}` of `{}`: #[probe(state, ..)] requires a ProbeState<T> field",
+                        f.name, comp.name
+                    ));
+                }
+                if f.probe_defaults.is_empty() {
+                    return Err(format!(
+                        "ratchet driver: probe `{}` of `{}`: stateful probe requires default = ..",
+                        f.name, comp.name
+                    ));
+                }
+                if !f.probe_exprs.is_empty() || !f.probe_targets.is_empty() {
+                    return Err(format!(
+                        "ratchet driver: probe `{}` of `{}`: stateful probe takes no expr/target",
+                        f.name, comp.name
+                    ));
+                }
+            } else if ty_name == "ProbeState" {
+                return Err(format!(
+                    "ratchet driver: probe `{}` of `{}`: ProbeState<T> field requires #[probe(state, ..)]",
+                    f.name, comp.name
+                ));
+            } else if ty_name != "Probe" {
+                return Err(format!(
+                    "ratchet driver: probe `{}` of `{}`: probe field must be Probe<T> or ProbeState<T>",
+                    f.name, comp.name
+                ));
             }
             for e in f.probe_exprs.iter().chain(f.probe_targets.iter()) {
                 let mut ctx = BodyCtx {
@@ -1763,10 +2107,139 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
                     env: FastMap::default(),
                     stack: Vec::new(),
                     visited: FastSet::default(),
+                    probe_allow: None,
+                };
+                ctx.check_expr(e)?;
+            }
+            // Stateful default: checked code, but the
+            // payload is excluded from synth, so no
+            // synth-subset restriction.
+            for e in &f.probe_defaults {
+                let mut ctx = BodyCtx {
+                    checker: &checker,
+                    root: format!("probe `{}` of `{}`", f.name, comp.name),
+                    synth: false,
+                    self_ty: Some(comp.name.clone()),
+                    env: FastMap::default(),
+                    stack: Vec::new(),
+                    visited: FastSet::default(),
+                    probe_allow: None,
                 };
                 ctx.check_expr(e)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_check_tests {
+    use super::check_paths;
+    use std::path::PathBuf;
+
+    fn check_src(name: &str, src: &str) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-frontend-probe-check-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path: PathBuf = dir.join("lib.rs");
+        std::fs::write(&path, src).unwrap();
+        let res = check_paths(&[&path]);
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    const HEAD: &str = "use ratchet::{cl_component, cl_impl, probe, Next, Probe, ProbeState, ProbeVal};\n";
+
+    #[test]
+    fn clean_stateful_probe_and_probe_val_accepted() {
+        let src = format!(
+            "{HEAD}
+#[cl_component(synth)]
+pub struct Fetch {{
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+    #[state(default = ProbeVal::new(0))] pub seq: ProbeVal<u64>,
+    #[probe(layer = \"perf\", expr = self.pc)] pub pc_probe: Probe<u64>,
+    #[probe(state, layer = \"perf\", default = 0)] pub cycles: ProbeState<u64>,
+    #[probe(state, layer = \"perf\", default = 0)] pub peak: ProbeState<u64>,
+}}
+#[cl_impl]
+impl Fetch {{
+    #[once] pub fn step(&mut self) {{
+        probe!(self.cycles += 1);
+        probe!(self.peak = self.peak.max(self.pc));
+        let tag = self.seq.wrapping_add(1);
+        self.pc_next.set(self.pc + 4);
+        let _ = tag;
+    }}
+}}
+"
+        );
+        assert_eq!(check_src("clean", &src), Ok(()));
+    }
+
+    #[test]
+    fn probe_reads_rejected_by_name() {
+        let state_read = format!(
+            "{HEAD}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+    #[probe(state, layer = \"perf\", default = 0)] pub cycles: ProbeState<u64>,
+    #[probe(layer = \"perf\", expr = self.cycles.get())] pub chained: Probe<u64>,
+}}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{ probe!(self.cycles += 1); }} }}
+"
+        );
+        let err = check_src("state-read", &state_read).unwrap_err();
+        assert!(err.contains("stateful probe `.get()`"), "{err}");
+
+        let val_read = format!(
+            "{HEAD}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[state(default = ProbeVal::new(0))] pub seq: ProbeVal<u64>,
+    #[probe(layer = \"perf\", expr = self.seq.probe_value())] pub seq_probe: Probe<u64>,
+}}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{}} }}
+"
+        );
+        let err = check_src("val-read", &val_read).unwrap_err();
+        assert!(err.contains("`.probe_value()`"), "{err}");
+    }
+
+    #[test]
+    fn probe_macro_bad_forms_rejected_by_name() {
+        let bad_target = format!(
+            "{HEAD}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+}}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{ probe!(self.pc += 1); }} }}
+"
+        );
+        let err = check_src("bad-target", &bad_target).unwrap_err();
+        assert!(err.contains("not a stateful probe"), "{err}");
+
+        let bad_op = format!(
+            "{HEAD}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[probe(state, layer = \"perf\", default = 0)] pub cycles: ProbeState<u64>,
+}}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{ probe!(self.cycles /= 2); }} }}
+"
+        );
+        let err = check_src("bad-op", &bad_op).unwrap_err();
+        assert!(err.contains("only `=`, `+=`, `-=`, `*=`"), "{err}");
+    }
 }

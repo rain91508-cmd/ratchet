@@ -27,6 +27,8 @@ pub struct FieldDef {
     pub class: FieldClass,
     pub probe_expr: Option<syn::Expr>,
     pub probe_target: Option<syn::Expr>,
+    pub probe_state: bool,
+    pub probe_default: Option<syn::Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -406,30 +408,56 @@ fn parse_action_kind(attrs: &[syn::Attribute]) -> Option<ActionKind> {
     None
 }
 
-fn parse_probe_attrs(attrs: &[syn::Attribute]) -> (Option<syn::Expr>, Option<syn::Expr>) {
-    let mut expr = None;
-    let mut target = None;
-    for a in attrs {
-        if a.path().is_ident("probe") {
-            let _ = a.parse_nested_meta(|meta| {
-                if meta.path.is_ident("expr") {
-                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
-                        expr = Some(e);
-                    }
-                } else if meta.path.is_ident("target") {
-                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
-                        target = Some(e);
-                    }
-                } else if meta.input.peek(syn::Token![=]) {
-                    let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
-                }
-                Ok(())
-            });
-        }
+/// True when a field type spells a probe runtime type
+/// (`Probe`/`ProbeState`/`ProbeVal`) anywhere inside it.
+fn type_mentions_probe(ty: &syn::Type) -> bool {
+    fn walk(ts: proc_macro2::TokenStream) -> bool {
+        ts.into_iter().any(|tt| match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                matches!(id.to_string().as_str(), "Probe" | "ProbeState" | "ProbeVal")
+            }
+            proc_macro2::TokenTree::Group(g) => walk(g.stream()),
+            _ => false,
+        })
     }
-    (expr, target)
+    walk(quote::ToTokens::to_token_stream(ty))
 }
 
+fn parse_probe_attrs(
+    attrs: &[syn::Attribute],
+) -> (
+    Option<syn::Expr>,
+    Option<syn::Expr>,
+    bool,
+    Option<syn::Expr>,
+) {
+    let mut expr = None;
+    let mut target = None;
+    let mut state = false;
+    let mut default = None;
+    for a in attrs {
+        if !a.path().is_ident("probe") {
+            continue;
+        }
+        let _ = a.parse_nested_meta(|m| {
+            if m.path.is_ident("expr") {
+                expr = Some(m.value()?.parse()?);
+            } else if m.path.is_ident("target") {
+                target = Some(m.value()?.parse()?);
+            } else if m.path.is_ident("state") {
+                state = true;
+            } else if m.path.is_ident("default") {
+                default = Some(m.value()?.parse()?);
+            } else if m.path.is_ident("rw") || m.path.is_ident("layer") {
+                if m.input.peek(syn::Token![=]) {
+                    let _ = m.value()?.parse::<syn::Expr>();
+                }
+            }
+            Ok(())
+        });
+    }
+    (expr, target, state, default)
+}
 fn parse_self_kind(sig: &syn::Signature) -> SelfKind {
     match sig.inputs.first() {
         Some(syn::FnArg::Receiver(r)) => {
@@ -543,7 +571,7 @@ pub fn ty_has_param(ty: &Ty) -> bool {
         Ty::Param(_) => true,
         Ty::Array(e, len) => ty_has_param(e) || matches!(len, ArrayLen::Param(_)),
         Ty::Slice(e) | Ty::Vec(e) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
-        | Ty::Poison(e) | Ty::Probe(e) | Ty::Box(e) | Ty::VecDeque(e) | Ty::Ref(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e) | Ty::Box(e) | Ty::VecDeque(e) | Ty::Ref(e)
         | Ty::RefMut(e) => ty_has_param(e),
         Ty::PendingBatch(e, len) => ty_has_param(e) || matches!(len, ArrayLen::Param(_)),
         Ty::Bits(len) => matches!(len, ArrayLen::Param(_)),
@@ -1571,6 +1599,8 @@ pub fn subst_ty(
         Ty::Next(e) => Ty::Next(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Poison(e) => Ty::Poison(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Probe(e) => Ty::Probe(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Caller(a, r) => Ty::Caller(
             Box::new(subst_ty(a, type_map, const_map)),
             Box::new(subst_ty(r, type_map, const_map)),
@@ -1616,7 +1646,7 @@ fn ty_refs_missing(ty: &Ty, supported: &FastSet<String>) -> bool {
         | Ty::Pending(e)
         | Ty::Next(e)
         | Ty::Poison(e)
-        | Ty::Probe(e)
+        | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
         | Ty::Ref(e)
         | Ty::RefMut(e) => ty_refs_missing(e, supported),
         Ty::Tuple(es) => es.iter().any(|e| ty_refs_missing(e, supported)),
@@ -1907,7 +1937,7 @@ fn collect_struct_insts_ty(ty: &Ty, out: &mut Vec<(String, Vec<Ty>, Vec<ArrayLen
         | Ty::Pending(e)
         | Ty::Next(e)
         | Ty::Poison(e)
-        | Ty::Probe(e)
+        | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
         | Ty::Ref(e)
         | Ty::RefMut(e) => collect_struct_insts_ty(e, out),
         Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
@@ -1988,6 +2018,8 @@ pub fn rewrite_ty_struct_insts(ty: &Ty, structs: &BTreeMap<String, StructDef>) -
         Ty::Next(e) => Ty::Next(Box::new(rewrite_ty_struct_insts(e, structs))),
         Ty::Poison(e) => Ty::Poison(Box::new(rewrite_ty_struct_insts(e, structs))),
         Ty::Probe(e) => Ty::Probe(Box::new(rewrite_ty_struct_insts(e, structs))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(rewrite_ty_struct_insts(e, structs))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(rewrite_ty_struct_insts(e, structs))),
         Ty::Caller(a, r) => Ty::Caller(
             Box::new(rewrite_ty_struct_insts(a, structs)),
             Box::new(rewrite_ty_struct_insts(r, structs)),
@@ -2241,6 +2273,8 @@ fn specialize_generic_structs(
                 class: f.class,
                 probe_expr: f.probe_expr.clone(),
                 probe_target: f.probe_target.clone(),
+                probe_state: f.probe_state,
+                probe_default: f.probe_default.clone(),
             })
             .collect();
         for f in &fields {
@@ -2355,6 +2389,8 @@ fn rewrite_self_ty(ty: &Ty, original: &str, mangled: &str) -> Ty {
         Ty::Next(e) => Ty::Next(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::Poison(e) => Ty::Poison(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::Probe(e) => Ty::Probe(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::Ref(e) => Ty::Ref(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::RefMut(e) => Ty::RefMut(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::PendingBatch(e, l) => {
@@ -3950,6 +3986,11 @@ fn parse_model_inner(
     let mut supported_struct_items: Vec<syn::ItemStruct> = Vec::new();
     let mut supported_enum_items: Vec<syn::ItemEnum> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    // Named probe-construct errors: an unsupported or
+    // malformed probe/ProbeVal form must fail the emit
+    // by name, never silently skip the component (rc=0
+    // with a stub that does not compile).
+    let mut probe_errors: Vec<String> = Vec::new();
 
     for (path, s) in &struct_items {
         set_module_map(&module_maps, path);
@@ -3981,18 +4022,25 @@ fn parse_model_inner(
                 &generic_structs,
             ) {
                 Ok(t) => t,
-                Err(_) => {
+                Err(e) => {
+                    if type_mentions_probe(&f.ty) || has_attr(&f.attrs, "probe") {
+                        probe_errors.push(format!(
+                            "probe: {name} field {fname}: unsupported probe type: {e}"
+                        ));
+                    }
                     ok = false;
                     break;
                 }
             };
-            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
+            let (probe_expr, probe_target, probe_state, probe_default) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
                 probe_expr,
                 probe_target,
+                probe_state,
+                probe_default,
             });
         }
         if !ok {
@@ -4072,18 +4120,25 @@ fn parse_model_inner(
                 &generic_structs,
             ) {
                 Ok(t) => t,
-                Err(_) => {
+                Err(e) => {
+                    if type_mentions_probe(&f.ty) || has_attr(&f.attrs, "probe") {
+                        probe_errors.push(format!(
+                            "probe: {name} field {fname}: unsupported probe type: {e}"
+                        ));
+                    }
                     ok = false;
                     break;
                 }
             };
-            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
+            let (probe_expr, probe_target, probe_state, probe_default) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
                 probe_expr,
                 probe_target,
+                probe_state,
+                probe_default,
             });
         }
         if !ok {
@@ -4296,14 +4351,57 @@ fn parse_model_inner(
             }
         }
         let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
-        if !is_generic_comp {
+        {
             for f in &sd.fields {
                 if f.class != FieldClass::Probe {
+                    if matches!(f.ty, Ty::Probe(_) | Ty::ProbeState(_)) {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: Probe/ProbeState field without a #[probe(..)] attribute",
+                            f.name
+                        ));
+                    }
+                    continue;
+                }
+                if f.probe_state {
+                    if !matches!(f.ty, Ty::ProbeState(_)) {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: #[probe(state, ..)] requires a ProbeState<T> field",
+                            f.name
+                        ));
+                    }
+                    if f.probe_default.is_none() {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: stateful probe requires default = ..",
+                            f.name
+                        ));
+                    }
+                    if f.probe_expr.is_some() || f.probe_target.is_some() {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: stateful probe takes no expr/target",
+                            f.name
+                        ));
+                    }
+                    // Stateful probes maintain their cell via
+                    // probe! updates; no evaluator action.
                     continue;
                 }
                 let Ty::Probe(inner) = &f.ty else {
+                    probe_errors.push(format!(
+                        "probe: {name} field {}: probe field must be Probe<T> (computed/rw) or ProbeState<T> with #[probe(state, ..)]",
+                        f.name
+                    ));
                     continue;
                 };
+                if f.probe_expr.is_none() && f.probe_target.is_none() {
+                    probe_errors.push(format!(
+                        "probe: {name} field {}: probe requires expr = .., target = .. with rw, or state with default = ..",
+                        f.name
+                    ));
+                    continue;
+                }
+                if is_generic_comp {
+                    continue;
+                }
                 let aname = format!("__cl_probe_{}", f.name);
                 let ident = syn::Ident::new(&aname, proc_macro2::Span::call_site());
                 let sig: syn::Signature = syn::parse_quote!(fn #ident(&self));
@@ -4363,9 +4461,17 @@ fn parse_model_inner(
                         _ => None,
                     };
                     let Some((tname, tidx)) = parsed else {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: rw probe target must be self.<field> or self.<field>[<index>]",
+                            f.name
+                        ));
                         continue;
                     };
                     let Some(tf) = sd.fields.iter().find(|x| x.name == tname) else {
+                        probe_errors.push(format!(
+                            "probe: {name} field {}: rw probe target field {tname} does not exist",
+                            f.name
+                        ));
                         continue;
                     };
                     let tident = syn::Ident::new(&tname, proc_macro2::Span::call_site());
@@ -4395,7 +4501,11 @@ fn parse_model_inner(
                                         }),
                                         Ty::Option(inner.clone()),
                                     ),
-                                    Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                                    Ty::Probe(_) | Ty::ProbeState(_) | Ty::ProbeVal(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                                        probe_errors.push(format!(
+                                            "probe: {name} field {}: rw probe target may not be a probe/probe-payload/caller/handle field",
+                                            f.name
+                                        ));
                                         continue;
                                     }
                                     other => (
@@ -4426,7 +4536,13 @@ fn parse_model_inner(
                                 });
                                 continue;
                             }
-                            _ => continue,
+                            _ => {
+                                probe_errors.push(format!(
+                                    "probe: {name} field {}: rw probe target index on a non-array field",
+                                    f.name
+                                ));
+                                continue;
+                            }
                         }
                     } else {
                         tf.ty.clone()
@@ -4452,7 +4568,11 @@ fn parse_model_inner(
                             }),
                             Ty::Option(inner.clone()),
                         ),
-                        Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                        Ty::Probe(_) | Ty::ProbeState(_) | Ty::ProbeVal(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                            probe_errors.push(format!(
+                                "probe: {name} field {}: rw probe target may not be a probe/probe-payload/caller/handle field",
+                                f.name
+                            ));
                             continue;
                         }
                         other => (
@@ -4634,6 +4754,8 @@ fn parse_model_inner(
                 class: f.class,
                 probe_expr: f.probe_expr.clone(),
                 probe_target: f.probe_target.clone(),
+                probe_state: f.probe_state,
+                probe_default: f.probe_default.clone(),
             })
             .collect();
         let actions: Vec<ActionDef> = gcomp
@@ -5476,7 +5598,7 @@ fn parse_model_inner(
                 | Ty::Pending(e)
                 | Ty::Next(e)
                 | Ty::Poison(e)
-                | Ty::Probe(e)
+                | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
                 | Ty::Box(e)
                 | Ty::Ref(e)
                 | Ty::RefMut(e) => contains_handle(e),
@@ -5555,6 +5677,12 @@ fn parse_model_inner(
                 }
                 Ty::Probe(e) => {
                     Ty::Probe(Box::new(rewrite_handle_ty(e, arg(0), true, resolve)))
+                }
+                Ty::ProbeState(e) => {
+                    Ty::ProbeState(Box::new(rewrite_handle_ty(e, arg(0), true, resolve)))
+                }
+                Ty::ProbeVal(e) => {
+                    Ty::ProbeVal(Box::new(rewrite_handle_ty(e, arg(0), true, resolve)))
                 }
                 Ty::Box(e) => Ty::Box(Box::new(rewrite_handle_ty(e, arg(0), true, resolve))),
                 Ty::Ref(e) => Ty::Ref(Box::new(rewrite_handle_ty(e, arg(0), true, resolve))),
@@ -5813,6 +5941,8 @@ fn parse_model_inner(
                 class: FieldClass::Plain,
                 probe_expr: None,
                 probe_target: None,
+                probe_state: false,
+                probe_default: None,
             },
             FieldDef {
                 name: "args".to_string(),
@@ -5820,6 +5950,8 @@ fn parse_model_inner(
                 class: FieldClass::Plain,
                 probe_expr: None,
                 probe_target: None,
+                probe_state: false,
+                probe_default: None,
             },
             FieldDef {
                 name: "ret".to_string(),
@@ -5827,6 +5959,8 @@ fn parse_model_inner(
                 class: FieldClass::Plain,
                 probe_expr: None,
                 probe_target: None,
+                probe_state: false,
+                probe_default: None,
             },
         ],
         rust_name: "TapEvent<A, R>".to_string(),
@@ -5837,6 +5971,9 @@ fn parse_model_inner(
         const_params: Vec::new(),
     });
 
+    if !probe_errors.is_empty() {
+        return Err(probe_errors.join("\n"));
+    }
     phase!("final");
     if timing {
         eprintln!("timing parse model-build: {:.3}s", t_model.elapsed().as_secs_f64());

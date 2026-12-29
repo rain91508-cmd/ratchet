@@ -196,20 +196,62 @@ impl<T: Debug + PartialEq + Clone> Subscriber<T> for ActualSubscriber<T> {
     }
 }
 
+/// Outcome of an epoch flush: how many pending entries were
+/// dropped as stale on each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlushReport {
+    /// Epoch the board was in when the flush was requested.
+    pub flushed_epoch: u64,
+    /// Epoch the board is in after the flush (unchanged for
+    /// `flush_stale`, incremented for `flush_epoch`).
+    pub new_epoch: u64,
+    pub dropped_expected: usize,
+    pub dropped_actual: usize,
+}
+
+struct CmpEntry<T> {
+    cycle: u64,
+    epoch: u64,
+    item: T,
+}
+
 /// Out-of-order scoreboard (P1): actual items match any pending
 /// expected item with an equal key; order across keys is free,
 /// order within a key is FIFO. For tagged protocols (AXI IDs,
 /// reorder buffers, multi-source arbiters checked per source).
+///
+/// Epochs and timeout mirror [`CmpScoreboard`]: every entry is
+/// tagged with the board's current epoch (or an explicit one via
+/// `write_*_in_epoch`); [`flush_epoch`](Self::flush_epoch) drops
+/// all pending entries across every key and advances the epoch —
+/// the fence/reset kill for queued expectations. A same-key pair
+/// whose tags differ is a named cross-epoch mismatch; the
+/// older-tagged (stale) entry is dropped and the newer kept, so
+/// checking recovers per key. With `with_timeout_cycles(n)`, an
+/// expected entry still unmatched when its age reaches `n` cycles
+/// expires and is reported missing with key and age (silent-drop
+/// checking); expiry is evaluated on
+/// [`tick`](Self::tick) / [`advance_to`](Self::advance_to) /
+/// [`expire`](Self::expire) / [`check`](Self::check), time folded
+/// in from `ctx.cycle()` on every write.
 pub struct TaggedScoreboard<K, T>
 where
     K: std::hash::Hash + Eq + Clone + Debug,
     T: Debug + PartialEq,
 {
     name: String,
-    expected: std::collections::HashMap<K, VecDeque<T>>,
-    actual: std::collections::HashMap<K, VecDeque<T>>,
+    expected: std::collections::HashMap<K, VecDeque<CmpEntry<T>>>,
+    actual: std::collections::HashMap<K, VecDeque<CmpEntry<T>>>,
+    epoch: u64,
+    now: u64,
+    timeout_cycles: Option<u64>,
     matched: u64,
     mismatched: u64,
+    expired: u64,
+    cross_epoch: u64,
+    stale_dropped: u64,
+    flushed_expected: u64,
+    flushed_actual: u64,
 }
 
 impl<K, T> TaggedScoreboard<K, T>
@@ -222,70 +264,31 @@ where
             name: name.to_string(),
             expected: std::collections::HashMap::new(),
             actual: std::collections::HashMap::new(),
+            epoch: 0,
+            now: 0,
+            timeout_cycles: None,
             matched: 0,
             mismatched: 0,
+            expired: 0,
+            cross_epoch: 0,
+            stale_dropped: 0,
+            flushed_expected: 0,
+            flushed_actual: 0,
         }
     }
 
-    pub fn write_expected(&mut self, ctx: &Ctx, key: K, item: T) {
-        self.expected
-            .entry(key.clone())
-            .or_default()
-            .push_back(item);
-        note_progress();
-        self.try_match(ctx, &key);
+    /// Builder: expected entries expire after `cycles` cycles.
+    pub fn with_timeout_cycles(mut self, cycles: u64) -> Self {
+        self.timeout_cycles = Some(cycles);
+        self
     }
 
-    pub fn write_actual(&mut self, ctx: &Ctx, key: K, item: T) {
-        ctx.mark_progress();
-        self.actual.entry(key.clone()).or_default().push_back(item);
-        note_progress();
-        self.try_match(ctx, &key);
+    pub fn set_timeout_cycles(&mut self, cycles: Option<u64>) {
+        self.timeout_cycles = cycles;
     }
 
-    fn try_match(&mut self, ctx: &Ctx, key: &K) {
-        loop {
-            let exp = self.expected.get_mut(key).and_then(|q| {
-                if q.is_empty() {
-                    None
-                } else {
-                    q.pop_front()
-                }
-            });
-            let act =
-                self.actual
-                    .get_mut(key)
-                    .and_then(|q| if q.is_empty() { None } else { q.pop_front() });
-            match (exp, act) {
-                (Some(exp), Some(act)) => {
-                    if exp == act {
-                        self.matched += 1;
-                    } else {
-                        self.mismatched += 1;
-                        ctx.error(format!(
-                            "tagged scoreboard {}: mismatch for key {key:?}: \
-                             expected {exp:?}, got {act:?}",
-                            self.name
-                        ));
-                    }
-                }
-                (Some(exp), None) => {
-                    self.expected
-                        .get_mut(key)
-                        .expect("queue exists")
-                        .push_front(exp);
-                    break;
-                }
-                (None, Some(act)) => {
-                    self.actual
-                        .get_mut(key)
-                        .expect("queue exists")
-                        .push_front(act);
-                    break;
-                }
-                (None, None) => break,
-            }
-        }
+    pub fn timeout_cycles(&self) -> Option<u64> {
+        self.timeout_cycles
     }
 
     pub fn matched(&self) -> u64 {
@@ -296,6 +299,255 @@ where
         self.mismatched
     }
 
+    /// Expected entries reported missing by timeout so far.
+    pub fn expired(&self) -> u64 {
+        self.expired
+    }
+
+    /// Cross-epoch pairs seen so far (each also drops one stale entry).
+    pub fn cross_epoch(&self) -> u64 {
+        self.cross_epoch
+    }
+
+    /// Stale entries dropped by cross-epoch recovery so far.
+    pub fn stale_dropped(&self) -> u64 {
+        self.stale_dropped
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The board's clock: max of `ctx.cycle()` seen so far and
+    /// cycles supplied through `tick`/`advance_to`.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    fn stamp(&mut self, ctx: &Ctx) -> u64 {
+        self.now = self.now.max(ctx.cycle());
+        self.now
+    }
+
+    pub fn write_expected(&mut self, ctx: &Ctx, key: K, item: T) {
+        let epoch = self.epoch;
+        self.write_expected_in_epoch(ctx, epoch, key, item);
+    }
+
+    pub fn write_actual(&mut self, ctx: &Ctx, key: K, item: T) {
+        let epoch = self.epoch;
+        self.write_actual_in_epoch(ctx, epoch, key, item);
+    }
+
+    /// Write an expected entry tagged with an explicit epoch, for
+    /// a producer that lags a fence/reset.
+    pub fn write_expected_in_epoch(&mut self, ctx: &Ctx, epoch: u64, key: K, item: T) {
+        let cycle = self.stamp(ctx);
+        self.expected
+            .entry(key.clone())
+            .or_default()
+            .push_back(CmpEntry { cycle, epoch, item });
+        note_progress();
+        self.try_match(ctx, &key);
+    }
+
+    pub fn write_actual_in_epoch(&mut self, ctx: &Ctx, epoch: u64, key: K, item: T) {
+        let cycle = self.stamp(ctx);
+        ctx.mark_progress();
+        self.actual
+            .entry(key.clone())
+            .or_default()
+            .push_back(CmpEntry { cycle, epoch, item });
+        note_progress();
+        self.try_match(ctx, &key);
+    }
+
+    fn try_match(&mut self, ctx: &Ctx, key: &K) {
+        loop {
+            let exp_epoch = self
+                .expected
+                .get(key)
+                .and_then(|q| q.front())
+                .map(|e| e.epoch);
+            let act_epoch = self
+                .actual
+                .get(key)
+                .and_then(|q| q.front())
+                .map(|e| e.epoch);
+            let (Some(exp_epoch), Some(act_epoch)) = (exp_epoch, act_epoch) else {
+                break;
+            };
+            if exp_epoch != act_epoch {
+                self.cross_epoch += 1;
+                self.stale_dropped += 1;
+                let dropped = if exp_epoch < act_epoch {
+                    "expected"
+                } else {
+                    "actual"
+                };
+                let exp_item = &self.expected[key].front().expect("checked").item;
+                let act_item = &self.actual[key].front().expect("checked").item;
+                ctx.error(format!(
+                    "tagged scoreboard {}: cross-epoch mismatch for key {key:?}: \
+                     expected item {exp_item:?} tagged epoch {exp_epoch}, \
+                     actual item {act_item:?} tagged epoch {act_epoch} \
+                     (current epoch {}); dropping stale {dropped} item",
+                    self.name, self.epoch
+                ));
+                if exp_epoch < act_epoch {
+                    self.expected.get_mut(key).expect("queue").pop_front();
+                } else {
+                    self.actual.get_mut(key).expect("queue").pop_front();
+                }
+                continue;
+            }
+            let exp = self
+                .expected
+                .get_mut(key)
+                .expect("queue")
+                .pop_front()
+                .expect("checked");
+            let act = self
+                .actual
+                .get_mut(key)
+                .expect("queue")
+                .pop_front()
+                .expect("checked");
+            if exp.item == act.item {
+                self.matched += 1;
+            } else {
+                self.mismatched += 1;
+                ctx.error(format!(
+                    "tagged scoreboard {}: mismatch for key {key:?}: \
+                     expected {:?}, got {:?}",
+                    self.name, exp.item, act.item
+                ));
+            }
+        }
+    }
+
+    /// Advance the epoch without dropping anything: pending
+    /// entries become stale until flushed or met by a
+    /// newer-epoch counterpart under the same key.
+    pub fn advance_epoch(&mut self) -> u64 {
+        self.epoch += 1;
+        self.epoch
+    }
+
+    /// Fence/reset boundary: drop every pending expected/actual
+    /// entry across all keys (counted in the returned report and
+    /// logged), then advance the epoch so late arrivals from
+    /// before the flush are recognisably stale.
+    pub fn flush_epoch(&mut self, ctx: &Ctx) -> FlushReport {
+        let (exp, act) = self.pending();
+        let report = FlushReport {
+            flushed_epoch: self.epoch,
+            new_epoch: self.epoch + 1,
+            dropped_expected: exp,
+            dropped_actual: act,
+        };
+        self.flushed_expected += exp as u64;
+        self.flushed_actual += act as u64;
+        self.expected.clear();
+        self.actual.clear();
+        self.epoch += 1;
+        ctx.info(format!(
+            "tagged scoreboard {}: epoch flush {} -> {}: dropped {} stale \
+             expected, {} stale actual",
+            self.name, report.flushed_epoch, report.new_epoch, exp, act
+        ));
+        report
+    }
+
+    /// Alias for [`flush_epoch`](Self::flush_epoch).
+    pub fn reset_epoch(&mut self, ctx: &Ctx) -> FlushReport {
+        self.flush_epoch(ctx)
+    }
+
+    /// Drop only pending entries tagged with an epoch older than
+    /// the current one, keeping current-epoch entries.
+    pub fn flush_stale(&mut self, ctx: &Ctx) -> FlushReport {
+        let epoch = self.epoch;
+        let before = self.pending();
+        for q in self.expected.values_mut() {
+            q.retain(|e| e.epoch >= epoch);
+        }
+        for q in self.actual.values_mut() {
+            q.retain(|e| e.epoch >= epoch);
+        }
+        let after = self.pending();
+        let report = FlushReport {
+            flushed_epoch: epoch,
+            new_epoch: epoch,
+            dropped_expected: before.0 - after.0,
+            dropped_actual: before.1 - after.1,
+        };
+        self.flushed_expected += report.dropped_expected as u64;
+        self.flushed_actual += report.dropped_actual as u64;
+        ctx.info(format!(
+            "tagged scoreboard {}: flush stale (epoch < {epoch}): dropped {} \
+             stale expected, {} stale actual",
+            self.name, report.dropped_expected, report.dropped_actual
+        ));
+        let keys: Vec<K> = self.expected.keys().cloned().collect();
+        for key in &keys {
+            self.try_match(ctx, key);
+        }
+        report
+    }
+
+    /// Advance the board clock by `cycles` and expire timed-out
+    /// expected entries; returns how many expired on this tick.
+    pub fn tick(&mut self, ctx: &Ctx, cycles: u64) -> usize {
+        self.now = self.now.saturating_add(cycles).max(ctx.cycle());
+        self.expire(ctx)
+    }
+
+    /// Advance the board clock to absolute `cycle` (never
+    /// backwards) and expire timed-out expected entries.
+    pub fn advance_to(&mut self, ctx: &Ctx, cycle: u64) -> usize {
+        self.now = self.now.max(cycle).max(ctx.cycle());
+        self.expire(ctx)
+    }
+
+    /// Expire every expected entry whose age has reached the
+    /// timeout, reporting each as missing with key and age.
+    /// No-op without a configured timeout. Actual entries never
+    /// expire. Iteration order is sorted by key debug form so
+    /// reports are deterministic despite hash storage.
+    pub fn expire(&mut self, ctx: &Ctx) -> usize {
+        self.stamp(ctx);
+        let Some(timeout) = self.timeout_cycles else {
+            return 0;
+        };
+        let now = self.now;
+        let mut keys: Vec<K> = self.expected.keys().cloned().collect();
+        keys.sort_by_key(|k| format!("{k:?}"));
+        let mut expired_now = 0usize;
+        for key in &keys {
+            let queue = self.expected.get_mut(key).expect("key listed");
+            let mut kept: VecDeque<CmpEntry<T>> = VecDeque::new();
+            while let Some(entry) = queue.pop_front() {
+                let age = now.saturating_sub(entry.cycle);
+                if age >= timeout {
+                    expired_now += 1;
+                    self.expired += 1;
+                    ctx.error(format!(
+                        "tagged scoreboard {}: timeout: expected item {:?} \
+                         for key {key:?} missing after age {age} cycles \
+                         (timeout {timeout} cycles, enqueued cycle {}, \
+                         now {now}, epoch {})",
+                        self.name, entry.item, entry.cycle, entry.epoch
+                    ));
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+            *queue = kept;
+        }
+        expired_now
+    }
+
     pub fn pending(&self) -> (usize, usize) {
         (
             self.expected.values().map(|q| q.len()).sum(),
@@ -303,18 +555,29 @@ where
         )
     }
 
-    pub fn check(&self, ctx: &Ctx) {
+    /// End-of-test check: expire timed-out expected entries, then
+    /// every remaining pending entry is an error.
+    pub fn check(&mut self, ctx: &Ctx) {
+        self.expire(ctx);
         let (exp, act) = self.pending();
         if exp > 0 || act > 0 {
             ctx.error(format!(
                 "tagged scoreboard {}: {exp} expected and {act} actual item(s) \
-                 unmatched; matched {}, mismatched {}",
-                self.name, self.matched, self.mismatched
+                 unmatched; matched {}, mismatched {}, expired {}",
+                self.name, self.matched, self.mismatched, self.expired
             ));
         } else {
             ctx.info(format!(
-                "tagged scoreboard {}: {} matched, {} mismatched",
-                self.name, self.matched, self.mismatched
+                "tagged scoreboard {}: {} matched, {} mismatched, {} expired, \
+                 {} stale dropped, flushed {}/{} expected/actual, epoch {}",
+                self.name,
+                self.matched,
+                self.mismatched,
+                self.expired,
+                self.stale_dropped,
+                self.flushed_expected,
+                self.flushed_actual,
+                self.epoch
             ));
         }
     }
@@ -445,25 +708,6 @@ pub fn masked_comparator(mask: u64) -> Comparator<u64> {
 /// [`field_mask_compare`]).
 pub fn field_masked_comparator(fields: Vec<FieldMask>) -> Comparator<u64> {
     Box::new(move |expected, actual| field_mask_compare(*expected, *actual, &fields))
-}
-
-/// Outcome of an epoch flush: how many pending entries were
-/// dropped as stale on each side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlushReport {
-    /// Epoch the board was in when the flush was requested.
-    pub flushed_epoch: u64,
-    /// Epoch the board is in after the flush (unchanged for
-    /// `flush_stale`, incremented for `flush_epoch`).
-    pub new_epoch: u64,
-    pub dropped_expected: usize,
-    pub dropped_actual: usize,
-}
-
-struct CmpEntry<T> {
-    cycle: u64,
-    epoch: u64,
-    item: T,
 }
 
 /// In-order scoreboard with a custom [`Comparator`] instead of

@@ -852,6 +852,13 @@ struct State {
     closure_returns: Vec<(Block, Option<(Ty, Value)>)>,
     loops: Vec<LoopCtx>,
     temp_guards: Vec<Value>,
+    /// Checked design code (actions, probe evaluators,
+    /// pure helpers): probe reads (`sample`/`forced`,
+    /// `ProbeState::get`, `ProbeVal::probe_value`) are
+    /// banned by name, matching check.rs and the derive
+    /// macro. Plain/TB methods and synthesized hook
+    /// bodies are unchecked.
+    checked_code: bool,
     scope_guards: Vec<Vec<Value>>,
 }
 
@@ -1278,7 +1285,8 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Next(e) | Ty::Poison(e) => {
             align_up(approx_size(e, model) + 1, approx_align(e, model))
         }
-        Ty::Probe(_) => 16,
+        Ty::Probe(_) | Ty::ProbeState(_) => 16,
+        Ty::ProbeVal(e) => approx_size(e, model),
         // Exact canonical/transition sizes (copy length when
         // no layout entry): Caller/LatencyCaller are the
         // 16-byte handle, CompHandle the 24-byte transition
@@ -1352,7 +1360,8 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Tuple(es) => es.iter().map(|e| approx_align(e, model)).max().unwrap_or(1),
         Ty::Option(e) => approx_align(e, model).max(4),
         Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) => approx_align(e, model),
-        Ty::Probe(_) => 8,
+        Ty::Probe(_) | Ty::ProbeState(_) => 8,
+        Ty::ProbeVal(e) => approx_align(e, model),
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 8,
         Ty::CompHandle(_) => 8,
         Ty::Result(a, b) => approx_align(a, model).max(approx_align(b, model)).max(4),
@@ -1409,7 +1418,7 @@ fn ty_is_plain_data(ty: &Ty, model: &Model, depth: usize) -> bool {
     match ty {
         Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Bits(_) => true,
         Ty::Tuple(es) => es.iter().all(|e| ty_is_plain_data(e, model, depth + 1)),
-        Ty::Array(e, _) | Ty::Option(e) => ty_is_plain_data(e, model, depth + 1),
+        Ty::Array(e, _) | Ty::Option(e) | Ty::ProbeVal(e) => ty_is_plain_data(e, model, depth + 1),
         Ty::Result(a, b) => {
             ty_is_plain_data(a, model, depth + 1) && ty_is_plain_data(b, model, depth + 1)
         }
@@ -4534,7 +4543,7 @@ fn ty_is_concrete(ty: &Ty) -> bool {
         | Ty::Pending(e)
         | Ty::Next(e)
         | Ty::Poison(e)
-        | Ty::Probe(e)
+        | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
         | Ty::Box(e)
         | Ty::VecDeque(e)
         | Ty::Ref(e)
@@ -7077,6 +7086,8 @@ fn subst_ty_simple(ty: &Ty, map: &FastMap<String, Ty>) -> Ty {
         Ty::Next(e) => Ty::Next(Box::new(subst_ty_simple(e, map))),
         Ty::Poison(e) => Ty::Poison(Box::new(subst_ty_simple(e, map))),
         Ty::Probe(e) => Ty::Probe(Box::new(subst_ty_simple(e, map))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(subst_ty_simple(e, map))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(subst_ty_simple(e, map))),
         Ty::Caller(a, r) => Ty::Caller(
             Box::new(subst_ty_simple(a, map)),
             Box::new(subst_ty_simple(r, map)),
@@ -9565,6 +9576,8 @@ fn unify_ty_infer(
         | (Ty::Next(pe), Ty::Next(ae))
         | (Ty::Poison(pe), Ty::Poison(ae))
         | (Ty::Probe(pe), Ty::Probe(ae))
+        | (Ty::ProbeState(pe), Ty::ProbeState(ae))
+        | (Ty::ProbeVal(pe), Ty::ProbeVal(ae))
         | (Ty::Vec(pe), Ty::Vec(ae)) => unify_ty_infer(pe, ae, type_map, const_map),
         (Ty::Ref(pe), Ty::Ref(ae)) | (Ty::RefMut(pe), Ty::RefMut(ae)) => {
             unify_ty_infer(pe, ae, type_map, const_map)
@@ -10011,7 +10024,9 @@ fn unify_syn_ty(
                 | ("Pending", Ty::Pending(e))
                 | ("Next", Ty::Next(e))
                 | ("Poison", Ty::Poison(e))
-                | ("Probe", Ty::Probe(e)) => Some(vec![(**e).clone()]),
+                | ("Probe", Ty::Probe(e))
+                | ("ProbeState", Ty::ProbeState(e))
+                | ("ProbeVal", Ty::ProbeVal(e)) => Some(vec![(**e).clone()]),
                 ("Caller", Ty::Caller(a, r))
                 | ("LatencyCaller", Ty::LatencyCaller(a, r))
                 | ("HashMap", Ty::HashMap(a, r))
@@ -11383,6 +11398,181 @@ fn lower_env_var(
     Ok(Val { ty, kind: ValKind::Addr(out_addr) })
 }
 
+
+/// True when `ty`'s `Default` is the all-zero bit
+/// pattern (for `ProbeVal::default`): scalars, arrays/
+/// tuples/options of zero-default types, nested
+/// ProbeVal. Structs/enums may have a custom Default,
+/// so they refuse by name instead of zeroing.
+fn ty_default_is_zero(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) => true,
+        Ty::Array(e, _) | Ty::Option(e) | Ty::ProbeVal(e) => ty_default_is_zero(e),
+        Ty::Tuple(es) => es.iter().all(ty_default_is_zero),
+        _ => false,
+    }
+}
+
+/// Probe constructors: `ProbeState::__cl_new(default)`
+/// (synthesized cl_new), `ProbeVal::new(v)` /
+/// `ProbeVal::from(v)` / `ProbeVal::default()`, in
+/// bare, qualified (`ratchet::ProbeVal::new`), turbofish
+/// (`ProbeVal::<u64>::new`) and qself
+/// (`<ProbeVal<u64>>::from`) forms. Returns None when
+/// the call is not a probe constructor.
+fn lower_probe_ctor(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &syn::ExprCall,
+    expected: Option<&Ty>,
+) -> Option<Result<Val, String>> {
+    let syn::Expr::Path(p) = &*c.func else {
+        return None;
+    };
+    let segs = &p.path.segments;
+    let method = segs.last()?.ident.to_string();
+    // Type name + turbofish element, from qself or the
+    // penultimate segment.
+    let (tname, turbo_elem) = if let Some(q) = &p.qself {
+        match resolve_state_ty(&q.ty, shared, state) {
+            Ok(Ty::ProbeVal(e)) => ("ProbeVal".to_string(), Some(*e)),
+            Ok(Ty::ProbeState(e)) => ("ProbeState".to_string(), Some(*e)),
+            Ok(Ty::Probe(e)) => ("Probe".to_string(), Some(*e)),
+            _ => return None,
+        }
+    } else {
+        if segs.len() < 2 {
+            return None;
+        }
+        let tseg = &segs[segs.len() - 2];
+        let mut tname = tseg.ident.to_string();
+        if tname == "Default"
+            && method == "default"
+            && matches!(expected, Some(Ty::ProbeVal(_)))
+        {
+            tname = "ProbeVal".to_string();
+        }
+        if !matches!(tname.as_str(), "Probe" | "ProbeState" | "ProbeVal") {
+            return None;
+        }
+        let mut elem = None;
+        if let syn::PathArguments::AngleBracketed(ab) = &tseg.arguments {
+            for a in &ab.args {
+                if let syn::GenericArgument::Type(t) = a {
+                    match resolve_state_ty(t, shared, state) {
+                        Ok(ty) => elem = Some(ty),
+                        Err(e) => return Some(Err(format!("probe constructor: {e}"))),
+                    }
+                    break;
+                }
+            }
+        }
+        (tname, elem)
+    };
+    let expected_elem = match (tname.as_str(), expected) {
+        ("Probe", Some(Ty::Probe(e))) => Some((**e).clone()),
+        ("ProbeState", Some(Ty::ProbeState(e))) => Some((**e).clone()),
+        ("ProbeVal", Some(Ty::ProbeVal(e))) => Some((**e).clone()),
+        _ => None,
+    };
+    let elem = turbo_elem.or(expected_elem);
+    if tname == "Probe" && method == "__cl_new" {
+        // Existing lowering in lower_call allocates the
+        // sampled + forced cells.
+        return None;
+    }
+    Some((|| -> Result<Val, String> {
+        match (tname.as_str(), method.as_str()) {
+            ("ProbeState", "__cl_new") => {
+                if c.args.len() != 1 {
+                    return Err(
+                        "probe: ProbeState::__cl_new expects the default value".to_string(),
+                    );
+                }
+                let elem = elem.ok_or_else(|| {
+                    "probe: ProbeState::__cl_new needs an expected ProbeState type"
+                        .to_string()
+                })?;
+                let ty = Ty::ProbeState(Box::new(elem.clone()));
+                let v = lower_expr(builder, module, shared, state, &c.args[0], Some(&elem))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &elem)?;
+                let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let elem_size = size_of_ty(builder, shared, state, &elem)?;
+                let align = builder.ins().iconst(types::I64, 8);
+                let one = builder.ins().iconst(types::I64, 1);
+                // Value cell: counters 1/1, payload at
+                // +16, valid byte after payload.
+                let cell_size = builder.ins().iadd_imm_s(elem_size, 17);
+                let cell = heap_alloc(builder, module, shared, cell_size, align)?;
+                store_word(builder, one, cell, 0);
+                store_word(builder, one, cell, 8);
+                let data = builder.ins().iadd_imm_s(cell, 16);
+                emit_copy(builder, state, data, arg_ptr, elem_size)?;
+                let va = builder.ins().iadd(data, elem_size);
+                store_flag_byte(builder, va, 1);
+                store_word(builder, cell, out_addr, 0);
+                // Layer cell: counters 1/1, bool byte at
+                // +16, initially on.
+                let layer_size = builder.ins().iconst(types::I64, 17);
+                let layer = heap_alloc(builder, module, shared, layer_size, align)?;
+                store_word(builder, one, layer, 0);
+                store_word(builder, one, layer, 8);
+                let ldata = builder.ins().iadd_imm_s(layer, 16);
+                store_flag_byte(builder, ldata, 1);
+                store_word(builder, layer, out_addr, 8);
+                Ok(Val { ty, kind: ValKind::Addr(out_addr) })
+            }
+            ("ProbeVal", "new" | "from") => {
+                if c.args.len() != 1 {
+                    return Err(format!("probe payload: ProbeVal::{method} expects one arg"));
+                }
+                let v = lower_expr(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    &c.args[0],
+                    elem.as_ref(),
+                )?;
+                let elem = elem.unwrap_or_else(|| v.ty.clone());
+                let v = coerce_val_state(builder, module, shared, state, &v, &elem)?;
+                let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                let ty = Ty::ProbeVal(Box::new(elem.clone()));
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let size = size_of_ty(builder, shared, state, &elem)?;
+                emit_copy(builder, state, out_addr, arg_ptr, size)?;
+                Ok(Val { ty, kind: ValKind::Addr(out_addr) })
+            }
+            ("ProbeVal", "default") => {
+                if !c.args.is_empty() {
+                    return Err("probe payload: ProbeVal::default expects no args".to_string());
+                }
+                let elem = elem.ok_or_else(|| {
+                    "probe payload: ProbeVal::default needs an expected ProbeVal type"
+                        .to_string()
+                })?;
+                if !ty_default_is_zero(&elem) {
+                    return Err(format!(
+                        "probe payload: ProbeVal::default for payload {} is unsupported in compiled code (non-zero Default); use ProbeVal::new(..)",
+                        elem.key()
+                    ));
+                }
+                let ty = Ty::ProbeVal(Box::new(elem.clone()));
+                let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                let size = size_of_ty(builder, shared, state, &elem)?;
+                emit_zero(builder, state, out_addr, size)?;
+                Ok(Val { ty, kind: ValKind::Addr(out_addr) })
+            }
+            _ => Err(format!(
+                "probe: unsupported constructor `{tname}::{method}`"
+            )),
+        }
+    })())
+}
+
 fn lower_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -11445,6 +11635,9 @@ fn lower_call(
         if is_env_var_path(p) {
             return lower_env_var(builder, module, shared, state, c);
         }
+    }
+    if let Some(v) = lower_probe_ctor(builder, module, shared, state, c, expected) {
+        return v;
     }
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 2 && p.path.segments[0].ident == "Bits" {
@@ -15395,6 +15588,11 @@ fn lower_method_call(
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 "forced" | "sample" => {
+                    if state.checked_code {
+                        return Err(format!(
+                            "probe: `.{method}()` read in checked code is banned (probes are write-only in design code; read from the testbench)"
+                        ));
+                    }
                     let opt_ty = Ty::Option(elem.clone());
                     let out = alloc_local(builder, state, &opt_ty, shared.model)?;
                     let data = cell_data(builder, if method == "forced" { 8 } else { 0 });
@@ -15427,6 +15625,227 @@ fn lower_method_call(
                     Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
                 }
                 _ => Err(format!("unsupported Probe method `{method}`")),
+            }
+        }
+        Ty::ProbeState(elem) => {
+            // Stateful probe cells: field is two Rc
+            // pointers (value +0, layer toggle +8); each
+            // allocation's data is at +16 (RcInner
+            // counters), payload there, valid byte after
+            // payload; layer bool byte at layer data +0.
+            let cell_data = |builder: &mut FunctionBuilder, off: i64| -> Value {
+                let rc = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    recv_addr,
+                    off as i32,
+                );
+                builder.ins().iadd_imm_s(rc, 16)
+            };
+            let layer_on = |builder: &mut FunctionBuilder| -> Value {
+                let data = cell_data(builder, 8);
+                let b = load_flag_byte(builder, data);
+                builder.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
+            };
+            match method.as_str() {
+                "get" | "__cl_probe_current" => {
+                    if method == "get" && state.checked_code {
+                        return Err(
+                            "probe: stateful probe `.get()` read in checked code is banned (write-only via probe!; read from the testbench)"
+                                .to_string(),
+                        );
+                    }
+                    if !m.args.is_empty() {
+                        return Err(format!("ProbeState::{method} expects no args"));
+                    }
+                    let data = cell_data(builder, 0);
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, data, size)?;
+                    load_from_addr(builder, elem, tmp)
+                }
+                "sample" => {
+                    if state.checked_code {
+                        return Err(
+                            "probe: stateful probe `.sample()` read in checked code is banned (write-only via probe!; read from the testbench)"
+                                .to_string(),
+                        );
+                    }
+                    let opt_ty = Ty::Option(elem.clone());
+                    let out = alloc_local(builder, state, &opt_ty, shared.model)?;
+                    let data = cell_data(builder, 0);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    let va = builder.ins().iadd(data, size);
+                    let valid_b = load_flag_byte(builder, va);
+                    let is_valid =
+                        builder.ins().icmp_imm_s(IntCC::Equal, valid_b, 1);
+                    let some_b = new_block(builder, state);
+                    let none_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(is_valid, some_b, &[], none_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, some_b);
+                    tagged_make(builder, shared, state, &opt_ty, 1, Some((elem, data)), out)?;
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, none_b);
+                    tagged_make(builder, shared, state, &opt_ty, 0, None, out)?;
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: opt_ty, kind: ValKind::Addr(out) })
+                }
+                "__cl_probe_layer_on" => {
+                    let b = layer_on(builder);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "__cl_probe_set" | "__cl_reset_to" => {
+                    if m.args.len() != 1 {
+                        return Err(format!("ProbeState::{method} expects one arg"));
+                    }
+                    // __cl_probe_set gates on the layer
+                    // (probe! lowering already gated before
+                    // evaluating the RHS; the second gate
+                    // mirrors the runtime method).
+                    // __cl_reset_to is unconditional.
+                    let merge_b = if method == "__cl_probe_set" {
+                        let on = layer_on(builder);
+                        let set_b = new_block(builder, state);
+                        let merge_b = new_block(builder, state);
+                        builder.ins().brif(on, set_b, &[], merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, set_b);
+                        Some(merge_b)
+                    } else {
+                        None
+                    };
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, elem)?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let data = cell_data(builder, 0);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, data, arg_ptr, size)?;
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 1);
+                    if let Some(merge_b) = merge_b {
+                        builder.ins().jump(merge_b, &[]);
+                        state.terminated = true;
+                        switch_block(builder, state, merge_b);
+                    }
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "__cl_probe_add" | "__cl_probe_sub" | "__cl_probe_mul" => {
+                    // Integer compound update, layer-gated.
+                    // (probe! lowering uses current-op-RHS +
+                    // __cl_probe_set, which also covers
+                    // non-integer payloads; these hidden
+                    // methods serve derive-expanded bodies.)
+                    if m.args.len() != 1 {
+                        return Err(format!("ProbeState::{method} expects one arg"));
+                    }
+                    let Some(it) = elem.int() else {
+                        return Err(format!(
+                            "probe: ProbeState::{method} on non-integer payload {} is unsupported in compiled code",
+                            elem.key()
+                        ));
+                    };
+                    let on = layer_on(builder);
+                    let set_b = new_block(builder, state);
+                    let merge_b = new_block(builder, state);
+                    builder.ins().brif(on, set_b, &[], merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, set_b);
+                    let data = cell_data(builder, 0);
+                    let cur = builder.ins().load(
+                        cl_type(elem)?,
+                        MemFlagsData::trusted(),
+                        data,
+                        0,
+                    );
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, elem)?;
+                    let rhs = load_scalar(builder, &v)?;
+                    let res = match method.as_str() {
+                        "__cl_probe_add" => builder.ins().iadd(cur, rhs),
+                        "__cl_probe_sub" => builder.ins().isub(cur, rhs),
+                        _ => builder.ins().imul(cur, rhs),
+                    };
+                    let _ = it;
+                    builder.ins().store(MemFlagsData::trusted(), res, data, 0);
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    let va = builder.ins().iadd(data, size);
+                    store_flag_byte(builder, va, 1);
+                    builder.ins().jump(merge_b, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, merge_b);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                _ => Err(format!(
+                    "probe: unsupported ProbeState method `{method}` (stateful probes are write-only via probe! in design code; TB reads are get/sample)"
+                )),
+            }
+        }
+        Ty::ProbeVal(elem) => {
+            // Probe payload value: layout is exactly the
+            // inner type's at offset 0.
+            match method.as_str() {
+                "probe_value" => {
+                    if state.checked_code {
+                        return Err(
+                            "probe payload: `.probe_value()` read in checked code is banned (write/transform-only; read from the testbench)"
+                                .to_string(),
+                        );
+                    }
+                    if !m.args.is_empty() {
+                        return Err("ProbeVal::probe_value expects no args".to_string());
+                    }
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, tmp, recv_addr, size)?;
+                    load_from_addr(builder, elem, tmp)
+                }
+                "wrapping_add" | "wrapping_sub" => {
+                    if m.args.len() != 1 {
+                        return Err(format!("ProbeVal::{method} expects one arg"));
+                    }
+                    if !elem.is_int() {
+                        return Err(format!(
+                            "probe payload: ProbeVal::{method} on non-integer payload {} is unsupported",
+                            elem.key()
+                        ));
+                    }
+                    let cur = builder.ins().load(
+                        cl_type(elem)?,
+                        MemFlagsData::trusted(),
+                        recv_addr,
+                        0,
+                    );
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, elem)?;
+                    let rhs = load_scalar(builder, &v)?;
+                    let res = if method == "wrapping_add" {
+                        builder.ins().iadd(cur, rhs)
+                    } else {
+                        builder.ins().isub(cur, rhs)
+                    };
+                    let out_ty = Ty::ProbeVal(elem.clone());
+                    let out = alloc_local(builder, state, &out_ty, shared.model)?;
+                    builder.ins().store(MemFlagsData::trusted(), res, out, 0);
+                    Ok(Val { ty: out_ty, kind: ValKind::Addr(out) })
+                }
+                "clone" => {
+                    if !m.args.is_empty() {
+                        return Err("ProbeVal::clone expects no args".to_string());
+                    }
+                    let out_ty = Ty::ProbeVal(elem.clone());
+                    let out = alloc_local(builder, state, &out_ty, shared.model)?;
+                    let size = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, state, out, recv_addr, size)?;
+                    Ok(Val { ty: out_ty, kind: ValKind::Addr(out) })
+                }
+                _ => Err(format!(
+                    "probe payload: unsupported ProbeVal method `{method}` (transform via wrapping_add/wrapping_sub; `.probe_value()` is testbench-only)"
+                )),
             }
         }
         Ty::LatencyCaller(arg_ty, ret_ty) => {
@@ -18457,6 +18876,124 @@ fn str_append_sign(
     Ok(())
 }
 
+
+/// `probe!(self.<stateful> = rhs)` / `+=` / `-=` / `*=`:
+/// layer-gated update of a stateful probe. The RHS is
+/// not evaluated when the layer is off; a bare
+/// `self.<target>` in the RHS spells the current value
+/// (rewritten to `__cl_probe_current()`, mirroring the
+/// derive macro). Any other form is a named error.
+fn lower_probe_macro(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    mac: &syn::Macro,
+) -> Result<Val, String> {
+    let expr: syn::Expr = syn::parse2(mac.tokens.clone())
+        .map_err(|e| format!("probe!: parse: {e}"))?;
+    let (lhs, op, rhs) = match &expr {
+        syn::Expr::Assign(a) => (&*a.left, "=", &*a.right),
+        syn::Expr::Binary(b) => {
+            let op = match b.op {
+                syn::BinOp::AddAssign(_) => "+=",
+                syn::BinOp::SubAssign(_) => "-=",
+                syn::BinOp::MulAssign(_) => "*=",
+                _ => {
+                    return Err(
+                        "probe!: only `=`, `+=`, `-=`, `*=` updates are supported"
+                            .to_string(),
+                    )
+                }
+            };
+            (&*b.left, op, &*b.right)
+        }
+        _ => {
+            return Err(
+                "probe!: expected `probe!(self.<stateful-probe> <op> <expr>)`".to_string(),
+            )
+        }
+    };
+    let target = match lhs {
+        syn::Expr::Field(f) => match (&*f.base, &f.member) {
+            (syn::Expr::Path(p), syn::Member::Named(n)) if p.path.is_ident("self") => {
+                n.to_string()
+            }
+            _ => {
+                return Err(
+                    "probe!: target must be `self.<stateful-probe-field>`".to_string(),
+                )
+            }
+        },
+        _ => {
+            return Err(
+                "probe!: target must be `self.<stateful-probe-field>`".to_string(),
+            )
+        }
+    };
+    let comp = shared.model.components.get(&state.comp_name).ok_or_else(|| {
+        format!(
+            "probe!: `self.{target}` outside a component action (component `{}` unknown)",
+            state.comp_name
+        )
+    })?;
+    let field = comp.fields.iter().find(|f| f.name == target).ok_or_else(|| {
+        format!("probe!: {} has no field `{target}`", comp.name)
+    })?;
+    if field.class != FieldClass::Probe || !matches!(field.ty, Ty::ProbeState(_)) {
+        return Err(format!(
+            "probe!: `self.{target}` is not a stateful probe field (#[probe(state, ..)] ProbeState<T>)"
+        ));
+    }
+    // Rewrite bare `self.<target>` in the RHS to the
+    // current-value accessor.
+    struct RewriteCurrent(String);
+    impl syn::visit_mut::VisitMut for RewriteCurrent {
+        fn visit_expr_mut(&mut self, e: &mut syn::Expr) {
+            if let syn::Expr::Field(f) = e {
+                if let (syn::Expr::Path(p), syn::Member::Named(n)) =
+                    (&*f.base, &f.member)
+                {
+                    if p.path.is_ident("self") && n == &self.0 {
+                        let ident =
+                            syn::Ident::new(&self.0, proc_macro2::Span::call_site());
+                        *e = syn::parse_quote!(self.#ident.__cl_probe_current());
+                        return;
+                    }
+                }
+            }
+            syn::visit_mut::visit_expr_mut(self, e);
+        }
+    }
+    let mut rhs = rhs.clone();
+    {
+        use syn::visit_mut::VisitMut as _;
+        RewriteCurrent(target.clone()).visit_expr_mut(&mut rhs);
+    }
+    let tident = syn::Ident::new(&target, proc_macro2::Span::call_site());
+    let update: syn::Expr = match op {
+        "=" => syn::parse_quote!(self.#tident.__cl_probe_set(#rhs)),
+        "+=" => syn::parse_quote!(
+            self.#tident
+                .__cl_probe_set(self.#tident.__cl_probe_current() + #rhs)
+        ),
+        "-=" => syn::parse_quote!(
+            self.#tident
+                .__cl_probe_set(self.#tident.__cl_probe_current() - #rhs)
+        ),
+        _ => syn::parse_quote!(
+            self.#tident
+                .__cl_probe_set(self.#tident.__cl_probe_current() * #rhs)
+        ),
+    };
+    let gated: syn::Expr = syn::parse_quote!(
+        if self.#tident.__cl_probe_layer_on() {
+            #update;
+        }
+    );
+    lower_expr(builder, module, shared, state, &gated, Some(&Ty::Unit))
+}
+
 fn lower_macro(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -18718,6 +19255,7 @@ fn lower_macro(
             }
             Ok(Val { ty, kind: ValKind::Addr(out_addr) })
         }
+        "probe" => lower_probe_macro(builder, module, shared, state, mac),
         "ghost" => {
             // ghost!(self.hist += 1): compile the inner statement/expression.
             let expr: syn::Expr = syn::parse2(mac.tokens.clone())
@@ -18909,6 +19447,7 @@ fn compile_closure_fn_predeclared(
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
+        checked_code: outer.checked_code,
     };
     for (name, ty, off) in captures {
         let val = b
@@ -22988,7 +23527,7 @@ fn dep_ty_refs_uncached(ty: &Ty, names: &mut FastSet<String>, keys: &mut FastSet
         | Ty::Pending(e)
         | Ty::Next(e)
         | Ty::Poison(e)
-        | Ty::Probe(e)
+        | Ty::Probe(e) | Ty::ProbeState(e) | Ty::ProbeVal(e)
         | Ty::Ref(e)
         | Ty::RefMut(e) => dep_ty_refs_uncached(e, names, keys),
         Ty::Tuple(es) => {
@@ -23552,6 +24091,13 @@ impl DepCtx {
                     let _ = write!(s, "pt{};", quote::quote!(#e));
                     dep_expr_refs(e, &mut refs);
                 }
+                if f.probe_state {
+                    let _ = write!(s, "ps;");
+                }
+                if let Some(e) = &f.probe_default {
+                    let _ = write!(s, "pd{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
             }
             b.add_bare(name, &s, &refs, &keys);
         }
@@ -23612,6 +24158,13 @@ impl DepCtx {
                 }
                 if let Some(e) = &f.probe_target {
                     let _ = write!(s, "pt{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
+                if f.probe_state {
+                    let _ = write!(s, "ps;");
+                }
+                if let Some(e) = &f.probe_default {
+                    let _ = write!(s, "pd{};", quote::quote!(#e));
                     dep_expr_refs(e, &mut refs);
                 }
             }
@@ -24275,6 +24828,32 @@ fn capture_fn(name: &str, func: &cranelift_codegen::ir::Function, shared: &Share
 /// caches/objects. Per-entry lowering failures are honest
 /// fallbacks: recorded, entry omitted (its name becomes a
 /// shim import if referenced), compilation continues.
+/// Probe legality/support failures in checked code are
+/// hard emit errors, never honest rustc fallbacks: a
+/// fallback body would retain an illegal probe read (or
+/// an unsupported probe form) and compile/run in the
+/// typed stub, silently defeating the write-only /
+/// transform-only discipline. TB/plain-method fallbacks
+/// stay honest (unchecked code may read probes), so
+/// callers gate this on the entry kind.
+fn is_probe_hard_error(e: &str) -> bool {
+    let first = e.lines().next().unwrap_or("").trim_start();
+    // Job errors may carry a `line:col: Comp.action:`
+    // prefix before the named probe error.
+    [
+        "probe!:",
+        "probe:",
+        "probe payload:",
+        "probe constructor:",
+        "ProbeState::",
+        "ProbeVal::",
+    ]
+    .iter()
+    .any(|marker| {
+        first.starts_with(marker) || first.contains(&format!(": {marker}"))
+    }) || first.starts_with("probe ")
+}
+
 pub fn capture_model(
     model: &Model,
     layouts: &LayoutPlan,
@@ -24329,7 +24908,12 @@ pub fn capture_model(
     seed_tb_entry_plaincalls(model, &mut global.plain_call_shims);
     let mut fallbacks: Vec<(String, String)> = Vec::new();
     crate::wasm::capture_begin();
-    let run = |job: &Job, label: String, global: &mut CodegenOutput, fallbacks: &mut Vec<(String, String)>| {
+    let run = |job: &Job,
+               label: String,
+               global: &mut CodegenOutput,
+               fallbacks: &mut Vec<(String, String)>,
+               hard_probe: bool|
+     -> Result<(), String> {
         // Drop captures from a failed attempt (closures
         // captured before the entry failed) by truncating
         // to the pre-job length on error; stack-retry
@@ -24344,9 +24928,13 @@ pub fn capture_model(
             Ok((_bytes, part)) => merge_output(global, part),
             Err(e) => {
                 crate::wasm::capture_truncate(mark);
+                if hard_probe && is_probe_hard_error(&e) {
+                    return Err(format!("{label}: {e}"));
+                }
                 fallbacks.push((label, e.lines().next().unwrap_or("").to_string()));
             }
         }
+        Ok(())
     };
     for comp in model.components.values() {
         if comp.is_generic {
@@ -24359,7 +24947,7 @@ pub fn capture_model(
                 retry_stack_max: 1 << 20,
                 fault_salt: 0,
             };
-            run(&job, format!("{}::{}", comp.name, action.name), &mut global, &mut fallbacks);
+            run(&job, format!("{}::{}", comp.name, action.name), &mut global, &mut fallbacks, true)?;
         }
     }
     // Derived rdy (batch 5b): failures are recorded in
@@ -24384,6 +24972,9 @@ pub fn capture_model(
                 Ok((_bytes, part)) => merge_output(&mut global, part),
                 Err(e) => {
                     crate::wasm::capture_truncate(mark);
+                    if is_probe_hard_error(&e) {
+                        return Err(e);
+                    }
                     global.rdy_fallbacks.insert(
                         format!("{}::{}", comp.name, action.name),
                         e.lines().next().unwrap_or("").to_string(),
@@ -24414,6 +25005,9 @@ pub fn capture_model(
                 Ok((_bytes, part)) => merge_output(&mut global, part),
                 Err(e) => {
                     crate::wasm::capture_truncate(mark);
+                    if is_probe_hard_error(&e) {
+                        return Err(e);
+                    }
                     global.tramp_fallbacks.insert(
                         format!("{}::{}", comp.name, action.name),
                         e.lines().next().unwrap_or("").to_string(),
@@ -24444,6 +25038,9 @@ pub fn capture_model(
                 Ok((_bytes, part)) => merge_output(&mut global, part),
                 Err(e) => {
                     crate::wasm::capture_truncate(mark);
+                    if is_probe_hard_error(&e) {
+                        return Err(e);
+                    }
                     global.exec_fallbacks.insert(
                         format!("{}::{}", comp.name, action.name),
                         e.lines().next().unwrap_or("").to_string(),
@@ -24470,6 +25067,9 @@ pub fn capture_model(
             Ok((_bytes, part)) => merge_output(&mut global, part),
             Err(e) => {
                 crate::wasm::capture_truncate(mark);
+                if is_probe_hard_error(&e) {
+                    return Err(e);
+                }
                 global.hook_fallbacks.insert(
                     comp.name.clone(),
                     e.lines().next().unwrap_or("").to_string(),
@@ -24495,7 +25095,7 @@ pub fn capture_model(
             retry_stack_max: 1 << 20,
             fault_salt: 0,
         };
-        run(&job, format!("{cname}::{mname}"), &mut global, &mut fallbacks);
+        run(&job, format!("{cname}::{mname}"), &mut global, &mut fallbacks, false)?;
     }
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
     for v in model.helper_overloads.values() {
@@ -24537,7 +25137,7 @@ pub fn capture_model(
             fault_salt: 0,
         };
         let before = fallbacks.len();
-        run(&job, fname.clone(), &mut global, &mut fallbacks);
+        run(&job, fname.clone(), &mut global, &mut fallbacks, true)?;
         if fallbacks.len() == before {
             global.compiled_helpers.insert(wrapper, h.args.len());
         }
@@ -24580,7 +25180,7 @@ pub fn capture_model(
                 fault_salt: 0,
             };
             let before = fallbacks.len();
-            run(&job, fname.clone(), &mut global, &mut fallbacks);
+            run(&job, fname.clone(), &mut global, &mut fallbacks, true)?;
             if fallbacks.len() == before {
                 global.compiled_helpers.insert(inst.wrapper_name.clone(), inst.args.len());
             }
@@ -24647,6 +25247,9 @@ pub fn capture_model(
             Ok((_bytes, part)) => merge_output(&mut global, part),
             Err(e) => {
                 crate::wasm::capture_truncate(mark);
+                if is_probe_hard_error(&e) {
+                    return Err(e);
+                }
                 global.cl_new_fallbacks.insert(
                     comp.clone(),
                     e.lines().next().unwrap_or("").to_string(),
@@ -24699,7 +25302,7 @@ pub fn capture_model(
             fault_salt: 0,
         };
         let before = fallbacks.len();
-        run(&job, name.clone(), &mut global, &mut fallbacks);
+        run(&job, name.clone(), &mut global, &mut fallbacks, true)?;
         if fallbacks.len() != before {
             return Err(format!(
                 "synthetic pure function {name} failed: {}",
@@ -26225,6 +26828,18 @@ fn hook_action(
                 })?;
                 syn::parse_quote!(self.#f = #d;)
             }
+            // Stateful probe reset: restore the default
+            // unconditionally (even when the layer is
+            // off), mirroring derive's __cl_reset_to.
+            "probe_state_default" => {
+                let d = h.default.as_ref().ok_or_else(|| {
+                    format!(
+                        "probe: hook {kind} {}: stateful probe {} has no default",
+                        comp.name, h.field
+                    )
+                })?;
+                syn::parse_quote!(self.#f.__cl_reset_to(#d);)
+            }
             "auto_commit" => {
                 let base_name = h.paired.as_deref().ok_or_else(|| {
                     format!("hook {kind} {}: {} has no paired state", comp.name, h.field)
@@ -26396,6 +27011,20 @@ fn probe_hook_action(
         })
     };
     let stmt: syn::Stmt = match kind {
+        // Stateful probe: the cell is maintained by
+        // probe! updates, so sample is a no-op and
+        // there is no forced cell to clear (the second
+        // Rc is the layer toggle — clearing it would
+        // corrupt layer state). Apply does not exist.
+        "sample" | "clear_force" if probe.state => {
+            syn::parse_quote!({ let _ = (); })
+        }
+        "apply" if probe.state => {
+            return Err(format!(
+                "probe: stateful probe {} has no apply/force",
+                probe.name
+            ));
+        }
         "sample" => {
             if probe.rw {
                 let place = place(probe)?;
@@ -27810,6 +28439,7 @@ fn compile_helper_fn(
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
+        checked_code: true,
     };
     crate::types::set_name_map(state.name_map.clone());
     let body = helper.body.as_ref().ok_or("helper has no body")?;
@@ -28290,7 +28920,45 @@ fn compile_one_cl_new(
             }
             // Batch 13d: probe fields construct their
             // two cells in cl_new (derive does the same).
-            FieldClass::Probe => shaped(fd, &fr.shape, ctor_expr("Probe::__cl_new()"))?,
+            // Stateful probes construct with their
+            // declared default and the layer on.
+            FieldClass::Probe => {
+                if fr.shape != "single" {
+                    return Err(format!(
+                        "probe: cl_new {comp_name}: probe field {} has shape {} (only single is supported)",
+                        fd.name, fr.shape
+                    ));
+                }
+                match &fd.ty {
+                    Ty::ProbeState(_) => {
+                        let pr = reg
+                            .probes
+                            .iter()
+                            .find(|x| x.name == fd.name && x.state)
+                            .ok_or_else(|| {
+                                format!(
+                                    "probe: cl_new {comp_name}: stateful probe {} not in registration",
+                                    fd.name
+                                )
+                            })?;
+                        let d = pr.default.clone().ok_or_else(|| {
+                            format!(
+                                "probe: cl_new {comp_name}: stateful probe {} has no default",
+                                fd.name
+                            )
+                        })?;
+                        syn::parse_quote!(ProbeState::__cl_new(#d))
+                    }
+                    Ty::Probe(_) => ctor_expr("Probe::__cl_new()"),
+                    other => {
+                        return Err(format!(
+                            "probe: cl_new {comp_name}: probe field {} has type {}",
+                            fd.name,
+                            other.key()
+                        ));
+                    }
+                }
+            }
         };
         let assign = syn::Expr::Assign(syn::ExprAssign {
             attrs: Vec::new(),
@@ -28522,6 +29190,8 @@ fn compile_one_plaincall(
                         class: FieldClass::Plain,
                         probe_expr: None,
                         probe_target: None,
+                        probe_state: false,
+                        probe_default: None,
                     })
                     .collect(),
                 actions: Vec::new(),
@@ -28589,6 +29259,8 @@ fn compile_one_plaincall(
                     class: FieldClass::Plain,
                     probe_expr: None,
                     probe_target: None,
+                    probe_state: false,
+                    probe_default: None,
                 })
                 .collect(),
             actions: Vec::new(),
@@ -28850,6 +29522,8 @@ fn compile_one_plain_method(
                     class: FieldClass::Plain,
                     probe_expr: None,
                     probe_target: None,
+                    probe_state: false,
+                    probe_default: None,
                 })
                 .collect(),
             actions: Vec::new(),
@@ -29749,6 +30423,16 @@ impl EmitCtx<'_> {
                     }
                 }
                 Final::Failed(e, from_cache) => {
+                    let hard_probe = match &entry.fallback {
+                        Some((0 | 3 | 5, _)) => false,
+                        _ => true,
+                    };
+                    if hard_probe && is_probe_hard_error(&e) {
+                        return Err(match &entry.warn_label {
+                            Some(label) => format!("{label}: {e}"),
+                            None => e,
+                        });
+                    }
                     if !from_cache {
                         if let Some(key) = &entry.key {
                             cache_store_failure(&mut self.index, &self.cache_dir, key, &e);
@@ -31042,6 +31726,9 @@ fn compile_action_named(
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
+        checked_code: !plain_abi
+            && !action.name.starts_with("__cl_hook_")
+            && !action.name.starts_with("__cl_probehook_"),
     };
     crate::types::set_name_map(state.name_map.clone());
     state.bind(
@@ -31332,5 +32019,40 @@ mod generic_method_tests {
             infer.types["T"],
             Ty::Int(IntTy::new(false, 32))
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_ctor_tests {
+    use super::*;
+
+    #[test]
+    fn probe_hard_error_classification() {
+        assert!(is_probe_hard_error(
+            "probe: stateful probe `.get()` read in checked code is banned"
+        ));
+        assert!(is_probe_hard_error(
+            "probe!: `self.pc_probe` is not a stateful probe field"
+        ));
+        assert!(is_probe_hard_error(
+            "probe payload: `.probe_value()` read in checked code is banned"
+        ));
+        assert!(is_probe_hard_error(
+            "11:25: C.step: probe: stateful probe `.get()` read in checked code is banned"
+        ));
+        assert!(!is_probe_hard_error("unsupported method `foo`"));
+        assert!(!is_probe_hard_error("hashmap probe: non-scalar key"));
+    }
+
+    #[test]
+    fn probe_val_default_zero_types() {
+        let u64ty = Ty::Int(IntTy::new(false, 64));
+        assert!(ty_default_is_zero(&u64ty));
+        assert!(ty_default_is_zero(&Ty::Array(
+            Box::new(Ty::ProbeVal(Box::new(u64ty.clone()))),
+            ArrayLen::Const(4)
+        )));
+        assert!(!ty_default_is_zero(&Ty::Struct("S".to_string())));
+        assert!(!ty_default_is_zero(&Ty::ProbeState(Box::new(u64ty))));
     }
 }

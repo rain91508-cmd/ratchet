@@ -226,9 +226,10 @@ test binary.
   overflow-flipping calls, unchecked arithmetic when the overflow-checks pin
   is missing), fixed-size temporaries, interface-only handle access, probe
   read/force/release, `Const` minting, and the synth subset (banned types,
-  `?`, match guards, data-dependent loops, recursion). All 55
-  `compiler/fixtures` models accept/reject with the expected messages, and
-  all stdlib models pass `check`.
+  `?`, match guards, data-dependent loops, recursion). All 61
+  `compiler/fixtures` models accept/reject as expected (the disposition
+  table in `compiler/check-fixtures.sh`, gated for both the driver and
+  the frontend in CI), and all stdlib models pass `check`.
 - Verified suites: `pipeline.rs` + `m1_helpers.rs` (18 tests), `lib.rs` +
   `pipeline.rs` (canonical 23-cycle `TopPipelineCL` trace), `lib.rs` +
   `m2_helpers.rs` (3 tests), `fifo_flagship.rs` + `m2_fifo_helpers.rs`,
