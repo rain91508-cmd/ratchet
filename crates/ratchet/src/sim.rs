@@ -109,44 +109,74 @@ impl<T, A, R> MethodRef<T, A, R> {
     }
 }
 
+/// Arena instance-storage entry behind a `CompHandle`
+/// (batch 9d): raw prefix at fixed offsets (instance,
+/// sim token, comp id, registration descriptor, epoch),
+/// typed tail after. The entry value sits at
+/// allocation+16 (RcInner counters; no RefCell
+/// wrapper), so compiled borrow is
+/// `load(load(handle) + 16)` for the instance pointer,
+/// independent of the component's alignment.
+#[repr(C)]
+#[doc(hidden)]
+pub struct CompEntry<T> {
+    pub instance: u64,
+    pub sim: u64,
+    pub id: u64,
+    pub descriptor: Cell<u64>,
+    pub epoch: u64,
+    pub rc: Rc<RefCell<T>>,
+}
+
 /// Handle to a registered component instance. Carries the identity
 /// of the `Sim` that registered it: binding a caller to a handle
 /// from another `Sim` is an elaboration error, not a silent
-/// absence from tick.
+/// absence from tick. 16/8 `{entry, epoch}` (batch 9d),
+/// the same handle shape as `Caller`.
 #[repr(C)]
 pub struct CompHandle<T> {
-    sim: u64,
-    id: usize,
-    rc: Rc<RefCell<T>>,
+    entry: Rc<CompEntry<T>>,
+    epoch: u64,
 }
 
 impl<T> Clone for CompHandle<T> {
     fn clone(&self) -> Self {
-        CompHandle { sim: self.sim, id: self.id, rc: self.rc.clone() }
+        CompHandle { entry: self.entry.clone(), epoch: self.epoch }
     }
 }
 
 impl<T> CompHandle<T> {
     pub fn id(&self) -> usize {
-        self.id
+        self.entry.id as usize
     }
     #[doc(hidden)]
     pub fn __cl_sim_token(&self) -> u64 {
-        self.sim
+        self.entry.sim
     }
     #[doc(hidden)]
     pub fn __cl_raw_ptr(&self) -> *mut u8 {
-        unsafe { (*std::rc::Rc::as_ptr(&self.rc)).as_ptr() as *mut u8 }
+        self.entry.instance as *mut u8
+    }
+    /// Stamp the table-driven registration descriptor
+    /// address into the arena entry (stub add_named
+    /// shim, batch 9c/9d).
+    #[doc(hidden)]
+    pub fn __cl_set_descriptor(&self, descriptor: u64) {
+        self.entry.descriptor.set(descriptor);
+    }
+    #[doc(hidden)]
+    pub fn __cl_descriptor(&self) -> u64 {
+        self.entry.descriptor.get()
     }
     pub fn borrow(&self) -> Ref<'_, T> {
-        self.rc.borrow()
+        self.entry.rc.borrow()
     }
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
-        self.rc.borrow_mut()
+        self.entry.rc.borrow_mut()
     }
     #[doc(hidden)]
     pub fn rc(&self) -> Rc<RefCell<T>> {
-        self.rc.clone()
+        self.entry.rc.clone()
     }
 }
 
@@ -259,8 +289,8 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     register_bound_caller(
         &(caller.inner.clone() as Rc<dyn CallerState>),
     );
-    let rc1 = comp.rc.clone();
-    let rc2 = comp.rc.clone();
+    let rc1 = comp.rc();
+    let rc2 = comp.rc();
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
@@ -273,11 +303,11 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     // generation, typed adapter trampolines. The stub
     // bind shim replaces the adapters with frontend
     // trampolines via `__cl_install_raw`.
-    inner.__cl_raw_bind(comp.sim, comp.id, m.index);
+    inner.__cl_raw_bind(comp.__cl_sim_token(), comp.id(), m.index);
     inner.raw.instance = comp.__cl_raw_ptr() as u64;
     inner.target = Some(Target {
-        sim: comp.sim,
-        comp: comp.id,
+        sim: comp.__cl_sim_token(),
+        comp: comp.id(),
         method: m.name.clone(),
         index: m.index,
     });
@@ -565,8 +595,10 @@ pub struct ExternalId {
 struct RawCompRecord {
     comp: usize,
     /// Instance pointer for tick-over-tables (9f).
-    #[allow(dead_code)]
     instance: u64,
+    /// Layout descriptor pointer exec trampolines
+    /// receive as `desc`.
+    layouts: u64,
     desc: &'static crate::RawCompDesc,
 }
 
@@ -581,6 +613,16 @@ pub struct Sim {
     /// Dual-registered table-driven descriptors (batch
     /// 9c); empty for purely typed registration.
     raw_comps: Vec<RawCompRecord>,
+    /// Once/commit actions whose exec closure was
+    /// replaced by a raw exec trampoline at elaborate.
+    raw_exec_count: usize,
+    /// Reset/auto-commit/clear hooks whose typed closure
+    /// was replaced by a raw hook trampoline (batch 10a).
+    raw_hook_count: usize,
+    /// Probe/latency closures replaced by raw
+    /// trampolines at elaborate (batch 10b).
+    raw_probe_count: usize,
+    raw_latency_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
@@ -763,6 +805,10 @@ impl Sim {
             bound_gen_checked: 0,
             reg: Registrar::new(),
             raw_comps: Vec::new(),
+            raw_exec_count: 0,
+            raw_hook_count: 0,
+            raw_probe_count: 0,
+            raw_latency_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
@@ -797,7 +843,18 @@ impl Sim {
         let rc = Rc::new(RefCell::new(comp));
         let id = T::cl_register(rc.clone(), &mut self.reg);
         T::cl_register_actions(rc.clone(), &mut self.reg, id);
-        CompHandle { sim: self.id, id, rc }
+        let instance = unsafe { (*Rc::as_ptr(&rc)).as_ptr() as u64 };
+        CompHandle {
+            entry: Rc::new(CompEntry {
+                instance,
+                sim: self.id,
+                id: id as u64,
+                descriptor: Cell::new(0),
+                epoch: 0,
+                rc,
+            }),
+            epoch: 0,
+        }
     }
 
     /// Register a component instance under an instance name. The
@@ -1158,9 +1215,213 @@ impl Sim {
         &mut self,
         comp: usize,
         instance: u64,
+        layouts: u64,
         desc: &'static crate::RawCompDesc,
     ) {
-        self.raw_comps.push(RawCompRecord { comp, instance, desc });
+        self.raw_comps.push(RawCompRecord { comp, instance, layouts, desc });
+    }
+
+    /// Once/commit actions executing through raw exec
+    /// trampolines after elaborate (batch 9f).
+    #[doc(hidden)]
+    pub fn __cl_raw_exec_count(&self) -> usize {
+        self.raw_exec_count
+    }
+
+    /// Tick-over-tables, action half (batch 9f): for
+    /// every dual-registered component, replace the
+    /// typed exec closure of each once/commit action
+    /// that has a frontend exec trampoline with a call
+    /// through the descriptor table. Schedule, commit
+    /// phase, and parallel batches consume the same
+    /// closure slot, so ordering semantics are
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as compiled
+    /// dispatch already skips it for callees. Faults
+    /// report through the descriptor's fault_panic.
+    fn install_raw_exec(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            for action in raw.desc.actions {
+                let Some(exec) = action.exec else { continue };
+                let Some(rec) = self
+                    .reg
+                    .actions
+                    .iter_mut()
+                    .find(|a| a.comp == raw.comp && a.name == action.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                rec.exec = Rc::new(move || {
+                    let fault = unsafe { exec(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(f) => unsafe { f(fault) },
+                            None => panic!("CL fault {fault} in raw exec trampoline"),
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_exec_count = count;
+    }
+
+    /// Hooks executing through raw hook trampolines
+    /// after elaborate (batch 10a).
+    #[doc(hidden)]
+    pub fn __cl_raw_hook_count(&self) -> usize {
+        self.raw_hook_count
+    }
+
+    /// Tick-over-tables, hook half (batch 10a): for
+    /// every dual-registered component, replace the
+    /// typed reset/auto-commit/clear closure with the
+    /// descriptor's frontend-synthesized hook
+    /// trampoline when present. Tick/reset consume the
+    /// same closure slots, so phase ordering is
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as for raw exec.
+    fn install_raw_hooks(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            let Some(comp) = self.reg.comps.get_mut(raw.comp) else {
+                continue;
+            };
+            for (slot, f) in [
+                (&mut comp.reset, raw.desc.reset_fn),
+                (&mut comp.auto_commit, raw.desc.auto_commit_fn),
+                (&mut comp.clear, raw.desc.clear_fn),
+            ] {
+                let Some(f) = f else { continue };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                *slot = Rc::new(move || {
+                    let fault = unsafe { f(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(fp) => unsafe { fp(fault) },
+                            None => {
+                                panic!("CL fault {fault} in raw hook trampoline")
+                            }
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_hook_count = count;
+    }
+
+    /// Probe/latency closures executing through raw
+    /// trampolines after elaborate (batch 10b).
+    #[doc(hidden)]
+    pub fn __cl_raw_probe_count(&self) -> usize {
+        self.raw_probe_count
+    }
+    #[doc(hidden)]
+    pub fn __cl_raw_latency_count(&self) -> usize {
+        self.raw_latency_count
+    }
+
+    /// Tick-over-tables, probe/latency half (batch
+    /// 10b): replace typed probe sample/apply/
+    /// clear-force and latency advance/clear closures
+    /// with descriptor trampolines. Probe trampolines
+    /// run on the component instance (raw probe cells
+    /// in the field); latency trampolines run on the
+    /// raw `LatencyState` pointer the registrar
+    /// captured. Phase points and layer gating are
+    /// unchanged (the same closure slots).
+    fn install_raw_probe_latency(&mut self) {
+        let mut probes = 0usize;
+        let mut latencies = 0usize;
+        for raw in &self.raw_comps {
+            for pd in raw.desc.probes {
+                let Some(rec) = self
+                    .reg
+                    .probes
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == pd.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(instance, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw probe trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = pd.sample_fn {
+                    rec.sample = wrap(f);
+                    probes += 1;
+                }
+                if let (Some(f), Some(_)) = (pd.apply_fn, &rec.apply) {
+                    rec.apply = Some(wrap(f));
+                    probes += 1;
+                }
+                if let Some(f) = pd.clear_force_fn {
+                    rec.clear_force = wrap(f);
+                    probes += 1;
+                }
+            }
+            for md in raw.desc.methods {
+                if md.advance_fn.is_none() && md.clear_fn.is_none() {
+                    continue;
+                }
+                let Some(rec) = self
+                    .reg
+                    .latencies
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == md.name)
+                else {
+                    continue;
+                };
+                if rec.state_ptr == 0 {
+                    continue;
+                }
+                let state = rec.state_ptr;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(state, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw latency trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = md.advance_fn {
+                    rec.advance = wrap(f);
+                    latencies += 1;
+                }
+                if let Some(f) = md.clear_fn {
+                    rec.clear = wrap(f);
+                    latencies += 1;
+                }
+            }
+        }
+        self.raw_probe_count = probes;
+        self.raw_latency_count = latencies;
     }
 
     /// Number of dual-registered raw descriptors.
@@ -1409,12 +1670,14 @@ impl Sim {
                 .filter(|x| x.comp == raw.comp)
                 .map(|x| x.name.as_str())
                 .collect();
-            if typed_probes.len() != desc.probes.len()
-                || !desc.probes.iter().all(|p| typed_probes.contains(p))
+            let desc_probes: Vec<&str> =
+                desc.probes.iter().map(|p| p.name).collect();
+            if typed_probes.len() != desc_probes.len()
+                || !desc_probes.iter().all(|p| typed_probes.contains(p))
             {
                 return err(format!(
-                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {:?}",
-                    desc.mangled, desc.probes
+                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {desc_probes:?}",
+                    desc.mangled
                 ));
             }
         }
@@ -1428,6 +1691,9 @@ impl Sim {
             );
         }
         self.check_raw_registration()?;
+        self.install_raw_exec();
+        self.install_raw_hooks();
+        self.install_raw_probe_latency();
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
         self.sv_report = self.build_sv_report();
@@ -2185,7 +2451,7 @@ impl Sim {
                 let cell = rec
                     .cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
@@ -2196,7 +2462,7 @@ impl Sim {
                 let forced = rec
                     .forced_cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
@@ -2903,6 +3169,17 @@ impl Default for Sim {
 
 #[cfg(test)]
 mod sim_size_tests {
+    #[test]
+    fn comp_handle_16_8_arena_entry() {
+        assert_eq!(std::mem::size_of::<super::CompHandle<u64>>(), 16);
+        assert_eq!(std::mem::align_of::<super::CompHandle<u64>>(), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, instance), 0);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, sim), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, id), 16);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, descriptor), 24);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, epoch), 32);
+    }
+
     #[test]
     fn sim_size_within_frontend_approx() {
         assert!(

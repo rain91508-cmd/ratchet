@@ -10,8 +10,11 @@
 //     +0, flag bytes after the payload, batch len/written
 //     u64s after the entries). A regression import for
 //     these families fails loudly below.
-//   Caller: bound byte at +0; try_call/call/rdy follow a
-//     deterministic accept pattern and log into the image.
+//   Caller: no shims (batch 9e inline dispatch); bound
+//     caller fields point at fabricated binding entries
+//     whose call/rdy words are invented host trampolines
+//     installed in __cl_table (rdy follows a deterministic
+//     accept pattern; both log into the image).
 //   Vec/String: no shims (batch 8a inline against the std
 //     header {cap, ptr, len} at +0/+8/+16; growth through
 //     the host allocator below, ptr normalized out of the
@@ -57,23 +60,6 @@ function logCall(id, result, argPtr, argSize) {
   if (argSize) mem().copyWithin(o + 8, argPtr, argPtr + Math.min(argSize, 32));
   for (const [a, b] of spec.caller.log_zero || [])
     mem().fill(0, o + 8 + a, o + 8 + b);
-}
-function callerShim(key, op) {
-  const argSize = L[`ty.${key}.arg_size`], retSize = L[`ty.${key}.ret_size`];
-  return (ptr, arg, out) => {
-    ptr = Number(ptr); arg = Number(arg); out = Number(out);
-    if (mem()[ptr] === 0) return op === 'call' ? 10 : -1;
-    const n = callerN++;
-    const accept = (n % spec.caller.accept_mod) !== spec.caller.reject_residue;
-    let result;
-    if (op === 'rdy') result = accept ? 1 : 0;
-    else if (op === 'call') result = accept ? 0 : 11;
-    else result = accept ? 1 : 0;
-    if (accept && op !== 'rdy' && retSize)
-      for (let i = 0; i < retSize; i++) mem()[out + i] = (0x40 + n * 7 + i) & 0xff;
-    logCall(ptr - BASE, result, arg, argSize);
-    return result;
-  };
 }
 function bitsRead(ptr, w) {
   let v = 0n;
@@ -134,8 +120,6 @@ function makeShim(name) {
       return BigInt(ptr);
     };
   }
-  if ((m = matchKey(name, 'caller', ['try_call', 'call', 'rdy'])))
-    return callerShim(m[0], m[1]);
   throw new Error('no shim for ' + name);
 }
 const env = { memory };
@@ -155,6 +139,65 @@ for (const instance of spec.instances) {
     dv().setBigUint64(instance.addr + vec.off, BigInt(vec.count), true);
     dv().setBigUint64(instance.addr + vec.off + 8, BigInt(vec.buf), true);
     dv().setBigUint64(instance.addr + vec.off + 16, BigInt(vec.count), true);
+  }
+}
+
+// Invented dispatch trampolines (batch 9e), mirroring
+// generic_driver.rs. Host functions need exact wasm
+// signatures for call_indirect; wrap the JS callbacks
+// through a tiny module that imports them at the
+// trampoline types and re-exports them.
+function inventedRdy(instance, index, desc, entry) {
+  const n = callerN++;
+  const accept = (n % spec.caller.accept_mod) !== spec.caller.reject_residue;
+  const result = accept ? 1 : 0;
+  logCall(Number(instance) - BASE, result, 0, 0);
+  return BigInt(result); // wasm internal i32 is i64
+}
+function inventedCall(instance, index, args, out, desc, entry) {
+  const n = callerN++;
+  const e = Number(entry);
+  const argSize = Number(dv().getBigUint64(e + 72, true));
+  const retSize = Number(dv().getBigUint64(e + 80, true));
+  for (let i = 0; i < retSize; i++) mem()[Number(out) + i] = (0x40 + n * 7 + i) & 0xff;
+  logCall(Number(instance) - BASE, 0, Number(args), argSize);
+  return 0n;
+}
+{
+  const uleb = (n) => { const b = []; do { let x = n & 0x7f; n >>= 7; if (n) x |= 0x80; b.push(x); } while (n); return b; };
+  const vec = (items) => [...uleb(items.length), ...items.flat()];
+  const name = (t) => [...uleb(t.length), ...[...t].map(c => c.charCodeAt(0))];
+  const section = (id, body) => [id, ...uleb(body.length), ...body];
+  const i64 = 0x7e, i32 = 0x7f;
+  const fnType = (params) => [0x60, ...vec(params.map(x => [x])), ...vec([[i64]])]; // CLIF i32 return is wasm i64 internally
+  const bytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, vec([fnType([i64, i64, i64, i64, i64, i64]), fnType([i64, i64, i64, i64])])),
+    ...section(2, vec([
+      [...name('e'), ...name('call'), 0x00, 0x00],
+      [...name('e'), ...name('rdy'), 0x00, 0x01],
+    ])),
+    ...section(7, vec([
+      [...name('call'), 0x00, 0x00],
+      [...name('rdy'), 0x00, 0x01],
+    ])),
+  ]);
+  const host = new WebAssembly.Instance(new WebAssembly.Module(bytes),
+    { e: { call: inventedCall, rdy: inventedRdy } });
+  const table = ex.__cl_table;
+  const base = table.length;
+  table.grow(2);
+  table.set(base, host.exports.call);
+  table.set(base + 1, host.exports.rdy);
+  for (const c of spec.callers || []) {
+    const e = c.entry;
+    dv().setBigUint64(c.caller, BigInt(e - 24), true);
+    dv().setBigUint64(c.caller + 8, 1n, true);
+    dv().setBigUint64(e - 24, 1n, true); // strong count
+    const words = [1, 1, c.caller, base, base + 1, DESC, 0, 0, -1,
+                   c.arg_size, c.ret_size];
+    words.forEach((w, i) => dv().setBigUint64(e + i * 8, BigInt(w), true));
+    dv().setBigUint64(e + 168, 1n, true); // flags
   }
 }
 const sigs = Object.fromEntries(sidecar.export_sigs.map(s => [s.name, s]));
@@ -197,6 +240,10 @@ console.log('caller_calls', callerN, 'log_entries', logN);
 for (const instance of spec.instances)
   for (const vec of instance.vecs)
     mem().fill(0, instance.addr + vec.off + 8, instance.addr + vec.off + 16);
+for (const c of spec.callers || []) {
+  mem().fill(0, c.caller, c.caller + 16);
+  mem().fill(0, c.entry - 24, c.entry - 24 + 200);
+}
 let h = 0xcbf29ce484222325n;
 for (let i = BASE; i < END; i++) { h ^= BigInt(mem()[i]); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
 console.log('memhash', h.toString(16));

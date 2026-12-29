@@ -804,29 +804,29 @@ pub unsafe extern "C" fn ratchet_comp_borrow_typed(handle: *const u8) -> *mut Ra
 
 /// Typed borrow for a component whose alignment is `align`.
 ///
-/// `CompHandle<T>` is `{ sim: u64, id: usize, rc: Rc<RefCell<T>> }`,
-/// so the `Rc` pointer is at offset 16. That pointer addresses the
-/// `RcInner` allocation: strong/weak counters, then the
-/// `RefCell<T>` (padded to `T`'s alignment), whose value follows
-/// the borrow flag. Value offset is
-/// `align_up(16, align) + max(8, align)` (24 for align <= 8, 32
-/// for align 16). The unaligned entry point assumed 24 and
-/// returned a pointer 8 bytes early for align-16 components.
+/// `CompHandle<T>` is 16/8 `{entry, epoch}` (batch 9d);
+/// the arena entry value sits at entry_alloc+16
+/// (RcInner counters; no RefCell wrapper) and its
+/// first raw word is the instance pointer, so the
+/// borrow target is `load(load(handle) + 16)`,
+/// independent of `align` (kept for ABI compatibility).
 #[no_mangle]
 pub unsafe extern "C" fn ratchet_comp_borrow_typed_aligned(
     handle: *const u8,
     align: usize,
 ) -> *mut RatchetGuard {
+    let _ = align;
     if handle.is_null() {
         return ptr::null_mut();
     }
-    let rc_ptr = *(handle.add(16) as *const *const u8);
-    if rc_ptr.is_null() {
+    let entry_alloc = *(handle as *const *const u8);
+    if entry_alloc.is_null() {
         return ptr::null_mut();
     }
-    let align = align.max(1);
-    let offset = ((16 + align - 1) & !(align - 1)) + align.max(8);
-    let data = rc_ptr.add(offset) as *mut u8;
+    let data = *(entry_alloc.add(16) as *const *mut u8);
+    if data.is_null() {
+        return ptr::null_mut();
+    }
     Box::into_raw(Box::new(RatchetGuard { inner: Guard::Raw(data) }))
 }
 
@@ -1113,10 +1113,12 @@ mod tests {
         }
         assert_eq!(std::mem::align_of::<Aligned>(), 16);
         let rc = std::rc::Rc::new(std::cell::RefCell::new(Aligned { value: 41, caller: 7 }));
-        // Fabricate a CompHandle<T> byte layout: sim, id, rc.
-        // Stored Rc pointer addresses the RcInner allocation,
-        // 16 bytes before the RefCell for align 16.
-        let handle: [usize; 3] = [0, 0, std::rc::Rc::as_ptr(&rc) as usize - 16];
+        // Fabricate a CompHandle<T> byte layout (batch
+        // 9d): {entry_alloc, epoch}; entry value at
+        // alloc+16, instance pointer its first word.
+        let mut entry_alloc = [0usize; 8];
+        entry_alloc[2] = (*rc).as_ptr() as usize;
+        let handle: [usize; 2] = [entry_alloc.as_ptr() as usize, 0];
         unsafe {
             let guard = ratchet_comp_borrow_typed_aligned(handle.as_ptr() as *const u8, 16);
             let p = ratchet_guard_ptr(guard) as *const Aligned;

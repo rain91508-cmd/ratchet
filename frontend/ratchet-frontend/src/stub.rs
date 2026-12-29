@@ -110,7 +110,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 8;
-const STUB_MODULE_CACHE_VERSION: &str = "48";
+const STUB_MODULE_CACHE_VERSION: &str = "51";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2391,63 +2391,10 @@ pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
 "#
                 ));
             }
-            Ty::Caller(a, r) => {
-                let key = ty.key();
-                let at = rust_type(a, &model.structs);
-                let rt = rust_type(r, &model.structs);
-                let args_expr = if a.is_unit() {
-                    "()".to_string()
-                } else {
-                    format!("unsafe {{ *(args as *const {at}) }}")
-                };
-                let write_ret = if r.is_unit() {
-                    String::new()
-                } else {
-                    format!("unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
-                };
-                s.push_str(&format!(
-                    r#"#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_try_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return -1;
-    }}
-    let a = {args_expr};
-    match slot.try_call(a) {{
-        Some(r) => {{
-            {write_ret}
-            1
-        }}
-        None => 0,
-    }}
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return 10;
-    }}
-    if !slot.rdy() {{
-        return 11;
-    }}
-    let a = {args_expr};
-    let r = slot.call(a);
-    {write_ret}
-    0
-}}
-
-#[no_mangle]
-pub extern "C" fn __cl_caller_{key}_rdy(ptr: *const u8) -> i32 {{
-    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
-    if !slot.is_bound() {{
-        return -1;
-    }}
-    if slot.rdy() {{ 1 }} else {{ 0 }}
-}}
-
-"#
-                ));
+            Ty::Caller(_, _) => {
+                // No dispatch shims (batch 9e): compiled
+                // call/rdy/try_call dispatch inline
+                // through the binding entry trampolines.
             }
             Ty::Vec(elem) => {
                 // Vec len/data are inline against the std
@@ -5825,6 +5772,35 @@ fn raw_desc_source(
             ));
         }
     }
+    if cg.hook_compiled.contains(&comp.name) {
+        for kind in ["reset", "auto_commit", "clear"] {
+            externs.push(format!(
+                "fn __cl_hooktramp_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                comp.name
+            ));
+        }
+        for pr in &reg.probes {
+            for kind in ["sample", "apply", "clear_force"] {
+                if kind == "apply" && !pr.rw {
+                    continue;
+                }
+                externs.push(format!(
+                    "fn __cl_probetramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                    comp.name, pr.name
+                ));
+            }
+        }
+        for a in &comp.actions {
+            if a.kind == ActionKind::Latency {
+                for kind in ["advance", "clear"] {
+                    externs.push(format!(
+                        "fn __cl_latencytramp_{}_{}_{kind}(instance: u64, desc: u64) -> i32;",
+                        comp.name, a.name
+                    ));
+                }
+            }
+        }
+    }
     if !externs.is_empty() {
         s.push_str(&format!("extern \"C\" {{\n    {}\n}}\n", externs.join("\n    ")));
     }
@@ -5895,8 +5871,17 @@ fn raw_desc_source(
                 Some((c, k)) => (*c as u64, format!("Some({k:?})")),
                 None => (0, "None".to_string()),
             };
+            let (advance_fn, clear_fn) =
+                if a.latency.is_some() && cg.hook_compiled.contains(&comp.name) {
+                    (
+                        format!("Some(__cl_latencytramp_{}_{}_advance)", comp.name, a.name),
+                        format!("Some(__cl_latencytramp_{}_{}_clear)", comp.name, a.name),
+                    )
+                } else {
+                    ("None".to_string(), "None".to_string())
+                };
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, summary: {}, guard_summary: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -5904,6 +5889,8 @@ fn raw_desc_source(
                 lat_kind,
                 call,
                 rdy,
+                advance_fn,
+                clear_fn,
                 summary_refs_source(&a.summary),
                 summary_refs_source(&a.guard_summary),
             )
@@ -5940,10 +5927,41 @@ fn raw_desc_source(
             })
             .collect()
     };
-    let probes: Vec<String> = reg.probes.iter().map(|p| format!("{:?}", p.name)).collect();
+    let hook_fn = |kind: &str| -> String {
+        if cg.hook_compiled.contains(&comp.name) {
+            format!("Some(__cl_hooktramp_{}_{kind})", comp.name)
+        } else {
+            "None".to_string()
+        }
+    };
+    let probes: Vec<String> = reg
+        .probes
+        .iter()
+        .map(|pr| {
+            let f = |kind: &str| -> String {
+                if cg.hook_compiled.contains(&comp.name)
+                    && (kind != "apply" || pr.rw)
+                {
+                    format!("Some(__cl_probetramp_{}_{}_{kind})", comp.name, pr.name)
+                } else {
+                    "None".to_string()
+                }
+            };
+            format!(
+                "::ratchet::RawProbeDesc {{ name: {:?}, layer: {:?}, rw: {}, apply_at_end: {}, sample_fn: {}, apply_fn: {}, clear_force_fn: {} }}",
+                pr.name,
+                pr.layer,
+                pr.rw,
+                pr.apply_at_end,
+                f("sample"),
+                f("apply"),
+                f("clear_force"),
+            )
+        })
+        .collect();
     let _ = model;
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    probes: &[{}],\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
@@ -5955,6 +5973,9 @@ fn raw_desc_source(
         hooks(&reg.reset).join(", "),
         hooks(&reg.auto_commit).join(", "),
         hooks(&reg.clear).join(", "),
+        hook_fn("reset"),
+        hook_fn("auto_commit"),
+        hook_fn("clear"),
         probes.join(", "),
     ));
     Some(s)
@@ -5986,7 +6007,7 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
         let cty = comp.rust_path.clone();
         let register = if has_desc.contains(cname) {
             format!(
-                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &__CL_RAW_DESC_{cname});\n"
+                "        (*(sim as *mut Sim)).__cl_register_raw(h.id(), h.__cl_raw_ptr() as u64, &crate::__CL_LAYOUTS as *const crate::Layouts as u64, &__CL_RAW_DESC_{cname});\n        h.__cl_set_descriptor(&__CL_RAW_DESC_{cname} as *const ::ratchet::RawCompDesc as u64);\n"
             )
         } else {
             String::new()
@@ -6275,7 +6296,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 37;
+const STUB_SIGNATURE_VERSION: u64 = 42;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -7538,6 +7559,8 @@ fn runtime_abi_sidecar(
         "tramp_fallbacks": cg.tramp_fallbacks.len(),
         "exec_compiled": cg.exec_compiled.len(),
         "exec_fallbacks": cg.exec_fallbacks.len(),
+        "hook_compiled": cg.hook_compiled.len(),
+        "hook_fallbacks": cg.hook_fallbacks,
     });
     serde_json::json!({
         "abi": {
@@ -8750,7 +8773,7 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// concrete wrapper (see concrete_wrappers) are cheap
 /// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 60;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 63;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -11750,7 +11773,7 @@ pub fn registration_differential(
                         }
                     }
                     "interfaces" => self.interfaces += 1,
-                    "latency" => {
+                    "latency" | "latency_raw" => {
                         if let Some(n) = args.get(1).and_then(|a| lit_str(a)) {
                             let info = args
                                 .get(2)

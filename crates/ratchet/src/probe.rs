@@ -34,8 +34,57 @@
 //! registry; `Sim::set_layer` toggles sampling per layer and
 //! refuses to disable a layer with a held force.
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
+use std::mem::MaybeUninit;
 use std::rc::Rc;
+
+/// One raw probe value cell (batch 10b): payload at
+/// offset 0, valid byte at `size_of::<T>()` (1 =
+/// present, 0 = none) — the canonical slot flag
+/// convention, so frontend-synthesized sample/apply
+/// trampolines write it through the `Rc` allocation
+/// (data at +16) without typed code. Replaces
+/// `Cell<Option<T>>`, whose layout is unspecified.
+#[repr(C)]
+pub struct ProbeCell<T: Copy> {
+    payload: UnsafeCell<MaybeUninit<T>>,
+    valid: Cell<u8>,
+}
+
+impl<T: Copy> ProbeCell<T> {
+    pub fn new() -> Self {
+        ProbeCell {
+            payload: UnsafeCell::new(MaybeUninit::uninit()),
+            valid: Cell::new(0),
+        }
+    }
+    pub fn get(&self) -> Option<T> {
+        if self.valid.get() == 1 {
+            // SAFETY: valid == 1 means set() wrote the payload.
+            Some(unsafe { (*self.payload.get()).assume_init_read() })
+        } else {
+            None
+        }
+    }
+    pub fn set(&self, v: Option<T>) {
+        match v {
+            Some(v) => {
+                // SAFETY: single-threaded cell; no live
+                // reference to the payload exists (get
+                // copies out).
+                unsafe { (*self.payload.get()).write(v) };
+                self.valid.set(1);
+            }
+            None => self.valid.set(0),
+        }
+    }
+}
+
+impl<T: Copy> Default for ProbeCell<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// A declared probe field's storage: the last end-of-tick sampled
 /// value plus the held force value (`rw` probes), shared with
@@ -45,16 +94,16 @@ use std::rc::Rc;
 /// shared cells at offsets 0 and 8 (16 bytes total).
 #[repr(C)]
 pub struct Probe<T: Copy> {
-    cell: Rc<Cell<Option<T>>>,
-    forced: Rc<Cell<Option<T>>>,
+    cell: Rc<ProbeCell<T>>,
+    forced: Rc<ProbeCell<T>>,
 }
 
 impl<T: Copy> Probe<T> {
     #[doc(hidden)]
     pub fn __cl_new() -> Self {
         Probe {
-            cell: Rc::new(Cell::new(None)),
-            forced: Rc::new(Cell::new(None)),
+            cell: Rc::new(ProbeCell::new()),
+            forced: Rc::new(ProbeCell::new()),
         }
     }
 
@@ -75,12 +124,12 @@ impl<T: Copy> Probe<T> {
     }
 
     #[doc(hidden)]
-    pub fn __cl_cell(&self) -> Rc<Cell<Option<T>>> {
+    pub fn __cl_cell(&self) -> Rc<ProbeCell<T>> {
         self.cell.clone()
     }
 
     #[doc(hidden)]
-    pub fn __cl_forced_cell(&self) -> Rc<Cell<Option<T>>> {
+    pub fn __cl_forced_cell(&self) -> Rc<ProbeCell<T>> {
         self.forced.clone()
     }
 
@@ -104,8 +153,8 @@ impl<T: Copy> Probe<T> {
 pub struct ProbeHandle<T: Copy> {
     path: String,
     layer: String,
-    cell: Rc<Cell<Option<T>>>,
-    forced: Rc<Cell<Option<T>>>,
+    cell: Rc<ProbeCell<T>>,
+    forced: Rc<ProbeCell<T>>,
     /// `Some(target path)` iff this is an `rw` probe.
     target: Option<String>,
     /// Immediate-apply closure for `rw` probes: writes the held
@@ -121,8 +170,8 @@ impl<T: Copy> ProbeHandle<T> {
     pub fn __cl_new(
         path: String,
         layer: String,
-        cell: Rc<Cell<Option<T>>>,
-        forced: Rc<Cell<Option<T>>>,
+        cell: Rc<ProbeCell<T>>,
+        forced: Rc<ProbeCell<T>>,
         target: Option<String>,
         apply: Option<Rc<dyn Fn()>>,
         layer_on: Rc<Cell<bool>>,

@@ -16,11 +16,12 @@ use crate::trace::{
 };
 use crate::{Caller, ClOpt, CompHandle, MethodRef, Summary, Vis};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Throughput class of a latency unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum LatencyKind {
     /// Accept every cycle; results in order.
     Pipelined,
@@ -39,6 +40,7 @@ impl LatencyKind {
 
 /// Declared latency contract of a `#[latency(..)]` method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct LatencyInfo {
     pub cycles: u32,
     pub kind: LatencyKind,
@@ -57,25 +59,67 @@ impl LatencyInfo {
     }
 }
 
+/// One queued latency response (batch 10b raw state):
+/// countdown at offset 0, payload at the repr(C)
+/// offset `align_up(4, align_of::<R>())`, stride
+/// `size_of::<LatencyEntry<R>>()`. Frontend-synthesized
+/// advance/clear trampolines walk the ring with the
+/// canonical stride baked in.
+#[repr(C)]
+pub struct LatencyEntry<R> {
+    pub countdown: u32,
+    pub payload: std::mem::MaybeUninit<R>,
+}
+
 /// Queue state of one latency unit instance. `countdown` is
 /// cycles remaining until `resp_valid`; tick-boundary `advance`
 /// decrements, so an accept in cycle `t` (countdown `N`) is
 /// valid during cycle `t + N`.
+///
+/// Raw ring layout (batch 10b), replacing the VecDeque:
+/// `info` at 0, `head` 8, `len` 16, `cap` 24, `entries`
+/// 32 (a `cap`-entry `LatencyEntry<R>` allocation).
+/// Compiled advance/clear trampolines read/write these
+/// words directly; the typed methods below are the same
+/// operations. Payloads are CL values (`Copy` in every
+/// model); `clear`/drop still drop live payloads on the
+/// typed path.
+#[repr(C)]
 pub struct LatencyState<R> {
     pub info: LatencyInfo,
-    queue: VecDeque<(u32, R)>,
+    pub head: usize,
+    pub len: usize,
+    pub cap: usize,
+    pub entries: *mut LatencyEntry<R>,
 }
 
 impl<R> LatencyState<R> {
     pub fn new(info: LatencyInfo) -> Self {
         assert!(info.cycles >= 1, "latency cycles must be >= 1");
-        LatencyState {
-            info,
-            queue: VecDeque::new(),
+        let cap = info.capacity();
+        let mut v: Vec<LatencyEntry<R>> = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            v.push(LatencyEntry {
+                countdown: 0,
+                payload: std::mem::MaybeUninit::uninit(),
+            });
         }
+        let entries = v.as_mut_ptr();
+        std::mem::forget(v);
+        LatencyState { info, head: 0, len: 0, cap, entries }
+    }
+    fn entry(&self, i: usize) -> &LatencyEntry<R> {
+        // SAFETY: i < len <= cap; entries is the cap-entry
+        // allocation from new().
+        unsafe { &*self.entries.add((self.head + i) % self.cap) }
+    }
+    fn entry_mut(&mut self, i: usize) -> &mut LatencyEntry<R> {
+        let idx = (self.head + i) % self.cap;
+        // SAFETY: see entry().
+        unsafe { &mut *self.entries.add(idx) }
     }
     pub fn rdy(&self) -> bool {
-        self.queue.len() < self.info.capacity()
+        self.len < self.info.capacity()
     }
     pub fn accept(&mut self, result: R) {
         assert!(
@@ -84,16 +128,23 @@ impl<R> LatencyState<R> {
             self.info.kind.name(),
             self.info.capacity()
         );
-        self.queue.push_back((self.info.cycles, result));
+        let i = self.len;
+        let cycles = self.info.cycles;
+        let e = self.entry_mut(i);
+        e.countdown = cycles;
+        e.payload.write(result);
+        self.len += 1;
     }
     pub fn resp_valid(&self) -> bool {
-        matches!(self.queue.front(), Some((0, _)))
+        self.len > 0 && self.entry(0).countdown == 0
     }
     /// Non-destructive view of the held response, if valid.
     pub fn resp_peek(&self) -> Option<&R> {
-        match self.queue.front() {
-            Some((0, v)) => Some(v),
-            _ => None,
+        if self.resp_valid() {
+            // SAFETY: countdown 0 entry was written by accept.
+            Some(unsafe { self.entry(0).payload.assume_init_ref() })
+        } else {
+            None
         }
     }
     pub fn resp(&mut self) -> R {
@@ -101,25 +152,47 @@ impl<R> LatencyState<R> {
             self.resp_valid(),
             "CL hard error: latency resp() with resp_valid() == false"
         );
-        self.queue.pop_front().unwrap().1
+        // SAFETY: resp_valid means the head payload is live.
+        let v = unsafe { self.entry(0).payload.assume_init_read() };
+        self.head = (self.head + 1) % self.cap;
+        self.len -= 1;
+        v
     }
     pub fn try_resp(&mut self) -> Option<R> {
         if self.resp_valid() {
-            Some(self.queue.pop_front().unwrap().1)
+            Some(self.resp())
         } else {
             None
         }
     }
     pub fn advance(&mut self) {
-        for (cd, _) in self.queue.iter_mut() {
-            *cd = cd.saturating_sub(1);
+        for i in 0..self.len {
+            let e = self.entry_mut(i);
+            e.countdown = e.countdown.saturating_sub(1);
         }
     }
     pub fn clear(&mut self) {
-        self.queue.clear();
+        for i in 0..self.len {
+            // SAFETY: live entries hold initialized payloads.
+            unsafe { self.entry_mut(i).payload.assume_init_drop() };
+        }
+        self.head = 0;
+        self.len = 0;
     }
     pub fn in_flight(&self) -> usize {
-        self.queue.len()
+        self.len
+    }
+}
+
+impl<R> Drop for LatencyState<R> {
+    fn drop(&mut self) {
+        self.clear();
+        // SAFETY: entries came from a cap-entry Vec in
+        // new(); payloads are dropped above, entries are
+        // plain countdown/MaybeUninit storage.
+        unsafe {
+            let _ = Vec::from_raw_parts(self.entries, self.cap, self.cap);
+        }
     }
 }
 

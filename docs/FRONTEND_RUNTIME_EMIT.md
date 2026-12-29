@@ -1722,6 +1722,240 @@ add_named sites. Nova imports unchanged at 762,
 0 fallbacks. `Sim` approx size in codegen bumped
 920 -> 2048 (unit test pins `size_of::<Sim>()`).
 
+### 9d: CompHandle 16/8 flip + arena instance storage (implemented)
+
+Batch 9 step (4). `CompHandle<T>` is now 16/8
+`{entry, epoch}`, the same handle shape as `Caller`;
+the arena entry `CompEntry<T>` is `repr(C)` with a
+raw prefix (instance +0, sim token +8, comp id +16,
+descriptor cell +24, epoch +32) and the typed
+`Rc<RefCell<T>>` tail. `Sim::add` builds the entry
+after typed registration; the add_named shim stamps
+the descriptor address into the entry. Compiled
+clone copies 16 bytes and bumps the entry Rc at
+handle+0 (was 24 bytes, bump at +16); compiled
+borrow is `load(load(handle) + 16)` — entry value at
+allocation+16 (RcInner counters, no RefCell
+wrapper), instance pointer its first word —
+replacing the alignment-dependent Rc<RefCell<T>>
+offset computation. Canonical layout, codegen
+approx size, and the ratchet-abi typed borrow flip
+with it (layout differential checks typed ==
+canonical at 16/8; abi borrow test fabricates the
+new layout). Nova imports unchanged at 762,
+0 fallbacks; handle-bearing layouts shrink by
+8 bytes per handle.
+
+### 9e: dispatch flip (implemented); bind/add_named blocker
+
+Batch 9 step (5), dispatch half. Compiled
+`Caller::call`/`rdy`/`try_call` dispatch inline
+through the binding entry: null cell / bound == 0 /
+missing trampoline faults 10, rdy trampoline
+negative returns fault -code, not-ready call faults
+11, call fault propagates. Hooks run from entry
+words in typed nesting order (tap, trace, latency
+pre; latency, trace, tap post); arg/ret pointers are
+always valid (unit uses a dummy slot). Rdy is
+evaluated once per call/try_call — the old shim
+evaluated it twice on call (shim check + typed
+`Caller::call` recheck); guards are pure, so once is
+equivalent, and taps/trace now record exactly once
+after the single rdy pass, as typed. Stub caller
+dispatch shims are no longer generated;
+`LatencyCaller` dispatch keeps its shims (resp state
+is still typed; Nova has no latency callers).
+
+Nova imports 762 -> 437 (runtime 758 -> 433):
+call 129 + rdy 114 + try_call 82 shim imports gone.
+Remaining runtime: bind 370, add_named 51,
+declare_external 5, elaborate 1, trace_finish 1,
+caller_unbound_into 1, sim_new_into 1,
+sim_set_sched_seed 1, sim_tick_reset 1,
+sim_tick_with_ctx 1; alloc 1 (format), host 3
+(alloc/realloc/free); driver 0. Defined 4,317,
+0 fallbacks, driver 3/4 with the pre-existing FST
+leaf failure unchanged (175078/198044). The wasm
+differential harness fabricates binding entries with
+invented host trampolines (table-installed on the
+wasm side) instead of caller shims; a regression
+caller import fails loudly there.
+
+Bind/add_named do not flip in this batch, precisely:
+bind shims construct the `MethodRef`, register the
+caller in BOUND_CALLERS for elaboration, and install
+declared/contract checks plus typed trace
+describe/sample closures per action — the descriptor
+table (9c) carries summary refs but no trace
+describe/sample trampolines, so a generic raw bind
+cannot reproduce trace metadata or the declared/
+contract elaboration checks yet. add_named shims run
+derive registration closures; the 9c descriptor
+validates against that registration but cannot yet
+replace it (hook/probe/latency/trace closures and
+interface records have no table form). Collapsing
+either to one generic facade over stub-compiled
+registration function pointers would drop the import
+count without dropping rustc, so it is not done.
+
+### 9f: tick-over-tables action exec (implemented slice); Sim emission blocker
+
+Batch 9 step (6), verified slice. At elaborate,
+after the 9c differential check, `Sim` replaces the
+typed exec closure of every once/commit action that
+has a frontend exec trampoline (descriptor table,
+dual-registered components) with a call through the
+table: `exec(instance, layouts)`, faults reported
+through the descriptor's new `fault_panic` word
+(stub `__cl_fault_panic`, so messages match the
+typed path). Schedule, COMMIT phase, and parallel
+batches consume the same closure slot, so ordering
+is unchanged; the RefCell borrow check the typed
+closure performed is skipped, as compiled dispatch
+already skips it for callees. Nova: all 95
+once/commit actions execute through exec
+trampolines in tick; imports unchanged at 437,
+0 fallbacks, driver 3/4 with the pre-existing FST
+leaf failure unchanged. A ratchet unit test
+(`tests/raw_exec.rs`) pins the substitution.
+
+What does not flip, precisely: elaborate, tick
+phases, and trace still run in the typed `Sim`
+(imports elaborate 1, sim_tick_with_ctx 1,
+sim_tick_reset 1, trace_finish 1, sim_new_into 1,
+sim_set_sched_seed 1). Remaining typed closures in
+tick: auto_commit/clear/reset hooks (descriptor
+carries HookOps but no hook trampolines yet), probe
+sample/apply/clear-force, latency advance, trace
+field/interface sampling, external testbench
+closures. Full Sim emission needs, in dependency
+order: hook trampolines synthesized from HookOps;
+probe/latency raw state + trampolines; trace
+describe/sample trampolines + host FST I/O contract
+(also the bind-flip prerequisite in 9e); a repr(C)
+arena Sim layout compiled wiring can construct and
+tick without the typed facade; elaborate input from
+raw tables/bindings in compiled code (the pure elab
+core already runs in the frontend); external closure
+ABI; parallel tick semantics or an explicit
+serial-only frontend tick. Bind (370) and add_named
+(51) remain per 9e. Remaining Nova imports: runtime
+433 (bind 370, add_named 51, declare_external 5,
+elaborate/trace_finish/caller_unbound_into/
+sim_new_into/sim_set_sched_seed/sim_tick_reset/
+sim_tick_with_ctx 1 each), alloc 1 (format), host 3
+(alloc/realloc/free), driver 0.
+
+### 10a: hook trampolines from HookOps (implemented)
+
+Batch 10 step (1). The frontend synthesizes each
+component's reset/auto-commit/clear hooks from the
+registration HookOps (the structured form the
+registration differential renders against the derive
+expansion) as synthetic actions
+`__cl_<Comp>___cl_hook_<kind>`, wrapped by
+`__cl_hooktramp_<Comp>_<kind>(instance, desc) -> i32`
+(the exec-trampoline ABI); one object per component
+(`model_hooks_<Comp>.o`, cache key over fields +
+HookOps + defaults, codegen cache 59, stub signature
+41). Hook-op lowering is inline against canonical
+slot layout: `Pending::__cl_clear_consumed` /
+`__cl_invalidate`, `Next::__cl_clear` /
+`__cl_invalidate`, `Poison::__cl_clear`,
+`PendingBatch::__cl_clear_consumed` (typed no-op) /
+`__cl_invalidate` (len + written zeroed) join the
+batch-5a slot methods. Array/vec shapes loop by
+index (auto-commit stops at the shorter of the
+paired lengths, mirroring the typed zip). The
+descriptor gains `reset_fn` / `auto_commit_fn` /
+`clear_fn` words beside the HookOp lists; at
+elaborate, `Sim` replaces the typed hook closures
+with the trampolines (`__cl_raw_hook_count`), so
+COMMIT auto-commit/clear and reset-tick phases run
+the table entries in the same slots/order. A
+synthesis failure is an honest fallback (descriptor
+words null, typed closures serve), counted in the
+sidecar `hook_compiled` / `hook_fallbacks`.
+
+Nova: 52/52 components' hooks compiled, 0 hook
+fallbacks, imports unchanged at 437 (runtime 433,
+alloc 1, host 3), 0 fallbacks, wasm defined
+4,317 -> 4,629 (+312 = 52 x 6 hook functions),
+27,464,244-byte module. Driver differential vs
+plain-rustc Nova (exit-42, branch+mem, sum loop,
+FST): byte-identical rc/halted/exit/committed/pc/
+registers; FST trace_finish leaf failure unchanged
+in kind (sampled 175,253 leaves for 198,044 signals
+on this driver; plain rustc passes). Gates green:
+bench `--verify`, oracle + `--split`,
+wasm-differential 9/9, layout, summary,
+registration, schedule differentials;
+`crates/ratchet/tests/raw_hooks.rs` pins the
+substitution. Remaining typed tick closures:
+probe sample/apply/clear-force, latency advance,
+trace field/interface sampling, external
+testbench closures (Nova has 0 probes / 0 latency
+units; stdlib has 2 latency units).
+
+### 10b: probe/latency raw state + trampolines (implemented)
+
+Batch 10 step (2). Raw state first: probe cells are
+`ProbeCell<T>` (repr(C) payload + valid byte at
+`size_of::<T>()`, replacing `Cell<Option<T>>` whose
+layout was unspecified; the `Probe<T>` field stays
+two Rc pointers, sampled +0 / forced +8, data at
+allocation +16), and latency queue state is a raw
+ring (`LatencyState` repr(C): info/head/len/cap/
+entries at 0/8/16/24/32, `LatencyEntry<R>` countdown
+u32 + payload, replacing the VecDeque; typed
+accept/resp/advance/clear are the same operations
+over the ring, clear/drop still drop live payloads
+on the typed path). Derive registration passes the
+raw `LatencyState` pointer to the registrar
+(`latency_raw`).
+
+Frontend synthesis rides the 10a hooks object
+(all-or-nothing per component; codegen cache 60,
+stub signature 42): per probe,
+`__cl_probetramp_<Comp>_<probe>_sample/_apply/
+_clear_force` synthesized from the registration
+record (sample stores the expression / rw target
+read into the raw cell, apply writes a held force
+per target kind, clear_force drops it), with inline
+`Probe::__cl_store/__cl_store_opt/forced/sample/
+__cl_clear_forced` and `Pending::__cl_force_set`
+lowering; per latency method,
+`__cl_latencytramp_<Comp>_<method>_advance/_clear`
+CLIF over the ring with the canonical entry stride
+baked in (clear zeroes head/len; payloads are CL
+Copy values). The descriptor carries
+`RawProbeDesc` tables (name/layer/rw/apply_at_end +
+trampolines, replacing the name list) and
+`advance_fn`/`clear_fn` method words; at elaborate
+`Sim` replaces the typed probe/latency closures
+(`__cl_raw_probe_count` / `__cl_raw_latency_count`),
+phase points and layer gating unchanged.
+`LatencyCaller` dispatch (rdy/call/resp) still goes
+through the typed bind_latency state — the ring is
+shared, so dispatch and trampolines agree; the
+dispatch flip is with bind/add_named.
+
+Nova has 0 probes / 0 latency units: imports
+unchanged at 437, 0 fallbacks, wasm defined 4,629,
+driver differential unchanged (3/4, FST leaf
+failure identical: 175,253/198,044). Stdlib: 17/17
+hook objects compiled incl. `FpuLatencyCL`
+div/sqrt advance/clear trampolines, 0 fallbacks.
+Gates green: bench `--verify`, oracle + `--split`,
+wasm-differential 9/9, layout, summary,
+registration (visitor accepts `latency_raw`),
+schedule differentials; ratchet probe (17) +
+latency (7) tests and
+`crates/ratchet/tests/raw_probe_latency.rs` pin the
+substitution. Remaining typed tick closures: trace
+field/interface sampling, external testbench
+closures.
+
 ## Phased plan
 
 Each batch: implement, differential-verify against the

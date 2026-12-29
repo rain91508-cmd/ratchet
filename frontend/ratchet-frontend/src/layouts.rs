@@ -741,19 +741,16 @@ impl<'m> Canon<'m> {
                 field_offsets: vec![("id".to_string(), 0), ("epoch".to_string(), 8)],
                 variants: Vec::new(),
             }),
-            // CompHandle transition blob: typed repr(C)
-            // {sim, id, rc} is 24/8 until the construction
-            // batch replaces it with the 16-byte handle.
-            // Migrated at the transition size (batch 4c);
-            // the layout differential checks typed == 24.
+            // CompHandle 16/8 {entry, epoch} arena handle
+            // (batch 9d); typed repr(C) matches, layout
+            // differential checks typed == 16.
             Ty::CompHandle(_) => Ok(CanonicalLayout {
-                size: 24,
+                size: 16,
                 align: 8,
                 migrated: true,
                 field_offsets: vec![
-                    ("sim".to_string(), 0),
-                    ("id".to_string(), 8),
-                    ("rc".to_string(), 16),
+                    ("entry".to_string(), 0),
+                    ("epoch".to_string(), 8),
                 ],
                 variants: Vec::new(),
             }),
