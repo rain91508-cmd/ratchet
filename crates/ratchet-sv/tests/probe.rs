@@ -294,3 +294,134 @@ fn rw_config_target_is_named_error() {
         .expect_err("rw config target must error");
     assert!(err.to_string().contains("rw target"), "{err}");
 }
+
+// ---- Stateful probes: always strip ----
+//
+// A `#[probe(state, ..)]` accumulator has no SV storage to
+// observe: it strips under every layer policy (ports/bind
+// included), and `probe!(..)` updates strip with it, so the
+// emitted SV is byte-identical to the same component without
+// the accumulator.
+
+const SRC_STATE: &str = r#"
+use ratchet::{cl_component, cl_impl, probe, Next, Pending, Probe, ProbeState};
+
+#[cl_component(synth)]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "perf", expr = self.pc.wrapping_mul(2))]
+    pub pc_x2: Probe<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+}
+impl FetchCL {
+    pub fn construct(base: u64) -> Self { Self::cl_new(base) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        self.redir.set(v);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+const SRC_STATE_NO_ACC: &str = r#"
+use ratchet::{cl_component, cl_impl, Next, Pending, Probe};
+
+#[cl_component(synth)]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "perf", expr = self.pc.wrapping_mul(2))]
+    pub pc_x2: Probe<u64>,
+}
+impl FetchCL {
+    pub fn construct(base: u64) -> Self { Self::cl_new(base) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) { self.redir.set(v); }
+    #[once]
+    pub fn step(&mut self) {
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+#[test]
+fn stateful_probe_strips_byte_identical() {
+    let with = emit(&[SourceFile::new("fetch.rs", SRC_STATE)], &cfg()).expect("emit state");
+    let without =
+        emit(&[SourceFile::new("fetch.rs", SRC_STATE_NO_ACC)], &cfg()).expect("emit plain");
+    assert_eq!(with.sv, without.sv, "stateful strip = identical SV");
+    assert!(!with.sv.contains("cycles"), "{}", with.sv);
+    assert!(!with.sv.contains("peak"), "{}", with.sv);
+    assert!(with.probe_ports.is_empty());
+    assert!(with.shapes.contains("probe-state-strip"));
+}
+
+#[test]
+fn stateful_probe_strips_under_ports_and_bind() {
+    // Same layer as a computed probe: the computed probe
+    // ports/binds, the accumulator never does.
+    let ports = emit(
+        &[SourceFile::new("fetch.rs", SRC_STATE)],
+        &cfg().probe_layer("perf", ProbePolicy::Ports),
+    )
+    .expect("emit ports");
+    assert!(ports.sv.contains("output logic [63:0] probe_pc_x2"), "{}", ports.sv);
+    assert!(!ports.sv.contains("cycles"), "{}", ports.sv);
+    assert!(!ports.sv.contains("peak"), "{}", ports.sv);
+    assert_eq!(ports.probe_ports.len(), 1);
+    assert_eq!(ports.probe_ports[0].field, "pc_x2");
+
+    let bind = emit(
+        &[SourceFile::new("fetch.rs", SRC_STATE)],
+        &cfg().probe_layer("perf", ProbePolicy::Bind),
+    )
+    .expect("emit bind");
+    assert!(bind.sv.contains("module FetchCL_probe_perf"), "{}", bind.sv);
+    assert!(!bind.sv.contains("cycles"), "{}", bind.sv);
+    assert!(!bind.sv.contains("peak"), "{}", bind.sv);
+    assert_eq!(bind.probe_ports.len(), 1);
+}
+
+#[test]
+fn stateful_probe_read_in_body_is_named_error() {
+    let src = SRC_STATE.replace(
+        "self.pc_next.set(self.pc + 4);",
+        "self.pc_next.set(self.cycles.get());",
+    );
+    let err = emit(&[SourceFile::new("fetch.rs", &src)], &cfg())
+        .expect_err("accumulator read must error");
+    assert!(err.to_string().contains("probe"), "{err}");
+}

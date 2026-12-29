@@ -757,7 +757,7 @@ fn resolve(
             Class::Plain => out.plain_writes.push((comp, f.clone())),
             Class::Probe => {
                 return Err(format!(
-                    "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; probe values are computed by the declared expr, sampled end-of-tick"
+                    "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; computed probe values come from the declared expr sampled end-of-tick, and a #[probe(state, ...)] accumulator is written only through probe!(self.{f} += ..)"
                 ))
             }
             Class::Ghost => {

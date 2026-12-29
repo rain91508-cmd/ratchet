@@ -944,10 +944,13 @@ pub enum Shape {
         value: String,
     },
     /// Declared probe (probe layers): computed expr over
-    /// settled field versions (read probe), or `rw` storage
+    /// settled field versions (read probe), `rw` storage
     /// target whose settled payload version is observed
-    /// (force/release Q7; force emits no SV input). Policy per
-    /// layer at emission.
+    /// (force/release Q7; force emits no SV input), or
+    /// stateful accumulator (`state`, written through
+    /// `probe!(..)` in CL sim only). Policy per layer at
+    /// emission; a stateful probe always strips — there is
+    /// no SV storage to observe.
     Probe {
         ty: Ty,
         layer: String,
@@ -955,6 +958,7 @@ pub enum Shape {
         rw: bool,
         /// (target field, literal index) for `rw`.
         target: Option<(String, Option<usize>)>,
+        state: bool,
     },
     /// Tier 2 ghost state: no SV storage, no ports, no
     /// emission of any kind; reads/writes in checked code
@@ -1434,21 +1438,28 @@ pub fn build_model<'w>(
                 }
             }
             FieldClass::Probe => {
-                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
-                if head != "Probe" || args.len() != 1 {
+                let pd = fd.probe.clone().ok_or_else(|| {
+                    EmitError(format!(
+                        "probe field {}: #[probe] requires layer + expr (or rw + target, or state + default)",
+                        fd.name
+                    ))
+                })?;
+                if pd.state && pd.default.is_none() {
                     return err(format!(
-                        "probe field {}: type must be Probe<T>",
+                        "probe field {}: #[probe(state, ...)] requires default = expr (stateful probe)",
+                        fd.name
+                    ));
+                }
+                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                let want = if pd.state { "ProbeState" } else { "Probe" };
+                if head != want || args.len() != 1 {
+                    return err(format!(
+                        "probe field {}: type must be {want}<T>",
                         fd.name
                     ));
                 }
                 let ty = resolver.resolve_type(&args[0], &subst)?;
                 check_no_usize(&ty, &format!("probe field {}", fd.name))?;
-                let pd = fd.probe.clone().ok_or_else(|| {
-                    EmitError(format!(
-                        "probe field {}: #[probe] requires layer + expr (or rw + target)",
-                        fd.name
-                    ))
-                })?;
                 let target = match (&pd.target, pd.rw) {
                     (Some(t), true) => {
                         let (tname, tidx) = probe_target_place(t).ok_or_else(|| {
@@ -1488,6 +1499,7 @@ pub fn build_model<'w>(
                     expr: pd.expr,
                     rw: pd.rw,
                     target,
+                    state: pd.state,
                 }
             }
             FieldClass::Ghost => {
@@ -1928,8 +1940,19 @@ impl<'w> Scanner<'w> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
-                    self.scan_expr(&e, aliases, family_param, false, sum);
+                // ghost!/probe! updates are sinks: no schedule
+                // touches, RHS reads charge nothing.
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
+                        self.scan_expr(&e, aliases, family_param, false, sum);
+                    }
                 }
             }
             Stmt::Item(_) => {}
@@ -5982,10 +6005,11 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let name = path_last(&m.mac.path);
         match name.as_str() {
-            // Tier 2 ghost update: stripped from SV emission
-            // (byte-identical output with/without ghost
-            // fields); no shape is recorded.
-            "ghost" => Ok(Value::new("1'b0", Ty::Unit)),
+            // Tier 2 ghost / stateful probe update: stripped
+            // from SV emission (byte-identical output
+            // with/without ghost/stateful-probe fields); no
+            // shape is recorded.
+            "ghost" | "probe" => Ok(Value::new("1'b0", Ty::Unit)),
             // const_lit!(expr) (§1 Const<T>): transparent; the
             // argument is a literal/const-generic expression and
             // folds like any elaboration constant.
@@ -7318,12 +7342,21 @@ impl SiteScan<'_> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(args) =
-                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
-                        .parse2(m.mac.tokens.clone())
-                {
-                    for a in &args {
-                        self.expr(a, action);
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(args) =
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                    {
+                        for a in &args {
+                            self.expr(a, action);
+                        }
                     }
                 }
             }
@@ -17557,31 +17590,40 @@ impl<'w> Emitter<'w> {
                 // records no shape: emission is byte-identical
                 // with/without ghost fields.
                 Shape::Ghost { .. } => {}
-                Shape::Probe { ty, layer, rw, .. } => {
+                Shape::Probe { ty, layer, rw, state, .. } => {
                     if *rw {
                         self.shape("probe-rw");
                     }
-                    match self.probe_policy(layer) {
-                        crate::ProbePolicy::Strip => self.shape("probe-strip"),
-                        crate::ProbePolicy::Ports => {
-                            self.shape("probe-ports");
-                            if self.is_vpp() && ty.width() > 0 {
-                                // PPIO output is a wire: comb
-                                // probe value lands in a shadow
-                                // reg, continuous-assign to port.
-                                self.decl(
-                                    &format!("probe_{}_w", field.name),
-                                    ty.width(),
-                                );
+                    if *state {
+                        // Stateful accumulator: CL-sim only,
+                        // always stripped whatever the layer
+                        // policy (no SV storage to observe).
+                        self.shape("probe-state-strip");
+                    } else {
+                        match self.probe_policy(layer) {
+                            crate::ProbePolicy::Strip => {
+                                self.shape("probe-strip")
                             }
-                        }
-                        crate::ProbePolicy::Bind => {
-                            self.shape("probe-bind");
-                            if ty.width() > 0 {
-                                self.decl(
-                                    &format!("probe_{}_w", field.name),
-                                    ty.width(),
-                                );
+                            crate::ProbePolicy::Ports => {
+                                self.shape("probe-ports");
+                                if self.is_vpp() && ty.width() > 0 {
+                                    // PPIO output is a wire: comb
+                                    // probe value lands in a shadow
+                                    // reg, continuous-assign to port.
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
+                            }
+                            crate::ProbePolicy::Bind => {
+                                self.shape("probe-bind");
+                                if ty.width() > 0 {
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -17980,10 +18022,14 @@ impl<'w> Emitter<'w> {
                 expr,
                 rw,
                 target: rw_target,
+                state,
             } = &field.shape
             else {
                 continue;
             };
+            if *state {
+                continue;
+            }
             let policy = self.probe_policy(layer);
             if policy == crate::ProbePolicy::Strip {
                 continue;

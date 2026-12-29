@@ -457,6 +457,7 @@ fn summary_of(v: &serde_json::Value) -> ratchet_derive::DerivedSummary {
         helper_writes: slots_of(v, "helper_writes"),
         consume_before_set: slots_of(v, "consume_before_set"),
         ghost_updates: strings("ghost_updates"),
+        probe_updates: strings("probe_updates"),
         ..Default::default()
     };
     if let Some(calls) = v["calls"].as_array() {

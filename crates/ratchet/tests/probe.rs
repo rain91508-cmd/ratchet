@@ -418,3 +418,208 @@ fn snapshot_exports_rw_target() {
         .iter()
         .all(|d| d.path.last().map(|s| s.as_str()) != Some("pc_force")));
 }
+
+// ---- Stateful probes (accumulators) ----
+//
+// `#[probe(state, layer, default)] ProbeState<T>`: written only
+// through `probe!(self.x <op> expr)` in checked code, read only
+// from the testbench (handle sample / borrow get), excluded
+// from SV/formal/FST/KDB signals. A disabled layer skips the
+// update whole, RHS included.
+
+use ratchet::{probe, FieldClass, ProbeState};
+
+#[cl_component]
+pub struct Perf {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    pub divisor: u64,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 100)]
+    pub budget: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 1)]
+    pub scale: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub ratio: ProbeState<u64>,
+    #[probe(layer = "perf", expr = self.pc)]
+    pub pc_probe: Probe<u64>,
+}
+
+impl Perf {
+    pub fn construct(divisor: u64) -> Self {
+        Self::cl_new(divisor)
+    }
+}
+
+#[cl_impl]
+impl Perf {
+    #[callee(vis = bypass)]
+    pub fn bump(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        probe!(self.budget -= 1);
+        probe!(self.scale *= 3);
+    }
+
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        probe!(self.ratio += 100 / self.divisor);
+        self.pc_next.set(self.pc + 4);
+    }
+
+    #[commit]
+    pub fn commit_pc(&mut self) {
+        // Commit-phase updates run at the commit program point.
+        probe!(self.cycles += 10);
+    }
+}
+
+fn perf_sim(divisor: u64) -> (Sim, ratchet::CompHandle<Perf>, Caller<u64, ()>) {
+    let mut sim = Sim::new();
+    let p = sim.add_named("perf", Perf::construct(divisor));
+    let mut bump = Caller::unbound();
+    bind(&mut bump, &p, Perf::bump_ref());
+    sim.declare_external(&bump);
+    sim.elaborate().expect("elaborate");
+    (sim, p, bump)
+}
+
+#[test]
+fn stateful_probe_accumulates_and_reads_from_testbench() {
+    let (mut sim, perf, mut bump) = perf_sim(4);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    assert!(cycles.is_state());
+    assert!(!cycles.is_rw());
+    assert_eq!(cycles.target(), None);
+    assert_eq!(cycles.layer(), "perf");
+    // Always Some: the accumulator exists before any tick.
+    assert_eq!(cycles.sample(), Some(0));
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    assert_eq!(perf.borrow().budget.get(), 100);
+    assert_eq!(perf.borrow().scale.sample(), Some(1));
+
+    sim.tick_reset();
+    // Reset tick: accumulator at default (commit/once updates
+    // do not run on the reset tick).
+    assert_eq!(cycles.sample(), Some(0));
+    sim.tick();
+    // once += 1, commit += 10.
+    assert_eq!(cycles.sample(), Some(11));
+    assert_eq!(perf.borrow().ratio.get(), 25);
+    sim.tick_with(|| assert!(bump.try_call(7).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 7);
+    assert_eq!(perf.borrow().budget.get(), 99);
+    assert_eq!(perf.borrow().scale.get(), 3);
+    sim.tick_with(|| assert!(bump.try_call(3).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 7, "max accumulation keeps peak");
+    assert_eq!(perf.borrow().budget.get(), 98);
+    assert_eq!(perf.borrow().scale.get(), 9);
+    // cycles: 11 per tick, 3 ticks since reset.
+    assert_eq!(cycles.sample(), Some(33));
+    // Computed probe on the same layer still samples end-of-tick.
+    let pc_probe = sim.probe::<u64>("perf.pc_probe");
+    assert!(!pc_probe.is_state());
+    assert_eq!(pc_probe.sample(), Some(perf.borrow().pc));
+}
+
+#[test]
+fn stateful_probe_layer_toggle_skips_updates_and_rhs() {
+    // divisor = 0: the ratio RHS would divide by zero if
+    // evaluated. With `debug` disabled the update is skipped
+    // whole, RHS included, so ticks run clean.
+    let (mut sim, perf, _bump) = perf_sim(0);
+    sim.set_layer("debug", false);
+    sim.tick_reset();
+    sim.tick();
+    sim.tick();
+    assert_eq!(perf.borrow().ratio.get(), 0);
+    // The perf layer is unaffected.
+    assert_eq!(perf.borrow().cycles.get(), 22);
+
+    // Disabling perf retains the accumulated value; updates
+    // resume from it on re-enable.
+    sim.set_layer("perf", false);
+    sim.tick();
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 22, "disabled: retained, not cleared");
+    sim.set_layer("perf", true);
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 33);
+}
+
+#[test]
+fn stateful_probe_reset_restores_default_even_disabled() {
+    let (mut sim, perf, mut bump) = perf_sim(2);
+    sim.tick_reset();
+    sim.tick_with(|| assert!(bump.try_call(9).is_some()));
+    assert_eq!(perf.borrow().peak.get(), 9);
+    assert_eq!(perf.borrow().budget.get(), 99);
+    sim.set_layer("perf", false);
+    sim.tick_reset();
+    assert_eq!(perf.borrow().peak.get(), 0, "reset restarts the accumulator");
+    assert_eq!(perf.borrow().budget.get(), 100);
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    // Still disabled: updates stay skipped after reset.
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 0);
+    sim.set_layer("perf", true);
+    sim.tick();
+    assert_eq!(perf.borrow().cycles.get(), 11);
+}
+
+#[test]
+fn stateful_probe_snapshot_and_trace_exclusion() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let snap = sim.design_snapshot();
+    let p = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "perf.cycles")
+        .expect("cycles probe snapshot");
+    assert!(p.state);
+    assert_eq!(p.layer, "perf");
+    assert_eq!(p.target, None);
+    assert_eq!(p.leaves.len(), 1);
+    assert_eq!(p.leaves[0].width, 64);
+    let computed = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "perf.pc_probe")
+        .expect("pc_probe snapshot");
+    assert!(!computed.state);
+    // No FST signal for the accumulator; field info names it.
+    assert!(snap
+        .trace_signals
+        .iter()
+        .all(|d| !d.path.iter().any(|seg| seg == "cycles")));
+    let f = snap.components[0]
+        .fields
+        .iter()
+        .find(|f| f.info.name == "cycles")
+        .expect("cycles snapshot field");
+    assert_eq!(f.info.class, FieldClass::Probe);
+    assert!(f.info.probe_state);
+    assert_eq!(f.info.probe_layer.as_deref(), Some("perf"));
+    assert!(f.trace_defs.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "force on stateful probe")]
+fn force_stateful_probe_is_named_error() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    cycles.force(5);
+}
+
+#[test]
+#[should_panic(expected = "release on stateful probe")]
+fn release_stateful_probe_is_named_error() {
+    let (sim, _perf, _bump) = perf_sim(1);
+    let cycles = sim.probe::<u64>("perf.cycles");
+    cycles.release();
+}

@@ -1,5 +1,13 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.32)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.33)
 
+v0.33 (2026-12-29): stateful probes (§1):
+`#[probe(state, layer = "...", default = ..)]`
+`ProbeState<T>` accumulators written only through
+`probe!(self.x <op> expr)` in checked code, read only
+from the testbench; layer toggle skips updates (RHS
+included); excluded from SV (always strip, ports/bind
+included), formal encoding, FST and KDB signals.
+Additive.
 v0.32 (2026-12-26): per-loop invariant
 `loop_invariant!(pred);` (section 12): leading statement
 of a loop body, formal-only (expands to nothing); entry
@@ -767,9 +775,11 @@ formal layer encodes them as the config constants they are; the
 late named topology error (§3) remains as backstop for
 un-annotated sites.
 
-### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up]**
+### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up; stateful probes 2026-12-29]**
 
-A probe is a separate component field (Q6, computed probes):
+A probe is a separate component field, in one of three
+forms: computed (Q6, below), `rw` force/release (Q7), or
+stateful accumulator (both below). A computed probe:
 
 ```rust
 #[probe(layer = "debug", expr = self.pc + self.base)]
@@ -781,10 +791,10 @@ ONCE settle, the same point waveform sampling uses (§9.1) — so
 it reads settled state, final slot/next versions, and config
 values. It must be total at that point (guard slot peeks with
 `valid()`, as in an action). Sampling runs on reset ticks too,
-after reset. A probe field is never a `cl_new` parameter and
-carries no default; `layer` and `expr` are both required, the
-field type must be `Probe<T: Copy>`, and a missing piece is a
-named macro error.
+after reset. A probe field is never a `cl_new` parameter; a
+computed probe carries no default, `layer` and `expr` are
+both required, the field type must be `Probe<T: Copy>`, and
+a missing piece is a named macro error.
 
 **`Probe<T>` is not `T`.** No arithmetic, no `Deref`, no
 extraction in checked code: reading, writing, or method-calling
@@ -802,9 +812,10 @@ a parallel touch set: probes are sinks with no summary charge.
 `-`), collected in a design-level registry
 (`Sim::layers()`, snapshot `layers`). Layers are enabled by
 default; `Sim::set_layer(name, on)` toggles end-of-tick
-sampling for the whole layer — disabling removes the
-expression-evaluation cost and leaves handle values stale, not
-cleared. Naming an undeclared layer is a named error listing
+sampling (computed/`rw`) and `probe!(..)` updates (stateful)
+for the whole layer — disabling removes the
+expression-evaluation/update cost and leaves handle values
+stale/retained, not cleared. Naming an undeclared layer is a named error listing
 the registry. There is no layer tree in v1.
 
 **Testbench access** is a typed handle:
@@ -812,14 +823,17 @@ the registry. There is no layer tree in v1.
 FST/snapshot scope path + field name; a missing path or type
 mismatch is a named error listing the declared probes.
 `handle.sample()` returns the last sampled value (`None`
-before the first tick with the layer enabled). Obtaining or
+before the first tick with the layer enabled; a stateful
+probe always samples `Some(current)`). Obtaining or
 sampling a handle never disturbs scheduling.
 
 **SV policy is per layer at emission [Q8]**, never in the
 component: `EmitConfig::probe_layer(layer, policy)` /
 `DesignConfig::probe_layer`. `Strip` is the default — stripped
 probes emit nothing and the SV is identical to the same
-component without probes. `Ports` emits an observation output
+component without probes. A stateful probe always strips,
+whatever the layer policy — there is no SV storage to
+observe. `Ports` emits an observation output
 port `probe_<field>` driven combinationally by the computed
 expression over the settled field versions at the end of the
 ONCE comb. `Bind` emits the same signal as an internal wire
@@ -839,19 +853,25 @@ probe ports on a leaf module are left unconnected by the
 wrapper (observation is opt-in at the boundary that wants it).
 
 **Formal/FST/KDB.** Probes are excluded from the formal
-encoding — no state variable, no property leaf; referencing
-one in a body or property is a named refusal. `rw` force is
+transition system — no state variable; a computed probe
+additionally becomes a derived property leaf
+(probe-in-assertion), while `rw` and stateful probes get
+no leaf and referencing one in a body, contract, or
+property is a named refusal. `rw` force is
 likewise not modeled as a formal input: proofs are stated
-under no-force (named exclusion). Probe fields are not FST
+under no-force (named exclusion), and proofs do not cover
+stateful-probe update faults (the update strips). Probe
+fields are not FST
 signals: the design signals they compute from trace as
 themselves, and the probe value is observable via the handle;
 a forced value traces under its target's own FST signal name
 (`fetch.pc[63:0]`, slot valid/payload leaves), with no probe
 signal added. The design snapshot exports probes (path, layer,
-type, value leaves in §9.1 leaf layout, `rw` target path) and
+type, value leaves in §9.1 leaf layout, `rw` target path,
+stateful `state` marker) and
 the layer registry; the KDB listing names probe fields with
-their layer and `rw` target, while KDB signals remain exactly
-the FST signal set.
+their layer, `rw` target, or `state` marker, while KDB
+signals remain exactly the FST signal set.
 
 **Force/release [Q7].** An `rw` probe names one storage
 field instead of a computed expression:
@@ -906,6 +926,90 @@ at the tick boundary, outside the DAG and parallel batches.
 There is still no resolve direction (driving design data
 from a probe value in checked code) — the read ban above is
 exactly that exclusion; force is testbench-only.
+
+**Stateful probes (accumulators).** A computed probe cannot
+accumulate — perf/debug counters, peaks, and histograms need
+state that only observation owns. A stateful probe is that
+state, declared with a default instead of an expression:
+
+```rust
+#[probe(state, layer = "perf", default = 0)]
+pub cycles: ProbeState<u64>,
+#[probe(state, layer = "perf", default = 0)]
+pub peak: ProbeState<u64>,
+```
+
+`state` + `default` are both required and exclusive:
+`state` with `expr`/`rw`/`target`, and `default` without
+`state`, are named macro errors; the field type must be
+`ProbeState<T: Copy>` (a computed/`rw` probe spelled
+`ProbeState<T>`, or a stateful probe spelled `Probe<T>`,
+likewise refuses). The default is a pure expression checked
+like a state default. The value starts at the default, and a
+reset tick restores the default unconditionally — including
+while the layer is disabled: reinitialization restarts the
+accumulator, the toggle gates updates, not reset.
+
+Design code is **write-only**, through the `probe!` macro
+(the `ghost!` form, §12 Tier 2) at a schedule point —
+`#[callee]`, `#[once]`, or `#[commit]`, under the enclosing
+control flow:
+
+```rust
+probe!(self.cycles += 1);
+probe!(self.peak = self.peak.max(v));
+```
+
+Ops are `=`, `+=`, `-=`, `*=`; any other form or op is a
+named refusal, as is `probe!` in a pure helper, guard, or
+latency compute. The RHS is pure (interface/slot effects,
+macros, and assignments refuse by name, as in `ghost!`) and
+may read state/pending/next/plain fields as sink reads; it
+may spell the target field itself for the current value
+(the max form above), but reading a computed probe, another
+stateful probe, a ghost field, a caller, or a handle field
+in the RHS refuses by name. Any other touch of the field in
+checked code — read, write, method call, control read — is
+the probe read ban above, at every enforcement layer (macro
+field-class assertion, elaboration backstop, rustc driver;
+the driver's one exemption is the update expansion's own
+field projection, with accessor reads still rejecting).
+Updates charge no schedule/RAW/parallel touch: the
+accumulator is a sink, like a probe expression and ghost
+state, so it can never feed design logic or scheduling.
+Overflow follows the ordinary arithmetic semantics of the
+update op (the §1 overflow pinning applies to the RHS and
+the compound op alike; spell `wrapping_*`/`saturating_*`
+in the `=` form where wrap/saturate is intended).
+
+**Layer toggle skips updates whole.** With the layer
+disabled, a `probe!(..)` update does not execute and its
+RHS is not evaluated — disabling a perf layer removes the
+accumulation cost entirely, not just the sampling. The
+accumulated value is retained while disabled and updates
+resume from it on re-enable.
+
+**Testbench access** is the same handle plus borrow:
+`sim.probe::<T>("perf.cycles")` with `handle.is_state()`,
+`handle.sample()` always `Some(current)` (the accumulator
+exists before the first tick), or
+`handle_component.borrow().cycles.get()` (`.sample()` for
+the `Option` form). `force`/`release` on a stateful probe
+are named errors — it has no storage target; force the
+underlying storage through an `rw` probe instead.
+
+**Exclusions.** SV: always strip (above), `probe!(..)`
+statements strip with the field, and emission is
+byte-identical to the same component without the
+accumulator and its updates, under every layer policy.
+Formal: no state variable, no derived leaf, no obligation;
+updates strip and reading the accumulator in a body,
+contract, or property refuses by name — formal history is
+`#[ghost]` (§12), whose updates are encoded. FST/KDB: no
+signal; snapshot and KDB listing name it with the `state`
+marker (above). The frontend compiled-simulation emitter
+refuses `probe!(..)` by name rather than silently dropping
+accumulation; the CL simulator is the execution path.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 

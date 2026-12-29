@@ -201,6 +201,16 @@ struct Derived {
     // Tier 2 ghost updates: ghost!(self.<field> = ..) targets.
     // Not summary touches; recorded for the class assertion.
     ghost_updates: Vec<String>,
+    // Stateful probe updates: probe!(self.<field> += ..) targets.
+    // Not summary touches (sink, like ghost); recorded for the
+    // class assertion.
+    probe_updates: Vec<String>,
+    // Fields read inside a probe!(..) RHS (other than the
+    // update target itself, whose current value the RHS may
+    // spell): recorded for the class assertion that the RHS
+    // reads no probe/ghost/caller/handle field. The reads
+    // themselves charge no summary touch (sink).
+    probe_rhs_reads: Vec<String>,
     // `self.cfg_<field>()` const reads (§1 Const<T>): non-touching.
     const_reads: Vec<String>,
     field_writes: Vec<String>,
@@ -287,6 +297,7 @@ impl Derived {
                 .collect(),
             consume_before_set: slot(&self.consume_before_set),
             ghost_updates: self.ghost_updates.clone(),
+            probe_updates: self.probe_updates.clone(),
         }
     }
 
@@ -417,6 +428,10 @@ pub struct DerivedSummary {
     pub calls: Vec<SummaryCallSite>,
     pub consume_before_set: Vec<SummarySlotRef>,
     pub ghost_updates: Vec<String>,
+    /// Stateful probe update targets (`probe!(self.<field>
+    /// += ..)`): sink writes, no schedule touch; carried for
+    /// the frontend/differential like `ghost_updates`.
+    pub probe_updates: Vec<String>,
 }
 
 impl DerivedSummary {
@@ -847,8 +862,12 @@ pub struct ProbeRegistration {
     /// Force-apply point: end of ONCE for `#[next]`
     /// targets, after COMMIT before ONCE otherwise.
     pub apply_at_end: bool,
-    /// `Probe<T>` inner type tokens.
+    /// `Probe<T>` / `ProbeState<T>` inner type tokens.
     pub inner_ty: String,
+    /// Stateful accumulator probe (`#[probe(state, ..)]`):
+    /// no expr/target; `default` is the init/reset value.
+    pub state: bool,
+    pub default: Option<Expr>,
 }
 
 /// One reset / auto-commit / clear hook operation, in
@@ -856,7 +875,8 @@ pub struct ProbeRegistration {
 #[derive(Clone)]
 pub struct HookOp {
     /// `reset_default` / `reset_uninit_clear` /
-    /// `invalidate` / `ghost_default` (reset hook);
+    /// `invalidate` / `ghost_default` / `probe_state_default`
+    /// (reset hook);
     /// `auto_commit` (auto-commit hook, `paired` = state
     /// field); `clear_consumed` / `clear_next` (clear hook).
     pub op: String,
@@ -1086,9 +1106,11 @@ fn registration_of(comp: &CompStruct) -> syn::Result<ComponentRegistration> {
                 apply_at_end: target
                     .map(|t| t.kind == ProbeTargetKind::Next)
                     .unwrap_or(false),
-                inner_ty: inner_of(&f.ty, "Probe")
+                inner_ty: inner_of(&f.ty, if pa.state { "ProbeState" } else { "Probe" })
                     .map(|t| t.to_token_stream().to_string())
                     .unwrap_or_default(),
+                state: pa.state,
+                default: pa.default.clone(),
             });
         }
         let hook = |op: &str, paired: Option<String>, default: Option<Expr>| HookOp {
@@ -1119,6 +1141,17 @@ fn registration_of(comp: &CompStruct) -> syn::Result<ComponentRegistration> {
             }
             FieldClassKind::Ghost => {
                 reset.push(hook("ghost_default", None, f.default.clone()));
+            }
+            FieldClassKind::Probe => {
+                if let Some(pa) = &f.probe {
+                    if pa.state {
+                        reset.push(hook(
+                            "probe_state_default",
+                            None,
+                            pa.default.clone(),
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -1215,6 +1248,18 @@ enum TouchKind {
     /// #[ghost] field; every other touch kind on a ghost
     /// field is a compile error (ghost is formal-only).
     Ghost,
+    /// Stateful probe update `probe!(self.<field> += ..)`:
+    /// legal only on a `#[probe(state, ..)]` field (class
+    /// code 8); every other touch kind on such a field is a
+    /// compile error (write-only in design code).
+    ProbeUpdate,
+    /// A field read inside a `probe!(..)` RHS (other than the
+    /// target's own current value): legal only on
+    /// state/pending/next/plain fields — never a computed or
+    /// stateful probe, ghost, caller, or handle field, so an
+    /// accumulator update cannot launder an observation read
+    /// into design logic.
+    ProbeRhs,
 }
 
 impl TouchKind {
@@ -1225,6 +1270,8 @@ impl TouchKind {
             TouchKind::Call => "call",
             TouchKind::Const => "const",
             TouchKind::Ghost => "ghost",
+            TouchKind::ProbeUpdate => "probe_update",
+            TouchKind::ProbeRhs => "probe_rhs",
         }
     }
 }
@@ -1276,6 +1323,12 @@ impl Derived {
         }
         for f in &self.ghost_updates {
             push(f, TouchKind::Ghost);
+        }
+        for f in &self.probe_updates {
+            push(f, TouchKind::ProbeUpdate);
+        }
+        for f in &self.probe_rhs_reads {
+            push(f, TouchKind::ProbeRhs);
         }
         out
     }
@@ -1598,6 +1651,9 @@ const MACRO_WHITELIST: &[&str] = &[
     // Tier 2 ghost update: ghost!(self.<ghost-field> = expr);
     // the Deriver special-cases it (pure RHS, no touches).
     "ghost",
+    // Stateful probe update: probe!(self.<probe-state-field>
+    // += expr); the Deriver special-cases it likewise.
+    "probe",
     // loop_invariant!(pred): formal-only per-loop annotation;
     // predicate walked for purity, records no touches.
     "loop_invariant",
@@ -1615,6 +1671,24 @@ fn check_macro(mac: &syn::Macro) -> Result<Vec<Expr>, Error> {
         .iter()
         .map(|s| s.ident.to_string())
         .collect();
+    // ghost!/probe! updates live at named schedule points in
+    // #[callee]/#[once]/#[commit] bodies, where the Deriver
+    // intercepts them before this check; anywhere check_macro
+    // is reached directly (a #[cl_pure] helper) they have no
+    // schedule point and refuse by name.
+    if segs.len() == 1 && (segs[0] == "ghost" || segs[0] == "probe") {
+        return Err(Error::new_spanned(
+            mac,
+            format!(
+                "{}!(..) update in a #[cl_pure] helper has no schedule point; \
+                 {} updates belong in #[callee]/#[once]/#[commit] bodies \
+                 ({} state, spec §1)",
+                segs[0],
+                segs[0],
+                if segs[0] == "ghost" { "Tier 2 ghost" } else { "stateful probe" }
+            ),
+        ));
+    }
     if segs.len() != 1 || !MACRO_WHITELIST.contains(&segs[0].as_str()) {
         return Err(Error::new_spanned(
             mac,
@@ -1888,18 +1962,31 @@ impl Deriver {
             .push((field.to_string(), elem, op, top, order));
     }
 
-    /// Tier 2 ghost update (also compound-assign forms):
-    /// (also //): the only model-code write to a
-    /// #[ghost] field. The RHS is walked for purity errors but
-    /// records no summary touches (ghost is a sink, like a
-    /// probe expression); interface/slot effects in the RHS
-    /// refuse by name.
-    fn walk_ghost_macro(&mut self, mac: &syn::Macro) {
+    /// Sink update macro (also compound-assign forms): Tier 2
+    /// `ghost!(self.<ghost-field> = <expr>)` and stateful probe
+    /// `probe!(self.<probe-state-field> += <expr>)` — the only
+    /// model-code write to a #[ghost] / #[probe(state, ..)]
+    /// field. The RHS is walked for purity errors but records
+    /// no summary touches (both are sinks, like a probe
+    /// expression); interface/slot effects in the RHS refuse
+    /// by name. A probe RHS may spell the target field itself
+    /// (its current accumulated value, rewritten by the
+    /// `probe!` expansion); every other field it reads is
+    /// recorded in `probe_rhs_reads` for the class assertion
+    /// banning probe/ghost/caller/handle reads there.
+    fn walk_sink_macro(&mut self, mac: &syn::Macro, probe: bool) {
+        let (name, what) = if probe {
+            ("probe", "stateful probe")
+        } else {
+            ("ghost", "Tier 2 ghost state")
+        };
         let expr: Expr = match syn::parse2(mac.tokens.clone()) {
             Ok(e) => e,
             Err(e) => {
-                self.errors
-                    .push(Error::new_spanned(mac, format!("ghost! argument parse: {e}")));
+                self.errors.push(Error::new_spanned(
+                    mac,
+                    format!("{name}! argument parse: {e}"),
+                ));
                 return;
             }
         };
@@ -1918,7 +2005,10 @@ impl Deriver {
             _ => {
                 self.errors.push(Error::new_spanned(
                     mac,
-                    "ghost! form is ghost!(self.<ghost-field> = <expr>) (also +=/-=/*=): a single whole-field assignment (Tier 2 ghost state)",
+                    format!(
+                        "{name}! form is {name}!(self.<{name}-field> = <expr>) \
+                         (also +=/-=/*=): a single whole-field assignment ({what})"
+                    ),
                 ));
                 return;
             }
@@ -1931,7 +2021,11 @@ impl Deriver {
                 _ => {
                     self.errors.push(Error::new_spanned(
                         mac,
-                        "ghost! target must be a whole ghost field self.<field> (element/field-of-field ghost updates are outside the Tier 2 surface; named refusal)",
+                        format!(
+                            "{name}! target must be a whole {name} field self.<field> \
+                             (element/field-of-field {name} updates are outside the \
+                             {what} surface; named refusal)"
+                        ),
                     ));
                     return;
                 }
@@ -1939,13 +2033,20 @@ impl Deriver {
             _ => {
                 self.errors.push(Error::new_spanned(
                     mac,
-                    "ghost! target must be a whole ghost field self.<field> (named refusal)",
+                    format!(
+                        "{name}! target must be a whole {name} field self.<field> \
+                         (named refusal)"
+                    ),
                 ));
                 return;
             }
         };
-        Derived::push_unique(&mut self.d.ghost_updates, field);
-        fn scan_effects(e: &Expr, errors: &mut Vec<Error>) {
+        if probe {
+            Derived::push_unique(&mut self.d.probe_updates, field.clone());
+        } else {
+            Derived::push_unique(&mut self.d.ghost_updates, field.clone());
+        }
+        fn scan_effects(e: &Expr, name: &str, what: &str, errors: &mut Vec<Error>) {
             match e {
                 Expr::MethodCall(c) => {
                     let m = c.method.to_string();
@@ -1958,43 +2059,49 @@ impl Deriver {
                         errors.push(Error::new_spanned(
                             e,
                             format!(
-                                "ghost! RHS calls `{m}`: ghost updates are pure history writes; interface/slot effects belong in the action body (Tier 2 ghost state)"
+                                "{name}! RHS calls `{m}`: {name} updates are pure \
+                                 sink writes; interface/slot effects belong in the \
+                                 action body ({what})"
                             ),
                         ));
                     }
-                    scan_effects(&c.receiver, errors);
+                    scan_effects(&c.receiver, name, what, errors);
                     for a in &c.args {
-                        scan_effects(a, errors);
+                        scan_effects(a, name, what, errors);
                     }
                 }
                 Expr::Assign(_) => errors.push(Error::new_spanned(
                     e,
-                    "assignment inside ghost! RHS: ghost updates are pure history writes (Tier 2 ghost state)",
+                    format!(
+                        "assignment inside {name}! RHS: {name} updates are pure \
+                         sink writes ({what})"
+                    ),
                 )),
                 Expr::Binary(b) => {
-                    scan_effects(&b.left, errors);
-                    scan_effects(&b.right, errors);
+                    scan_effects(&b.left, name, what, errors);
+                    scan_effects(&b.right, name, what, errors);
                 }
-                Expr::Unary(u) => scan_effects(&u.expr, errors),
-                Expr::Paren(p) => scan_effects(&p.expr, errors),
-                Expr::Group(g) => scan_effects(&g.expr, errors),
-                Expr::Cast(c) => scan_effects(&c.expr, errors),
-                Expr::Field(f) => scan_effects(&f.base, errors),
+                Expr::Unary(u) => scan_effects(&u.expr, name, what, errors),
+                Expr::Paren(p) => scan_effects(&p.expr, name, what, errors),
+                Expr::Group(g) => scan_effects(&g.expr, name, what, errors),
+                Expr::Cast(c) => scan_effects(&c.expr, name, what, errors),
+                Expr::Field(f) => scan_effects(&f.base, name, what, errors),
                 Expr::Index(ix) => {
-                    scan_effects(&ix.expr, errors);
-                    scan_effects(&ix.index, errors);
+                    scan_effects(&ix.expr, name, what, errors);
+                    scan_effects(&ix.index, name, what, errors);
                 }
                 Expr::Call(c) => {
-                    scan_effects(&c.func, errors);
+                    scan_effects(&c.func, name, what, errors);
                     for a in &c.args {
-                        scan_effects(a, errors);
+                        scan_effects(a, name, what, errors);
                     }
                 }
-                Expr::If(i) => scan_effects(&i.cond, errors),
+                Expr::If(i) => scan_effects(&i.cond, name, what, errors),
                 Expr::Macro(m) => errors.push(Error::new_spanned(
                     e,
                     format!(
-                        "macro inside ghost! RHS is outside the Tier 2 ghost surface (named refusal): {}",
+                        "macro inside {name}! RHS is outside the {what} surface \
+                         (named refusal): {}",
                         m.mac
                             .path
                             .segments
@@ -2006,9 +2113,9 @@ impl Deriver {
                 _ => {}
             }
         }
-        scan_effects(rhs, &mut self.errors);
+        scan_effects(rhs, name, what, &mut self.errors);
         // Walk RHS for checked-code errors, then discard every
-        // touch it recorded (ghost reads charge no schedule).
+        // touch it recorded (sink reads charge no schedule).
         // descriptor_refs stay: a pure-helper call in the RHS
         // must still reference its summary descriptor.
         let lens = (
@@ -2035,6 +2142,48 @@ impl Deriver {
             self.d.order,
         );
         self.walk_expr(rhs, false);
+        if probe {
+            // Every field the RHS touched, other than the
+            // target itself, must pass the probe-RHS class
+            // assertion (no probe/ghost/caller/handle reads).
+            let mut rhs_fields: Vec<String> = Vec::new();
+            let mut collect = |f: &str| {
+                if f != field && !rhs_fields.iter().any(|x| x == f) {
+                    rhs_fields.push(f.to_string());
+                }
+            };
+            for (f, _) in self.d.valid_tests[lens.0..]
+                .iter()
+                .chain(&self.d.peeks[lens.1..])
+                .chain(&self.d.consumed_tests[lens.2..])
+                .chain(&self.d.control_tests[lens.3..])
+                .chain(&self.d.set_writes[lens.6..])
+                .chain(&self.d.consume_writes[lens.7..])
+                .chain(&self.d.payload_writes[lens.8..])
+                .chain(&self.d.takes[lens.9..])
+                .chain(&self.d.gets[lens.10..])
+                .chain(&self.d.consume_before_set[lens.18..])
+            {
+                collect(f);
+            }
+            for f in self.d.field_reads[lens.11..]
+                .iter()
+                .chain(&self.d.field_writes[lens.13..])
+                .chain(&self.d.helper_mut[lens.14..])
+                .chain(&self.d.helper_ref[lens.15..])
+            {
+                collect(f);
+            }
+            for (f, _, _) in &self.d.calls[lens.16..] {
+                collect(f);
+            }
+            for (f, _, _) in &self.d.helper_calls[lens.17..] {
+                collect(f);
+            }
+            for f in rhs_fields {
+                Derived::push_unique(&mut self.d.probe_rhs_reads, f);
+            }
+        }
         self.d.valid_tests.truncate(lens.0);
         self.d.peeks.truncate(lens.1);
         self.d.consumed_tests.truncate(lens.2);
@@ -2093,7 +2242,11 @@ impl Deriver {
             .map(|seg| seg.ident.to_string())
             .unwrap_or_default();
         if mac_name == "ghost" {
-            self.walk_ghost_macro(mac);
+            self.walk_sink_macro(mac, false);
+            return;
+        }
+        if mac_name == "probe" {
+            self.walk_sink_macro(mac, true);
             return;
         }
         match check_macro(mac) {
@@ -2733,17 +2886,22 @@ struct CompField {
     probe: Option<ProbeAttr>,
 }
 
-/// Parsed `#[probe(...)]` attribute: flat layer name plus either
-/// a computed `expr` (read probe, Q6) or `rw` + storage `target`
-/// (force/release, Q7). Exactly one of expr/target, and target
-/// requires rw -- a computed expression is not invertible, so
-/// force is only defined on a direct storage field.
+/// Parsed `#[probe(...)]` attribute: flat layer name plus one
+/// of a computed `expr` (read probe, Q6), `rw` + storage
+/// `target` (force/release, Q7), or `state` + `default`
+/// (stateful accumulator probe, `ProbeState<T>` written only
+/// through `probe!(..)`). Target requires rw -- a computed
+/// expression is not invertible, so force is only defined on
+/// a direct storage field; state is its own form, with no
+/// expression to sample and no storage target to force.
 #[derive(Clone)]
 pub struct ProbeAttr {
     pub layer: String,
     pub expr: Option<Expr>,
     pub rw: bool,
     pub target: Option<Expr>,
+    pub state: bool,
+    pub default: Option<Expr>,
 }
 
 pub struct CompStruct {
@@ -2845,6 +3003,8 @@ impl Parse for CompStruct {
                         let mut expr: Option<Expr> = None;
                         let mut rw = false;
                         let mut target: Option<Expr> = None;
+                        let mut state = false;
+                        let mut probe_default: Option<Expr> = None;
                         for (key, value) in parse_attr_args(&attr)? {
                             match key.to_string().as_str() {
                                 "layer" => {
@@ -2891,11 +3051,28 @@ impl Parse for CompStruct {
                                     }
                                     rw = true;
                                 }
+                                "state" => {
+                                    if value.is_some() {
+                                        return Err(Error::new_spanned(
+                                            &key,
+                                            "state is a bare flag: #[probe(state, layer = \"...\", default = expr)] (stateful probe, spec §1)",
+                                        ));
+                                    }
+                                    state = true;
+                                }
+                                "default" => {
+                                    probe_default = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &key,
+                                            "default requires an expression: #[probe(state, layer = \"...\", default = expr)] is the accumulator init/reset value (stateful probe, spec §1)",
+                                        )
+                                    })?);
+                                }
                                 other => {
                                     return Err(Error::new_spanned(
                                         &key,
                                         format!(
-                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ..., or rw + target = self.<field>)"
+                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ..., or rw + target = self.<field>, or state + default = expr)"
                                         ),
                                     ));
                                 }
@@ -2919,6 +3096,24 @@ impl Parse for CompStruct {
                                 ),
                             ));
                         }
+                        if state && rw {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(state, ...)] cannot combine with rw: a stateful accumulator is written by design code through probe!(..) and has no storage target to force (stateful probe, spec §1)",
+                            ));
+                        }
+                        if state && expr.is_some() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(state, ...)] takes default = expr, not expr = ...: a stateful accumulator has no computed expression; design code updates it through probe!(self.<field> += ...) (stateful probe, spec §1)",
+                            ));
+                        }
+                        if state && target.is_some() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(state, ...)] takes no target: the accumulator field itself is the storage, written only through probe!(..) (stateful probe, spec §1)",
+                            ));
+                        }
                         if rw && expr.is_some() {
                             return Err(Error::new(
                                 f_name.span(),
@@ -2937,13 +3132,32 @@ impl Parse for CompStruct {
                                 "#[probe(rw, ...)] requires target = self.<field>: the storage field force writes (probe force/release, spec probe Q7)",
                             ));
                         }
-                        if !rw && expr.is_none() {
+                        if state && probe_default.is_none() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(state, ...)] requires default = expr: the accumulator init/reset value (stateful probe, spec §1)",
+                            ));
+                        }
+                        if !state && probe_default.is_some() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe] default = ... requires the state flag: #[probe(state, layer = \"...\", default = expr)] (stateful probe, spec §1); computed/rw probes carry no default",
+                            ));
+                        }
+                        if !rw && !state && expr.is_none() {
                             return Err(Error::new(
                                 f_name.span(),
                                 "#[probe] requires expr = ... (computed probe, spec §1 Q6): the expression is evaluated end-of-tick against the settled component",
                             ));
                         }
-                        probe = Some(ProbeAttr { layer, expr, rw, target });
+                        probe = Some(ProbeAttr {
+                            layer,
+                            expr,
+                            rw,
+                            target,
+                            state,
+                            default: probe_default,
+                        });
                     }
                     Some("ghost") => {
                         class = FieldClassKind::Ghost;
@@ -2989,11 +3203,20 @@ impl Parse for CompStruct {
                     _ => kept_attrs.push(attr),
                 }
             }
-            if probe.is_some() && inner_of(&ty, "Probe").is_none() {
-                return Err(Error::new(
-                    f_name.span(),
-                    "#[probe] field must have type Probe<T> (spec §1 probe layers): Probe<T> is not T, carries no arithmetic, and is sampled end-of-tick into a typed ProbeHandle<T>",
-                ));
+            if let Some(pa) = &probe {
+                if pa.state {
+                    if inner_of(&ty, "ProbeState").is_none() {
+                        return Err(Error::new(
+                            f_name.span(),
+                            "#[probe(state, ...)] field must have type ProbeState<T> (stateful probe, spec §1): ProbeState<T> is not T, carries no arithmetic, is written only through probe!(..), and is read from testbench code via ProbeHandle<T> or borrow()",
+                        ));
+                    }
+                } else if inner_of(&ty, "Probe").is_none() {
+                    return Err(Error::new(
+                        f_name.span(),
+                        "#[probe] field must have type Probe<T> (spec §1 probe layers): Probe<T> is not T, carries no arithmetic, and is sampled end-of-tick into a typed ProbeHandle<T>",
+                    ));
+                }
             }
             if class == FieldClassKind::Ghost {
                 let ty_text = ty.to_token_stream().to_string();
@@ -3472,9 +3695,10 @@ impl SynthWalker<'_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
-        if name == "ghost" {
-            // Tier 2 ghost updates are excluded from SV
-            // emission; the synth subset scan does not see them.
+        if name == "ghost" || name == "probe" {
+            // Tier 2 ghost / stateful probe updates are
+            // excluded from SV emission; the synth subset scan
+            // does not see them.
             return;
         }
         if name == "assert" || name == "debug_assert" {
@@ -4352,6 +4576,21 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ));
             }
         }
+        if let Some(d) = f.probe.as_ref().and_then(|pa| pa.default.as_ref()) {
+            if let Some(e) = check_default_expr(d) {
+                return Err(e);
+            }
+            if let Some(b) = banned_type_in(&d.to_token_stream()) {
+                return Err(Error::new_spanned(
+                    &f.name,
+                    format!(
+                        "purity (§2): interior-mutability type `{b}` in default of \
+                         stateful probe field `{}`",
+                        f.name
+                    ),
+                ));
+            }
+        }
     }
 
     // Validate defaults.
@@ -4383,7 +4622,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 if f.default.is_some() || f.uninit {
                     return Err(Error::new_spanned(
                         &f.name,
-                        "only #[state]/#[ghost] fields carry defaults (§1); #[probe] fields carry layer + expr in the attribute",
+                        "only #[state]/#[ghost] fields carry defaults (§1); #[probe] fields carry layer + expr/target in the attribute, and a stateful probe its default as #[probe(state, layer = \"...\", default = expr)]",
                     ));
                 }
             }
@@ -4402,7 +4641,11 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             // the crate is compiled with `--cfg ratchet_driver`, in
             // which case the rustc driver identifies components and
             // field classes by these tool attributes after expansion.
-            let class_name = field_class_name(f.class);
+            let class_name = if f.probe.as_ref().is_some_and(|pa| pa.state) {
+                "probe_state"
+            } else {
+                field_class_name(f.class)
+            };
             let marker = format_ident!("field_{}", class_name);
             quote!(
                 #(#f_attrs)*
@@ -4486,7 +4729,13 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let n = &f.name;
                 quote!(#n)
             }
-            FieldClassKind::Probe => quote!(::ratchet::Probe::__cl_new()),
+            FieldClassKind::Probe => match &f.probe {
+                Some(pa) if pa.state => {
+                    let d = pa.default.as_ref().expect("state probe default checked");
+                    quote!(::ratchet::ProbeState::__cl_new(#d))
+                }
+                _ => quote!(::ratchet::Probe::__cl_new()),
+            },
             FieldClassKind::Ghost => {
                 let d = f.default.as_ref().unwrap();
                 quote!(#d)
@@ -4546,6 +4795,18 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 // restarts at the declared init value.
                 let d = f.default.as_ref().unwrap();
                 reset_stmts.push(quote!(self.#n = #d;));
+            }
+            FieldClassKind::Probe => {
+                // Stateful probe resets with the design: the
+                // accumulator restarts at its declared default,
+                // unconditionally (a disabled layer skips
+                // updates, not reinitialization).
+                if let Some(pa) = &f.probe {
+                    if pa.state {
+                        let d = pa.default.as_ref().expect("state probe default");
+                        reset_stmts.push(quote!(self.#n.__cl_reset_to(#d);));
+                    }
+                }
             }
             _ => {}
         }
@@ -4652,6 +4913,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 }
                 None => quote!(::std::option::Option::None),
             };
+            let probe_state = f.probe.as_ref().is_some_and(|pa| pa.state);
             let fty = &f.ty;
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
             quote!({
@@ -4668,6 +4930,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     layout: { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#fty>::new().__cl_layout() },
                     probe_layer: #probe_layer,
                     probe_target: #probe_target,
+                    probe_state: #probe_state,
                 }
             })
         })
@@ -4725,7 +4988,11 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     // An rw probe (Q7) evaluates its storage target as
     // Option<T> (None while a slot/next is invalid or Poison is
     // uninit) and registers an apply closure writing the held
-    // force value into the target.
+    // force value into the target. A stateful probe registers
+    // no evaluator and no sampling closure: the accumulator
+    // value is maintained by probe!(..) updates, and its
+    // field layer cell is shared with the registry so
+    // Sim::set_layer gates those updates.
     let trace_bound_probe = trace_bound_params(&comp.generics);
     let mut probe_regs: Vec<TokenStream2> = Vec::new();
     let mut probe_methods: Vec<TokenStream2> = Vec::new();
@@ -4734,6 +5001,45 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         let layer = &pa.layer;
         let n = &f.name;
         let fname = f.name.to_string();
+        if pa.state {
+            let inner =
+                inner_of(&f.ty, "ProbeState").expect("probe type checked at parse");
+            let path = quote!(path);
+            let out = quote!(out);
+            let describe = describe_dispatch(&inner, &trace_bound_probe, &path, &out);
+            probe_regs.push(quote!({
+                let rc_cell = rc.clone();
+                let rc_layer = rc.clone();
+                reg.probe(
+                    comp,
+                    #fname,
+                    #layer,
+                    ::std::rc::Rc::new(|| {}),
+                    rc_cell.borrow().#n.__cl_cell()
+                        as ::std::rc::Rc<dyn ::std::any::Any>,
+                    ::std::any::type_name::<#inner>().to_string(),
+                    ::std::rc::Rc::new(
+                        move |path: &mut ::std::vec::Vec<::std::string::String>,
+                              out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                            #describe
+                        },
+                    ),
+                    ::std::option::Option::None,
+                    ::std::option::Option::None,
+                    false,
+                    ::std::rc::Rc::new(::std::cell::Cell::new(
+                        ::std::option::Option::<#inner>::None,
+                    )) as ::std::rc::Rc<dyn ::std::any::Any>,
+                    ::std::rc::Rc::new(|| false),
+                    ::std::rc::Rc::new(|| {}),
+                    true,
+                    ::std::option::Option::Some(
+                        rc_layer.borrow().#n.__cl_layer_cell(),
+                    ),
+                );
+            }));
+            continue;
+        }
         let inner = inner_of(&f.ty, "Probe").expect("probe type checked at parse");
         let eval_name = format_ident!("__cl_probe_{}", fname.trim_start_matches("r#"));
         let target = probe_targets.get(&fname);
@@ -4848,6 +5154,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ::std::rc::Rc::new(move || {
                     rc_clear.borrow().#n.__cl_forced_cell().set(None)
                 }),
+                false,
+                ::std::option::Option::None,
             );
         }));
     }
@@ -4865,7 +5173,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     // 2 next, 3 caller, 4 plain own field, 5 plain field whose type
     // spells a subcomponent handle / method reference (directly, in
     // a container, or nested in a spelled generic argument),
-    // 6 probe field. Action
+    // 6 probe field, 7 ghost field, 8 stateful probe field. Action
     // touches assert against these at compile time; alias-hidden and
     // plain-struct-nested handles are the driver/elaboration
     // backstops' resolved-type checks.
@@ -4885,7 +5193,13 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         5
                     }
                 }
-                FieldClassKind::Probe => 6,
+                FieldClassKind::Probe => {
+                    if f.probe.as_ref().is_some_and(|pa| pa.state) {
+                        8
+                    } else {
+                        6
+                    }
+                }
                 FieldClassKind::Ghost => 7,
             };
             let cname = format_ident!(
@@ -5494,6 +5808,7 @@ pub fn expand_impl_with(
                 || !derived.helper_mut.is_empty()
                 || derived.has_slot_ops()
                 || !derived.ghost_updates.is_empty()
+                || !derived.probe_updates.is_empty()
             {
                 errors.push(Error::new_spanned(
                     &m.sig,
@@ -5503,14 +5818,23 @@ pub fn expand_impl_with(
                 ));
             }
         }
-        // Tier 2 ghost updates live at named schedule points:
-        // callee/once/commit bodies only, never a guard (a
-        // pure test) or a pure helper (no schedule point).
+        // Tier 2 ghost / stateful probe updates live at named
+        // schedule points: callee/once/commit bodies only,
+        // never a guard (a pure test) or a pure helper (no
+        // schedule point).
         if kind == MethodKind::Pure && !derived.ghost_updates.is_empty() {
             errors.push(Error::new_spanned(
                 &m.sig,
                 format!(
                     "Tier 2 ghost state: ghost!(..) in pure method `{mname_str}` has no schedule point; ghost updates belong in #[callee]/#[once]/#[commit] bodies"
+                ),
+            ));
+        }
+        if kind == MethodKind::Pure && !derived.probe_updates.is_empty() {
+            errors.push(Error::new_spanned(
+                &m.sig,
+                format!(
+                    "stateful probe: probe!(..) in pure method `{mname_str}` has no schedule point; probe updates belong in #[callee]/#[once]/#[commit] bodies"
                 ),
             ));
         }
@@ -5520,6 +5844,14 @@ pub fn expand_impl_with(
                     &m.sig,
                     format!(
                         "Tier 2 ghost state: ghost!(..) in guard of `{mname_str}`; a guard is a pure test and has no schedule point for a ghost update"
+                    ),
+                ));
+            }
+            if !g.probe_updates.is_empty() {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "stateful probe: probe!(..) in guard of `{mname_str}`; a guard is a pure test and has no schedule point for a probe update"
                     ),
                 ));
             }
@@ -5605,7 +5937,7 @@ pub fn expand_impl_with(
             );
             let (cond, msg) = match touch {
                 TouchKind::Touch => (
-                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6 && Self::#class_const != 7),
+                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6 && Self::#class_const != 7 && Self::#class_const != 8),
                     format!(
                         "interface-only access (§3): `{mname_str}` touches field \
                          `{field}` directly in an action body, but `{field}` is a \
@@ -5614,18 +5946,20 @@ pub fn expand_impl_with(
                          interface (call/try_call/rdy) — for observability add a \
                          query #[callee] on the child and call it through a caller \
                          field, or read the child from testbench code via borrow(); \
-                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample(); a #[ghost]                          field (Tier 2 ghost state) likewise may not be read or                          written in model code outside ghost!(..) — ghost state                          is formal-only history, readable in contracts/                          invariants/sva! and the test harness"
+                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample(); a #[ghost]                          field (Tier 2 ghost state) likewise may not be read or                          written in model code outside ghost!(..) — ghost state                          is formal-only history, readable in contracts/                          invariants/sva! and the test harness; a                          stateful probe (#[probe(state, ...)]) accumulator field likewise                          may not be read in checked code — it is                          write-only through probe!(self.{field} += ..)                          and read from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample() or                          borrow()"
                     ),
                 ),
                 TouchKind::Control => (
-                    quote!(Self::#class_const != 5),
+                    quote!(Self::#class_const != 5 && Self::#class_const != 6 && Self::#class_const != 7 && Self::#class_const != 8),
                     format!(
                         "interface-only access (§3): `{mname_str}` reads the shape \
                          of handle container field `{field}` in an action body; \
                          indexing or measuring a subcomponent handle array is \
                          direct access — keep the count in config, reach children \
                          through #[caller] interfaces (call/try_call/rdy), and use \
-                         a query #[callee] for observability"
+                         a query #[callee] for observability; a probe/ghost/ \
+                         stateful-probe field likewise has no shape readable \
+                         in checked code (observation/formal-only state)"
                     ),
                 ),
                 TouchKind::Const => (
@@ -5647,6 +5981,29 @@ pub fn expand_impl_with(
                          #[ghost] field; ghost!(..) writes ghost fields only \
                          (declare #[ghost(default = ..)] or write the field \
                          directly if it is design state)"
+                    ),
+                ),
+                TouchKind::ProbeUpdate => (
+                    quote!(Self::#class_const == 8),
+                    format!(
+                        "stateful probe: `{mname_str}` probe-updates field \
+                         `{field}` with probe!(..), but `{field}` is not a \
+                         #[probe(state, ...)] field; probe!(..) writes \
+                         stateful probe accumulators only (declare \
+                         #[probe(state, layer = \"...\", default = ..)] \
+                         ProbeState<T>, or write the field directly if it \
+                         is design state)"
+                    ),
+                ),
+                TouchKind::ProbeRhs => (
+                    quote!(Self::#class_const != 3 && Self::#class_const != 5 && Self::#class_const != 6 && Self::#class_const != 7 && Self::#class_const != 8),
+                    format!(
+                        "stateful probe: `{mname_str}` reads field `{field}` \
+                         inside a probe!(..) RHS, but `{field}` is a probe, \
+                         ghost, caller, or handle field; an accumulator \
+                         update reads design state/config and its own \
+                         target's current value only — observation never \
+                         feeds design logic, not even another accumulator"
                     ),
                 ),
                 TouchKind::Call => (
@@ -7972,6 +8329,214 @@ mod tests {
         .expect("bad spec return must fail")
         .to_string();
         assert!(msg.contains("value spec"), "{msg}");
+    }
+
+    #[test]
+    fn stateful_probe_parse_update_and_read_ban() {
+        // Stateful probe: ProbeState<T> storage, class code 8,
+        // driver marker field_probe_state, reset hook.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub pc: u64,
+                #[probe(state, layer = "perf", default = 0)]
+                pub cycles: ProbeState<u64>,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("stateful probe expansion ok")
+            .to_string();
+        assert!(out.contains("field_probe_state"), "{out}");
+        assert!(out.contains("__CL_FIELD_CLASS_cycles : u8 = 8"), "{out}");
+        assert!(out.contains("ProbeState"), "{out}");
+        assert!(out.contains("__cl_reset_to"), "{out}");
+        assert!(out.contains("probe_state : true"), "{out}");
+
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[probe(state, layer = "perf")]
+                        pub cycles: ProbeState<u64>,
+                    }
+                ),
+                "requires default",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(state, layer = "perf", default = 0, expr = self.pc)]
+                        pub cycles: ProbeState<u64>,
+                    }
+                ),
+                "stateful probe",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(state, rw, layer = "perf", default = 0, target = self.pc)]
+                        pub cycles: ProbeState<u64>,
+                    }
+                ),
+                "stateful probe",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[probe(layer = "perf", default = 0)]
+                        pub cycles: ProbeState<u64>,
+                    }
+                ),
+                "state flag",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[probe(state, layer = "perf", default = 0)]
+                        pub cycles: Probe<u64>,
+                    }
+                ),
+                "ProbeState<T>",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "perf", expr = self.pc)]
+                        pub cycles: ProbeState<u64>,
+                    }
+                ),
+                "Probe<T>",
+            ),
+        ] {
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+
+        // probe! in a callee: class assertion requires class
+        // 8, summary carries no field touch for the
+        // accumulator (sink, like ghost!).
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn bump(&mut self) {
+                        probe!(self.cycles += 1);
+                    }
+                }
+            ),
+        )
+        .expect("probe update expansion ok")
+        .to_string();
+        assert!(out.contains("__CL_IFC_bump_cycles_probe_update"), "{out}");
+        assert!(out.contains("== 8"), "{out}");
+
+        // Plain read of the accumulator: const assertion bans
+        // class 8 (write-only in design code).
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn peek(&mut self) -> u64 {
+                        self.cycles.get()
+                    }
+                }
+            ),
+        )
+        .expect("read expansion ok (const assertion fires)")
+        .to_string();
+        assert!(out.contains("!= 8"), "{out}");
+        assert!(out.contains("stateful probe"), "{out}");
+
+        // RHS reading a computed probe / another accumulator /
+        // ghost: probe_rhs assertion over that field.
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn step(&mut self) {
+                        probe!(self.cycles += self.pc_probe);
+                    }
+                }
+            ),
+        )
+        .expect("rhs expansion ok (const assertion fires)")
+        .to_string();
+        assert!(out.contains("__CL_IFC_step_pc_probe_probe_rhs"), "{out}");
+
+        // probe! in a pure method / guard: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    pub fn helper(&mut self) {
+                        probe!(self.cycles += 1);
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("pure probe must fail")
+        .to_string();
+        assert!(msg.contains("pure method"), "{msg}");
+        assert!(msg.contains("probe!"), "{msg}");
+
+        // Slot effect inside probe! RHS: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn bump(&mut self) {
+                        probe!(self.cycles = self.req.consume());
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("probe RHS effect must fail")
+        .to_string();
+        assert!(msg.contains("probe! RHS calls"), "{msg}");
+
+        // Macro expansion: layer gate wraps the update, and a
+        // self-read of the target rewrites to the current
+        // value (max accumulation form).
+        let out = expand_probe_macro(quote!(self.peak = self.peak.max(v)))
+            .expect("probe macro ok")
+            .to_string();
+        assert!(out.contains("__cl_probe_layer_on"), "{out}");
+        assert!(out.contains("__cl_probe_set"), "{out}");
+        assert!(out.contains("__cl_probe_current"), "{out}");
+        let out = expand_probe_macro(quote!(self.cycles += 1))
+            .expect("probe macro ok")
+            .to_string();
+        assert!(out.contains("__cl_probe_add"), "{out}");
+        // Bad form / op: named refusal.
+        let msg = expand_probe_macro(quote!(self.cycles))
+            .err()
+            .expect("bare probe must fail")
+            .to_string();
+        assert!(msg.contains("probe! form"), "{msg}");
+        let msg = expand_probe_macro(quote!(self.cycles /= 2))
+            .err()
+            .expect("div-assign probe must fail")
+            .to_string();
+        assert!(msg.contains("probe!"), "{msg}");
     }
 
     #[test]
@@ -10955,6 +11520,109 @@ pub fn expand_pure_item(item: TokenStream2) -> syn::Result<TokenStream2> {
              function is macro-visible (§2)",
         ))
     }
+}
+
+/// Expand a stateful probe update
+/// `probe!(self.<field> = <expr>)` (also `+=`/`-=`/`*=`): the
+/// only design-code write to a `#[probe(state, ..)]`
+/// `ProbeState<T>` field. Expands to a layer-gated hidden
+/// update call — a disabled layer skips the update without
+/// evaluating the RHS — and rewrites a bare `self.<field>`
+/// spelling inside the RHS to the accumulator's current value
+/// (`probe!(self.peak = self.peak.max(v))`), the one
+/// design-code read of a stateful probe. The derive expander
+/// validates the form inside `#[cl_impl]` (target class, pure
+/// RHS, no schedule touches); SV/formal emission strip the
+/// statement from source text.
+pub fn expand_probe_macro(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let expr: Expr = syn::parse2(input)?;
+    let (lhs, rhs, method) = match &expr {
+        Expr::Assign(a) => (&a.left, &a.right, "__cl_probe_set"),
+        Expr::Binary(b) => {
+            let method = match b.op {
+                syn::BinOp::AddAssign(_) => "__cl_probe_add",
+                syn::BinOp::SubAssign(_) => "__cl_probe_sub",
+                syn::BinOp::MulAssign(_) => "__cl_probe_mul",
+                _ => {
+                    return Err(Error::new_spanned(
+                        &expr,
+                        "probe! form is probe!(self.<probe-state-field> = <expr>) \
+                         (also +=/-=/*=): a single whole-field assignment \
+                         (stateful probe, spec §1)",
+                    ))
+                }
+            };
+            (&b.left, &b.right, method)
+        }
+        _ => {
+            return Err(Error::new_spanned(
+                &expr,
+                "probe! form is probe!(self.<probe-state-field> = <expr>) \
+                 (also +=/-=/*=): a single whole-field assignment \
+                 (stateful probe, spec §1)",
+            ))
+        }
+    };
+    let field = match &**lhs {
+        Expr::Field(f) => match (&*f.base, &f.member) {
+            (Expr::Path(p), syn::Member::Named(id)) if p.path.is_ident("self") => {
+                id.clone()
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    lhs,
+                    "probe! target must be a whole stateful probe field \
+                     self.<field> (element/field-of-field probe updates are \
+                     outside the stateful probe surface; named refusal)",
+                ))
+            }
+        },
+        _ => {
+            return Err(Error::new_spanned(
+                lhs,
+                "probe! target must be a whole stateful probe field \
+                 self.<field> (named refusal)",
+            ))
+        }
+    };
+    // Rewrite `self.<field>` in the RHS to the current value.
+    fn rewrite_current(ts: TokenStream2, field: &str) -> TokenStream2 {
+        let toks: Vec<proc_macro2::TokenTree> = ts.into_iter().collect();
+        let mut out = TokenStream2::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let is_self_field = i + 2 < toks.len()
+                && matches!(&toks[i], proc_macro2::TokenTree::Ident(id) if id == "self")
+                && matches!(&toks[i + 1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '.')
+                && matches!(&toks[i + 2], proc_macro2::TokenTree::Ident(id) if id.to_string().trim_start_matches("r#") == field);
+            if is_self_field {
+                out.extend(toks[i..=i + 2].iter().cloned());
+                out.extend(quote!(.__cl_probe_current()));
+                i += 3;
+                continue;
+            }
+            match &toks[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    out.extend([proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            rewrite_current(g.stream(), field),
+                        ),
+                    )]);
+                }
+                t => out.extend([t.clone()]),
+            }
+            i += 1;
+        }
+        out
+    }
+    let rhs = rewrite_current(rhs.to_token_stream(), &field.to_string());
+    let method = format_ident!("{}", method);
+    Ok(quote!({
+        if self.#field.__cl_probe_layer_on() {
+            self.#field.#method(#rhs)
+        }
+    }))
 }
 
 // ============================ formal attributes ============================

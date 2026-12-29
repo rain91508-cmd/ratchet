@@ -15,7 +15,8 @@
 
 pub use ratchet_macros::{
     assert_prop, assume_prop, axiom, cl_component, cl_impl, cl_interface, cl_pure, cover_prop,
-    ensures, ghost, invariant, latency, loop_invariant, never_panics, requires, spec, sva, total, ClTrace,
+    ensures, ghost, invariant, latency, loop_invariant, never_panics, probe, requires, spec, sva,
+    total, ClTrace,
 };
 
 mod bits;
@@ -41,7 +42,7 @@ pub use latency::{
     bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,
 };
 pub use const_val::Const;
-pub use probe::{Probe, ProbeCell, ProbeHandle};
+pub use probe::{Probe, ProbeCell, ProbeHandle, ProbeState};
 pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,

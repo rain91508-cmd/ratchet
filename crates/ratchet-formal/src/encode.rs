@@ -2315,7 +2315,18 @@ enum FieldKind {
     /// is a testbench action, not modeled as an input;
     /// proofs are stated under no-force (named exclusion),
     /// and reading it in a contract/assertion refuses by name.
-    Probe { ty: Ty, rw: bool, layer: String, expr: Option<syn::Expr> },
+    /// A stateful probe (`state`, `ProbeState<T>` accumulator
+    /// written through `probe!(..)`) likewise has no derived
+    /// leaf and no encoding: updates strip, reading it in a
+    /// contract/assertion refuses by name (formal history is
+    /// `#[ghost]`).
+    Probe {
+        ty: Ty,
+        rw: bool,
+        layer: String,
+        expr: Option<syn::Expr>,
+        state: bool,
+    },
     /// Ghost field (Tier 2 ghost state): formal-only history
     /// state. Encoded as extra boundary-state leaves with
     /// init from its default and updates only through
@@ -2429,6 +2440,9 @@ pub struct ProbeLayer {
     pub field: String,
     pub layer: String,
     pub rw: bool,
+    /// Stateful accumulator probe: stripped like the others,
+    /// with no derived leaf.
+    pub state: bool,
 }
 
 pub struct Encoded {
@@ -3461,6 +3475,8 @@ fn parse_field(
     let mut default = None;
     let mut uninit = false;
     let mut probe_rw = false;
+    let mut probe_state = false;
+    let mut probe_default = false;
     let mut probe_layer: Option<String> = None;
     let mut probe_expr: Option<syn::Expr> = None;
     for a in &f.attrs {
@@ -3518,6 +3534,9 @@ fn parse_field(
                     probe_rw = l.tokens.clone().into_iter().any(|t| {
                         matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
                     });
+                    probe_state = l.tokens.clone().into_iter().any(|t| {
+                        matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "state")
+                    });
                     // layer = "..." : flat layer name (Q9),
                     // the identity SV policy keys on.
                     let toks: Vec<_> =
@@ -3558,6 +3577,9 @@ fn parse_field(
                                 proc_macro2::TokenTree::Punct(eq),
                             ) = (&seg[0], &seg[1])
                             {
+                                if i == "default" && eq.as_char() == '=' {
+                                    probe_default = true;
+                                }
                                 if (i == "expr" || i == "target")
                                     && eq.as_char() == '='
                                 {
@@ -3638,8 +3660,11 @@ fn parse_field(
         "probe" => {
             let (outer, tys, _) = generic_parts(&f.ty)
                 .ok_or_else(|| format!("field {name}: probe type"))?;
-            if outer != "Probe" {
-                return err(format!("field {name}: expected Probe<T>, got {outer}"));
+            let want = if probe_state { "ProbeState" } else { "Probe" };
+            if outer != want {
+                return err(format!(
+                    "field {name}: expected {want}<T>, got {outer}"
+                ));
             }
             let inner = tys.first().ok_or("Probe without type argument")?;
             let layer = probe_layer.ok_or_else(|| {
@@ -3656,7 +3681,22 @@ fn parse_field(
                     "field {name}: probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; probe layers Q9; named refusal)"
                 ));
             }
-            if !probe_rw && probe_expr.is_none() {
+            if probe_state && (probe_rw || probe_expr.is_some()) {
+                return err(format!(
+                    "field {name}: #[probe(state, ...)] takes default = expr only, not rw/expr/target (stateful probe; named refusal)"
+                ));
+            }
+            if probe_state && !probe_default {
+                return err(format!(
+                    "field {name}: #[probe(state, ...)] requires default = expr (stateful probe; named refusal)"
+                ));
+            }
+            if !probe_state && probe_default {
+                return err(format!(
+                    "field {name}: #[probe] default = ... requires the state flag (stateful probe; named refusal)"
+                ));
+            }
+            if !probe_rw && !probe_state && probe_expr.is_none() {
                 return err(format!(
                     "field {name}: read #[probe] requires expr = ... (computed probe; named refusal)"
                 ));
@@ -3666,6 +3706,7 @@ fn parse_field(
                 rw: probe_rw,
                 layer,
                 expr: probe_expr,
+                state: probe_state,
             }
         }
         _ => {
@@ -4671,10 +4712,13 @@ impl<'a> Scanner<'a> {
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
             syn::Expr::Macro(m) => {
-                // ghost!(..) updates carry no schedule touches:
-                // ghost state is a sink, its RHS reads charge
-                // nothing (like a probe expression).
-                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                // ghost!(..)/probe!(..) updates carry no
+                // schedule touches: both are sinks, their RHS
+                // reads charge nothing (like a probe
+                // expression).
+                if m.mac.path.segments.last().is_some_and(|seg| {
+                    seg.ident == "ghost" || seg.ident == "probe"
+                }) {
                     return;
                 }
                 // assert!(expr, "msg") and friends: the token
@@ -6294,7 +6338,9 @@ impl<'a> RdyWalk<'a> {
                 }
             }
             syn::Expr::Macro(m) => {
-                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                if m.mac.path.segments.last().is_some_and(|seg| {
+                    seg.ident == "ghost" || seg.ident == "probe"
+                }) {
                     return;
                 }
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
@@ -9977,6 +10023,65 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn probe_update_strip(&mut self, inner: &syn::Expr) -> EncResult<()> {
+        let (lhs, op_ok) = match inner {
+            syn::Expr::Assign(a) => (&a.left, true),
+            syn::Expr::Binary(b) => (
+                &b.left,
+                matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ),
+            ),
+            _ => {
+                return err(
+                    "probe! form (stateful probe): expected probe!(self.<field> <op> expr) with op =, +=, -=, *= (named refusal)",
+                )
+            }
+        };
+        if !op_ok {
+            return err(
+                "probe! form (stateful probe): op must be =, +=, -=, or *= (named refusal)",
+            );
+        }
+        let name = match &**lhs {
+            syn::Expr::Field(f) => match &*f.base {
+                syn::Expr::Path(p) if p.path.is_ident("self") => {
+                    match &f.member {
+                        syn::Member::Named(id) => id.to_string(),
+                        _ => {
+                            return err(
+                                "probe! target (stateful probe): expected self.<field> (named refusal)",
+                            )
+                        }
+                    }
+                }
+                _ => {
+                    return err(
+                        "probe! target (stateful probe): expected self.<field> (named refusal)",
+                    )
+                }
+            },
+            _ => {
+                return err(
+                    "probe! target (stateful probe): expected self.<field> (named refusal)",
+                )
+            }
+        };
+        let is_state = self.comp.fields.iter().any(|f| {
+            f.name == name
+                && matches!(f.kind, FieldKind::Probe { state: true, .. })
+        });
+        if !is_state {
+            return err(format!(
+                "probe! target {name} is not a stateful probe field (declare #[probe(state, layer, default)] ProbeState<T>; named refusal)"
+            ));
+        }
+        Ok(())
+    }
+
     fn macro_expr(&mut self, m: &syn::ExprMacro, cond: &Expr) -> EncResult<Val> {
         let name = m
             .mac
@@ -10008,6 +10113,19 @@ impl<'a> Lower<'a> {
                 let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
                     .map_err(|e| format!("ghost! parse: {e} (named refusal)"))?;
                 self.ghost_update(&inner, cond)?;
+                Ok(Val::unit())
+            }
+            // probe!(self.<stateful> <op> expr): stripped
+            // from the formal encoding (no leaf, no
+            // obligation — proofs do not cover probe-update
+            // faults). Target form/class still validates so
+            // a probe! on a non-stateful field refuses by
+            // name instead of silently stripping.
+            "probe" => {
+                self.shape("probe-state-update");
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("probe! parse: {e} (named refusal)"))?;
+                self.probe_update_strip(&inner)?;
                 Ok(Val::unit())
             }
             // const_lit!(expr) (§1 Const<T>): transparent.
@@ -13785,9 +13903,11 @@ fn contract_census(
                     census.consts.insert(f.name.clone(), v);
                 }
             }
-            FieldKind::Probe { ty, rw, expr, .. } => {
+            FieldKind::Probe { ty, rw, expr, state, .. } => {
                 if *rw {
                     census.rw_probes.insert(f.name.clone());
+                } else if *state {
+                    census.state_probes.insert(f.name.clone());
                 } else if let Some(expr) = expr {
                     // Derived leaf: scalar probe types only;
                     // composite refuses by name at leaf build.
@@ -15513,6 +15633,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Caller { .. } => "caller-env",
             FieldKind::Plain { .. } => "plain-config-field",
             FieldKind::Probe { rw: true, .. } => "probe-rw",
+            FieldKind::Probe { state: true, .. } => "probe-state",
             FieldKind::Probe { .. } => "probe-field",
             FieldKind::Ghost { .. } => "ghost-field",
         };
@@ -15572,8 +15693,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             None => ContractCensus::default(),
         };
         for f in &comp.fields {
-            if let FieldKind::Probe { ty, rw, expr, .. } = &f.kind {
-                if *rw {
+            if let FieldKind::Probe { ty, rw, expr, state, .. } = &f.kind {
+                if *rw || *state {
                     continue;
                 }
                 let leaves = leaf_spec_signed(ty);
@@ -15675,11 +15796,12 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
     let mut probe_layers: Vec<ProbeLayer> = Vec::new();
     for f in &comp.fields {
-        if let FieldKind::Probe { layer, rw, .. } = &f.kind {
+        if let FieldKind::Probe { layer, rw, state, .. } = &f.kind {
             probe_layers.push(ProbeLayer {
                 field: f.name.clone(),
                 layer: layer.clone(),
                 rw: *rw,
+                state: *state,
             });
         }
     }

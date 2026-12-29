@@ -7651,6 +7651,7 @@ fn runtime_abi_sidecar(
             }).collect::<Vec<_>>(),
             "consume_before_set": slot_json(&sm.consume_before_set),
             "ghost_updates": sm.ghost_updates,
+            "probe_updates": sm.probe_updates,
         })
     };
     let mut actions: Vec<serde_json::Value> = Vec::new();
@@ -7858,6 +7859,9 @@ fn runtime_abi_sidecar(
                     "target_kind": pr.target_kind,
                     "apply_at_end": pr.apply_at_end,
                     "inner_ty": pr.inner_ty,
+                    "state": pr.state,
+                    "default": pr.default.as_ref()
+                        .map(|e| e.to_token_stream().to_string()),
                 })
             }).collect::<Vec<_>>()),
             "reset": reg.map(|r| hook_json(&r.reset)),
@@ -12673,6 +12677,10 @@ pub fn registration_differential(
                 "reset_default" | "ghost_default" => {
                     let d = h.default.as_ref().unwrap();
                     quote::quote!(self.#f = #d;)
+                }
+                "probe_state_default" => {
+                    let d = h.default.as_ref().unwrap();
+                    quote::quote!(self.#f.__cl_reset_to(#d);)
                 }
                 "reset_uninit_clear" if h.shape == "single" => {
                     quote::quote!(self.#f.__cl_clear();)

@@ -602,3 +602,117 @@ fn hierarchy_subcomponent_probe_contract_resolves() {
     };
     assert!(err.contains("rw probe"), "named hierarchy rw refusal: {err}");
 }
+
+// ---------- stateful probes: stripped, no derived leaf ----------
+
+const SRC_STATE: &str = r#"
+use ratchet::{cl_component, cl_impl, probe, Next, Pending, Probe, ProbeState};
+
+#[cl_component]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "debug", expr = self.pc + self.base)]
+    pub pc_probe: Probe<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub cycles: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub peak: ProbeState<u64>,
+}
+impl FetchCL {
+    pub fn construct() -> Self { Self::cl_new(4096) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) {
+        probe!(self.peak = self.peak.max(v));
+        self.redir.set(v);
+    }
+    #[once]
+    pub fn step(&mut self) {
+        probe!(self.cycles += 1);
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+#[test]
+fn stateful_probe_excluded_no_leaf_ledger_names_state() {
+    let cfg = EncodeConfig::new("FetchCL").config_value("base", "4096");
+    let with = encode(&[SRC_STATE], &cfg).expect("encode stateful");
+    let without = encode(&[SRC_PLAIN], &cfg).expect("encode plain");
+    // Differential: accumulator + probe! updates change
+    // nothing discharge reads.
+    assert_eq!(ts_fingerprint(&with), ts_fingerprint(&without));
+    assert!(with.ts.state.iter().all(|v| v.name != "cycles" && v.name != "peak"));
+    // No derived leaf for the accumulator; computed probe
+    // still derives.
+    assert_eq!(with.probe_leaves, vec!["pc_probe"]);
+    assert!(!with.ts.leaves.contains_key("cycles"));
+    assert!(!with.ts.leaves.contains_key("peak"));
+    let ledger: Vec<(&str, &str, bool, bool)> = with
+        .probe_layers
+        .iter()
+        .map(|p| (p.field.as_str(), p.layer.as_str(), p.rw, p.state))
+        .collect();
+    assert_eq!(
+        ledger,
+        vec![
+            ("pc_probe", "debug", false, false),
+            ("cycles", "perf", false, true),
+            ("peak", "perf", false, true),
+        ]
+    );
+    for shape in ["probe-state", "probe-state-update", "probe-layer:perf"] {
+        assert!(
+            with.ts.shapes.iter().any(|s| s == shape),
+            "shape {shape}: {:?}",
+            with.ts.shapes
+        );
+    }
+}
+
+#[test]
+fn stateful_probe_read_and_contract_refuse_by_name() {
+    let cfg = EncodeConfig::new("FetchCL").config_value("base", "4096");
+    // Body read.
+    let src = SRC_STATE.replace(
+        "self.pc_next.set(self.pc + 4);",
+        "self.pc_next.set(self.cycles.get());",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("accumulator read must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("probe"), "named refusal: {err}");
+    // Contract read: no derived leaf exists to substitute.
+    let src = SRC_STATE.replace(
+        "#[callee(vis = bypass)]",
+        "#[callee(vis = bypass)]\n    #[requires(self.cycles >= 0)]",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("accumulator contract must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("stateful probe"), "named stateful refusal: {err}");
+    // probe! on a computed probe field refuses, not strips.
+    let src = SRC_STATE.replace(
+        "probe!(self.cycles += 1);",
+        "probe!(self.pc_probe += 1);",
+    );
+    let err = match encode(&[&src], &cfg) {
+        Ok(_) => panic!("probe! on computed probe must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("not a stateful probe"), "named target refusal: {err}");
+}
