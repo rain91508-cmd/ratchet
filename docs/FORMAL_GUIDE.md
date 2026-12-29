@@ -2583,7 +2583,8 @@ entry conditions; and the Unknown / failed / refused
 census. Adapters fold existing reports in
 (`add_ic3`/`add_cegar`/`add_parametric`/`add_info_flow`/
 `add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
-`add_fault`/`add_coverage`/`add_contract`/`add_certificate`), ledgering the
+`add_fault`/`add_coverage`/`add_contract`/`add_certificate`/
+`add_impact_selection`), ledgering the
 assumptions those reports name automatically. Bounded-only
 verdicts (mutation kill, fault class, bounded
 noninterference) and axiom-assumed ensures stay distinct
@@ -2616,6 +2617,60 @@ obligation and ledger tables, proof-cache stats when
 `export_json_to` is the machine artifact. The bundle is
 data: it records verdicts other routes discharged, it
 does not discharge anything itself.
+
+## Regression impact selection (`crate::impact`)
+
+The proof cache reuses a discharge of the *identical*
+query; it cannot say which verdicts a design change
+stales. A `RegressionManifest` records named inputs
+(source files, specs, solver configuration, tool
+versions — anything a verdict depends on, by content
+digest via `ImpactInput::of_bytes`/`of_file`), obligations
+depending on inputs directly or through other obligations,
+and verdicts bound to the obligation fingerprint
+(definition + transitive input digests) at discharge time.
+`select(current_inputs)` diffs fresh digests against the
+manifest and partitions obligations exactly: affected
+(transitive input changed/removed, no recorded verdict, or
+fingerprint drift — verdict stale, re-run, with named
+reasons) versus carry-forward (byte-identical closure,
+verdict stands). Added inputs no obligation references are
+reported and select nothing until wired in explicitly.
+Unknown dependencies, cycles, duplicates and wrong-schema
+JSON refuse by name. The manifest persists as JSON
+(schema `ratchet.regression-impact/1`) between CI runs;
+after re-discharging the affected set, `advance` +
+`record_verdict` move the baseline. Folding a selection
+into a signoff bundle (`add_impact_selection`) enters
+affected obligations as Unknown, so a stale verdict blocks
+signoff instead of riding along.
+
+```rust
+let mut manifest = RegressionManifest::new("nightly");
+manifest.add_input(ImpactInput::of_bytes("counter.rs", b"v1"));
+manifest.add_input(ImpactInput::of_bytes("fifo.rs", b"v1"));
+manifest.add_obligation(ImpactObligation::new(
+    "counter-safety", "ic3", &["counter.rs"]));
+manifest.add_obligation(ImpactObligation::new(
+    "fifo-safety", "ic3", &["fifo.rs"]));
+manifest.record_verdict("counter-safety", "proven")?;
+manifest.record_verdict("fifo-safety", "proven")?;
+let current = vec![
+    ImpactInput::of_bytes("counter.rs", b"v2"),
+    ImpactInput::of_bytes("fifo.rs", b"v1"),
+];
+let selection = manifest.select(&current)?;
+assert_eq!(selection.affected_names(), vec!["counter-safety"]);
+assert_eq!(selection.carry_forward, vec!["fifo-safety"]);
+assert_eq!(selection.stale_verdicts, vec!["counter-safety"]);
+```
+
+Boundary: selection is only as complete as the declared
+dependency graph — an input no obligation references
+cannot stale anything, which is why added inputs are
+reported rather than ignored. It selects re-runs; it does
+not discharge them, and a carry-forward verdict is exactly
+as strong as the discharge that recorded it.
 
 ## Refusals
 

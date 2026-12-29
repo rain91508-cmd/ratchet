@@ -40,6 +40,7 @@ use crate::coverage::CoverReport;
 use crate::fault::{FaultReport, FaultStatus};
 use crate::float::{FpReport, FpVerdict};
 use crate::ic3::{Ic3Report, Ic3Verdict};
+use crate::impact::ImpactSelection;
 use crate::info_flow::{InfoFlowReport, InfoFlowVerdict};
 use crate::mutation::{MutationReport, MutationStatus};
 use crate::parametric::{ParametricReport, ParametricVerdict};
@@ -860,6 +861,41 @@ impl SignoffBundle {
     }
 
     // ---- Census, validation, rollup ----
+
+    /// Fold a regression impact selection in: every
+    /// affected obligation enters as Unknown (its recorded
+    /// verdict, if any, is stale and must not sign off),
+    /// carry-forward obligations are noted as standing on
+    /// byte-identical inputs. An affected name already in
+    /// the bundle refuses by name via add_obligation:
+    /// re-discharging it is a new verdict, not an overwrite.
+    pub fn add_impact_selection(&mut self, selection: &ImpactSelection) -> &mut Self {
+        for affected in &selection.affected {
+            self.add_obligation(SignoffObligation::new(
+                &affected.name,
+                "regression-impact",
+                SignoffObligationStatus::Unknown,
+                &format!(
+                    "stale under regression impact selection: {}",
+                    affected.reasons.join("; ")
+                ),
+            ));
+        }
+        if !selection.carry_forward.is_empty() {
+            self.add_note(&format!(
+                "regression impact: {} obligation(s) carry forward on                  byte-identical inputs: {}",
+                selection.carry_forward.len(),
+                selection.carry_forward.join(", ")
+            ));
+        }
+        if !selection.added_inputs.is_empty() {
+            self.add_note(&format!(
+                "regression impact: added input(s) unreferenced by any                  obligation: {}",
+                selection.added_inputs.join(", ")
+            ));
+        }
+        self
+    }
 
     pub fn census(&self) -> SignoffCensus {
         let mut census = SignoffCensus {

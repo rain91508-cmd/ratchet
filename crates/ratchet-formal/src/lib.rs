@@ -21,6 +21,7 @@ pub mod encode;
 pub mod fault;
 pub mod float;
 pub mod ic3;
+pub mod impact;
 pub mod info_flow;
 pub mod inv_synth;
 pub mod lean_corpus;
@@ -104,6 +105,10 @@ pub use inv_synth::{
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,
     Ic3Options, Ic3Report, Ic3Verdict,
+};
+pub use impact::{
+    AffectedObligation, ImpactInput, ImpactObligation, ImpactSelection, RecordedVerdict,
+    RegressionManifest,
 };
 pub use encode::{
     encode, transcription_details, ActionFaults, ActionProgram, BodyInfer, BodyTySite, CallerSite,

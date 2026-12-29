@@ -1852,3 +1852,26 @@ fn guide_proof_certificate_example() {
     let back = ProofCertificate::from_json(&json).expect("parse");
     assert_eq!(back, cert);
 }
+
+#[test]
+fn guide_regression_impact_example() {
+    // docs/FORMAL_GUIDE.md "Regression impact selection".
+    use ratchet_formal::impact::{ImpactInput, ImpactObligation, RegressionManifest};
+    let mut manifest = RegressionManifest::new("nightly");
+    manifest.add_input(ImpactInput::of_bytes("counter.rs", b"v1"));
+    manifest.add_input(ImpactInput::of_bytes("fifo.rs", b"v1"));
+    manifest.add_obligation(ImpactObligation::new(
+        "counter-safety", "ic3", &["counter.rs"]));
+    manifest.add_obligation(ImpactObligation::new(
+        "fifo-safety", "ic3", &["fifo.rs"]));
+    manifest.record_verdict("counter-safety", "proven").unwrap();
+    manifest.record_verdict("fifo-safety", "proven").unwrap();
+    let current = vec![
+        ImpactInput::of_bytes("counter.rs", b"v2"),
+        ImpactInput::of_bytes("fifo.rs", b"v1"),
+    ];
+    let selection = manifest.select(&current).unwrap();
+    assert_eq!(selection.affected_names(), vec!["counter-safety"]);
+    assert_eq!(selection.carry_forward, vec!["fifo-safety"]);
+    assert_eq!(selection.stale_verdicts, vec!["counter-safety"]);
+}
