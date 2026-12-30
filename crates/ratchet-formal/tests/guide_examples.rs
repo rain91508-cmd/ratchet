@@ -2203,6 +2203,64 @@ fn guide_signoff_example() {
 }
 
 #[test]
+fn guide_requirements_example() {
+    // docs/FORMAL_GUIDE.md "Requirement traceability":
+    // requirements linked to signoff evidence, status
+    // derived, gaps folded back into the bundle.
+    use ratchet_formal::requirements::{
+        trace_requirements, EvidenceLink, Requirement, RequirementKind, RequirementSet,
+        RequirementStatus,
+    };
+    use ratchet_formal::signoff::{SignoffBundle, SignoffObligation, SignoffObligationStatus};
+    let mut bundle = SignoffBundle::new("release");
+    bundle.add_obligation(SignoffObligation::new(
+        "count-safety",
+        "ic3",
+        SignoffObligationStatus::Proven,
+        "ic3 proven",
+    ));
+    bundle.add_obligation(SignoffObligation::new(
+        "grant-cover",
+        "closure",
+        SignoffObligationStatus::Bounded,
+        "cover bins hit within bound",
+    ));
+    let mut set = RequirementSet::new("counter");
+    set.add(
+        Requirement::new(
+            "REQ-1",
+            "Count saturates",
+            "count shall not exceed LIMIT",
+            "spec §3.2",
+        )
+        .kind(RequirementKind::Safety)
+        .evidence(&[EvidenceLink::verifies("count-safety")]),
+    );
+    set.add(
+        Requirement::new(
+            "REQ-2",
+            "Grant latency",
+            "grant within 4 cycles of req",
+            "spec §3.3",
+        )
+        .evidence(&[EvidenceLink::covers("grant-cover")]),
+    );
+    let trace = trace_requirements(&set, &bundle).expect("trace");
+    assert_eq!(trace.row("REQ-1").unwrap().status, RequirementStatus::Verified);
+    assert_eq!(
+        trace.row("REQ-2").unwrap().status,
+        RequirementStatus::Conditional
+    );
+    assert!(trace.signoff_ready(), "{}", trace.summary());
+    let matrix = trace.render();
+    assert!(matrix.contains("REQ-1"), "{matrix}");
+    let json = trace.to_json();
+    assert!(json.contains("ratchet.requirement-trace/1"), "{json}");
+    trace.add_to_bundle(&mut bundle);
+    assert!(bundle.signoff_ready(), "{}", bundle.summary());
+}
+
+#[test]
 fn guide_temporal_coverage_example() {
     // docs/FORMAL_GUIDE.md temporal coverpoints snippet.
     let row = |req: u128, grant: u128, state: u128| {

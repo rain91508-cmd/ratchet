@@ -38,6 +38,7 @@ pub mod prop;
 pub mod protocol;
 pub mod rank;
 pub mod refine;
+pub mod requirements;
 pub mod reg_equiv;
 pub mod schedule;
 pub mod signoff;
@@ -161,6 +162,11 @@ pub use structural::{
     StructuralObligation, StructuralOptions, StructuralProperty, StructuralReport,
     StructuralSystem, StructuralVerdict, StructuralWitness, STRUCTURAL_INDEX,
     STRUCTURAL_INDEX2, STRUCTURAL_INSTANTIATE_CAP,
+};
+pub use requirements::{
+    trace_requirements, EvidenceLink, EvidenceRole, EvidenceVerdict, Requirement,
+    RequirementCensus, RequirementKind, RequirementSet, RequirementStatus,
+    RequirementTrace, RequirementTraceRow, RequirementWaiver,
 };
 pub use schedule::{
     check_miter, check_pair_commutativity, check_schedule_invariance, check_two_orders,

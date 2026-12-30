@@ -3036,6 +3036,78 @@ obligation and ledger tables, proof-cache stats when
 data: it records verdicts other routes discharged, it
 does not discharge anything itself.
 
+## Requirement traceability (`crate::requirements`)
+
+Signoff says which obligations discharged; traceability
+says which *requirements* those obligations verify. A
+`RequirementSet` is the requirement side as data: stable
+id, title, normative text, source reference, kind
+(functional/safety/performance/interface/constraint),
+optional decomposition parent, evidence links naming
+signoff obligations with a role (`verifies`/`covers` can
+carry a requirement to Verified; `supports` — mutation
+score, fault campaign, a neighbouring proof — caps it at
+Conditional on its own), and an optional waiver with
+owner and reason. The set persists as JSON (schema
+`ratchet.requirements/1`) next to the spec it traces;
+wrong schema, unknown kind/role, duplicate ids/keys and
+malformed JSON refuse by name.
+
+`trace_requirements(set, bundle)` joins the set against a
+signoff bundle and derives each requirement's status:
+`Verified` (linked evidence all Proven, at least one
+verifying-role link, no ledger condition naming a linked
+obligation), `Conditional` (bounded/axiom-assumed
+evidence, modulo named ledger conditions, or
+supporting-role evidence only), `Partial` (decomposed
+requirement with evidenced and unevidenced children),
+`Failed`/`Unknown` (linked obligation failed or
+undischarged), `Unverified` (no evidence), `Waived`
+(explicit waiver; a parent waiver waives its subtree).
+Parent status rolls up from children plus the parent's
+own evidence when it has any. The reverse direction is
+censused too: bundle obligations no requirement links to
+are orphan evidence, listed by name. A link naming an
+obligation the bundle does not contain refuses by name —
+dangling evidence is exactly the ambiguity traceability
+exists to remove.
+
+```rust
+let mut set = RequirementSet::new("counter");
+set.add(Requirement::new(
+    "REQ-1", "Count saturates",
+    "count shall not exceed LIMIT", "spec §3.2")
+    .kind(RequirementKind::Safety)
+    .evidence(&[EvidenceLink::verifies("count-safety")]));
+set.add(Requirement::new(
+    "REQ-2", "Grant latency",
+    "grant within 4 cycles of req", "spec §3.3")
+    .evidence(&[EvidenceLink::covers("grant-cover")]));
+let trace = trace_requirements(&set, &bundle)?;
+assert!(trace.signoff_ready(), "{}", trace.summary());
+let matrix = trace.render();       // trace matrix + gaps
+let json = trace.to_json();        // ratchet.requirement-trace/1
+trace.add_to_bundle(&mut bundle);  // gaps block signoff
+```
+
+Requirement text is a regression-impact input:
+`impact_inputs()` digests each requirement's canonical
+form (evidence links and waiver excluded — re-linking
+does not change what the requirement says), and
+`wire_impact(&mut extracted)` / `extract_impact(&bundle)`
+wire every evidence obligation to the requirements it
+verifies, so editing a requirement's text stales exactly
+the verdicts discharged against the old text.
+
+Boundary: the trace records and joins claims, it
+discharges nothing. A `Verified` requirement is exactly
+as strong as its linked obligations; that the linked
+proof really is about that requirement is the author's
+assertion, made explicit and auditable here instead of
+implicit in prose. Orphan evidence does not block
+traceability signoff (it may serve requirements outside
+the set), but it is always listed.
+
 ## Regression impact selection (`crate::impact`)
 
 The proof cache reuses a discharge of the *identical*
