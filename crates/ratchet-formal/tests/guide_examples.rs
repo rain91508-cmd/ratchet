@@ -1539,6 +1539,51 @@ fn guide_fault_unbounded_example() {
 }
 
 #[test]
+fn guide_multi_bit_higher_order_example() {
+    // docs/FORMAL_GUIDE.md multi-bit / higher-order
+    // paragraph: generation widenings, capped.
+    use ratchet_formal::fault::{generate_faults, FaultOptions};
+    use ratchet_formal::mutation::{generate_mutants, MutationOptions};
+    let mut leaves = BTreeMap::new();
+    leaves.insert("grant".to_string(), Expr::bool_var("grant_q"));
+    let ts = TransitionSystem {
+        name: "guide-multi-bit-higher-order".into(),
+        state: vec![
+            Var { name: "count".into(), sort: Sort::Bv(3) },
+            Var { name: "grant_q".into(), sort: Sort::Bool },
+        ],
+        inputs: vec![Var { name: "req".into(), sort: Sort::Bool }],
+        init: vec![
+            ("count".into(), Expr::bv(0, 3)),
+            ("grant_q".into(), Expr::Bool(false)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            ("count".into(), Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3))),
+            ("grant_q".into(), Expr::bool_var("req")),
+        ],
+        post_commit: vec![],
+        outputs: vec![("count_out".into(), Expr::bv_var("count", 3))],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let faults = generate_faults(&ts, &FaultOptions {
+        max_bits: 2, max_faults: Some(64), ..Default::default()
+    });
+    assert!(faults.iter().any(|f| f.bit_sites.len() == 2));
+    let mutants = generate_mutants(&ts, &MutationOptions {
+        order: 2, max_mutants: Some(64), ..Default::default()
+    });
+    assert!(!mutants.is_empty());
+    assert!(mutants.iter().all(|m| m.order == 2));
+}
+
+#[test]
 fn guide_protocol_example() {
     // docs/FORMAL_GUIDE.md protocol packs paragraph.
     use ratchet_formal::protocol::{ready_valid, ReadyValid};

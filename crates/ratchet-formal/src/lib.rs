@@ -97,7 +97,7 @@ pub use float::{
 pub use fault::{
     check_fault_campaign, check_fault_campaign_unbounded, check_fault_campaign_unbounded_with,
     check_fault_campaign_with, fault_exclusions, generate_faults, generate_faults_unbounded,
-    Fault, FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport,
+    Fault, FaultBaseline, FaultBit, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport,
     FaultSiteKind, FaultStatus, UnboundedFaultBaseline, UnboundedFaultLeg, UnboundedFaultReport,
     UnboundedFaultStatus,
 };

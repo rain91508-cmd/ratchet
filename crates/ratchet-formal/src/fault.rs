@@ -11,6 +11,11 @@
 //! init and every next-state; input: forced at every read).
 //! Int and datatype signals have no bit census and are
 //! listed as excluded with reasons, never silently skipped.
+//! `FaultOptions::max_bits` (default 1) widens generation
+//! to multi-bit faults: every subset of up to that many
+//! bit sites of one kind, within or across signals,
+//! injected simultaneously (one shared injection cycle /
+//! any-cycle selector for transient faults).
 //!
 //! Each fault is discharged by bounded search, pair-required,
 //! modulo the blocks' assume/restrict statements:
@@ -141,6 +146,15 @@ pub struct FaultOptions {
     /// by bounded equivalence miter (masked vs tolerated).
     /// Default on; off folds both into Tolerated.
     pub classify_masked: bool,
+    /// Largest number of bit sites faulted simultaneously
+    /// (multi-bit fault). Default 1 (single-bit). Values
+    /// above 1 generate every subset of 2..=max_bits bit
+    /// sites of each kind on top of the single-bit faults,
+    /// within or across signals; transient subsets share
+    /// one injection cycle. Campaigns refuse values
+    /// outside 1..=4 by name (the subset census grows
+    /// combinatorially); generation clamps to that range.
+    pub max_bits: usize,
 }
 
 impl Default for FaultOptions {
@@ -152,14 +166,25 @@ impl Default for FaultOptions {
             injection_cycles: Vec::new(),
             include_obligations: true,
             classify_masked: true,
+            max_bits: 1,
         }
     }
 }
 
+/// One faulted bit site of a (possibly multi-bit) fault.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FaultBit {
+    pub site: FaultSiteKind,
+    pub site_name: String,
+    pub bit: u32,
+}
+
 /// One generated fault: the faulty transition system plus
-/// its stable identity. Ids are
+/// its stable identity. Single-bit ids are
 /// `<site>:<name>[<bit>]:<kind>` plus `@<cycle>` for
-/// transient faults.
+/// transient faults; multi-bit ids join the bit sites
+/// with `+` before the kind. `site`/`site_name`/`bit`
+/// name the first bit site; `bit_sites` is the full set.
 #[derive(Clone, Debug)]
 pub struct Fault {
     pub id: String,
@@ -167,6 +192,8 @@ pub struct Fault {
     pub site: FaultSiteKind,
     pub site_name: String,
     pub bit: u32,
+    /// Every faulted bit site (one for a single-bit fault).
+    pub bit_sites: Vec<FaultBit>,
     /// Injection cycle for transient faults.
     pub cycle: Option<usize>,
     pub description: String,
@@ -189,27 +216,31 @@ fn bit_count(sort: Sort) -> Option<u32> {
     }
 }
 
-fn flip_expr(e: Expr, sort: Sort, bit: u32) -> Expr {
+fn bit_mask(bits: &[u32]) -> u128 {
+    bits.iter().fold(0u128, |m, b| m | (1u128 << b))
+}
+
+fn flip_expr(e: Expr, sort: Sort, bits: &[u32]) -> Expr {
     match sort {
         Sort::Bool => e.not(),
-        Sort::Bv(w) => Expr::bvxor(e, Expr::bv(1u128 << bit, w)),
+        Sort::Bv(w) => Expr::bvxor(e, Expr::bv(bit_mask(bits), w)),
         _ => unreachable!("flip of non-bit sort"),
     }
 }
 
-fn stuck_expr(e: Expr, sort: Sort, bit: u32, one: bool) -> Expr {
+fn stuck_expr(e: Expr, sort: Sort, bits: &[u32], one: bool) -> Expr {
     match sort {
         Sort::Bool => Expr::Bool(one),
         Sort::Bv(w) => {
             if one {
-                Expr::bvor(e, Expr::bv(1u128 << bit, w))
+                Expr::bvor(e, Expr::bv(bit_mask(bits), w))
             } else {
                 let full = if w >= 128 {
                     u128::MAX
                 } else {
                     (1u128 << w) - 1
                 };
-                Expr::bvand(e, Expr::bv(full ^ (1u128 << bit), w))
+                Expr::bvand(e, Expr::bv(full ^ bit_mask(bits), w))
             }
         }
         _ => unreachable!("stuck-at of non-bit sort"),
@@ -250,35 +281,39 @@ fn substitute_reads(ts: &mut TransitionSystem, name: &str, replacement: Expr) {
 fn fault_ts(
     ts: &TransitionSystem,
     kind: FaultKind,
-    var: &Var,
-    bit: u32,
+    targets: &[(Var, Vec<u32>)],
     cycle: Option<usize>,
 ) -> TransitionSystem {
     let mut out = ts.clone();
-    let read = Expr::var(var.name.clone(), var.sort);
     match kind {
         FaultKind::PermanentStateStuckAtZero | FaultKind::PermanentStateStuckAtOne => {
             let one = kind == FaultKind::PermanentStateStuckAtOne;
-            for (n, e) in &mut out.init {
-                if n == &var.name {
-                    *e = stuck_expr(e.clone(), var.sort, bit, one);
+            for (var, bits) in targets {
+                for (n, e) in &mut out.init {
+                    if n == &var.name {
+                        *e = stuck_expr(e.clone(), var.sort, bits, one);
+                    }
                 }
-            }
-            for (n, e) in &mut out.next_state {
-                if n == &var.name {
-                    *e = stuck_expr(e.clone(), var.sort, bit, one);
+                for (n, e) in &mut out.next_state {
+                    if n == &var.name {
+                        *e = stuck_expr(e.clone(), var.sort, bits, one);
+                    }
                 }
             }
         }
         FaultKind::PermanentInputStuckAtZero | FaultKind::PermanentInputStuckAtOne => {
             let one = kind == FaultKind::PermanentInputStuckAtOne;
-            let replacement = stuck_expr(read, var.sort, bit, one);
-            substitute_reads(&mut out, &var.name, replacement);
+            for (var, bits) in targets {
+                let read = Expr::var(var.name.clone(), var.sort);
+                let replacement = stuck_expr(read, var.sort, bits, one);
+                substitute_reads(&mut out, &var.name, replacement);
+            }
         }
         FaultKind::TransientStateFlip | FaultKind::TransientInputFlip => {
             match cycle {
                 Some(k) => {
-                    // Cycle counter state, collision-free name.
+                    // One shared cycle counter for every bit
+                    // site of a multi-bit fault.
                     let mut counter = "__fault_cycle".to_string();
                     while out.state.iter().any(|v| v.name == counter)
                         || out.inputs.iter().any(|v| v.name == counter)
@@ -286,8 +321,12 @@ fn fault_ts(
                         counter.push('_');
                     }
                     let at_k = Expr::eq(Expr::int_var(counter.clone()), Expr::int(k as i128));
-                    let replacement = Expr::ite(at_k, flip_expr(read.clone(), var.sort, bit), read);
-                    substitute_reads(&mut out, &var.name, replacement);
+                    for (var, bits) in targets {
+                        let read = Expr::var(var.name.clone(), var.sort);
+                        let replacement =
+                            Expr::ite(at_k.clone(), flip_expr(read.clone(), var.sort, bits), read);
+                        substitute_reads(&mut out, &var.name, replacement);
+                    }
                     out.state.push(Var {
                         name: counter.clone(),
                         sort: Sort::Int,
@@ -303,7 +342,8 @@ fn fault_ts(
                     // nondeterministic injection selector input
                     // chooses the single flip cycle, or never.
                     // `__fault_fired` latches once injected, so
-                    // the flip reads for exactly one cycle.
+                    // every bit site flips for exactly that
+                    // one shared cycle.
                     let mut fired = "__fault_fired".to_string();
                     while out.state.iter().any(|v| v.name == fired)
                         || out.inputs.iter().any(|v| v.name == fired)
@@ -320,9 +360,15 @@ fn fault_ts(
                         Expr::bool_var(inject.clone()),
                         Expr::bool_var(fired.clone()).not(),
                     ]);
-                    let replacement =
-                        Expr::ite(active, flip_expr(read.clone(), var.sort, bit), read);
-                    substitute_reads(&mut out, &var.name, replacement);
+                    for (var, bits) in targets {
+                        let read = Expr::var(var.name.clone(), var.sort);
+                        let replacement = Expr::ite(
+                            active.clone(),
+                            flip_expr(read.clone(), var.sort, bits),
+                            read,
+                        );
+                        substitute_reads(&mut out, &var.name, replacement);
+                    }
                     out.inputs.push(Var {
                         name: inject.clone(),
                         sort: Sort::Bool,
@@ -391,11 +437,15 @@ pub fn fault_exclusions(ts: &TransitionSystem) -> Vec<FaultExclusion> {
     out
 }
 
-fn generate_all(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
-    generate_all_mode(ts, options, false)
-}
-
-fn generate_all_mode(ts: &TransitionSystem, options: &FaultOptions, any_cycle: bool) -> Vec<Fault> {
+/// Count the full fault census but construct at most
+/// `limit` faulty systems (a multi-bit census is counted,
+/// not built, past the cap). Returns (faults, total).
+fn generate_all_mode_capped(
+    ts: &TransitionSystem,
+    options: &FaultOptions,
+    any_cycle: bool,
+    limit: Option<usize>,
+) -> (Vec<Fault>, usize) {
     let kinds: Vec<FaultKind> = if options.kinds.is_empty() {
         FaultKind::all()
     } else {
@@ -418,7 +468,10 @@ fn generate_all_mode(ts: &TransitionSystem, options: &FaultOptions, any_cycle: b
         .into_iter()
         .map(|e| (e.site, e.site_name))
         .collect();
+    // Multi-bit width, clamped to the named campaign range.
+    let max_bits = options.max_bits.clamp(1, 4);
     let mut out = Vec::new();
+    let mut total = 0usize;
     for kind in &kinds {
         let site = kind.site();
         if !sites.contains(&site) {
@@ -428,73 +481,120 @@ fn generate_all_mode(ts: &TransitionSystem, options: &FaultOptions, any_cycle: b
             FaultSiteKind::State => &ts.state,
             FaultSiteKind::Input => &ts.inputs,
         };
+        // Bit-site census for this kind, in signal order.
+        let mut bit_sites: Vec<(Var, u32)> = Vec::new();
         for v in vars {
             if excluded.contains(&(site, v.name.clone())) {
                 continue;
             }
             let bits = bit_count(v.sort).expect("non-excluded sort has bits");
             for bit in 0..bits {
-                let fault_cycles: Vec<Option<usize>> = if kind.is_transient() && !any_cycle {
-                    cycles.iter().map(|c| Some(*c)).collect()
-                } else {
-                    vec![None]
-                };
-                for cycle in fault_cycles {
-                    let id = match cycle {
-                        Some(k) => {
-                            format!("{}:{}[{}]:{}@{}", site.name(), v.name, bit, kind.name(), k)
-                        }
-                        None if kind.is_transient() => {
-                            format!("{}:{}[{}]:{}@any", site.name(), v.name, bit, kind.name())
-                        }
-                        None => format!("{}:{}[{}]:{}", site.name(), v.name, bit, kind.name()),
-                    };
-                    let description = match cycle {
-                        Some(k) => format!(
-                            "{} bit {} of {} {} at cycle {}",
-                            kind.name(),
-                            bit,
-                            site.name(),
-                            v.name,
-                            k
-                        ),
-                        None if kind.is_transient() => format!(
-                            "{} bit {} of {} {} at any cycle",
-                            kind.name(),
-                            bit,
-                            site.name(),
-                            v.name
-                        ),
-                        None => {
-                            format!("{} bit {} of {} {}", kind.name(), bit, site.name(), v.name)
-                        }
-                    };
-                    out.push(Fault {
-                        id,
-                        kind: *kind,
-                        site,
-                        site_name: v.name.clone(),
-                        bit,
-                        cycle,
-                        description,
-                        ts: fault_ts(ts, *kind, v, bit, cycle),
-                    });
+                bit_sites.push((v.clone(), bit));
+            }
+        }
+        // Every subset of 1..=max_bits bit sites, by size
+        // then lexicographic census order. Size 1 first, so
+        // the single-bit census (and its order) is unchanged
+        // when max_bits widens.
+        let mut subsets: Vec<Vec<usize>> = Vec::new();
+        for size in 1..=max_bits.min(bit_sites.len()) {
+            fn combine(
+                n: usize,
+                size: usize,
+                start: usize,
+                cur: &mut Vec<usize>,
+                out: &mut Vec<Vec<usize>>,
+            ) {
+                if cur.len() == size {
+                    out.push(cur.clone());
+                    return;
                 }
+                for i in start..n {
+                    if n - i < size - cur.len() {
+                        break;
+                    }
+                    cur.push(i);
+                    combine(n, size, i + 1, cur, out);
+                    cur.pop();
+                }
+            }
+            combine(bit_sites.len(), size, 0, &mut Vec::new(), &mut subsets);
+        }
+        for subset in subsets {
+            let chosen: Vec<FaultBit> = subset
+                .iter()
+                .map(|&i| FaultBit {
+                    site,
+                    site_name: bit_sites[i].0.name.clone(),
+                    bit: bit_sites[i].1,
+                })
+                .collect();
+            // Group bits per signal for mask application.
+            let mut targets: Vec<(Var, Vec<u32>)> = Vec::new();
+            for &i in &subset {
+                let (var, bit) = &bit_sites[i];
+                match targets.iter_mut().find(|(v, _)| v.name == var.name) {
+                    Some((_, bits)) => bits.push(*bit),
+                    None => targets.push((var.clone(), vec![*bit])),
+                }
+            }
+            let fault_cycles: Vec<Option<usize>> = if kind.is_transient() && !any_cycle {
+                cycles.iter().map(|c| Some(*c)).collect()
+            } else {
+                vec![None]
+            };
+            let sites_id = chosen
+                .iter()
+                .map(|b| format!("{}:{}[{}]", b.site.name(), b.site_name, b.bit))
+                .collect::<Vec<_>>()
+                .join("+");
+            let sites_desc = chosen
+                .iter()
+                .map(|b| format!("bit {} of {} {}", b.bit, b.site.name(), b.site_name))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            for cycle in fault_cycles {
+                total += 1;
+                if limit.is_some_and(|cap| out.len() >= cap) {
+                    continue;
+                }
+                let id = match cycle {
+                    Some(k) => format!("{}:{}@{}", sites_id, kind.name(), k),
+                    None if kind.is_transient() => {
+                        format!("{}:{}@any", sites_id, kind.name())
+                    }
+                    None => format!("{}:{}", sites_id, kind.name()),
+                };
+                let description = match cycle {
+                    Some(k) => format!("{} {} at cycle {}", kind.name(), sites_desc, k),
+                    None if kind.is_transient() => {
+                        format!("{} {} at any cycle", kind.name(), sites_desc)
+                    }
+                    None => format!("{} {}", kind.name(), sites_desc),
+                };
+                out.push(Fault {
+                    id,
+                    kind: *kind,
+                    site,
+                    site_name: chosen[0].site_name.clone(),
+                    bit: chosen[0].bit,
+                    bit_sites: chosen.clone(),
+                    cycle,
+                    description,
+                    ts: fault_ts(ts, *kind, &targets, cycle),
+                });
             }
         }
     }
-    out
+    (out, total)
 }
 
-/// Generate every fault under the options (cap applied),
-/// deterministically, with stable ids. Excluded signals
-/// are named by `fault_exclusions`.
+/// Generate every fault under the options (cap applied;
+/// at max_bits > 1 the cap bounds construction, not just
+/// discharge), deterministically, with stable ids.
+/// Excluded signals are named by `fault_exclusions`.
 pub fn generate_faults(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
-    let all = generate_all(ts, options);
-    match options.max_faults {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    }
+    generate_all_mode_capped(ts, options, false, options.max_faults).0
 }
 
 /// Classification of one discharged fault.
@@ -547,6 +647,8 @@ pub struct FaultLeg {
     pub site: FaultSiteKind,
     pub site_name: String,
     pub bit: u32,
+    /// Every faulted bit site (multi-bit faults list all).
+    pub bit_sites: Vec<FaultBit>,
     pub cycle: Option<usize>,
     pub description: String,
     pub status: FaultStatus,
@@ -994,6 +1096,16 @@ fn divergence_query(
 /// injection cycle is outside the depth, or when a
 /// criterion/assumption has no finite window fitting the
 /// depth.
+fn validate_fault_options(options: &FaultOptions) -> Result<(), String> {
+    if !(1..=4).contains(&options.max_bits) {
+        return Err(format!(
+            "fault: max_bits {} outside 1..=4 (refused by name; the multi-bit subset census grows combinatorially -- cap the fault count instead)",
+            options.max_bits
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_fault_campaign_with(
     ts: &TransitionSystem,
     correctness: &[NamedProp],
@@ -1002,6 +1114,7 @@ pub fn check_fault_campaign_with(
     options: &FaultOptions,
     cfg: &SolverConfig,
 ) -> Result<FaultReport, String> {
+    validate_fault_options(options)?;
     if depth == 0 {
         return Err("fault: unroll depth 0 (refused by name; depth >= 1)".into());
     }
@@ -1106,13 +1219,8 @@ pub fn check_fault_campaign_with(
     if gen_options.injection_cycles.is_empty() {
         gen_options.injection_cycles = (0..depth).collect();
     }
-    let all = generate_all(ts, &gen_options);
-    let generated = all.len();
+    let (faults, generated) = generate_all_mode_capped(ts, &gen_options, false, options.max_faults);
     let truncated = options.max_faults.is_some_and(|cap| generated > cap);
-    let faults: Vec<Fault> = match options.max_faults {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    };
 
     let mut legs = Vec::new();
     for fault in &faults {
@@ -1150,6 +1258,7 @@ fn discharge_fault(
         site: fault.site,
         site_name: fault.site_name.clone(),
         bit: fault.bit,
+        bit_sites: fault.bit_sites.clone(),
         cycle: fault.cycle,
         description: fault.description.clone(),
         status: FaultStatus::Unknown,
@@ -1426,6 +1535,8 @@ pub struct UnboundedFaultLeg {
     pub site: FaultSiteKind,
     pub site_name: String,
     pub bit: u32,
+    /// Every faulted bit site (multi-bit faults list all).
+    pub bit_sites: Vec<FaultBit>,
     /// Injection cycle for fixed-cycle transient faults;
     /// None for permanent and any-cycle transient faults.
     pub cycle: Option<usize>,
@@ -1568,11 +1679,7 @@ impl UnboundedFaultReport {
 /// `options.injection_cycles` names fixed cycles.
 pub fn generate_faults_unbounded(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
     let any_cycle = options.injection_cycles.is_empty();
-    let all = generate_all_mode(ts, options, any_cycle);
-    match options.max_faults {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    }
+    generate_all_mode_capped(ts, options, any_cycle, options.max_faults).0
 }
 
 fn ic3_results(report: &Ic3Report) -> Vec<SolverResult> {
@@ -1700,6 +1807,7 @@ pub fn check_fault_campaign_unbounded_with(
     options: &FaultOptions,
     ic3: &Ic3Options,
 ) -> Result<UnboundedFaultReport, String> {
+    validate_fault_options(options)?;
     let criteria = split_blocks(correctness, detection)?;
     if criteria.correctness.is_empty() {
         return Err(
@@ -1769,13 +1877,8 @@ pub fn check_fault_campaign_unbounded_with(
     }
 
     let any_cycle = options.injection_cycles.is_empty();
-    let all = generate_all_mode(ts, options, any_cycle);
-    let generated = all.len();
+    let (faults, generated) = generate_all_mode_capped(ts, options, any_cycle, options.max_faults);
     let truncated = options.max_faults.is_some_and(|cap| generated > cap);
-    let faults: Vec<Fault> = match options.max_faults {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    };
 
     // Assumptions compiled on golden, for the divergence
     // product (bounded route: same side).
@@ -1829,6 +1932,7 @@ fn discharge_fault_unbounded(
         site: fault.site,
         site_name: fault.site_name.clone(),
         bit: fault.bit,
+        bit_sites: fault.bit_sites.clone(),
         cycle: fault.cycle,
         description: fault.description.clone(),
         status: UnboundedFaultStatus::Unknown("not discharged".into()),

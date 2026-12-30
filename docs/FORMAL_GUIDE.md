@@ -1195,7 +1195,14 @@ meaningless -- as do a block with no kill criterion and
 liveness or over-wide criteria. Options cap the mutant
 count (the report names the generated total and
 truncation), filter kinds/sites, and can disable survivor
-classification. Every verdict is bounded: survival and
+classification. `MutationOptions::order` (default 1)
+generates higher-order mutants instead: combinations of
+2 or 3 first-order mutations at distinct sites
+(same-site combinations excluded, named; kind/site
+filters apply to constituents; legs carry `order` and
+constituent ids). Generation counts the full
+combination census but constructs only up to
+`max_mutants`. Every verdict is bounded: survival and
 equivalence are within-depth statements, never unbounded
 mutation adequacy.
 
@@ -1264,7 +1271,15 @@ over-wide criteria. Options cap the fault count (the
 report names the generated total and truncation), filter
 kinds/sites, choose injection cycles (default every
 cycle of the depth), and can disable masked
-classification. Every verdict is bounded: masked and
+classification. `FaultOptions::max_bits` (default 1)
+widens generation to multi-bit faults: every subset of
+up to that many bit sites of one kind, within or across
+signals, injected simultaneously under one shared
+injection cycle (legs carry every `bit_sites` entry;
+ids join sites with `+`). Generation counts the full
+subset census but constructs only up to `max_faults`;
+widths outside 1..=4 refuse by name, as do mutant
+orders outside 1..=3. Every verdict is bounded: masked and
 tolerated are within-depth statements, never unbounded
 fault tolerance.
 
@@ -1300,6 +1315,24 @@ Failed.
 let report = check_fault_campaign_unbounded(&ts, &correctness, &detection)?;
 assert!(report.masked() > 0);
 println!("{}", report.summary());
+```
+
+Both widenings compose with the bounded and unbounded
+campaigns unchanged -- a multi-bit fault or higher-order
+mutant is discharged and classified by the same legs,
+so a pair fault that is silent where each single is
+detected (or a pair mutant that survives where its
+constituents are killed) is named in the same report:
+
+```rust
+let faults = generate_faults(&ts, &FaultOptions {
+    max_bits: 2, max_faults: Some(64), ..Default::default()
+});
+assert!(faults.iter().any(|f| f.bit_sites.len() == 2));
+let mutants = generate_mutants(&ts, &MutationOptions {
+    order: 2, max_mutants: Some(64), ..Default::default()
+});
+assert!(mutants.iter().all(|m| m.order == 2));
 ```
 
 ## Full LTL (liveness)
