@@ -1178,6 +1178,26 @@ impl LayoutPlan {
         }
         for ed in model.enums.values() {
             if ed.is_generic {
+                // Const-generic enums with inherent methods
+                // (Nova L1CPredHandle<C, G, H>) compile
+                // unspecialized with an empty-arg EnumInst
+                // self type; its variant-tag layout keys
+                // must exist or every method falls back
+                // (missing `ty.e_L1CPredHandle__.v.*.tag`).
+                // Const args are excluded from the layout
+                // key by design, and payload layout does
+                // not depend on them here (CompHandle
+                // payloads); type-generic enums stay out
+                // (no concrete self layout).
+                if ed.type_params.is_empty()
+                    && model
+                        .plain_methods
+                        .keys()
+                        .any(|(c, _)| c == &ed.name)
+                {
+                    let ty = Ty::EnumInst(ed.name.clone(), Vec::new(), Vec::new());
+                    add_ty(model, &ty, &mut types, &mut order);
+                }
                 continue;
             }
             let ty = Ty::Enum(ed.name.clone());
@@ -1373,6 +1393,19 @@ impl LayoutPlan {
         // variables; include it for every type in the model plus ().
         let snapshot: Vec<Ty> = types.values().cloned().collect();
         for ty in snapshot {
+            // Empty-arg generic-enum self types have no
+            // concrete rust type to render inside
+            // ClOpt<..>; their Option forms are not plan
+            // types (size falls back to approx where a
+            // caller needs it).
+            if let Ty::EnumInst(name, ts, cs) = &ty {
+                if ts.is_empty()
+                    && cs.is_empty()
+                    && model.enums.get(name).map(|e| e.is_generic).unwrap_or(false)
+                {
+                    continue;
+                }
+            }
             add_ty(model, &Ty::Option(Box::new(ty.clone())), &mut types, &mut order);
             add_ty(model, &Ty::Option(Box::new(Ty::Ref(Box::new(ty)))), &mut types, &mut order);
         }
@@ -1508,18 +1541,35 @@ impl LayoutPlan {
                     }
                 }
                 Ty::Enum(name) | Ty::EnumInst(name, _, _) => {
-                    push(
-                        format!("{prefix}.size"),
-                        format!("std::mem::size_of::<{rty}>()"),
-                        &mut fields,
-                        &mut index,
-                    );
-                    push(
-                        format!("{prefix}.align"),
-                        format!("std::mem::align_of::<{rty}>()"),
-                        &mut fields,
-                        &mut index,
-                    );
+                    // Empty-arg generic-enum self type: no
+                    // concrete rust type exists for
+                    // size_of::<L1CPredHandle> (missing
+                    // generic arguments), so the descriptor
+                    // expr is the canonical literal; when
+                    // canonical layout is uncovered, omit
+                    // size/align (callers fall back to
+                    // approx_size) and keep only the tags.
+                    let empty_generic = matches!(ty, Ty::EnumInst(_, ts, cs) if ts.is_empty() && cs.is_empty())
+                        && model.enums.get(name).map(|e| e.is_generic).unwrap_or(false);
+                    for (suffix, expr) in [
+                        ("size", format!("std::mem::size_of::<{rty}>()")),
+                        ("align", format!("std::mem::align_of::<{rty}>()")),
+                    ] {
+                        let key = format!("{prefix}.{suffix}");
+                        if empty_generic {
+                            match field_values.get(&key).and_then(|(v, _)| *v) {
+                                Some(v) => push(
+                                    key,
+                                    format!("{v}usize"),
+                                    &mut fields,
+                                    &mut index,
+                                ),
+                                None => {}
+                            }
+                        } else {
+                            push(key, expr, &mut fields, &mut index);
+                        }
+                    }
                     if let Some(ed) = model.enums.get(name) {
                         for (i, v) in ed.variants.iter().enumerate() {
                             // Canonical tag = discriminant bits

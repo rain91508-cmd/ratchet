@@ -2060,6 +2060,9 @@ fn specialize_generic_structs(
     components: &mut BTreeMap<String, ComponentDef>,
     helper_fns: &mut BTreeMap<String, HelperDef>,
     plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
+    generic_plain_methods: &BTreeMap<(String, String), PlainMethodDef>,
+    generic_structs: &BTreeMap<String, GenericStructInfo>,
+    enum_names: &FastSet<String>,
     instantiations: &mut Vec<Instantiation>,
     const_vals: &FastMap<String, i128>,
     struct_instantiations: &mut Vec<StructInstantiation>,
@@ -2147,6 +2150,213 @@ fn specialize_generic_structs(
             collect_struct_insts_ty(t, &mut work);
         }
         collect_struct_insts_ty(&pm.ret, &mut work);
+    }
+    // Generic-struct instantiations that appear only in
+    // bodies (`Packer::<2>::new()` inside ReqFlit::encode,
+    // a private const-generic helper struct named in no
+    // signature or field): scan `Name::<args>` path
+    // segments in plain/generic-plain/helper/action
+    // bodies. Lazy bodies carry the segment texts in
+    // BodyInfo.turbo (`seg:` entries); materialized
+    // bodies are visited directly. Only exact concrete
+    // arguments collect; parameter-dependent segments
+    // (generic owners) and ambiguous bare names skip.
+    {
+        struct SegCollector {
+            segs: Vec<String>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for SegCollector {
+            fn visit_path_segment(&mut self, seg: &'ast syn::PathSegment) {
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    if !ab.args.is_empty() {
+                        self.segs.push(format!(
+                            "seg:{}",
+                            quote::ToTokens::to_token_stream(seg)
+                        ));
+                    }
+                }
+                syn::visit::visit_path_segment(self, seg);
+            }
+        }
+        let mut seg_texts: Vec<String> = Vec::new();
+        let take_body = |body: Option<&syn::Block>,
+                             info: Option<&BodyInfo>,
+                             seg_texts: &mut Vec<String>| {
+            if let Some(info) = info {
+                seg_texts.extend(
+                    info.turbo
+                        .iter()
+                        .filter(|t| t.starts_with("seg:"))
+                        .cloned(),
+                );
+            }
+            if let Some(body) = body {
+                if !body.stmts.is_empty() {
+                    let mut sc = SegCollector { segs: Vec::new() };
+                    syn::visit::Visit::visit_block(&mut sc, body);
+                    seg_texts.extend(sc.segs);
+                }
+            }
+        };
+        for pm in plain_methods.values() {
+            take_body(Some(&pm.body), pm.body_info.as_ref(), &mut seg_texts);
+        }
+        for pm in generic_plain_methods.values() {
+            take_body(Some(&pm.body), pm.body_info.as_ref(), &mut seg_texts);
+        }
+        for h in helper_fns.values() {
+            take_body(h.body.as_ref(), h.body_info.as_ref(), &mut seg_texts);
+        }
+        for c in components.values() {
+            for a in &c.actions {
+                take_body(Some(&a.body), a.body_info.as_ref(), &mut seg_texts);
+            }
+        }
+        seg_texts.sort();
+        seg_texts.dedup();
+        let struct_names: FastSet<String> = structs.keys().cloned().collect();
+        for text in &seg_texts {
+            let Some(seg_src) = text.strip_prefix("seg:") else {
+                continue;
+            };
+            let Ok(seg) = syn::parse_str::<syn::PathSegment>(seg_src) else {
+                continue;
+            };
+            let raw_name = seg.ident.to_string();
+            // Exact key, else a unique generic struct whose
+            // (possibly module-qualified) key ends in the
+            // bare name.
+            let key = if structs
+                .get(&raw_name)
+                .map(|sd| sd.is_generic)
+                .unwrap_or(false)
+            {
+                Some(raw_name.clone())
+            } else {
+                let mut cands = structs.values().filter(|sd| {
+                    sd.is_generic
+                        && sd.name.rsplit("::").next() == Some(raw_name.as_str())
+                });
+                match (cands.next(), cands.next()) {
+                    (Some(one), None) => Some(one.name.clone()),
+                    _ => None,
+                }
+            };
+            let Some(key) = key else { continue };
+            let Some(sd) = structs.get(&key).cloned() else {
+                continue;
+            };
+            let provided: Vec<&syn::GenericArgument> = match &seg.arguments {
+                syn::PathArguments::AngleBracketed(ab) => ab
+                    .args
+                    .iter()
+                    .filter(|a| !matches!(a, syn::GenericArgument::Lifetime(_)))
+                    .collect(),
+                _ => continue,
+            };
+            let params: Vec<&syn::GenericParam> = sd
+                .generics
+                .params
+                .iter()
+                .filter(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
+                .collect();
+            if provided.len() > params.len() {
+                continue;
+            }
+            let mut type_args: Vec<Ty> = Vec::new();
+            let mut const_args: Vec<ArrayLen> = Vec::new();
+            let mut ok = true;
+            for (i, param) in params.iter().enumerate() {
+                match param {
+                    syn::GenericParam::Type(tp) => {
+                        let ty = match provided.get(i) {
+                            Some(syn::GenericArgument::Type(t)) => {
+                                resolve_type_with_generics(
+                                    t,
+                                    const_vals,
+                                    &struct_names,
+                                    enum_names,
+                                    None,
+                                    &FastSet::default(),
+                                    &FastSet::default(),
+                                    generic_structs,
+                                )
+                                .ok()
+                            }
+                            Some(_) => None,
+                            None => tp.default.as_ref().and_then(|d| {
+                                resolve_type_with_generics(
+                                    d,
+                                    const_vals,
+                                    &struct_names,
+                                    enum_names,
+                                    None,
+                                    &FastSet::default(),
+                                    &FastSet::default(),
+                                    generic_structs,
+                                )
+                                .ok()
+                            }),
+                        };
+                        match ty {
+                            Some(t) if !ty_has_param(&t) => type_args.push(t),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    syn::GenericParam::Const(cp) => {
+                        let v = match provided.get(i) {
+                            Some(syn::GenericArgument::Const(e)) => {
+                                eval_const_int(e, const_vals).ok()
+                            }
+                            Some(syn::GenericArgument::Type(syn::Type::Path(tp)))
+                                if tp.qself.is_none()
+                                    && tp.path.segments.len() == 1 =>
+                            {
+                                let name =
+                                    tp.path.segments[0].ident.to_string();
+                                const_vals.get(&name).copied().or_else(|| {
+                                    let suffix = format!("::{name}");
+                                    let mut found = None;
+                                    for (k, v) in const_vals.iter() {
+                                        if k.ends_with(&suffix) {
+                                            if found.is_some() {
+                                                return None;
+                                            }
+                                            found = Some(*v);
+                                        }
+                                    }
+                                    found
+                                })
+                            }
+                            Some(_) => None,
+                            None => cp
+                                .default
+                                .as_ref()
+                                .and_then(|d| eval_const_int(d, const_vals).ok()),
+                        };
+                        match v {
+                            Some(v) if v >= 0 => {
+                                const_args.push(ArrayLen::Const(v as usize))
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    syn::GenericParam::Lifetime(_) => {}
+                }
+            }
+            if ok
+                && type_args.len() == sd.type_params.len()
+                && const_args.len() == sd.const_params.len()
+            {
+                work.push((key, type_args, const_args));
+            }
+        }
     }
     let mut concrete_consts: BTreeSet<i128> = const_vals
         .values()
@@ -3664,14 +3874,147 @@ fn parse_model_inner(
                 const_envs.insert(path.clone(), env);
             }
             set_module_map(&module_maps, path);
+            let decl_ty = const_decl_tys.get(&(path.clone(), name.clone()));
+            let expected = decl_ty.filter(|t| **t != Ty::Unknown);
             let resolved = {
                 let env = const_envs.get(path).unwrap();
-                let decl_ty = const_decl_tys.get(&(path.clone(), name.clone()));
-                let expected = decl_ty.filter(|t| **t != Ty::Unknown);
                 eval_const_int_typed(&c.expr, env, Some(&const_types_env), expected)
                     .ok()
                     .map(|(v, _)| v)
-            };
+            }
+            .or_else(|| {
+                // Struct-const field projection:
+                // `NODE_ID_BITS = PRODUCTION_PROFILE.node_id_bits`
+                // where PRODUCTION_PROFILE is a struct-literal
+                // const. The i128 const env cannot hold the
+                // struct value, so project the field
+                // initializer out of the defining const and
+                // evaluate it in its defining module's env.
+                // Chains through other struct consts and
+                // `..REST` update syntax follow; ambiguous
+                // base names stay unresolved.
+                fn strip(e: &syn::Expr) -> &syn::Expr {
+                    match e {
+                        syn::Expr::Paren(p) => strip(&p.expr),
+                        syn::Expr::Group(g) => strip(&g.expr),
+                        e => e,
+                    }
+                }
+                let syn::Expr::Field(f) = strip(&c.expr) else {
+                    return None;
+                };
+                let syn::Member::Named(field) = &f.member else {
+                    return None;
+                };
+                let field = field.to_string();
+                // (defining path, initializer expr) to search
+                // for `field`, following const-to-const chains.
+                let mut search: Vec<(Vec<String>, syn::Expr)> = Vec::new();
+                {
+                    let syn::Expr::Path(p) = strip(&f.base) else {
+                        return None;
+                    };
+                    let segs: Vec<String> = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    let base_name = segs.last()?.clone();
+                    let mut cands: Vec<&(Vec<String>, syn::ItemConst)> = const_items
+                        .iter()
+                        .filter(|(_, cc)| cc.ident == base_name)
+                        .collect();
+                    if segs.len() > 1 {
+                        let want: Vec<&str> = segs[..segs.len() - 1]
+                            .iter()
+                            .map(|s| s.as_str())
+                            .filter(|s| *s != "crate")
+                            .collect();
+                        cands.retain(|(pp, _)| {
+                            pp.len() >= want.len()
+                                && pp[pp.len() - want.len()..]
+                                    .iter()
+                                    .map(|s| s.as_str())
+                                    .eq(want.iter().copied())
+                        });
+                    } else if cands.iter().any(|(pp, _)| pp == path) {
+                        cands.retain(|(pp, _)| pp == path);
+                    } else {
+                        let resolved = crate::types::resolve_name(&base_name);
+                        let matching: Vec<_> = cands
+                            .iter()
+                            .filter(|(pp, _)| {
+                                qualified_key(pp, &base_name) == resolved
+                            })
+                            .cloned()
+                            .collect();
+                        if !matching.is_empty() {
+                            cands = matching;
+                        }
+                    }
+                    if cands.len() != 1 {
+                        return None;
+                    }
+                    let (pp, cc) = cands[0];
+                    search.push((pp.clone(), (*cc.expr).clone()));
+                }
+                for _ in 0..8 {
+                    let (def_path, init) = search.pop()?;
+                    match strip(&init) {
+                        syn::Expr::Struct(s) => {
+                            for fv in &s.fields {
+                                if let syn::Member::Named(id) = &fv.member {
+                                    if id == &field {
+                                        let env = const_envs
+                                            .get(&def_path)
+                                            .unwrap_or_else(|| {
+                                                const_envs.get(path).unwrap()
+                                            });
+                                        set_module_map(&module_maps, &def_path);
+                                        let v = eval_const_int_typed(
+                                            &fv.expr,
+                                            env,
+                                            Some(&const_types_env),
+                                            expected,
+                                        )
+                                        .ok()
+                                        .map(|(v, _)| v);
+                                        set_module_map(&module_maps, path);
+                                        return v;
+                                    }
+                                }
+                            }
+                            // `..REST`: field may come from rest.
+                            if let Some(rest) = &s.rest {
+                                search.push((def_path, (**rest).clone()));
+                                continue;
+                            }
+                            return None;
+                        }
+                        syn::Expr::Path(p) => {
+                            // Chain: `const B: S = A;` then B.field.
+                            let base_name =
+                                p.path.segments.last()?.ident.to_string();
+                            let mut cands: Vec<&(Vec<String>, syn::ItemConst)> =
+                                const_items
+                                    .iter()
+                                    .filter(|(_, cc)| cc.ident == base_name)
+                                    .collect();
+                            if cands.iter().any(|(pp, _)| *pp == def_path) {
+                                cands.retain(|(pp, _)| *pp == def_path);
+                            }
+                            if cands.len() != 1 {
+                                return None;
+                            }
+                            let (pp, cc) = cands[0];
+                            search.push((pp.clone(), (*cc.expr).clone()));
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            });
             if let Some(v) = resolved {
                 const_def_vals.insert((path.clone(), name.clone()), v);
                 changed = true;
@@ -5399,6 +5742,9 @@ fn parse_model_inner(
         &mut components,
         &mut helper_fns,
         &mut plain_methods,
+        &generic_plain_methods,
+        &generic_structs,
+        &enum_names,
         &mut instantiations,
         &const_vals,
         &mut struct_instantiations,
