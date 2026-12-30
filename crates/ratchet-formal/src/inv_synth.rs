@@ -28,6 +28,20 @@
 //!   `__buchi_state == s` per automaton state -- the
 //!   phase-conditional bounds (`phase => count <= 1`)
 //!   an unconditional pool cannot spell;
+//! - with `nonlinear_predicates`, polynomial
+//!   comparisons over Int variables: sums and
+//!   differences `x + y` / `x - y`, squares `x * x`,
+//!   cross products `x * y`, and sums of squares
+//!   `x * x + y * y`, each `<=` / `>=` a variable or a
+//!   spelled constant -- the token-conservation bound
+//!   `x + y <= N` and its nonlinear kin. Opt-in:
+//!   nonlinear Houdini queries can report Unknown where
+//!   the comparison pool discharges. Nonlinear
+//!   candidates are unguarded (a guarded polynomial is
+//!   a user predicate) and append after the guarded
+//!   implications, truncated at the pool cap with a
+//!   note; BV variables contribute none (their
+//!   arithmetic wraps), noted in the report;
 //! - user `predicates` and the conjuncts of a user
 //!   `seed` invariant, validated in scope. Seed material
 //!   is a candidate, never assumed: a non-inductive seed
@@ -63,12 +77,15 @@
 //! `NoInvariantWithinPool` (the pool statement would be
 //! unproven).
 //!
-//! Boundaries, named rather than silent: the pool is
-//! comparisons and guarded comparisons -- a relational
-//! invariant outside that shape (a sum bound
-//! `x + y <= N`, a nonlinear fact) needs a user
-//! predicate or seed conjunct, which then participates
-//! in Houdini like any candidate. Datatype state,
+//! Boundaries, named rather than silent: without
+//! `nonlinear_predicates` the pool is comparisons and
+//! guarded comparisons; with it, degree <= 2 polynomial
+//! comparisons against a variable or constant -- a
+//! relational invariant outside that shape (a
+//! polynomial against another polynomial, degree > 2, a
+//! guarded polynomial) needs a user predicate or seed
+//! conjunct, which then participates in Houdini like
+//! any candidate. Datatype state,
 //! quantifiers, and spec/datatype applications in user
 //! predicates or the seed refuse by name. Pool and
 //! query caps refuse / report `Unknown` by name.
@@ -86,9 +103,10 @@ use crate::ts::{TransitionSystem, Var};
 use std::collections::BTreeMap;
 
 /// Synthesis options. Defaults: pool cap 512
-/// predicates, 20000 Houdini queries, standing
-/// z3+cvc5 pair for the search queries (the final
-/// discharge keeps its own standing policy).
+/// predicates, 20000 Houdini queries, nonlinear
+/// predicates off, standing z3+cvc5 pair for the
+/// search queries (the final discharge keeps its own
+/// standing policy).
 #[derive(Clone, Debug)]
 pub struct InvariantSynthOptions {
     /// Extra candidate predicates (Bool, over state and
@@ -97,6 +115,13 @@ pub struct InvariantSynthOptions {
     /// Candidate invariant whose conjuncts join the
     /// pool. Never assumed; non-inductive conjuncts drop.
     pub seed: Option<Expr>,
+    /// Add polynomial comparisons (sums/differences,
+    /// squares, cross products, sums of squares against
+    /// a variable or spelled constant) over Int
+    /// variables to the pool. Opt-in: nonlinear
+    /// Houdini queries can report Unknown where the
+    /// comparison pool discharges.
+    pub nonlinear_predicates: bool,
     pub max_predicates: usize,
     pub max_queries: usize,
     pub solver: SolverConfig,
@@ -109,6 +134,7 @@ impl Default for InvariantSynthOptions {
         InvariantSynthOptions {
             predicates: Vec::new(),
             seed: None,
+            nonlinear_predicates: false,
             max_predicates: 512,
             max_queries: 20_000,
             solver: SolverConfig::default_pair(),
@@ -533,7 +559,134 @@ fn build_pool(
             opts.max_predicates
         ));
     }
+    if opts.nonlinear_predicates {
+        append_nonlinear(&mut pool, vars, &consts, opts, &mut notes);
+    }
     Ok((pool.preds, notes))
+}
+
+/// Polynomial candidate comparisons, opt-in. Priority
+/// order so cap truncation keeps the useful head:
+/// sums/differences against variables, then against
+/// constants, then degree-2 terms against variables,
+/// then against constants. `<=` and `>=` only --
+/// equality is the conjunction of the pair, which
+/// Houdini can keep separately. Int variables only:
+/// BV arithmetic wraps, so a BV polynomial candidate
+/// would spell a different fact than it reads as.
+fn append_nonlinear(
+    pool: &mut Pool,
+    vars: &[Var],
+    consts: &[(Sort, i128)],
+    opts: &InvariantSynthOptions,
+    notes: &mut Vec<String>,
+) {
+    let ints: Vec<&Var> = vars.iter().filter(|v| v.sort == Sort::Int).collect();
+    let bv: Vec<&Var> = vars
+        .iter()
+        .filter(|v| matches!(v.sort, Sort::Bv(_)))
+        .collect();
+    if !bv.is_empty() {
+        notes.push(format!(
+            "nonlinear_predicates: BV variable(s) {} contribute no polynomial candidate (BV arithmetic wraps)",
+            bv.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if ints.is_empty() {
+        notes.push(
+            "nonlinear_predicates requested but no Int variable can carry a polynomial candidate"
+                .to_string(),
+        );
+        return;
+    }
+    let x = |v: &Var| Expr::int_var(&v.name);
+    let mut linear_terms: Vec<Expr> = Vec::new();
+    for (i, a) in ints.iter().enumerate() {
+        for b in &ints[i + 1..] {
+            linear_terms.push(Expr::add(x(a), x(b)));
+        }
+    }
+    for a in &ints {
+        for b in &ints {
+            if a.name != b.name {
+                linear_terms.push(Expr::sub(x(a), x(b)));
+            }
+        }
+    }
+    let mut quad_terms: Vec<Expr> = Vec::new();
+    for a in &ints {
+        quad_terms.push(Expr::mul(x(a), x(a)));
+    }
+    for (i, a) in ints.iter().enumerate() {
+        for b in &ints[i + 1..] {
+            quad_terms.push(Expr::mul(x(a), x(b)));
+            quad_terms.push(Expr::add(Expr::mul(x(a), x(a)), Expr::mul(x(b), x(b))));
+        }
+    }
+    let var_rhs: Vec<Expr> = ints.iter().map(|v| x(v)).collect();
+    let mut values: Vec<i128> = vec![0, 1];
+    for (sort, c) in consts {
+        if *sort == Sort::Int {
+            values.extend([c - 1, *c, c + 1]);
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    let const_rhs: Vec<Expr> = values.into_iter().map(Expr::int).collect();
+    let mut truncated = 0usize;
+    let mut generated = 0usize;
+    for (terms, rhs) in [
+        (&linear_terms, &var_rhs),
+        (&linear_terms, &const_rhs),
+        (&quad_terms, &var_rhs),
+        (&quad_terms, &const_rhs),
+    ] {
+        for term in terms {
+            for r in rhs {
+                for e in [
+                    Expr::ule(term.clone(), r.clone()),
+                    Expr::uge(term.clone(), r.clone()),
+                ] {
+                    if pool.preds.len() >= opts.max_predicates {
+                        truncated += 1;
+                        continue;
+                    }
+                    let before = pool.preds.len();
+                    pool.push(e);
+                    generated += pool.preds.len() - before;
+                }
+            }
+        }
+    }
+    notes.push(format!(
+        "nonlinear_predicates: {generated} polynomial candidate(s) appended"
+    ));
+    if truncated > 0 {
+        notes.push(format!(
+            "nonlinear pool truncated at max_predicates {} ({truncated} candidate(s) not generated; raise the cap)",
+            opts.max_predicates
+        ));
+    }
+}
+
+fn contains_mul(e: &Expr) -> bool {
+    match e {
+        Expr::BvBin(op, a, b) => *op == "*" || *op == "bvmul" || contains_mul(a) || contains_mul(b),
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, ..) => contains_mul(a),
+        Expr::And(v) | Expr::Or(v) => v.iter().any(contains_mul),
+        Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+            contains_mul(a) || contains_mul(b)
+        }
+        Expr::Ite(c, a, b) => contains_mul(c) || contains_mul(a) || contains_mul(b),
+        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => args.iter().any(contains_mul),
+        Expr::Forall(_, body) | Expr::Exists(_, body) => contains_mul(body),
+        Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => false,
+    }
 }
 
 enum Outcome {
@@ -645,6 +798,13 @@ fn eval_in_model(p: &Expr, model: &BTreeMap<String, u128>, cycle: usize) -> Opti
         let value = model
             .get(&format!("{name}@{cycle}"))
             .or_else(|| model.get(name))?;
+        // A polynomial candidate evaluated concretely at
+        // a huge model value overflows i128 arithmetic;
+        // report unevaluable (the candidate survives the
+        // round) rather than wrap or panic.
+        if contains_mul(p) && (*value as i128).unsigned_abs() > (1u128 << 40) {
+            return None;
+        }
         env.insert(name.clone(), *value);
     }
     Some(p.eval(&env) != 0)
