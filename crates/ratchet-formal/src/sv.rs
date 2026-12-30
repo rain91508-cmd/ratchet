@@ -63,7 +63,18 @@
 //! during that cycle iff attempt t violates the property.
 //! Attempts needing `$past` history before cycle 0 are
 //! undecided (`attempt_valid` low), never passes — the
-//! evaluator's `None` verdict.
+//! evaluator's `None` verdict. `$past(expr, n, enable)`
+//! (monitor RTL, 2026-12-29) is exact streaming state,
+//! not a history search: each distinct occurrence gets
+//! an enabled-sample shift register (the operand is
+//! sampled only on ticks where the enable is decided
+//! true; an undecided enable tick clears the register,
+//! matching the evaluator's scan), presented as a
+//! synthetic value+valid leaf pair and history-shifted
+//! like any leaf, so attempts at every offset see the
+//! value as of their own cycle. Fewer than n enabled
+//! ticks (or an undecided sampled operand) is undecided
+//! through the three-valued pair, never a pass/fail.
 
 use crate::encode::Encoded;
 use crate::prop::{NamedProp, Prop, PropKind, StmtForm};
@@ -1551,6 +1562,361 @@ fn binding_widths(bindings: &[BoundLeaf]) -> crate::prop::LeafWidths {
         .collect()
 }
 
+
+/// One distinct `$past(expr, n, enable)` occurrence in a
+/// monitor property, lowered to streaming state: an
+/// enabled-sample shift register of depth n plus a
+/// saturating enabled-tick count, presented to the
+/// attempt evaluation as synthetic leaves `__pe{k}`
+/// (value) and `__pe{k}_valid` (at least n enabled
+/// ticks before the evaluation cycle and the sampled
+/// operand was decided). Operand/enable are stored
+/// already transformed (nested occurrences are earlier
+/// registry entries), so sampling expressions only read
+/// census leaves and earlier synthetic leaves.
+struct PeOcc {
+    name: String,
+    width: u32,
+    n: u32,
+    operand_bool: Option<Prop>,
+    operand_expr: Option<crate::prop::PropExpr>,
+    enable: Prop,
+}
+
+fn pe_register(
+    registry: &mut Vec<PeOcc>,
+    width: u32,
+    n: u32,
+    operand_bool: Option<Prop>,
+    operand_expr: Option<crate::prop::PropExpr>,
+    enable: Prop,
+) -> String {
+    if let Some(occ) = registry.iter().find(|o| {
+        o.n == n
+            && o.operand_bool == operand_bool
+            && o.operand_expr == operand_expr
+            && o.enable == enable
+    }) {
+        return occ.name.clone();
+    }
+    let name = format!("__pe{}", registry.len());
+    registry.push(PeOcc {
+        name: name.clone(),
+        width,
+        n,
+        operand_bool,
+        operand_expr,
+        enable,
+    });
+    name
+}
+
+fn pe_transform_expr(
+    e: &crate::prop::PropExpr,
+    bindings: &[BoundLeaf],
+    registry: &mut Vec<PeOcc>,
+) -> Result<crate::prop::PropExpr, String> {
+    use crate::prop::PropExpr;
+    Ok(match e {
+        PropExpr::PastEnabled(inner, n, en) => {
+            let inner = pe_transform_expr(inner, bindings, registry)?;
+            let en = pe_transform_prop(en, bindings, registry)?;
+            // Operand width/signedness at this binding,
+            // with earlier synthetic leaves bound.
+            let mut extended: Vec<BoundLeaf> = bindings.to_vec();
+            for occ in registry.iter() {
+                extended.push(BoundLeaf {
+                    leaf: occ.name.clone(),
+                    class: BoundClass::ProbeDerived,
+                    sort: Sort::Bv(occ.width),
+                    width: occ.width,
+                    timing: Timing::Comb,
+                    expr: String::new(),
+                    init: 0,
+                    uninit: false,
+                });
+            }
+            let by_leaf: BTreeMap<&str, &BoundLeaf> =
+                extended.iter().map(|b| (b.leaf.as_str(), b)).collect();
+            let (_, w, signed) = arith_expr_sv(
+                &inner,
+                &by_leaf,
+                &|name, _| Ok(name.to_string()),
+                None,
+                0,
+                false,
+            )?;
+            if w == 0 || w > 128 {
+                return Err(format!(
+                    "monitor: $past(expr, {n}, enable) operand width {w} outside 1..=128 (named refusal)"
+                ));
+            }
+            let name = pe_register(registry, w, *n, None, Some(inner), en);
+            PropExpr::Typed(
+                Box::new(PropExpr::Leaf(name)),
+                signed,
+                w,
+            )
+        }
+        PropExpr::Leaf(_) | PropExpr::Const(_) | PropExpr::SizedConst(..) => {
+            e.clone()
+        }
+        PropExpr::Neg(x) => PropExpr::Neg(Box::new(pe_transform_expr(
+            x, bindings, registry,
+        )?)),
+        PropExpr::Bin(op, a, b) => PropExpr::Bin(
+            op,
+            Box::new(pe_transform_expr(a, bindings, registry)?),
+            Box::new(pe_transform_expr(b, bindings, registry)?),
+        ),
+        PropExpr::Typed(x, signed, w) => PropExpr::Typed(
+            Box::new(pe_transform_expr(x, bindings, registry)?),
+            *signed,
+            *w,
+        ),
+        PropExpr::CountOnes(x) => PropExpr::CountOnes(Box::new(
+            pe_transform_expr(x, bindings, registry)?,
+        )),
+        PropExpr::BitNot(x) => PropExpr::BitNot(Box::new(
+            pe_transform_expr(x, bindings, registry)?,
+        )),
+        PropExpr::Reduce(op, x) => PropExpr::Reduce(
+            op,
+            Box::new(pe_transform_expr(x, bindings, registry)?),
+        ),
+        PropExpr::Ternary(c, a, b) => PropExpr::Ternary(
+            Box::new(pe_transform_prop(c, bindings, registry)?),
+            Box::new(pe_transform_expr(a, bindings, registry)?),
+            Box::new(pe_transform_expr(b, bindings, registry)?),
+        ),
+        PropExpr::Select(base, lo, w) => PropExpr::Select(
+            Box::new(pe_transform_expr(base, bindings, registry)?),
+            Box::new(pe_transform_expr(lo, bindings, registry)?),
+            *w,
+        ),
+        PropExpr::Past(x, n) => PropExpr::Past(
+            Box::new(pe_transform_expr(x, bindings, registry)?),
+            *n,
+        ),
+        PropExpr::Concat(v) => PropExpr::Concat(
+            v.iter()
+                .map(|x| pe_transform_expr(x, bindings, registry))
+                .collect::<Result<_, _>>()?,
+        ),
+        PropExpr::StreamConcat(rev, slice, v) => PropExpr::StreamConcat(
+            *rev,
+            *slice,
+            v.iter()
+                .map(|x| pe_transform_expr(x, bindings, registry))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+fn pe_transform_prop(
+    p: &Prop,
+    bindings: &[BoundLeaf],
+    registry: &mut Vec<PeOcc>,
+) -> Result<Prop, String> {
+    macro_rules! one {
+        ($variant:ident, $x:expr) => {
+            Prop::$variant(Box::new(pe_transform_prop($x, bindings, registry)?))
+        };
+    }
+    macro_rules! two {
+        ($variant:ident, $a:expr, $b:expr) => {
+            Prop::$variant(
+                Box::new(pe_transform_prop($a, bindings, registry)?),
+                Box::new(pe_transform_prop($b, bindings, registry)?),
+            )
+        };
+    }
+    Ok(match p {
+        Prop::Leaf { .. } => p.clone(),
+        Prop::ArithCmp { lhs, op, rhs } => Prop::ArithCmp {
+            lhs: pe_transform_expr(lhs, bindings, registry)?,
+            op,
+            rhs: pe_transform_expr(rhs, bindings, registry)?,
+        },
+        Prop::PastEnabled(inner, n, en) => {
+            let inner = pe_transform_prop(inner, bindings, registry)?;
+            let en = pe_transform_prop(en, bindings, registry)?;
+            let name = pe_register(registry, 1, *n, Some(inner), None, en);
+            Prop::Leaf {
+                name,
+                op: "==",
+                value: 1,
+            }
+        }
+        Prop::SysFn(kind, e) => Prop::SysFn(
+            *kind,
+            Box::new(pe_transform_expr(e, bindings, registry)?),
+        ),
+        Prop::Case(e, items, default) => Prop::Case(
+            pe_transform_expr(e, bindings, registry)?,
+            items
+                .iter()
+                .map(|(vs, q)| {
+                    Ok((
+                        vs.iter()
+                            .map(|v| pe_transform_expr(v, bindings, registry))
+                            .collect::<Result<_, String>>()?,
+                        pe_transform_prop(q, bindings, registry)?,
+                    ))
+                })
+                .collect::<Result<_, String>>()?,
+            match default {
+                Some(q) => Some(Box::new(pe_transform_prop(
+                    q, bindings, registry,
+                )?)),
+                None => None,
+            },
+        ),
+        Prop::If(c, q, r) => Prop::If(
+            Box::new(pe_transform_prop(c, bindings, registry)?),
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            match r {
+                Some(r) => Some(Box::new(pe_transform_prop(
+                    r, bindings, registry,
+                )?)),
+                None => None,
+            },
+        ),
+        Prop::And(v) => Prop::And(
+            v.iter()
+                .map(|q| pe_transform_prop(q, bindings, registry))
+                .collect::<Result<_, _>>()?,
+        ),
+        Prop::Or(v) => Prop::Or(
+            v.iter()
+                .map(|q| pe_transform_prop(q, bindings, registry))
+                .collect::<Result<_, _>>()?,
+        ),
+        Prop::Not(x) => one!(Not, x),
+        Prop::Next(x) => one!(Next, x),
+        Prop::Always(x) => one!(Always, x),
+        Prop::StrongEventually(x) => one!(StrongEventually, x),
+        Prop::StrongAlways(x) => one!(StrongAlways, x),
+        Prop::Past(x) => one!(Past, x),
+        Prop::FirstMatch(x) => one!(FirstMatch, x),
+        Prop::Triggered(x) => one!(Triggered, x),
+        Prop::Matched(x) => one!(Matched, x),
+        Prop::Delay(n, x) => Prop::Delay(
+            *n,
+            Box::new(pe_transform_prop(x, bindings, registry)?),
+        ),
+        Prop::DelayRange(m, n, x) => Prop::DelayRange(
+            *m,
+            *n,
+            Box::new(pe_transform_prop(x, bindings, registry)?),
+        ),
+        Prop::Eventually(n, x) => Prop::Eventually(
+            *n,
+            Box::new(pe_transform_prop(x, bindings, registry)?),
+        ),
+        Prop::Until(a, b, n) => Prop::Until(
+            Box::new(pe_transform_prop(a, bindings, registry)?),
+            Box::new(pe_transform_prop(b, bindings, registry)?),
+            *n,
+        ),
+        Prop::Overlap(a, b) => two!(Overlap, a, b),
+        Prop::NonOverlap(a, b) => two!(NonOverlap, a, b),
+        Prop::DisableIf(a, b) => two!(DisableIf, a, b),
+        Prop::StrongUntil(a, b) => two!(StrongUntil, a, b),
+        Prop::WeakUntil(a, b) => two!(WeakUntil, a, b),
+        Prop::UntilWith(a, b) => two!(UntilWith, a, b),
+        Prop::StrongUntilWith(a, b) => two!(StrongUntilWith, a, b),
+        Prop::Implies(a, b) => two!(Implies, a, b),
+        Prop::Iff(a, b) => two!(Iff, a, b),
+        Prop::Intersect(a, b) => two!(Intersect, a, b),
+        Prop::Throughout(a, b) => two!(Throughout, a, b),
+        Prop::Within(a, b) => two!(Within, a, b),
+        Prop::SeqAnd(a, b) => two!(SeqAnd, a, b),
+        Prop::SeqOr(a, b) => two!(SeqOr, a, b),
+        Prop::FollowedBy(x, a, b) => Prop::FollowedBy(
+            *x,
+            Box::new(pe_transform_prop(a, bindings, registry)?),
+            Box::new(pe_transform_prop(b, bindings, registry)?),
+        ),
+        Prop::Abort(kind, a, b) => Prop::Abort(
+            *kind,
+            Box::new(pe_transform_prop(a, bindings, registry)?),
+            Box::new(pe_transform_prop(b, bindings, registry)?),
+        ),
+        Prop::SeqStrength(x, q) => Prop::SeqStrength(
+            *x,
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+        Prop::RangedAlways(m, n, x, q) => Prop::RangedAlways(
+            *m,
+            *n,
+            *x,
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+        Prop::RangedEventually(m, n, x, q) => Prop::RangedEventually(
+            *m,
+            *n,
+            *x,
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+        Prop::NextTime(n, x, q) => Prop::NextTime(
+            *n,
+            *x,
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+        Prop::Goto(q, a, b) => Prop::Goto(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *a,
+            *b,
+        ),
+        Prop::GotoRange(q, a, b) => Prop::GotoRange(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *a,
+            *b,
+        ),
+        Prop::GotoUnbounded(q, a) => Prop::GotoUnbounded(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *a,
+        ),
+        Prop::NonConsecutive(q, a, b) => Prop::NonConsecutive(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *a,
+            *b,
+        ),
+        Prop::NonConsecutiveRange(q, a, b) => Prop::NonConsecutiveRange(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *a,
+            *b,
+        ),
+        Prop::Repeat(q, lo, hi) => Prop::Repeat(
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+            *lo,
+            *hi,
+        ),
+        Prop::NonConsecutiveUnbounded(q, lo, hi) => {
+            Prop::NonConsecutiveUnbounded(
+                Box::new(pe_transform_prop(q, bindings, registry)?),
+                *lo,
+                *hi,
+            )
+        }
+        Prop::Concat(a, lo, hi, b) => Prop::Concat(
+            Box::new(pe_transform_prop(a, bindings, registry)?),
+            *lo,
+            *hi,
+            Box::new(pe_transform_prop(b, bindings, registry)?),
+        ),
+        Prop::Clocked(ev, q) => Prop::Clocked(
+            ev.clone(),
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+        Prop::InChecker(name, q) => Prop::InChecker(
+            name.clone(),
+            Box::new(pe_transform_prop(q, bindings, registry)?),
+        ),
+    })
+}
+
 /// Emit a plain-RTL monitor module for one named property.
 /// Leaf inputs are `in_<leaf>`; the instantiating wrapper
 /// connects each to the bound DUT expression.
@@ -1573,12 +1939,112 @@ pub fn emit_monitor(
         return Err(format!("monitor: {e}"));
     }
     let window = monitor_window(prop)?;
-    let past = past_depth(prop);
+    // $past(expr, n, enable) occurrences lower to
+    // enabled-sample shift registers presented as
+    // synthetic value+valid leaves (see PeOcc); the
+    // attempt evaluation below only sees the
+    // transformed property. Action guards/arguments
+    // transform too (an undecided enabled-past action
+    // argument reads the register's zero value; the
+    // verdict pair stays exact).
+    let mut pe_registry: Vec<PeOcc> = Vec::new();
+    let transformed_prop =
+        pe_transform_prop(prop, bindings, &mut pe_registry)
+            .map_err(|e| format!("monitor: {e}"))?;
+    let transformed_action = match &named.action {
+        Some(action) => {
+            let mut stmts = |v: &[crate::prop::ActionStmt]| {
+                v.iter()
+                    .map(|stmt| {
+                        Ok(crate::prop::ActionStmt {
+                            args: stmt
+                                .args
+                                .iter()
+                                .map(|arg| match arg {
+                                    crate::prop::ActionArg::Expr(e) => {
+                                        Ok(crate::prop::ActionArg::Expr(
+                                            pe_transform_expr(
+                                                e,
+                                                bindings,
+                                                &mut pe_registry,
+                                            )
+                                            .map_err(|e| {
+                                                format!("monitor: {e}")
+                                            })?,
+                                        ))
+                                    }
+                                    other => Ok(other.clone()),
+                                })
+                                .collect::<Result<_, String>>()?,
+                            guard: match &stmt.guard {
+                                Some(g) => Some(
+                                    pe_transform_prop(
+                                        g,
+                                        bindings,
+                                        &mut pe_registry,
+                                    )
+                                    .map_err(|e| {
+                                        format!("monitor: {e}")
+                                    })?,
+                                ),
+                                None => None,
+                            },
+                            ..stmt.clone()
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            };
+            Some(crate::prop::ActionBlock {
+                pass: stmts(&action.pass)?,
+                fail: stmts(&action.fail)?,
+            })
+        }
+        None => None,
+    };
+    let transformed_named = NamedProp {
+        prop: transformed_prop,
+        action: transformed_action,
+        ..named.clone()
+    };
+    let named = &transformed_named;
+    let prop = &named.prop;
+    let past = past_depth(&bound_named.prop).max(past_depth(prop));
     let hist = window + past;
-    let by_leaf: BTreeMap<&str, &BoundLeaf> =
-        bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
+    let mut extended_bindings: Vec<BoundLeaf> = bindings.to_vec();
+    for occ in &pe_registry {
+        for (leaf, width) in
+            [(occ.name.clone(), occ.width), (format!("{}_valid", occ.name), 1)]
+        {
+            extended_bindings.push(BoundLeaf {
+                leaf,
+                class: BoundClass::ProbeDerived,
+                sort: Sort::Bv(width),
+                width,
+                timing: Timing::Comb,
+                expr: String::new(),
+                init: 0,
+                uninit: false,
+            });
+        }
+    }
+    let by_leaf: BTreeMap<&str, &BoundLeaf> = extended_bindings
+        .iter()
+        .map(|b| (b.leaf.as_str(), b))
+        .collect();
     let mut leaves = std::collections::BTreeSet::new();
+    bound_named.leaves(&mut leaves);
     named.leaves(&mut leaves);
+    for occ in &pe_registry {
+        leaves.insert(occ.name.clone());
+        leaves.insert(format!("{}_valid", occ.name));
+        if let Some(operand) = &occ.operand_bool {
+            operand.leaves(&mut leaves);
+        }
+        if let Some(operand) = &occ.operand_expr {
+            operand.leaves(&mut leaves);
+        }
+        occ.enable.leaves(&mut leaves);
+    }
     for leaf in &leaves {
         if !by_leaf.contains_key(leaf.as_str()) {
             return Err(format!(
@@ -3324,6 +3790,76 @@ pub fn emit_monitor(
             }
         })
     }
+    // Synthetic enabled-past valid signals an arithmetic
+    // expression depends on at attempt-relative offset
+    // `off` (Past shifts the offset). A comparison over
+    // an undecided enabled-past operand is undecided in
+    // the pair, never decided by the register's zero.
+    fn expr_defined(
+        e: &crate::prop::PropExpr,
+        off: i64,
+        leaf_at: &dyn Fn(&str, i64) -> String,
+    ) -> Vec<String> {
+        use crate::prop::PropExpr;
+        match e {
+            PropExpr::Leaf(name) if name.starts_with("__pe") => {
+                vec![leaf_at(&format!("{name}_valid"), off)]
+            }
+            PropExpr::Past(x, n) => expr_defined(x, off - *n as i64, leaf_at),
+            PropExpr::Neg(x)
+            | PropExpr::Typed(x, ..)
+            | PropExpr::BitNot(x)
+            | PropExpr::Reduce(_, x)
+            | PropExpr::CountOnes(x) => expr_defined(x, off, leaf_at),
+            PropExpr::Bin(_, a, b) | PropExpr::Select(a, b, _) => {
+                let mut v = expr_defined(a, off, leaf_at);
+                v.extend(expr_defined(b, off, leaf_at));
+                v
+            }
+            PropExpr::Ternary(c, a, b) => {
+                let mut v = prop_defined(c, off, leaf_at);
+                v.extend(expr_defined(a, off, leaf_at));
+                v.extend(expr_defined(b, off, leaf_at));
+                v
+            }
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => v
+                .iter()
+                .flat_map(|x| expr_defined(x, off, leaf_at))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn prop_defined(
+        prop: &Prop,
+        off: i64,
+        leaf_at: &dyn Fn(&str, i64) -> String,
+    ) -> Vec<String> {
+        match prop {
+            Prop::Leaf { name, .. } if name.starts_with("__pe") => {
+                vec![leaf_at(&format!("{name}_valid"), off)]
+            }
+            Prop::ArithCmp { lhs, rhs, .. } => {
+                let mut v = expr_defined(lhs, off, leaf_at);
+                v.extend(expr_defined(rhs, off, leaf_at));
+                v
+            }
+            Prop::SysFn(_, e) => expr_defined(e, off, leaf_at),
+            Prop::Not(p) | Prop::Past(p) => {
+                let shift = if matches!(prop, Prop::Past(_)) { 1 } else { 0 };
+                prop_defined(p, off - shift, leaf_at)
+            }
+            Prop::And(v) | Prop::Or(v) => v
+                .iter()
+                .flat_map(|p| prop_defined(p, off, leaf_at))
+                .collect(),
+            Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                let mut v = prop_defined(a, off, leaf_at);
+                v.extend(prop_defined(b, off, leaf_at));
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
     fn prop_pair(
         prop: &Prop,
         d: i64,
@@ -3338,12 +3874,38 @@ pub fn emit_monitor(
             return Err(format!("monitor: {e}"));
         }
         Ok(match prop {
-            Prop::Leaf { .. }
-            | Prop::ArithCmp { .. }
-            | Prop::SysFn(..)
-            | Prop::Triggered(_) => {
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => {
                 let e = prop_expr(prop, d, by_leaf, leaf_at)?;
-                (e.clone(), format!("(!{e})"))
+                let defs = prop_defined(prop, d, leaf_at);
+                if defs.is_empty() {
+                    (e.clone(), format!("(!{e})"))
+                } else {
+                    let gate = bool_and(defs);
+                    (
+                        format!("({gate} && {e})"),
+                        format!("({gate} && !{e})"),
+                    )
+                }
+            }
+            Prop::Triggered(seq) => {
+                // Match-end pair over every start that can
+                // end at d; an undecided enabled-past
+                // operand inside the sequence keeps the
+                // attempt undecided instead of reading
+                // the register's zero as a non-match.
+                let w = seq.window().ok_or_else(|| {
+                    "monitor: .triggered sequence is liveness (named refusal)"
+                        .to_string()
+                })? as i64;
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in 0..=w {
+                    let (a, b) =
+                        seq_end_pair(seq, d - k, d, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
             }
             Prop::Not(p) => {
                 let (a, b) = prop_pair(p, d, horizon, by_leaf, leaf_at)?;
@@ -3802,7 +4364,10 @@ pub fn emit_monitor(
         p => p,
     };
     let (holds, bad_expr, hit_expr) =
-        if effective.contains_disable() || effective.contains_abort() {
+        if effective.contains_disable()
+            || effective.contains_abort()
+            || !pe_registry.is_empty()
+        {
         let (hit, bad) =
             prop_pair(effective, 0, window as i64, &by_leaf, &leaf_at)?;
         (format!("(!{bad})"), bad, hit)
@@ -3810,6 +4375,66 @@ pub fn emit_monitor(
         let holds = prop_expr(effective, 0, &by_leaf, &leaf_at)?;
         (holds.clone(), format!("(!{holds})"), holds)
     };
+
+    // Enabled-past sampling expressions, evaluated over
+    // the current cycle's leaf presentation (offset =
+    // window). An enable that is undecided this cycle
+    // (nested enabled-past not yet valid, or $past
+    // history before cycle 0) clears the register,
+    // matching the evaluator's scan meeting an
+    // undecided enable; a decided-true enable samples
+    // the operand with its own decidedness bit.
+    let cycle_guard = |depth: u32| -> String {
+        if depth == 0 {
+            "1'b1".to_string()
+        } else {
+            format!("(cycle_count >= 32'd{depth})")
+        }
+    };
+    let mut pe_sampling: Vec<(String, String, String, String)> = Vec::new();
+    for occ in &pe_registry {
+        let (et, ef) =
+            prop_pair(&occ.enable, window as i64, window as i64, &by_leaf, &leaf_at)?;
+        let en_guard = cycle_guard(past_depth(&occ.enable));
+        let en_defined = format!("({en_guard} && ({et} || {ef}))");
+        let en_true = format!("({en_guard} && {et})");
+        let (value, op_defined) = match (&occ.operand_bool, &occ.operand_expr) {
+            (Some(operand), None) => {
+                let (ot, of) = prop_pair(
+                    operand,
+                    window as i64,
+                    window as i64,
+                    &by_leaf,
+                    &leaf_at,
+                )?;
+                let guard = cycle_guard(past_depth(operand));
+                (ot.clone(), format!("({guard} && ({ot} || {of}))"))
+            }
+            (None, Some(operand)) => {
+                let leaf_expr = |name: &str, off: i64| {
+                    Ok::<String, String>(leaf_at(name, off))
+                };
+                let (text, _, _) = arith_expr_sv(
+                    operand,
+                    &by_leaf,
+                    &leaf_expr,
+                    None,
+                    window as i64,
+                    false,
+                )?;
+                let defs = expr_defined(operand, window as i64, &leaf_at);
+                let guard = cycle_guard(operand.past_depth());
+                let defined = if defs.is_empty() {
+                    guard
+                } else {
+                    format!("({guard} && {})", bool_and(defs))
+                };
+                (text, defined)
+            }
+            _ => unreachable!("PeOcc operand is boolean xor arithmetic"),
+        };
+        pe_sampling.push((en_true, en_defined, value, op_defined));
+    }
 
     let kind_name = named.kind.name();
     let form_name = match named.form {
@@ -3839,6 +4464,9 @@ pub fn emit_monitor(
     sv.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
     sv.push_str(&format!("module {module} (\n    input logic clk,\n    input logic rst"));
     for leaf in &leaves {
+        if leaf.starts_with("__pe") {
+            continue;
+        }
         let b = by_leaf[leaf.as_str()];
         sv.push_str(&format!(
             ",\n    input {} in_{}",
@@ -3849,11 +4477,49 @@ pub fn emit_monitor(
     sv.push_str(
         ",\n    output logic bad,\n    output logic hit,\n    output logic attempt_valid\n);\n",
     );
+    // Enabled-past shift registers: pe{k}_s{i} is the
+    // i-th most recent enabled sample (i = 1 newest),
+    // pe{k}_v{i} its decidedness, pe{k}_cnt the
+    // saturating enabled-tick count since the last
+    // undecided enable tick.
+    for (k, occ) in pe_registry.iter().enumerate() {
+        for i in 1..=occ.n {
+            sv.push_str(&format!(
+                "    {} pe{k}_s{i};\n    logic pe{k}_v{i};\n",
+                logic_decl(occ.width)
+            ));
+        }
+        let cnt_w = 32 - occ.n.leading_zeros();
+        sv.push_str(&format!(
+            "    logic [{}:0] pe{k}_cnt;\n",
+            cnt_w - 1
+        ));
+        sv.push_str(&format!(
+            "    wire {} pe{k}_val = pe{k}_s{};\n",
+            logic_decl(occ.width),
+            occ.n
+        ));
+        sv.push_str(&format!(
+            "    wire pe{k}_ok = ((pe{k}_cnt >= {cnt_w}'d{}) && pe{k}_v{});\n",
+            occ.n, occ.n
+        ));
+    }
     // Leaf current values + history registers.
     for leaf in &leaves {
         let b = by_leaf[leaf.as_str()];
         let name = sanitize(leaf);
         match b.timing {
+            Timing::Comb if leaf.starts_with("__pe") => {
+                let src = if let Some(base) = leaf.strip_suffix("_valid") {
+                    format!("{}_ok", base.trim_start_matches("__"))
+                } else {
+                    format!("{}_val", leaf.trim_start_matches("__"))
+                };
+                sv.push_str(&format!(
+                    "    {} leaf_{name};\n    assign leaf_{name} = {src};\n",
+                    logic_decl(b.width)
+                ));
+            }
             Timing::Comb => {
                 sv.push_str(&format!(
                     "    {} leaf_{name};\n    assign leaf_{name} = in_{name};\n",
@@ -3890,6 +4556,14 @@ pub fn emit_monitor(
             sv.push_str(&format!("            hist_{name}_{k} <= '0;\n"));
         }
     }
+    for (k, occ) in pe_registry.iter().enumerate() {
+        for i in 1..=occ.n {
+            sv.push_str(&format!(
+                "            pe{k}_s{i} <= '0;\n            pe{k}_v{i} <= 1'b0;\n"
+            ));
+        }
+        sv.push_str(&format!("            pe{k}_cnt <= '0;\n"));
+    }
     sv.push_str("        end else begin\n");
     sv.push_str("            cycle_count <= cycle_count + 32'd1;\n");
     for leaf in &leaves {
@@ -3907,6 +4581,35 @@ pub fn emit_monitor(
                 ));
             }
         }
+    }
+    for (k, occ) in pe_registry.iter().enumerate() {
+        let (en_true, en_defined, value, op_defined) = &pe_sampling[k];
+        let cnt_w = 32 - occ.n.leading_zeros();
+        sv.push_str(&format!(
+            "            if (!{en_defined}) begin\n"
+        ));
+        sv.push_str(&format!("                pe{k}_cnt <= '0;\n"));
+        for i in 1..=occ.n {
+            sv.push_str(&format!("                pe{k}_v{i} <= 1'b0;\n"));
+        }
+        sv.push_str(&format!(
+            "            end else if ({en_true}) begin\n"
+        ));
+        sv.push_str(&format!(
+            "                pe{k}_s1 <= {value};\n                pe{k}_v1 <= {op_defined};\n"
+        ));
+        for i in 2..=occ.n {
+            sv.push_str(&format!(
+                "                pe{k}_s{i} <= pe{k}_s{};\n                pe{k}_v{i} <= pe{k}_v{};\n",
+                i - 1,
+                i - 1
+            ));
+        }
+        sv.push_str(&format!(
+            "                if (pe{k}_cnt < {cnt_w}'d{}) pe{k}_cnt <= pe{k}_cnt + {cnt_w}'d1;\n",
+            occ.n
+        ));
+        sv.push_str("            end\n");
     }
     sv.push_str("        end\n    end\n");
     sv.push_str(&format!(

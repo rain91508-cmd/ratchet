@@ -22,16 +22,25 @@
 //!   per-leg refusal (datatype leaf, out-of-domain bin,
 //!   unsupported leaf expression).
 //!
-//! Temporal sequence bins/crosses discharge boundedly:
-//! the hit condition is the sequence attempted at every
-//! fitting cycle (`Prop::compile_hit_at`; a temporal
-//! cross additionally requires the value bin classified
-//! at the attempt-start cycle, exactly as sampling
-//! counts it). SAT is `Reachable` with a replay-verified
-//! witness; UNSAT is `UnreachableWithinBound` -- there
-//! is no unbounded temporal unreachability route yet
-//! (named boundary), so an unhit temporal leg never
-//! closes on a bounded verdict.
+//! Temporal sequence bins/crosses discharge boundedly
+//! first: the hit condition is the sequence attempted at
+//! every fitting cycle (`Prop::compile_hit_at`; a
+//! temporal cross additionally requires the value bin
+//! classified at the attempt-start cycle, exactly as
+//! sampling counts it). SAT is `Reachable` with a
+//! replay-verified witness. When no bounded witness
+//! exists, unbounded temporal unreachability discharges
+//! by invariant + window: a candidate invariant
+//! (one-tick / user / auto, or a Houdini-synthesized
+//! conjunction over boundary state) is discharged
+//! (init + preservation, never assumed), then one
+//! window unroll of `history + window + 1` ticks from
+//! any invariant state must show no attempt hit. Every
+//! real attempt starts in an invariant state with its
+//! history ticks invariant too, so the window verdict
+//! covers all lengths. A bounded UNSAT whose invariant
+//! routes all fail stays `UnreachableWithinBound` --
+//! never closure.
 //!
 //! A report is `closed()` when every regular leg is hit
 //! or proven unreachable and every illegal leg is proven
@@ -214,6 +223,10 @@ pub struct ClosureOptions {
     /// Try IC3/PDR for state-only targets that no
     /// invariant candidate closes.
     pub use_ic3: bool,
+    /// Synthesize a Houdini invariant candidate for
+    /// temporal legs whose named candidates do not
+    /// discharge the window proof.
+    pub synthesize_temporal_invariant: bool,
     /// IC3 caps/predicates/seeds. Its solver field is
     /// overridden by `solver` below so one configuration
     /// governs every leg.
@@ -229,6 +242,7 @@ impl Default for ClosureOptions {
             invariant: None,
             use_auto_invariant: true,
             use_ic3: true,
+            synthesize_temporal_invariant: true,
             ic3: Ic3Options::default(),
             solver: SolverConfig::default_pair(),
         }
@@ -1013,6 +1027,305 @@ fn obligations_proven(cfg: &SolverConfig, obligations: &[ClosureObligation]) -> 
         .all(|o| counted(cfg, &o.results) == Counted::Unsat)
 }
 
+
+/// Discharge `invariant` itself: init => inv and
+/// inv /\ tick /\ assumptions => inv'. Never assumed.
+fn invariant_discharge(
+    ts: &TransitionSystem,
+    invariant: &Expr,
+    assumptions: &[Expr],
+    cfg: &SolverConfig,
+) -> Result<Vec<ClosureObligation>, String> {
+    let mut obligations = Vec::new();
+    let mut q = Query::new();
+    assert_init(ts, &mut q);
+    q.assert(ts.state_at(invariant, 0).not());
+    obligations.push(ClosureObligation {
+        name: "invariant-init".into(),
+        results: cfg.check(&q)?,
+    });
+    let mut q = Query::new();
+    ts.unroll_tick(&mut q, 0);
+    q.assert(ts.state_at(invariant, 0));
+    for a in assumptions {
+        q.assert(ts.at_cycle(a, 0));
+    }
+    q.assert(ts.state_at(invariant, 1).not());
+    obligations.push(ClosureObligation {
+        name: "invariant-step".into(),
+        results: cfg.check(&q)?,
+    });
+    Ok(obligations)
+}
+
+/// Unbounded temporal unreachability by invariant +
+/// window. Obligations: invariant init/step (discharged
+/// here, never assumed) and the window query -- any
+/// `history + window + 1` legal ticks whose tick-start
+/// states all satisfy the invariant (justified for real
+/// traces by the first two obligations) contain no hit
+/// for the attempt starting at cycle `history`, with
+/// the temporal-cross value classification at that
+/// cycle. Every sampled attempt has exactly this shape,
+/// so UNSAT on all three is unreachability at any
+/// length.
+fn temporal_window_proof(
+    ts: &TransitionSystem,
+    temporal: &TemporalTarget,
+    value_expr: Option<&Expr>,
+    invariant: &Expr,
+    assumptions: &[Expr],
+    cfg: &SolverConfig,
+    window: usize,
+    history: usize,
+) -> Result<Vec<ClosureObligation>, String> {
+    let mut obligations = invariant_discharge(ts, invariant, assumptions, cfg)?;
+    let depth = history + window + 1;
+    let mut q = Query::new();
+    for t in 0..depth {
+        ts.unroll_tick(&mut q, t);
+        q.assert(ts.state_at(invariant, t));
+        for a in assumptions {
+            q.assert(ts.at_cycle(a, t));
+        }
+    }
+    let hit = temporal.prop.compile_hit_at(ts, history, depth)?;
+    q.assert(match value_expr {
+        Some(e) => Expr::and(vec![hit, ts.at_cycle(e, history)]),
+        None => hit,
+    });
+    obligations.push(ClosureObligation {
+        name: "temporal-window".into(),
+        results: cfg.check(&q)?,
+    });
+    Ok(obligations)
+}
+
+fn collect_constants(e: &Expr, out: &mut BTreeSet<i128>) {
+    match e {
+        Expr::Bv(v, 0) => {
+            out.insert(*v as i128);
+        }
+        Expr::Bv(v, w) if *w <= 64 => {
+            out.insert(*v as i128);
+        }
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, ..) => collect_constants(a, out),
+        Expr::And(v) | Expr::Or(v) => {
+            for a in v {
+                collect_constants(a, out);
+            }
+        }
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::BvBin(_, a, b)
+        | Expr::BvCmp(_, a, b)
+        | Expr::Concat(a, b) => {
+            collect_constants(a, out);
+            collect_constants(b, out);
+        }
+        Expr::Ite(c, a, b) => {
+            collect_constants(c, out);
+            collect_constants(a, out);
+            collect_constants(b, out);
+        }
+        _ => {}
+    }
+}
+
+/// Houdini greatest-inductive-subset synthesis over a
+/// boundary-state candidate pool: Bool state variables
+/// and negations, numeric comparisons against constants
+/// the system spells (each +/-1), and Bool-guarded
+/// comparisons. Model-guided rounds drop candidates
+/// falsified at init or by one tick from the surviving
+/// conjunction; the result is inductive by construction
+/// of the final round, and is still discharged by
+/// `temporal_window_proof` before it proves anything.
+/// Returns None when the pool is empty, a round is
+/// solver-Unknown, or the round cap is hit -- synthesis
+/// failure is a note, never a verdict.
+fn synthesize_temporal_invariant(
+    ts: &TransitionSystem,
+    value_expr: Option<&Expr>,
+    assumptions: &[Expr],
+    cfg: &SolverConfig,
+) -> Result<Option<(Expr, Vec<String>)>, String> {
+    let mut constants = BTreeSet::from([0i128, 1]);
+    for (_, e) in ts.init.iter().chain(ts.next_state.iter()) {
+        collect_constants(e, &mut constants);
+    }
+    for e in ts.constraints.iter().chain(assumptions.iter()) {
+        collect_constants(e, &mut constants);
+    }
+    if let Some(e) = value_expr {
+        collect_constants(e, &mut constants);
+    }
+    if let Some(e) = &ts.auto_invariant {
+        collect_constants(e, &mut constants);
+    }
+    let constants: Vec<i128> = constants
+        .iter()
+        .flat_map(|c| [*c - 1, *c, *c + 1])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|c| *c >= -1 && *c <= 1_000_000)
+        .collect();
+    let mut pool: Vec<Expr> = Vec::new();
+    let mut comparisons: Vec<Expr> = Vec::new();
+    for v in &ts.state {
+        match v.sort {
+            Sort::Bool => {
+                pool.push(Expr::bool_var(&v.name));
+                pool.push(Expr::bool_var(&v.name).not());
+            }
+            Sort::Int => {
+                for c in &constants {
+                    comparisons.push(Expr::ule(Expr::int_var(&v.name), Expr::int(*c)));
+                    comparisons.push(Expr::uge(Expr::int_var(&v.name), Expr::int(*c)));
+                }
+            }
+            Sort::Bv(w) => {
+                for c in &constants {
+                    if *c < 0 || (*c as u128) >= (1u128 << w.min(127)) {
+                        continue;
+                    }
+                    comparisons.push(Expr::ule(
+                        Expr::bv_var(&v.name, w),
+                        Expr::bv(*c as u128, w),
+                    ));
+                    comparisons.push(Expr::uge(
+                        Expr::bv_var(&v.name, w),
+                        Expr::bv(*c as u128, w),
+                    ));
+                }
+            }
+            Sort::Data(_) => {}
+        }
+    }
+    for c in &comparisons {
+        pool.push(c.clone());
+    }
+    for v in &ts.state {
+        if v.sort == Sort::Bool {
+            for c in &comparisons {
+                pool.push(Expr::implies(Expr::bool_var(&v.name), c.clone()));
+                pool.push(Expr::implies(Expr::bool_var(&v.name).not(), c.clone()));
+            }
+        }
+    }
+    // Deduplicate by spelling, cap the pool (named in
+    // the returned notes when truncated).
+    let mut seen = BTreeSet::new();
+    pool.retain(|e| seen.insert(format!("{e}")));
+    let mut notes = Vec::new();
+    if pool.len() > 512 {
+        notes.push(format!(
+            "houdini pool truncated {} -> 512 candidates",
+            pool.len()
+        ));
+        pool.truncate(512);
+    }
+    if pool.is_empty() {
+        return Ok(None);
+    }
+    let mut alive: Vec<bool> = vec![true; pool.len()];
+    // Init round: drop candidates false at init. One
+    // query per candidate would be exact; instead query
+    // the disjunction of negations under init and drop
+    // every candidate the model falsifies, repeating.
+    for round in 0..64 {
+        let conj: Vec<Expr> = pool
+            .iter()
+            .zip(alive.iter())
+            .filter(|(_, a)| **a)
+            .map(|(e, _)| e.clone())
+            .collect();
+        if conj.is_empty() {
+            return Ok(None);
+        }
+        let mut q = Query::new();
+        if round == 0 {
+            assert_init(ts, &mut q);
+            q.assert(Expr::or(
+                conj.iter()
+                    .map(|e| ts.state_at(e, 0).not())
+                    .collect(),
+            ));
+        } else {
+            ts.unroll_tick(&mut q, 0);
+            for e in &conj {
+                q.assert(ts.state_at(e, 0));
+            }
+            for a in assumptions {
+                q.assert(ts.at_cycle(a, 0));
+            }
+            q.assert(Expr::or(
+                conj.iter()
+                    .map(|e| ts.state_at(e, 1).not())
+                    .collect(),
+            ));
+        }
+        let results = cfg.check(&q)?;
+        match counted(cfg, &results) {
+            Counted::Unsat => {
+                if round == 0 {
+                    // All candidates hold at init; move to
+                    // step rounds with a sentinel round by
+                    // re-entering: emulate by continuing
+                    // with round>=1 semantics next pass.
+                    // (Handled by the loop: next round is a
+                    // step round.)
+                    continue;
+                }
+                let kept: Vec<Expr> = conj;
+                notes.push(format!(
+                    "houdini kept {}/{} candidates",
+                    kept.len(),
+                    pool.len()
+                ));
+                return Ok(Some((Expr::and(kept), notes)));
+            }
+            Counted::Sat => {
+                let model = results.iter().filter_map(|r| r.model()).next();
+                let Some(model) = model else {
+                    return Ok(None);
+                };
+                let cycle = if round == 0 { 0 } else { 1 };
+                let mut dropped = 0;
+                for (i, e) in pool.iter().enumerate() {
+                    if !alive[i] {
+                        continue;
+                    }
+                    // Evaluate the candidate at the model
+                    // state: rename vars to name@cycle and
+                    // evaluate over the model map.
+                    let renamed = ts.state_at(e, cycle);
+                    let mut fv = BTreeMap::new();
+                    renamed.free_vars(&mut fv);
+                    let env: BTreeMap<String, u128> = fv
+                        .keys()
+                        .map(|n| (n.clone(), model.get(n).copied().unwrap_or(0)))
+                        .collect();
+                    if renamed.eval(&env) == 0 {
+                        alive[i] = false;
+                        dropped += 1;
+                    }
+                }
+                if dropped == 0 {
+                    return Ok(None);
+                }
+            }
+            Counted::Unknown => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Closure discharge with explicit options.
 pub fn check_coverage_closure_with(
     ts: &TransitionSystem,
@@ -1193,11 +1506,145 @@ pub fn check_coverage_closure_with(
                             .into(),
                     );
                 }
-            } else if bounded == Counted::Unsat {
-                leg.notes.push(
-                    "no unbounded temporal unreachability route yet (named boundary); bounded verdict is not closure"
-                        .into(),
-                );
+            } else {
+                // Unbounded temporal unreachability:
+                // invariant + window over candidate
+                // invariants, then a Houdini-synthesized
+                // candidate. Each candidate is discharged,
+                // never assumed; failure is a note and the
+                // bounded verdict stands.
+                let mut candidates: Vec<(String, Expr)> =
+                    vec![("temporal-one-tick".into(), Expr::Bool(true))];
+                if let Some(inv) = &options.invariant {
+                    candidates.push(("temporal-invariant".into(), inv.clone()));
+                }
+                if options.use_auto_invariant {
+                    if let Some(auto) = &ts.auto_invariant {
+                        match validate_bool(auto, &state_vars, "auto-invariant") {
+                            Ok(()) => {
+                                candidates.push(("temporal-auto-invariant".into(), auto.clone()))
+                            }
+                            Err(e) => leg.notes.push(format!("{e}; candidate skipped")),
+                        }
+                    }
+                }
+                let mut seen_candidates = BTreeSet::new();
+                for (route, invariant) in candidates {
+                    if !seen_candidates.insert(format!("{invariant}")) {
+                        continue;
+                    }
+                    match temporal_window_proof(
+                        ts,
+                        temporal,
+                        value_expr.as_ref(),
+                        &invariant,
+                        &options.assumptions,
+                        &options.solver,
+                        window,
+                        first,
+                    ) {
+                        Ok(obligations) => {
+                            if obligations_proven(&options.solver, &obligations) {
+                                leg.status = ClosureStatus::ProvenUnreachable;
+                                leg.proof = Some(ClosureProof {
+                                    route,
+                                    invariant: Some(invariant),
+                                    obligations,
+                                    notes: Vec::new(),
+                                });
+                                break;
+                            }
+                            leg.notes.push(format!(
+                                "{route} candidate did not discharge ({}); never assumed",
+                                obligations
+                                    .iter()
+                                    .map(|o| format!(
+                                        "{}={}",
+                                        o.name,
+                                        match counted(&options.solver, &o.results) {
+                                            Counted::Sat => "sat",
+                                            Counted::Unsat => "unsat",
+                                            Counted::Unknown => "unknown",
+                                        }
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
+                        Err(e) => leg.notes.push(format!("{route} refused: {e}")),
+                    }
+                }
+                if leg.status != ClosureStatus::ProvenUnreachable
+                    && options.synthesize_temporal_invariant
+                {
+                    match synthesize_temporal_invariant(
+                        ts,
+                        value_expr.as_ref(),
+                        &options.assumptions,
+                        &options.solver,
+                    ) {
+                        Ok(Some((invariant, synth_notes))) => {
+                            match temporal_window_proof(
+                                ts,
+                                temporal,
+                                value_expr.as_ref(),
+                                &invariant,
+                                &options.assumptions,
+                                &options.solver,
+                                window,
+                                first,
+                            ) {
+                                Ok(obligations) => {
+                                    if obligations_proven(&options.solver, &obligations) {
+                                        leg.status = ClosureStatus::ProvenUnreachable;
+                                        leg.proof = Some(ClosureProof {
+                                            route: "temporal-synthesized-invariant".into(),
+                                            invariant: Some(invariant),
+                                            obligations,
+                                            notes: synth_notes,
+                                        });
+                                    } else {
+                                        leg.notes.push(format!(
+                                            "temporal-synthesized-invariant candidate did not discharge ({}); {}",
+                                            obligations
+                                                .iter()
+                                                .map(|o| format!(
+                                                    "{}={}",
+                                                    o.name,
+                                                    match counted(&options.solver, &o.results) {
+                                                        Counted::Sat => "sat",
+                                                        Counted::Unsat => "unsat",
+                                                        Counted::Unknown => "unknown",
+                                                    }
+                                                ))
+                                                .collect::<Vec<_>>()
+                                                .join(", "),
+                                            synth_notes.join("; ")
+                                        ));
+                                    }
+                                }
+                                Err(e) => leg
+                                    .notes
+                                    .push(format!("temporal-synthesized-invariant refused: {e}")),
+                            }
+                        }
+                        Ok(None) => leg.notes.push(
+                            "houdini invariant synthesis found no inductive candidate (pool/round/unknown boundary); bounded verdict is not closure"
+                                .into(),
+                        ),
+                        Err(e) => {
+                            leg.notes.push(format!("houdini invariant synthesis refused: {e}"))
+                        }
+                    }
+                }
+                if leg.status != ClosureStatus::ProvenUnreachable
+                    && bounded == Counted::Unsat
+                {
+                    leg.notes.push(
+                        "bounded UNSAT with no discharging invariant candidate; bounded verdict is not closure"
+                            .into(),
+                    );
+                }
             }
             legs.push(leg);
             continue;

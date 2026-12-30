@@ -1359,6 +1359,22 @@ pub struct StepRecord {
     pub obligation_violations: Vec<String>,
 }
 
+/// A planned multi-cycle stimulus toward one temporal
+/// cover target: concrete per-cycle inputs from the
+/// campaign's current state, replay-verified against
+/// legality, assume properties, and hard constraints,
+/// whose attempt starting at `attempt_cycle` (relative
+/// to the plan) matches the sequence (and, for a
+/// temporal cross, classifies into the value bin at
+/// that cycle). Executing the plan samples the hit at
+/// or before its last cycle.
+#[derive(Clone, Debug)]
+pub struct TemporalPlan {
+    pub label: String,
+    pub attempt_cycle: usize,
+    pub inputs: Vec<BTreeMap<String, u128>>,
+}
+
 /// Per-cycle state-aware campaign: each cycle, sample legal
 /// inputs from the tick legality constraints plus assume
 /// properties given the current concrete state, self-check,
@@ -1624,6 +1640,250 @@ impl Campaign {
         self.step_directed(Some(("cover-prop".into(), expr)))
     }
 
+
+    /// Plan multi-cycle stimulus toward one temporal
+    /// cover target from the current state: bounded
+    /// unroll of `horizon` ticks (current state pinned,
+    /// legality + assume + hard constraints + rand
+    /// domains every tick), sequence hit attempted at
+    /// every fitting start cycle, temporal-cross value
+    /// classification at the attempt start. SAT returns
+    /// a replay-verified plan truncated at the deciding
+    /// cycle; UNSAT/Unknown within the horizon returns
+    /// None (unreachable from here within the horizon is
+    /// not a failure -- the campaign tries the next
+    /// target or a plain cycle). Soft constraints and
+    /// dist are proposal shaping and do not bind the
+    /// plan (named boundary, as with directed targets).
+    /// Planning does not advance the campaign.
+    pub fn plan_temporal_target(
+        &self,
+        group: &crate::coverage::Covergroup,
+        target: &crate::coverage::TemporalCoverTarget,
+        horizon: usize,
+    ) -> Res<Option<TemporalPlan>> {
+        if horizon == 0 || horizon > 128 {
+            return Err(CrgError::Refused(format!(
+                "temporal plan horizon {horizon} outside 1..=128 (refused by name)"
+            )));
+        }
+        let window = match target.prop.window() {
+            Some(w) => w as usize,
+            None => {
+                return Err(CrgError::Refused(format!(
+                    "temporal target `{}` is liveness/unbounded (refused by name; no finite plan horizon)",
+                    target.label
+                )))
+            }
+        };
+        let history = crate::vacuity::history_need(&target.prop);
+        if history + window >= horizon {
+            return Ok(None);
+        }
+        let value_expr = group.temporal_target_value_expr(&self.ts, target)?;
+        let mut q = Query::new();
+        for t in 0..horizon {
+            self.ts.unroll_tick(&mut q, t);
+            for a in &self.assume_tick {
+                q.assert(self.ts.at_cycle(a, t));
+            }
+            // Base asserts carry contract requires etc.;
+            // tick step/legality duplicates from the
+            // unroll are harmless.
+            for (_, e) in &self.randomizer.base_asserts {
+                q.assert(self.ts.at_cycle(e, t));
+            }
+            for (_, e) in &self.randomizer.hard {
+                q.assert(self.ts.at_cycle(e, t));
+            }
+            for v in &self.randomizer.vars {
+                let var = Expr::var(format!("{}@{t}", v.name), v.sort);
+                match v.sort {
+                    Sort::Bool => {
+                        if v.lo == 1 {
+                            q.assert(var);
+                        } else if v.hi == 0 {
+                            q.assert(var.not());
+                        }
+                    }
+                    Sort::Data(_) => {}
+                    _ => {
+                        q.assert(Expr::uge(var.clone(), v.value_expr(v.lo)));
+                        q.assert(Expr::ule(var, v.value_expr(v.hi)));
+                    }
+                }
+            }
+        }
+        // Pin the current concrete state at cycle 0
+        // (unroll_tick does not assert init).
+        for v in &self.ts.state {
+            let val = self.state.get(&v.name).copied().unwrap_or(0);
+            let lit = match v.sort {
+                Sort::Bool => Expr::Bool(val != 0),
+                Sort::Bv(w) => Expr::bv(val, w),
+                Sort::Int => Expr::int(val as i128),
+                Sort::Data(name) => {
+                    return Err(CrgError::Refused(format!(
+                        "temporal plan over datatype state `{name}` (refused by name)"
+                    )))
+                }
+            };
+            q.assert(Expr::eq(
+                Expr::var(format!("{}@0", v.name), v.sort),
+                lit,
+            ));
+        }
+        let mut hits = Vec::new();
+        for start in history..horizon - window {
+            let hit = target
+                .prop
+                .compile_hit_at(&self.ts, start, horizon)
+                .map_err(CrgError::Refused)?;
+            hits.push(match &value_expr {
+                Some(e) => Expr::and(vec![hit, self.ts.at_cycle(e, start)]),
+                None => hit,
+            });
+        }
+        q.assert(Expr::or(hits));
+        let cfg = match &self.randomizer.solver_config {
+            Some(c) => c.clone(),
+            None => SolverConfig::from_env().map_err(CrgError::Solver)?,
+        };
+        let results = cfg.check(&q).map_err(CrgError::Solver)?;
+        // Planning is generation, not proof: one SAT
+        // model replay-verified concretely suffices; a
+        // definite disagreement between engines is still
+        // a hard error.
+        let sat = results.iter().filter(|r| r.is_sat()).count();
+        let unsat = results.iter().filter(|r| r.is_unsat()).count();
+        if sat > 0 && unsat > 0 {
+            return Err(CrgError::Solver(format!(
+                "temporal plan for `{}`: engines disagree SAT/UNSAT (hard failure)",
+                target.label
+            )));
+        }
+        if sat == 0 {
+            return Ok(None);
+        }
+        for model in results.iter().filter_map(|r| r.model()) {
+            let inputs = self.ts.witness_inputs(model, horizon);
+            if let Some(plan) = self.replay_temporal_plan(target, value_expr.as_ref(), &inputs) {
+                return Ok(Some(plan));
+            }
+        }
+        Err(CrgError::Illegal(format!(
+            "temporal plan for `{}`: SAT model did not replay concretely (withheld)",
+            target.label
+        )))
+    }
+
+    /// Concrete replay of planned inputs from the current
+    /// state: every tick legal, assume-satisfying, and
+    /// hard-constraint-satisfying; first attempt matching
+    /// the target truncates the plan at its deciding
+    /// cycle.
+    fn replay_temporal_plan(
+        &self,
+        target: &crate::coverage::TemporalCoverTarget,
+        value_expr: Option<&Expr>,
+        inputs: &[BTreeMap<String, u128>],
+    ) -> Option<TemporalPlan> {
+        let mut state = self.state.clone();
+        let mut rows = Vec::new();
+        let mut envs = Vec::new();
+        for tick_inputs in inputs {
+            let (env, next, _outputs, legal, _violated) =
+                self.ts.eval_tick(&state, tick_inputs);
+            if !legal
+                || self.assume_tick.iter().any(|a| a.eval(&env) == 0)
+                || self
+                    .randomizer
+                    .hard
+                    .iter()
+                    .any(|(_, e)| e.eval(&env) == 0)
+            {
+                return None;
+            }
+            rows.push(
+                self.ts
+                    .leaves
+                    .iter()
+                    .map(|(n, e)| (n.clone(), e.eval(&env)))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            envs.push(env);
+            state = next;
+        }
+        let bound = target
+            .prop
+            .bind_leaf_widths(&Prop::ts_leaf_widths(&self.ts));
+        for start in 0..rows.len() {
+            if bound.eval(&rows, start) != Some(true) {
+                continue;
+            }
+            if let Some(e) = value_expr {
+                if e.eval(&envs[start]) == 0 {
+                    continue;
+                }
+            }
+            let cycle = bound
+                .decision_cycle(&rows, start)
+                .map(|(d, _)| d)
+                .unwrap_or(start);
+            return Some(TemporalPlan {
+                label: target.label.clone(),
+                attempt_cycle: start,
+                inputs: inputs[..=cycle].to_vec(),
+            });
+        }
+        None
+    }
+
+    /// Execute one planned cycle with exact inputs
+    /// (legality + assume + hard-constraint self-check,
+    /// same as a sampled cycle; soft/dist do not bind).
+    pub fn step_planned(
+        &mut self,
+        inputs: &BTreeMap<String, u128>,
+    ) -> Res<StepRecord> {
+        let (env, next, outputs, legal, violated) = self.ts.eval_tick(&self.state, inputs);
+        if !legal {
+            return Err(CrgError::Illegal(format!(
+                "{} cycle {}: planned inputs {inputs:?} violate tick legality (state {:?})",
+                self.ts.name,
+                self.history.len(),
+                self.state
+            )));
+        }
+        check_sample(&env, &self.assume_tick, "assume")?;
+        for (name, e) in &self.randomizer.hard {
+            if e.eval(&env) == 0 {
+                return Err(CrgError::Illegal(format!(
+                    "{} cycle {}: planned inputs violate hard constraint `{name}`",
+                    self.ts.name,
+                    self.history.len()
+                )));
+            }
+        }
+        let leaves: BTreeMap<String, u128> = self
+            .ts
+            .leaves
+            .iter()
+            .map(|(n, e)| (n.clone(), e.eval(&env)))
+            .collect();
+        let record = StepRecord {
+            cycle: self.history.len(),
+            inputs: inputs.clone(),
+            outputs,
+            leaves,
+            state_after: next.clone(),
+            obligation_violations: violated,
+        };
+        self.state = next;
+        self.history.push(record.clone());
+        Ok(record)
+    }
+
     /// Cover-directed campaign: repeatedly target the first
     /// uncovered bin/combination reachable from the current
     /// state (UNSAT target = unreachable this cycle, try the
@@ -1634,6 +1894,32 @@ impl Campaign {
         group: &mut crate::coverage::Covergroup,
         max_cycles: usize,
     ) -> Res<crate::coverage::CoverReport> {
+        self.run_cover_directed_with_horizon(group, max_cycles, 16)
+    }
+
+    /// Cover-directed campaign with an explicit temporal
+    /// planning horizon: value bins target one cycle at
+    /// a time as before; when no value target is
+    /// reachable this cycle and temporal bins remain
+    /// uncovered, plan multi-cycle stimulus toward the
+    /// first plannable temporal target (bounded unroll
+    /// from the current state) and execute the plan,
+    /// sampling every cycle. No plannable target within
+    /// the horizon = one plain cycle (the state moves;
+    /// planning retries from there). Plan cycles count
+    /// against `max_cycles`; a plan longer than the
+    /// remaining budget is not started.
+    pub fn run_cover_directed_with_horizon(
+        &mut self,
+        group: &mut crate::coverage::Covergroup,
+        max_cycles: usize,
+        horizon: usize,
+    ) -> Res<crate::coverage::CoverReport> {
+        if horizon == 0 || horizon > 128 {
+            return Err(CrgError::Refused(format!(
+                "temporal plan horizon {horizon} outside 1..=128 (refused by name)"
+            )));
+        }
         if !group.enabled() {
             // Collection off: no targeting or sampling
             // overhead; plain campaign for the same cycles,
@@ -1642,21 +1928,19 @@ impl Campaign {
             return Ok(group.report());
         }
         group.validate(&self.ts)?;
-        for _ in 0..max_cycles {
+        let mut spent = 0usize;
+        while spent < max_cycles {
             let targets = group.uncovered_targets(&self.ts)?;
-            if targets.is_empty() && !group.has_uncovered_temporal() {
+            let temporal_targets = group.uncovered_temporal_targets();
+            if targets.is_empty() && temporal_targets.is_empty() {
                 break;
             }
-            // Temporal bins are sampled every cycle but
-            // multi-cycle stimulus toward them is not
-            // planned here (named boundary): with no value
-            // target reachable, plain cycles still sample
-            // toward temporal closure until max_cycles.
             let mut stepped = false;
             for target in targets {
                 match self.step_directed(Some((target.label.clone(), target.expr))) {
                     Ok(rec) => {
                         group.sample(&rec.leaves)?;
+                        spent += 1;
                         stepped = true;
                         break;
                     }
@@ -1664,9 +1948,31 @@ impl Campaign {
                     Err(e) => return Err(e),
                 }
             }
-            if !stepped {
+            if stepped {
+                continue;
+            }
+            // Multi-cycle temporal stimulus planning.
+            let remaining = max_cycles - spent;
+            let mut planned = false;
+            for target in &temporal_targets {
+                let plan_horizon = horizon.min(remaining);
+                if let Some(plan) = self.plan_temporal_target(group, target, plan_horizon)? {
+                    if plan.inputs.len() > remaining {
+                        continue;
+                    }
+                    for inputs in &plan.inputs {
+                        let rec = self.step_planned(inputs)?;
+                        group.sample(&rec.leaves)?;
+                        spent += 1;
+                    }
+                    planned = true;
+                    break;
+                }
+            }
+            if !planned {
                 let rec = self.step()?;
                 group.sample(&rec.leaves)?;
+                spent += 1;
             }
         }
         Ok(group.report())
