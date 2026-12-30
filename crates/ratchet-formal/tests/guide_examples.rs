@@ -914,7 +914,9 @@ fn guide_rank_synthesis_example() {
     use ratchet_formal::buchi::{buchi_automaton, BUCHI_STATE_VAR};
     use ratchet_formal::prop::Prop;
     use ratchet_formal::rank::{
-        synthesize_buchi_rank, synthesize_eventually_rank, RankOptions,
+        synthesize_buchi_rank, synthesize_buchi_rank_lexicographic,
+        synthesize_eventually_rank, synthesize_eventually_rank_lexicographic,
+        RankOptions,
     };
     if !solver_gate("guide_rank_synthesis_example") {
         return;
@@ -998,6 +1000,37 @@ fn guide_rank_synthesis_example() {
         synthesize_buchi_rank(&ts, &prop, &fairness, &inv, &RankOptions::default())
             .unwrap();
     assert!(synth.proven(), "{}", synth.summary());
+    // Lexicographic tuple route over the same fixture
+    // (the unbounded-reload shape it exists for is
+    // gated in tests/rank_lexicographic.rs).
+    let goal = Expr::eq(Expr::int_var("count"), Expr::int(0));
+    let inv_scalar = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+    ]);
+    let synth = synthesize_eventually_rank_lexicographic(
+        &ts,
+        &inv_scalar,
+        &goal,
+        &fair,
+        Some("fair: en"),
+        2,
+        &RankOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+    assert_eq!(synth.ranks.len(), 2);
+    let synth = synthesize_buchi_rank_lexicographic(
+        &ts,
+        &prop,
+        &fairness,
+        &inv,
+        2,
+        &RankOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+    assert_eq!(synth.ranks.len(), 2);
 }
 
 #[test]
