@@ -14,6 +14,7 @@ pub mod cex;
 pub mod data_induction;
 pub mod closure;
 pub mod compose_gate;
+pub mod connectivity;
 pub mod contract;
 pub mod corpus;
 pub mod coverage;
@@ -84,6 +85,12 @@ pub use closure::{
     check_coverage_closure, check_coverage_closure_with, ClosureKind, ClosureLeg,
     ClosureObligation, ClosureOptions, ClosureProof, ClosureReport, ClosureStatus,
     ClosureWitness,
+};
+pub use connectivity::{
+    check_connectivity, check_connectivity_with, connectivity_census, ConnectivityCensus,
+    ConnectivityCheck, ConnectivityCounterexample, ConnectivityLeg, ConnectivityOptions,
+    ConnectivityReport, ConnectivityVerdict, CONNECTIVITY_MAX_DELAY,
+    CONNECTIVITY_MAX_ONE_HOT,
 };
 pub use contract::Contract;
 pub use float::{
