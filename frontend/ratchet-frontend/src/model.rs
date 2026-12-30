@@ -66,6 +66,15 @@ pub struct EnumDef {
     pub rust_path: String,
     pub is_generic: bool,
     pub type_params: Vec<String>,
+    /// Const generic parameters (name, type) in declaration
+    /// order: per-instantiation plain-method specialization
+    /// binds these from the collected enum instantiation.
+    pub const_params: Vec<(String, Ty)>,
+    /// Syntactic variant field types, parallel to
+    /// `variant_fields`: `Ty` erases
+    /// `CompHandle<Alias<C, G, H>>` arguments, which payload
+    /// specialization at a concrete enum instantiation needs.
+    pub variant_field_tys_syn: BTreeMap<String, Vec<syn::Type>>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +179,14 @@ pub struct ComponentDef {
 #[derive(Clone, Debug)]
 pub struct PlainMethodDef {
     pub comp: String,
+    /// Base owner name when `comp` is a mangled
+    /// instantiation (generic enum methods specialized per
+    /// collected instantiation); equals `comp` otherwise.
+    pub base_comp: String,
+    /// Concrete generic arguments of the instantiation this
+    /// method was specialized for (empty for unspecialized).
+    pub const_args: Vec<(String, Ty, i128)>,
+    pub type_args: Vec<(String, Ty)>,
     pub name: String,
     pub self_kind: SelfKind,
     pub args: Vec<(String, Ty)>,
@@ -224,6 +241,36 @@ pub struct Instantiation {
     pub mangled: String,
 }
 
+/// A concrete instantiation of a generic enum, collected
+/// from concrete struct/component fields (same walk as
+/// component instantiations). Plain methods of the enum are
+/// specialized per instantiation: the unspecialized body
+/// cannot resolve payload handles that depend on the const
+/// arguments (`L1CPredHandle<C,G,H>::perf` borrowing
+/// `CompHandle<GshL1T<C,G,H>>`).
+#[derive(Clone, Debug)]
+pub struct EnumInstantiation {
+    pub base: String,
+    pub type_args: Vec<Ty>,
+    pub const_args: Vec<(String, Ty, i128)>,
+    pub mangled: String,
+}
+
+/// Mangled name for a generic-enum instantiation, matching
+/// component instantiation mangling (type-arg keys, then
+/// const values, `__`-joined).
+pub fn enum_inst_mangled(base: &str, type_args: &[Ty], const_vals: &[i128]) -> String {
+    let mut parts: Vec<String> = type_args.iter().map(|t| t.key()).collect();
+    for v in const_vals {
+        parts.push(v.to_string());
+    }
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}__{}", base, parts.join("__"))
+    }
+}
+
 /// A type alias definition with its defining module, so alias
 /// instantiations can be expanded with exact generic arguments
 /// instead of relying on coincidentally matching defaults.
@@ -266,6 +313,7 @@ pub struct Model {
     pub const_modules: BTreeMap<String, Vec<String>>,
     pub components: BTreeMap<String, ComponentDef>,
     pub instantiations: Vec<Instantiation>,
+    pub enum_instantiations: Vec<EnumInstantiation>,
     pub payload_struct_items: Vec<syn::ItemStruct>,
     pub payload_enum_items: Vec<syn::ItemEnum>,
     pub component_struct_items: Vec<syn::ItemStruct>,
@@ -604,6 +652,7 @@ struct InstCollector<'a> {
     generic_structs: &'a BTreeMap<String, GenericStructInfo>,
     alias_defs: &'a BTreeMap<String, AliasDef>,
     instantiations: Vec<Instantiation>,
+    enum_instantiations: Vec<EnumInstantiation>,
     seen: FastSet<String>,
     visited: FastSet<String>,
 }
@@ -1011,6 +1060,53 @@ impl<'a> InstCollector<'a> {
                                 _ => {}
                             }
                         }
+                        // Record the concrete enum instantiation
+                        // for per-instantiation plain-method
+                        // specialization.
+                        {
+                            let mut cas: Vec<(String, Ty, i128)> = Vec::new();
+                            let mut ci = 0;
+                            for p in &eitem.generics.params {
+                                if let syn::GenericParam::Const(c) = p {
+                                    if let Some(v) = const_args.get(ci) {
+                                        let cty = resolve_type_with_generics(
+                                            &c.ty,
+                                            self.const_vals,
+                                            self.struct_names,
+                                            self.enum_names,
+                                            None,
+                                            &FastSet::default(),
+                                            &FastSet::default(),
+                                            self.generic_structs,
+                                        )
+                                        .unwrap_or(Ty::Int(
+                                            crate::types::IntTy::usize(),
+                                        ));
+                                        cas.push((
+                                            c.ident.to_string(),
+                                            cty,
+                                            *v,
+                                        ));
+                                    }
+                                    ci += 1;
+                                }
+                            }
+                            let mangled = enum_inst_mangled(
+                                &name,
+                                &type_args,
+                                &const_args,
+                            );
+                            if self.seen.insert(format!("enum:{mangled}")) {
+                                self.enum_instantiations.push(
+                                    EnumInstantiation {
+                                        base: name.clone(),
+                                        type_args: type_args.clone(),
+                                        const_args: cas,
+                                        mangled,
+                                    },
+                                );
+                            }
+                        }
                         (new_type_env, new_const_env)
                     } else {
                         (FastMap::default(), FastMap::default())
@@ -1116,7 +1212,7 @@ impl<'a> InstCollector<'a> {
 /// hits, any relevant shape/const/alias change misses.
 /// Stored in the output cache dir (like parse fragments);
 /// disable with RATCHET_FRONTEND_NO_MODEL_CACHE=1.
-const MODEL_INST_CACHE_VERSION: u64 = 4;
+const MODEL_INST_CACHE_VERSION: u64 = 6;
 
 fn hash_tokens_model(h: &mut crate::hash::FastHasher, ts: proc_macro2::TokenStream) {
     use std::fmt::Write as _;
@@ -1292,7 +1388,10 @@ fn instantiations_cache_key(
 
 type InstCacheEntry = (String, Vec<Ty>, Vec<(String, Ty, String)>, String);
 
-fn load_instantiations_cache(cache_dir: &Path, key: u64) -> Option<Vec<Instantiation>> {
+fn load_instantiations_cache(
+    cache_dir: &Path,
+    key: u64,
+) -> Option<(Vec<Instantiation>, Vec<EnumInstantiation>)> {
     if std::env::var_os("RATCHET_FRONTEND_NO_MODEL_CACHE").is_some() {
         return None;
     }
@@ -1304,7 +1403,8 @@ fn load_instantiations_cache(cache_dir: &Path, key: u64) -> Option<Vec<Instantia
     )
     .or_else(|_| std::fs::read_to_string(cache_dir.join("model_instantiations.json")))
     .ok()?;
-    let (k, entries): (u64, Vec<InstCacheEntry>) = serde_json::from_str(&text).ok()?;
+    let (k, entries, enum_entries): (u64, Vec<InstCacheEntry>, Vec<InstCacheEntry>) =
+        serde_json::from_str(&text).ok()?;
     if k != key {
         return None;
     }
@@ -1316,10 +1416,23 @@ fn load_instantiations_cache(cache_dir: &Path, key: u64) -> Option<Vec<Instantia
         }
         out.push(Instantiation { comp_name, type_args, const_args: cas, mangled });
     }
-    Some(out)
+    let mut enum_out = Vec::with_capacity(enum_entries.len());
+    for (base, type_args, const_args, mangled) in enum_entries {
+        let mut cas = Vec::with_capacity(const_args.len());
+        for (n, t, v) in const_args {
+            cas.push((n, t, v.parse::<i128>().ok()?));
+        }
+        enum_out.push(EnumInstantiation { base, type_args, const_args: cas, mangled });
+    }
+    Some((out, enum_out))
 }
 
-fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation]) {
+fn store_instantiations_cache(
+    cache_dir: &Path,
+    key: u64,
+    insts: &[Instantiation],
+    enum_insts: &[EnumInstantiation],
+) {
     if std::env::var_os("RATCHET_FRONTEND_NO_MODEL_CACHE").is_some() {
         return;
     }
@@ -1337,7 +1450,21 @@ fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation
             )
         })
         .collect();
-    if let Ok(json) = serde_json::to_string(&(key, entries)) {
+    let enum_entries: Vec<InstCacheEntry> = enum_insts
+        .iter()
+        .map(|i| {
+            (
+                i.base.clone(),
+                i.type_args.clone(),
+                i.const_args
+                    .iter()
+                    .map(|(n, t, v)| (n.clone(), t.clone(), v.to_string()))
+                    .collect(),
+                i.mangled.clone(),
+            )
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&(key, entries, enum_entries)) {
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = cache_dir.join(format!(
             "model_instantiations.json.tmp{}-{}",
@@ -1427,7 +1554,8 @@ fn collect_generic_instantiations(
     components: &BTreeMap<String, ComponentDef>,
     alias_defs: &BTreeMap<String, AliasDef>,
     seed_tb: bool,
-) -> Vec<Instantiation> {
+    collect_defaults: bool,
+) -> (Vec<Instantiation>, Vec<EnumInstantiation>) {
     let mut structs: FastMap<String, (&Vec<String>, &syn::ItemStruct)> = FastMap::default();
     for (path, s) in struct_items {
         let key = def_keys
@@ -1451,6 +1579,7 @@ fn collect_generic_instantiations(
         generic_structs,
         alias_defs,
         instantiations: Vec::new(),
+        enum_instantiations: Vec::new(),
         seen: FastSet::default(),
         visited: FastSet::default(),
     };
@@ -1517,7 +1646,81 @@ fn collect_generic_instantiations(
             .unwrap_or_else(|| s.ident.to_string());
         collector.visit_struct(&key, FastMap::default(), const_env);
     }
-    collector.instantiations
+    // Plain-method mode (TB emit): also visit every generic
+    // struct at its default instantiation. Generic-enum
+    // plain methods are specialized per collected enum
+    // instantiation, and their bodies borrow payload
+    // components (`L1CPredHandle<C,G,H>::perf` ->
+    // `CompHandle<GshL1T<C,G,H>>`): both the enum
+    // instantiation (a field of generic `FrontendV2`) and
+    // the payload component instantiation are only reached
+    // by walking the composite struct, which no
+    // non-generic field names in unseeded TB mode. The
+    // default walk collects exactly those; dispatch still
+    // keys on exact arguments, so a non-default used
+    // instantiation collected elsewhere wins its own copy.
+    if collect_defaults {
+        for (path, s) in struct_items {
+            if s.generics.params.is_empty() {
+                continue;
+            }
+            set_module_map(module_maps, path);
+            let mut type_env: FastMap<String, Ty> = FastMap::default();
+            let mut const_env: FastMap<String, i128> = FastMap::default();
+            let mut ok = true;
+            for param in &s.generics.params {
+                match param {
+                    syn::GenericParam::Const(cp) => match &cp.default {
+                        Some(d) => match eval_const_int(d, const_vals) {
+                            Ok(v) => {
+                                const_env.insert(cp.ident.to_string(), v);
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    syn::GenericParam::Type(tp) => match &tp.default {
+                        Some(dty) => {
+                            match collector.resolve_type_arg(
+                                dty,
+                                &type_env,
+                                &const_env,
+                                &FastSet::default(),
+                            ) {
+                                Some(t) => {
+                                    type_env.insert(tp.ident.to_string(), t);
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let key = def_keys
+                .get(&(path.clone(), s.ident.to_string()))
+                .cloned()
+                .unwrap_or_else(|| s.ident.to_string());
+            collector.visit_struct(&key, type_env, const_env);
+        }
+    }
+    (collector.instantiations, collector.enum_instantiations)
 }
 
 fn find_comp_handles(ty: &syn::Type, out: &mut Vec<syn::Type>) {
@@ -2706,6 +2909,413 @@ fn specialize_plain_methods(
                 (inst.mangled.clone(), mname.clone()),
                 PlainMethodDef {
                     comp: inst.mangled.clone(),
+                    base_comp: pm.base_comp.clone(),
+                    const_args: inst.const_args.clone(),
+                    type_args: gcomp
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(inst.type_args.iter().cloned())
+                        .collect(),
+                    name: mname,
+                    self_kind: pm.self_kind,
+                    args,
+                    ret,
+                    body: pm.body.clone(),
+                    body_info: pm.body_info.clone(),
+                    vis: pm.vis.clone(),
+                    sig: pm.sig.clone(),
+                    line: pm.line,
+                    col: pm.col,
+                },
+            ));
+        }
+    }
+    for (k, v) in additions {
+        plain_methods.entry(k).or_insert(v);
+    }
+}
+
+/// Specialize generic-enum plain methods per collected
+/// instantiation, mirroring `specialize_plain_methods` for
+/// components. The unspecialized body cannot resolve
+/// payload handles depending on the enum's const arguments
+/// (`L1CPredHandle<C,G,H>::perf` borrows
+/// `CompHandle<GshL1T<C,G,H>>`, whose specialization is
+/// ambiguous without C/G/H); each specialized copy carries
+/// the concrete const/type arguments for codegen and is
+/// keyed by the mangled instantiation name, which is also
+/// the dispatch key at call sites (receiver EnumInst args).
+/// Collect generic-enum instantiations named by concrete
+/// types after generic-struct specialization (specialized
+/// struct/component fields, plain-method and helper
+/// signatures). The instantiation collector walk only
+/// reaches fields of non-generic structs (plus seeded TB
+/// roots), so an enum field of a generic composite struct
+/// (`FrontendV2::l1_cpred: L1CPredHandle<GSH_CTRS, ..>`)
+/// is only concrete once that struct is specialized.
+fn collect_enum_instantiations_from_types(
+    enums: &BTreeMap<String, EnumDef>,
+    structs: &BTreeMap<String, StructDef>,
+    components: &BTreeMap<String, ComponentDef>,
+    plain_methods: &BTreeMap<(String, String), PlainMethodDef>,
+    generic_plain_methods: &BTreeMap<(String, String), PlainMethodDef>,
+    helper_fns: &BTreeMap<String, HelperDef>,
+    struct_instantiations: &[StructInstantiation],
+    type_items: &[(Vec<String>, syn::ItemType)],
+    generic_structs: &BTreeMap<String, GenericStructInfo>,
+    const_vals: &FastMap<String, i128>,
+    out: &mut Vec<EnumInstantiation>,
+) {
+    fn walk(
+        ty: &Ty,
+        enums: &BTreeMap<String, EnumDef>,
+        out: &mut Vec<EnumInstantiation>,
+        seen: &mut FastSet<String>,
+    ) {
+        match ty {
+            Ty::EnumInst(name, type_args, const_args) => {
+                if let Some(ed) = enums.get(name) {
+                    if ed.is_generic
+                        && type_args.len() == ed.type_params.len()
+                        && const_args.len() == ed.const_params.len()
+                        && (!type_args.is_empty() || !const_args.is_empty())
+                    {
+                        let vals: Option<Vec<i128>> = const_args
+                            .iter()
+                            .map(|c| match c {
+                                crate::types::ArrayLen::Const(v) => {
+                                    Some(*v as i128)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(vals) = vals {
+                            let mangled =
+                                enum_inst_mangled(name, type_args, &vals);
+                            if seen.insert(mangled.clone()) {
+                                out.push(EnumInstantiation {
+                                    base: name.clone(),
+                                    type_args: type_args.clone(),
+                                    const_args: ed
+                                        .const_params
+                                        .iter()
+                                        .cloned()
+                                        .zip(vals.iter())
+                                        .map(|((n, t), v)| (n, t, *v))
+                                        .collect(),
+                                    mangled,
+                                });
+                            }
+                        }
+                    }
+                }
+                for t in type_args {
+                    walk(t, enums, out, seen);
+                }
+            }
+            Ty::Array(e, _)
+            | Ty::Slice(e)
+            | Ty::Vec(e)
+            | Ty::VecDeque(e)
+            | Ty::Box(e)
+            | Ty::Option(e)
+            | Ty::Ref(e)
+            | Ty::RefMut(e)
+            | Ty::Pending(e)
+            | Ty::Next(e)
+            | Ty::Poison(e)
+            | Ty::Probe(e)
+            | Ty::ProbeState(e)
+            | Ty::ProbeVal(e)
+            | Ty::PendingBatch(e, _) => walk(e, enums, out, seen),
+            Ty::Tuple(elems) => {
+                for e in elems {
+                    walk(e, enums, out, seen);
+                }
+            }
+            Ty::Caller(a, r)
+            | Ty::LatencyCaller(a, r)
+            | Ty::Result(a, r)
+            | Ty::HashMap(a, r) => {
+                walk(a, enums, out, seen);
+                walk(r, enums, out, seen);
+            }
+            Ty::StructInst(_, type_args, _) => {
+                for t in type_args {
+                    walk(t, enums, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen: FastSet<String> =
+        out.iter().map(|i| i.mangled.clone()).collect();
+    for sd in structs.values() {
+        if sd.is_generic {
+            continue;
+        }
+        for f in &sd.fields {
+            walk(&f.ty, enums, out, &mut seen);
+        }
+    }
+    for comp in components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for f in &comp.fields {
+            walk(&f.ty, enums, out, &mut seen);
+        }
+        for a in &comp.actions {
+            for (_, t) in &a.args {
+                walk(t, enums, out, &mut seen);
+            }
+            walk(&a.ret, enums, out, &mut seen);
+        }
+    }
+    for pm in plain_methods.values().chain(generic_plain_methods.values()) {
+        for (_, t) in &pm.args {
+            walk(t, enums, out, &mut seen);
+        }
+        walk(&pm.ret, enums, out, &mut seen);
+    }
+    for h in helper_fns.values() {
+        if h.is_generic {
+            continue;
+        }
+        for (_, t) in &h.args {
+            walk(t, enums, out, &mut seen);
+        }
+        walk(&h.ret, enums, out, &mut seen);
+    }
+    // Generic composite structs at collected instantiations
+    // and at their default instantiation: an enum field
+    // (`FrontendV2::l1_cpred`) is concrete under either,
+    // even when no specialized StructDef was materialized
+    // (unseeded TB reaches FrontendV2 only through
+    // plaincall monomorphization). Extra copies are
+    // harmless: dispatch keys on exact arguments.
+    let walk_struct_fields = |sd: &StructDef,
+                              type_map: &FastMap<String, Ty>,
+                              const_map: &FastMap<String, i128>,
+                              out: &mut Vec<EnumInstantiation>,
+                              seen: &mut FastSet<String>| {
+        for f in &sd.fields {
+            let ty = subst_ty(&f.ty, type_map, const_map);
+            walk(&ty, enums, out, seen);
+        }
+    };
+    for si in struct_instantiations {
+        if let Some(sd) = structs.get(&si.base) {
+            if sd.is_generic
+                && si.type_args.len() == sd.type_params.len()
+                && si.const_args.len() == sd.const_params.len()
+            {
+                let type_map: FastMap<String, Ty> = sd
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(si.type_args.iter().cloned())
+                    .collect();
+                let const_map: FastMap<String, i128> = sd
+                    .const_params
+                    .iter()
+                    .cloned()
+                    .zip(si.const_args.iter().copied())
+                    .collect();
+                walk_struct_fields(sd, &type_map, &const_map, out, &mut seen);
+            }
+        }
+    }
+    for sd in structs.values() {
+        if !sd.is_generic {
+            continue;
+        }
+        let mut type_map: FastMap<String, Ty> = FastMap::default();
+        let mut const_map: FastMap<String, i128> = FastMap::default();
+        let mut ok = true;
+        for param in &sd.generics.params {
+            match param {
+                syn::GenericParam::Const(cp) => match &cp.default {
+                    Some(d) => match eval_const_int(d, const_vals) {
+                        Ok(v) => {
+                            const_map.insert(cp.ident.to_string(), v);
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                },
+                syn::GenericParam::Type(tp) => match &tp.default {
+                    Some(dty) => {
+                        let struct_names: FastSet<String> =
+                            structs.keys().cloned().collect();
+                        let enum_names: FastSet<String> =
+                            enums.keys().cloned().collect();
+                        match resolve_type_with_generics(
+                            dty,
+                            const_vals,
+                            &struct_names,
+                            &enum_names,
+                            None,
+                            &FastSet::default(),
+                            &FastSet::default(),
+                            generic_structs,
+                        ) {
+                            Ok(t) => {
+                                type_map.insert(tp.ident.to_string(), t);
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                },
+                _ => {}
+            }
+        }
+        if ok {
+            walk_struct_fields(sd, &type_map, &const_map, out, &mut seen);
+        }
+    }
+    // Concrete type aliases (`type FeT = FrontendV2<1, 8,
+    // ..>`, `type Handle = L1CPredHandle<..>`): walk the
+    // resolved target, expanding one level of generic
+    // struct fields.
+    {
+        let struct_names: FastSet<String> = structs.keys().cloned().collect();
+        let enum_names: FastSet<String> = enums.keys().cloned().collect();
+        for (_, item) in type_items {
+            if !item.generics.params.is_empty() {
+                continue;
+            }
+            let Ok(ty) = resolve_type_with_generics(
+                &item.ty,
+                const_vals,
+                &struct_names,
+                &enum_names,
+                None,
+                &FastSet::default(),
+                &FastSet::default(),
+                generic_structs,
+            ) else {
+                continue;
+            };
+            walk(&ty, enums, out, &mut seen);
+            if let Ty::StructInst(name, type_args, const_args) = &ty {
+                if let Some(sd) = structs.get(name) {
+                    if sd.is_generic
+                        && type_args.len() == sd.type_params.len()
+                        && const_args.len() == sd.const_params.len()
+                    {
+                        let vals: Option<Vec<i128>> = const_args
+                            .iter()
+                            .map(|c| match c {
+                                crate::types::ArrayLen::Const(v) => {
+                                    Some(*v as i128)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(vals) = vals {
+                            let type_map: FastMap<String, Ty> = sd
+                                .type_params
+                                .iter()
+                                .cloned()
+                                .zip(type_args.iter().cloned())
+                                .collect();
+                            let const_map: FastMap<String, i128> = sd
+                                .const_params
+                                .iter()
+                                .cloned()
+                                .zip(vals.iter().copied())
+                                .collect();
+                            walk_struct_fields(
+                                sd,
+                                &type_map,
+                                &const_map,
+                                out,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn specialize_enum_plain_methods(
+    enums: &BTreeMap<String, EnumDef>,
+    enum_instantiations: &[EnumInstantiation],
+    plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
+) {
+    let mut additions: Vec<((String, String), PlainMethodDef)> = Vec::new();
+    for inst in enum_instantiations {
+        let Some(ed) = enums.get(&inst.base) else {
+            continue;
+        };
+        if !ed.is_generic {
+            continue;
+        }
+        let type_map: FastMap<String, Ty> = ed
+            .type_params
+            .iter()
+            .cloned()
+            .zip(inst.type_args.iter().cloned())
+            .collect();
+        let const_map: FastMap<String, i128> = inst
+            .const_args
+            .iter()
+            .map(|(n, _, v)| (n.clone(), *v))
+            .collect();
+        let existing: Vec<((String, String), PlainMethodDef)> = plain_methods
+            .iter()
+            .filter(|((c, _), _)| c == &inst.base)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((_, mname), pm) in existing {
+            let args = pm
+                .args
+                .iter()
+                .map(|(n, t)| {
+                    (
+                        n.clone(),
+                        rewrite_self_ty(
+                            &subst_ty(t, &type_map, &const_map),
+                            &inst.base,
+                            &inst.mangled,
+                        ),
+                    )
+                })
+                .collect();
+            let ret = rewrite_self_ty(
+                &subst_ty(&pm.ret, &type_map, &const_map),
+                &inst.base,
+                &inst.mangled,
+            );
+            additions.push((
+                (inst.mangled.clone(), mname.clone()),
+                PlainMethodDef {
+                    comp: inst.mangled.clone(),
+                    base_comp: inst.base.clone(),
+                    const_args: inst.const_args.clone(),
+                    type_args: ed
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(inst.type_args.iter().cloned())
+                        .collect(),
                     name: mname,
                     self_kind: pm.self_kind,
                     args,
@@ -3179,7 +3789,7 @@ fn refresh_model_bodies(
             let pos = pm.sig.ident.span().start();
             if lookup_new_body(
                 new_bodies,
-                &container_of(&pm.comp),
+                &container_of(&pm.base_comp),
                 &pm.sig.ident.to_string(),
                 pos.line,
                 pos.column,
@@ -3291,7 +3901,7 @@ fn refresh_model_bodies(
             let pos = pm.sig.ident.span().start();
             pm.body_info = lookup_new_body(
                 new_bodies,
-                &container_of(&pm.comp),
+                &container_of(&pm.base_comp),
                 &pm.sig.ident.to_string(),
                 pos.line,
                 pos.column,
@@ -4235,6 +4845,8 @@ fn parse_model_inner(
         let mut discriminants: Vec<Option<i128>> = Vec::new();
         let mut prev_disc: Option<i128> = Some(-1);
         let mut variant_fields: BTreeMap<String, Vec<Ty>> = BTreeMap::new();
+        let mut variant_field_tys_syn: BTreeMap<String, Vec<syn::Type>> =
+            BTreeMap::new();
         let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
         let mut variant_field_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut ok = true;
@@ -4251,7 +4863,7 @@ fn parse_model_inner(
                 .iter()
                 .map(|f| f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default())
                 .collect();
-            for f in field_iter {
+            for f in &field_iter {
                 match resolve_type_with_generics(
                     &f.ty,
                     &const_vals,
@@ -4279,6 +4891,10 @@ fn parse_model_inner(
             prev_disc = disc;
             variants.push(vname.clone());
             discriminants.push(disc);
+            variant_field_tys_syn.insert(
+                vname.clone(),
+                field_iter.iter().map(|f| f.ty.clone()).collect(),
+            );
             variant_fields.insert(vname.clone(), fields);
             variant_field_names.insert(vname.clone(), field_names);
             variant_named.insert(vname, named);
@@ -4302,6 +4918,31 @@ fn parse_model_inner(
                     rust_path,
                     is_generic,
                     type_params: type_params.clone(),
+                    const_params: e
+                        .generics
+                        .params
+                        .iter()
+                        .filter_map(|p| match p {
+                            syn::GenericParam::Const(c) => Some((
+                                c.ident.to_string(),
+                                resolve_type_with_generics(
+                                    &c.ty,
+                                    &const_vals,
+                                    &struct_names,
+                                    &enum_names,
+                                    None,
+                                    &FastSet::default(),
+                                    &FastSet::default(),
+                                    &generic_structs,
+                                )
+                                .unwrap_or(Ty::Int(
+                                    crate::types::IntTy::usize(),
+                                )),
+                            )),
+                            _ => None,
+                        })
+                        .collect(),
+                    variant_field_tys_syn,
                 },
             );
             if is_generic {
@@ -5040,11 +5681,14 @@ fn parse_model_inner(
             seed_tb_enabled(compile_plain_methods),
         )
     });
-    let mut instantiations: Vec<Instantiation> = match (inst_cache_dir, inst_cache_key) {
+    let (mut instantiations, mut enum_instantiations): (
+        Vec<Instantiation>,
+        Vec<EnumInstantiation>,
+    ) = match (inst_cache_dir, inst_cache_key) {
         (Some(dir), Some(key)) => match load_instantiations_cache(dir, key) {
-            Some(insts) => insts,
+            Some(pair) => pair,
             None => {
-                let insts = collect_generic_instantiations(
+                let pair = collect_generic_instantiations(
                     &struct_items,
                     &enum_items,
                     &def_keys,
@@ -5056,9 +5700,10 @@ fn parse_model_inner(
                     &components,
                     &alias_defs,
                     seed_tb_enabled(compile_plain_methods),
+                    compile_plain_methods,
                 );
-                store_instantiations_cache(dir, key, &insts);
-                insts
+                store_instantiations_cache(dir, key, &pair.0, &pair.1);
+                pair
             }
         },
         _ => collect_generic_instantiations(
@@ -5073,6 +5718,7 @@ fn parse_model_inner(
             &components,
             &alias_defs,
             seed_tb_enabled(compile_plain_methods),
+            compile_plain_methods,
         ),
     };
     phase!("collect-instantiations");
@@ -5276,6 +5922,9 @@ fn parse_model_inner(
                 (cname.clone(), mname.clone()),
                 PlainMethodDef {
                     comp: cname.clone(),
+                    base_comp: cname.clone(),
+                    const_args: Vec::new(),
+                    type_args: Vec::new(),
                     name: mname,
                     self_kind,
                     args,
@@ -5362,6 +6011,9 @@ fn parse_model_inner(
             };
             let def = PlainMethodDef {
                 comp: cname.clone(),
+                base_comp: cname.clone(),
+                const_args: Vec::new(),
+                type_args: Vec::new(),
                 name: mname.clone(),
                 self_kind,
                 args,
@@ -5442,6 +6094,9 @@ fn parse_model_inner(
             };
             plain_methods.entry((cname.clone(), "default".to_string())).or_insert(PlainMethodDef {
                 comp: cname.clone(),
+                base_comp: cname.clone(),
+                const_args: Vec::new(),
+                type_args: Vec::new(),
                 name: "default".to_string(),
                 self_kind: SelfKind::None,
                 args,
@@ -5770,6 +6425,7 @@ fn parse_model_inner(
     // IEW<1,16,16>); generic-struct specialization then creates
     // their StructDefs and rewrites to mangled names.
     specialize_plain_methods(&structs, &components, &instantiations, &mut plain_methods);
+    specialize_enum_plain_methods(&enums, &enum_instantiations, &mut plain_methods);
     let mut struct_instantiations: Vec<StructInstantiation> = Vec::new();
     specialize_generic_structs(
         &mut structs,
@@ -5784,7 +6440,23 @@ fn parse_model_inner(
         &mut struct_instantiations,
         seed_tb_enabled(compile_plain_methods),
     );
-
+    // Generic-enum instantiations that only become concrete
+    // through generic-struct specialization, then their
+    // plain-method copies.
+    collect_enum_instantiations_from_types(
+        &enums,
+        &structs,
+        &components,
+        &plain_methods,
+        &generic_plain_methods,
+        &helper_fns,
+        &struct_instantiations,
+        &type_items,
+        &generic_structs,
+        &const_vals,
+        &mut enum_instantiations,
+    );
+    specialize_enum_plain_methods(&enums, &enum_instantiations, &mut plain_methods);
 
     phase!("specialize-plain+generic");
     // Rewrite CompHandle<Alias<..>> / CompHandle<Generic<..>>
@@ -6376,6 +7048,7 @@ fn parse_model_inner(
             .collect(),
         components,
         instantiations,
+        enum_instantiations,
         payload_struct_items: supported_struct_items,
         payload_enum_items: supported_enum_items,
         component_struct_items,
@@ -6611,6 +7284,17 @@ impl Model {
                 h.write_u64(*v as u64);
             }
         }
+        for inst in &self.enum_instantiations {
+            h.write_str(&inst.mangled);
+            for t in &inst.type_args {
+                h.write_str(&t.key());
+            }
+            for (n, t, v) in &inst.const_args {
+                h.write_str(n);
+                h.write_str(&t.key());
+                h.write_u64(*v as u64);
+            }
+        }
         for inst in &self.struct_instantiations {
             h.write_str(&inst.mangled);
             for t in &inst.type_args {
@@ -6643,5 +7327,37 @@ impl Model {
 
     pub fn enum_names(&self) -> FastSet<String> {
         self.enums.keys().cloned().collect()
+    }
+}
+
+
+#[cfg(test)]
+mod enum_inst_tests {
+    use super::enum_inst_mangled;
+    use crate::types::{IntTy, Ty};
+
+    #[test]
+    fn mangled_const_args() {
+        assert_eq!(
+            enum_inst_mangled("L1CPredHandle", &[], &[4096, 20, 64]),
+            "L1CPredHandle__4096__20__64"
+        );
+    }
+
+    #[test]
+    fn mangled_type_and_const_args() {
+        assert_eq!(
+            enum_inst_mangled(
+                "E",
+                &[Ty::Int(IntTy::new(false, 64))],
+                &[3]
+            ),
+            "E__u64__3"
+        );
+    }
+
+    #[test]
+    fn mangled_no_args_is_base() {
+        assert_eq!(enum_inst_mangled("E", &[], &[]), "E");
     }
 }

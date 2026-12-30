@@ -2,12 +2,13 @@
 //! `L1CPredHandle::perf` / `counter_count` shape — a
 //! generic enum whose variants hold
 //! `CompHandle<GshL1T<C, G, H>>` (alias fixing the bank
-//! count), with inherent methods compiled unspecialized.
-//! Borrow must resolve through the alias: the fixed bank
-//! argument selects exactly one collected instantiation
-//! (the L2-bank instantiation of the same component must
-//! not make it ambiguous). The plain-method objects must
-//! exist (compiled, not rustc fallback bodies).
+//! count). Inherent methods are specialized per collected
+//! enum instantiation (the `Handles::l1` field pins
+//! PredHandle<16, 8, 4>); payload borrow resolves through
+//! the alias to that instantiation's components (the
+//! L2-bank instantiations must not make it ambiguous).
+//! The per-instantiation plain-method objects must exist
+//! (compiled, not rustc fallback bodies).
 use ratchet::{cl_component, cl_impl, CompHandle};
 
 pub const L1_BANKS: usize = 2;

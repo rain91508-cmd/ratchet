@@ -846,6 +846,12 @@ struct State {
     /// snapshot/restore per block in lower_block.
     local_aliases: FastMap<String, syn::ItemType>,
     impl_type: Option<String>,
+    /// Concrete generic arguments of the enclosing impl
+    /// owner when it is a specialized instantiation
+    /// (generic-enum plain method): `self` type and payload
+    /// specialization bind from these.
+    impl_const_args: Vec<(String, Ty, i128)>,
+    impl_type_args: Vec<(String, Ty)>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
     inner_fns: Vec<FastMap<String, InnerFn>>,
     let_closures: Vec<FastMap<String, syn::ExprClosure>>,
@@ -2227,31 +2233,77 @@ fn tagged_payload_off_dynamic(
     Ok(builder.ins().band(sum, neg))
 }
 
+/// Variant field types at a concrete enum instantiation:
+/// substitute type arguments, then specialize syntactic
+/// payload types with the const arguments so
+/// `CompHandle<GshL1T<C,G,H>>` becomes the exact mangled
+/// handle (borrow then resolves field offsets). Const
+/// arguments come from the EnumInst, falling back to the
+/// enclosing specialized method's const scope.
+fn specialize_enum_fields(
+    shared: &Shared,
+    state: &State,
+    ed: &crate::model::EnumDef,
+    ety: &Ty,
+    vname: &str,
+    raw: &[Ty],
+) -> Vec<Ty> {
+    let (type_args, const_args): (Vec<Ty>, Vec<crate::types::ArrayLen>) =
+        match ety {
+            Ty::EnumInst(_, ts, cs) => (ts.clone(), cs.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let mut type_map: FastMap<String, Ty> = FastMap::default();
+    for (tp, arg) in ed.type_params.iter().zip(type_args.iter()) {
+        type_map.insert(tp.clone(), arg.clone());
+    }
+    let mut const_map: FastMap<String, i128> = FastMap::default();
+    for ((name, _), arg) in ed.const_params.iter().zip(const_args.iter()) {
+        if let crate::types::ArrayLen::Const(v) = arg {
+            const_map.insert(name.clone(), *v as i128);
+        }
+    }
+    if const_map.len() < ed.const_params.len() {
+        for (name, _) in &ed.const_params {
+            if let Some(v) = state.const_values.get(name) {
+                const_map.entry(name.clone()).or_insert(*v);
+            }
+        }
+    }
+    let syn_tys = ed.variant_field_tys_syn.get(vname);
+    raw.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let t = subst_ty_simple(t, &type_map);
+            match syn_tys.and_then(|tys| tys.get(i)) {
+                Some(st) if !const_map.is_empty() || !type_map.is_empty() => {
+                    specialize_syn_ty(shared, state, st, &t, &const_map, &type_map)
+                }
+                _ => t,
+            }
+        })
+        .collect()
+}
+
 /// All variants' field types for an enum type (substituted).
-fn enum_all_variant_fields(shared: &Shared, ety: &Ty) -> Vec<(String, Vec<Ty>)> {
-    let (ename, args) = match ety {
-        Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
+fn enum_all_variant_fields(
+    shared: &Shared,
+    state: &State,
+    ety: &Ty,
+) -> Vec<(String, Vec<Ty>)> {
+    let ename = match ety {
+        Ty::Enum(n) => n.clone(),
+        Ty::EnumInst(n, _, _) => n.clone(),
         _ => return Vec::new(),
     };
     let Some(ed) = shared.model.enums.get(&ename) else {
         return Vec::new();
     };
-    let mut map = FastMap::default();
-    for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-        map.insert(tp.clone(), arg.clone());
-    }
     ed.variants
         .iter()
         .map(|v| {
-            let fields = ed
-                .variant_fields
-                .get(v)
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|t| subst_ty_simple(t, &map))
-                .collect();
+            let raw = ed.variant_fields.get(v).cloned().unwrap_or_default();
+            let fields = specialize_enum_fields(shared, state, ed, ety, v, &raw);
             (v.clone(), fields)
         })
         .collect()
@@ -2283,7 +2335,7 @@ fn enum_make_inline(
             emit_copy(builder, state, dst, ptrs[i], len)?;
         }
     } else {
-        let all: Vec<Vec<Ty>> = enum_all_variant_fields(shared, ety)
+        let all: Vec<Vec<Ty>> = enum_all_variant_fields(shared, state, ety)
             .into_iter()
             .map(|(_, f)| f)
             .collect();
@@ -6094,7 +6146,21 @@ fn self_ty(shared: &Shared, state: &State) -> Ty {
         && !shared.model.components.contains_key(&state.comp_name)
     {
         if shared.model.enums[&state.comp_name].is_generic {
-            Ty::EnumInst(state.comp_name.clone(), Vec::new(), Vec::new())
+            Ty::EnumInst(
+                state.comp_name.clone(),
+                state
+                    .impl_type_args
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect(),
+                state
+                    .impl_const_args
+                    .iter()
+                    .map(|(_, _, v)| {
+                        crate::types::ArrayLen::Const(*v as usize)
+                    })
+                    .collect(),
+            )
         } else {
             Ty::Enum(state.comp_name.clone())
         }
@@ -7088,6 +7154,7 @@ fn resolve_bare_enum_variant(
 ) -> Option<(Ty, String, Vec<Ty>)> {
     fn fields_of(
         shared: &Shared,
+        state: &State,
         ety: Ty,
         ename: &str,
         vname: &str,
@@ -7097,15 +7164,10 @@ fn resolve_bare_enum_variant(
             return None;
         }
         let raw = ed.variant_fields.get(vname).cloned().unwrap_or_default();
-        let fields = match &ety {
-            Ty::EnumInst(_, ts, _) if ed.is_generic => {
-                let mut map = FastMap::default();
-                for (tp, arg) in ed.type_params.iter().zip(ts.iter()) {
-                    map.insert(tp.clone(), arg.clone());
-                }
-                raw.iter().map(|t| subst_ty_simple(t, &map)).collect()
-            }
-            _ => raw,
+        let fields = if ed.is_generic {
+            specialize_enum_fields(shared, state, ed, &ety, vname, &raw)
+        } else {
+            raw
         };
         Some((ety, vname.to_string(), fields))
     }
@@ -7116,12 +7178,12 @@ fn resolve_bare_enum_variant(
     }
     match exp {
         Some(Ty::Enum(ename)) => {
-            if let Some(r) = fields_of(shared, Ty::Enum(ename.clone()), ename, vname) {
+            if let Some(r) = fields_of(shared, state, Ty::Enum(ename.clone()), ename, vname) {
                 return Some(r);
             }
         }
         Some(ety @ Ty::EnumInst(ename, _, _)) => {
-            if let Some(r) = fields_of(shared, ety.clone(), ename, vname) {
+            if let Some(r) = fields_of(shared, state, ety.clone(), ename, vname) {
                 return Some(r);
             }
         }
@@ -7143,7 +7205,7 @@ fn resolve_bare_enum_variant(
         } else {
             Ty::Enum(owner.clone())
         };
-        if let Some(r) = fields_of(shared, ety, &owner, vname) {
+        if let Some(r) = fields_of(shared, state, ety, &owner, vname) {
             return Some(r);
         }
     }
@@ -7165,7 +7227,7 @@ fn resolve_bare_enum_variant(
         } else {
             Ty::Enum(ed.name.clone())
         };
-        found = fields_of(shared, ety, &ed.name.clone(), vname);
+        found = fields_of(shared, state, ety, &ed.name.clone(), vname);
     }
     found
 }
@@ -7210,18 +7272,35 @@ fn resolve_enum_variant(
                     (ts.clone(), cs.clone())
                 }
                 Some(_) => return None,
+                // Inside a specialized generic-enum method,
+                // `Self::Variant(..)` carries the impl's
+                // concrete arguments.
+                None if state.comp_name == ename
+                    && (!state.impl_const_args.is_empty()
+                        || !state.impl_type_args.is_empty()) =>
+                {
+                    (
+                        state
+                            .impl_type_args
+                            .iter()
+                            .map(|(_, t)| t.clone())
+                            .collect(),
+                        state
+                            .impl_const_args
+                            .iter()
+                            .map(|(_, _, v)| {
+                                crate::types::ArrayLen::Const(*v as usize)
+                            })
+                            .collect(),
+                    )
+                }
                 None if ed.type_params.is_empty() => (Vec::new(), Vec::new()),
                 None => return None,
             };
-            let mut map = FastMap::default();
-            for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-                map.insert(tp.clone(), arg.clone());
-            }
-            let fields = raw_fields
-                .iter()
-                .map(|t| subst_ty_simple(t, &map))
-                .collect();
-            return Some((Ty::EnumInst(ename, args, cargs), vname, fields));
+            let ety = Ty::EnumInst(ename.clone(), args.clone(), cargs.clone());
+            let fields =
+                specialize_enum_fields(shared, state, ed, &ety, &vname, &raw_fields);
+            return Some((ety, vname, fields));
         }
         return Some((Ty::Enum(ename), vname, raw_fields));
     }
@@ -7878,7 +7957,7 @@ fn lower_eq_at(
                 .ins()
                 .store(MemFlagsData::trusted(), same_tag, res_addr, 0);
             let merge_block = new_block(builder, state);
-            let variants = enum_all_variant_fields(shared, ty);
+            let variants = enum_all_variant_fields(shared, state, ty);
             for (vname, fields) in &variants {
                 if fields.is_empty() {
                     continue;
@@ -10231,6 +10310,34 @@ fn find_instantiation_mangled(
             return Some(inst.mangled.clone());
         }
     }
+    // Provided arguments may omit trailing defaulted
+    // parameters (`GshL1T<C,G,H>` expands to
+    // `GshareV2CL<C,G,2,1,H,BANKS>`, six of eight): a
+    // unique instantiation extending the provided prefix
+    // is the match; several stay unresolved.
+    let mut prefix_match: Option<String> = None;
+    for inst in &model.instantiations {
+        if !base_matches(&inst.comp_name) {
+            continue;
+        }
+        let inst_consts: Vec<i128> =
+            inst.const_args.iter().map(|(_, _, v)| *v).collect();
+        if inst.type_args.len() >= type_args.len()
+            && inst.type_args[..type_args.len()] == *type_args
+            && inst_consts.len() >= const_args.len()
+            && inst_consts[..const_args.len()] == *const_args
+            && (inst.type_args.len() > type_args.len()
+                || inst_consts.len() > const_args.len())
+        {
+            if prefix_match.is_some() {
+                return None;
+            }
+            prefix_match = Some(inst.mangled.clone());
+        }
+    }
+    if prefix_match.is_some() {
+        return prefix_match;
+    }
     for si in &model.struct_instantiations {
         if base_matches(&si.base) && si.type_args == type_args && si.const_args == const_args {
             return Some(si.mangled.clone());
@@ -10634,6 +10741,42 @@ fn specialize_syn_ty(
                 {
                     if let syn::Type::Path(itp) = inner {
                         if let Some(iseg) = itp.path.segments.last() {
+                            // Expand a generic alias leaf
+                            // (`GshL1T<C,G,H>` =
+                            // `GshareV2CL<C,G,2,1,H,BANKS>`)
+                            // before matching instantiations.
+                            let expanded;
+                            let iseg = if shared
+                                .model
+                                .alias_defs
+                                .get(&iseg.ident.to_string())
+                                .map(|a| !a.ambiguous)
+                                .unwrap_or(false)
+                            {
+                                match shared
+                                    .model
+                                    .type_items
+                                    .iter()
+                                    .find(|t| t.ident == iseg.ident)
+                                {
+                                    Some(item) => {
+                                        expanded = crate::types::expand_alias_item(
+                                            item, iseg, 0,
+                                        );
+                                        match &expanded {
+                                            syn::Type::Path(etp) => etp
+                                                .path
+                                                .segments
+                                                .last()
+                                                .unwrap_or(iseg),
+                                            _ => iseg,
+                                        }
+                                    }
+                                    None => iseg,
+                                }
+                            } else {
+                                iseg
+                            };
                             if let Some((tas, cas)) = eval_syn_generic_args(
                                 shared, state, iseg, const_map, type_map,
                             ) {
@@ -15802,7 +15945,37 @@ fn lower_method_call(
     // compile with self at self_ptr, same ABI as structs.
     let plain_owner: Option<(String, bool)> = match &recv_ty {
         Ty::Struct(n) => Some((n.clone(), true)),
-        Ty::Enum(n) | Ty::EnumInst(n, _, _) => Some((n.clone(), false)),
+        Ty::Enum(n) => Some((n.clone(), false)),
+        // Generic-enum receiver with concrete arguments
+        // dispatches to the per-instantiation specialized
+        // plain method when one was collected; otherwise
+        // the unspecialized base method (honest fallback
+        // if its body needs the arguments).
+        Ty::EnumInst(n, ts, cs) => {
+            let const_vals: Option<Vec<i128>> = cs
+                .iter()
+                .map(|c| match c {
+                    crate::types::ArrayLen::Const(v) => Some(*v as i128),
+                    _ => None,
+                })
+                .collect();
+            match const_vals {
+                Some(vals) if !ts.is_empty() || !vals.is_empty() => {
+                    let mangled =
+                        crate::model::enum_inst_mangled(n, ts, &vals);
+                    if shared
+                        .model
+                        .plain_methods
+                        .contains_key(&(mangled.clone(), method.clone()))
+                    {
+                        Some((mangled, false))
+                    } else {
+                        Some((n.clone(), false))
+                    }
+                }
+                _ => Some((n.clone(), false)),
+            }
+        }
         _ => None,
     };
     if let Some((cname, is_struct)) = &plain_owner {
@@ -20308,6 +20481,8 @@ fn compile_closure_fn_predeclared(
         type_subst: outer.type_subst.clone(),
         local_aliases: outer.local_aliases.clone(),
         impl_type: outer.impl_type.clone(),
+        impl_const_args: outer.impl_const_args.clone(),
+        impl_type_args: outer.impl_type_args.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: outer.inner_fns.clone(),
         let_closures: outer.let_closures.clone(),
@@ -21900,12 +22075,13 @@ fn variant_disc_cond(
 /// arguments) and register the field-extraction helpers.
 fn enum_variant_fields(
     shared: &mut Shared,
+    state: &State,
     scrut_ty: &Ty,
     vname: &str,
 ) -> Option<(String, Vec<Ty>, Vec<String>)> {
-    let (ename, args) = match scrut_ty {
-        Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
+    let ename = match scrut_ty {
+        Ty::Enum(n) => n.clone(),
+        Ty::EnumInst(n, _, _) => n.clone(),
         _ => return None,
     };
     let ed = shared.model.enums.get(&ename).cloned()?;
@@ -21914,11 +22090,8 @@ fn enum_variant_fields(
     }
     let raw_fields = ed.variant_fields.get(vname).cloned().unwrap_or_default();
     let field_names = ed.variant_field_names.get(vname).cloned().unwrap_or_default();
-    let mut map = FastMap::default();
-    for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-        map.insert(tp.clone(), arg.clone());
-    }
-    let fields: Vec<Ty> = raw_fields.iter().map(|t| subst_ty_simple(t, &map)).collect();
+    let fields =
+        specialize_enum_fields(shared, state, &ed, scrut_ty, vname, &raw_fields);
     let ekey = scrut_ty.key();
     Some((ekey, fields, field_names))
 }
@@ -21946,7 +22119,7 @@ fn enum_field_addr(
         let off = builder.ins().iconst(types::I64, offsets[i] as i64);
         return Ok(builder.ins().iadd(scrut_addr, off));
     }
-    let all = enum_all_variant_fields(shared, &ety);
+    let all = enum_all_variant_fields(shared, state, &ety);
     let fields = all
         .iter()
         .find(|(v, _)| v == vname)
@@ -22167,7 +22340,7 @@ fn pat_cond_inner(
                 // (`(Variant, x)`): a discriminant test, not a
                 // binding.
                 let vname = pi.ident.to_string();
-                match enum_variant_fields(shared, ty, &vname) {
+                match enum_variant_fields(shared, state, ty, &vname) {
                     Some((ekey, _, _)) => {
                         let key = format!("ty.{ekey}.v.{vname}.tag");
                         let tag = load_layout(builder, shared, state, &key)?;
@@ -22221,7 +22394,7 @@ fn pat_cond_inner(
             if ty.is_option() && is_none_path {
                 Ok(Some(res_is_ok(builder, addr)))
             } else if ty.is_enum() {
-                match enum_variant_fields(shared, ty, &name) {
+                match enum_variant_fields(shared, state, ty, &name) {
                     Some((ekey, _, _)) => {
                         let key = format!("ty.{ekey}.v.{name}.tag");
                         let tag = load_layout(builder, shared, state, &key)?;
@@ -22305,7 +22478,7 @@ fn pat_cond_inner(
                 return Ok(Some(disc));
             }
             if ty.is_enum() {
-                let Some((ekey, fields, _)) = enum_variant_fields(shared, ty, &vname) else {
+                let Some((ekey, fields, _)) = enum_variant_fields(shared, state, ty, &vname) else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
                 let key = format!("ty.{ekey}.v.{vname}.tag");
@@ -22399,7 +22572,7 @@ fn pat_cond_inner(
         syn::Pat::Struct(ps) => {
             let vname = ps.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
             if ty.is_enum() {
-                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, ty, &vname)
+                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, state, ty, &vname)
                 else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
@@ -23188,7 +23361,7 @@ fn lower_match(
                             if scrut_ty.is_enum()
                                 && pi.by_ref.is_none()
                                 && pi.subpat.is_none()
-                                && enum_variant_fields(shared, &scrut_ty, &name)
+                                && enum_variant_fields(shared, state, &scrut_ty, &name)
                                     .is_some()
                             {
                                 let ekey = scrut_ty.key();
@@ -23489,7 +23662,7 @@ fn bind_pat_at(
             let is_variant = (ty.is_option() && pi.ident == "None")
                 || (ty.is_enum()
                     && pi.subpat.is_none()
-                    && enum_variant_fields(shared, ty, &pi.ident.to_string()).is_some());
+                    && enum_variant_fields(shared, state, ty, &pi.ident.to_string()).is_some());
             if !is_variant {
                 let is_const =
                     const_pat_value(shared, state, &pi.ident.to_string())?.is_some();
@@ -23560,7 +23733,7 @@ fn bind_pat_at(
                 return Ok(());
             }
             if ty.is_enum() {
-                let Some((ekey, fields, _)) = enum_variant_fields(shared, ty, &vname) else {
+                let Some((ekey, fields, _)) = enum_variant_fields(shared, state, ty, &vname) else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
                 for (i, ep) in ts.elems.iter().enumerate() {
@@ -23595,7 +23768,7 @@ fn bind_pat_at(
                 .map(|s| s.ident.to_string())
                 .unwrap_or_default();
             if ty.is_enum() {
-                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, ty, &vname)
+                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, state, ty, &vname)
                 else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
@@ -23650,7 +23823,7 @@ fn bind_pat_at(
             for n in &names {
                 let is_variant = (ty.is_option() && n == "None")
                     || (ty.is_enum()
-                        && enum_variant_fields(shared, ty, n).is_some());
+                        && enum_variant_fields(shared, state, ty, n).is_some());
                 if !is_variant
                     && const_pat_value(shared, state, n)?.is_none()
                 {
@@ -24192,6 +24365,13 @@ fn plain_method_cache_key(pm: &PlainMethodDef, ctx: u64) -> String {
     for (n, t) in &pm.args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
+    let _ = write!(s, "|{}|", pm.base_comp);
+    for (n, t, v) in &pm.const_args {
+        let _ = write!(s, "{}:{}={},", n, t.key(), v);
+    }
+    for (n, t) in &pm.type_args {
+        let _ = write!(s, "{}:{},", n, t.key());
+    }
     let _ = write!(s, "|{:016x}", body_hash(&pm.body_info, &pm.body));
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
@@ -24271,6 +24451,12 @@ fn context_hash(model: &Model) -> u64 {
     }
     for si in &model.struct_instantiations {
         let _ = write!(s, "SI{}|{}|{}|{:?}|", si.base, si.mangled, si.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","), si.const_args);
+    }
+    for ei in &model.enum_instantiations {
+        let _ = write!(s, "EI{}|{}|{}|", ei.base, ei.mangled, ei.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+        for (n, t, v) in &ei.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
     }
     for (k, g) in &model.generic_structs {
         let _ = write!(s, "G{}|{}|{:?}|", k, g.is_enum, g.params);
@@ -25415,6 +25601,7 @@ fn rdy_dep_hash(
 fn plain_dep_hash(dep: &DepCtx, model: &Model, pm: &PlainMethodDef) -> u64 {
     let mut names = body_idents(&pm.body_info, &pm.body);
     names.insert(pm.comp.clone());
+    names.insert(pm.base_comp.clone());
     names.insert(pm.name.clone());
     let mut tys: Vec<Ty> = pm.args.iter().map(|(_, t)| t.clone()).collect();
     tys.push(pm.ret.clone());
@@ -25974,6 +26161,24 @@ pub fn capture_model(
             if comp.is_generic {
                 continue;
             }
+        }
+        // Unspecialized generic-enum method with collected
+        // instantiations: the per-instantiation copies are
+        // the compiled forms (dispatch keys on the mangled
+        // name); the base body may not even resolve without
+        // its const arguments.
+        if pm.base_comp == *cname
+            && model
+                .enums
+                .get(cname)
+                .map(|e| e.is_generic)
+                .unwrap_or(false)
+            && model
+                .enum_instantiations
+                .iter()
+                .any(|i| &i.base == cname)
+        {
+            continue;
         }
         if pm_is_generic(pm) {
             // Monomorphized per call site as a plaincall
@@ -29324,6 +29529,8 @@ fn compile_helper_fn(
         type_subst,
         local_aliases: FastMap::default(),
         impl_type,
+        impl_const_args: Vec::new(),
+        impl_type_args: Vec::new(),
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
@@ -30344,12 +30551,16 @@ fn compile_one_plain_method(
         c.actions.clear();
         c
     } else if model.structs.get(&pm.comp).is_none()
-        && model.enums.contains_key(&pm.comp)
+        && model.enums.contains_key(&pm.base_comp)
     {
         // Enum inherent method (CPredEngine::from_u8):
         // synthetic owner with no fields; self is the enum
-        // value at self_ptr.
-        let ed = &model.enums[&pm.comp];
+        // value at self_ptr. A specialized generic-enum
+        // method (pm.comp is the mangled instantiation)
+        // carries its concrete const/type arguments on the
+        // owner, so the body binds C/G/H and payload handles
+        // resolve to exact specializations.
+        let ed = &model.enums[&pm.base_comp];
         ComponentDef {
             name: ed.name.clone(),
             module_path: {
@@ -30373,8 +30584,8 @@ fn compile_one_plain_method(
             type_params: Vec::new(),
             const_params: Vec::new(),
             const_param_types: Vec::new(),
-            const_args: Vec::new(),
-            type_args: Vec::new(),
+            const_args: pm.const_args.clone(),
+            type_args: pm.type_args.clone(),
             method_kinds: Vec::new(),
             registration: None,
             registration_error: None,
@@ -32118,6 +32329,24 @@ pub fn emit_object(
                 continue;
             }
         }
+        // Unspecialized generic-enum method with collected
+        // instantiations: the per-instantiation copies are
+        // the compiled forms (dispatch keys on the mangled
+        // name); the base body may not even resolve without
+        // its const arguments.
+        if pm.base_comp == *cname
+            && model
+                .enums
+                .get(cname)
+                .map(|e| e.is_generic)
+                .unwrap_or(false)
+            && model
+                .enum_instantiations
+                .iter()
+                .any(|i| &i.base == cname)
+        {
+            continue;
+        }
         if pm_is_generic(pm) {
             continue;
         }
@@ -32611,6 +32840,8 @@ fn compile_action_named(
         type_subst: comp.type_args.iter().cloned().collect(),
         local_aliases: FastMap::default(),
         impl_type: None,
+        impl_const_args: comp.const_args.clone(),
+        impl_type_args: comp.type_args.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
@@ -32984,5 +33215,45 @@ mod matches_macro_tests {
         let (_, pat, guard) = parse("op, | Op::Read | Op::Write");
         assert!(pat.contains("Read") && pat.contains("Write"));
         assert!(guard.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod join_result_ty_tests {
+    use super::join_result_ty;
+    use crate::types::{IntTy, Ty};
+
+    fn opt(t: Ty) -> Ty {
+        Ty::Option(Box::new(t))
+    }
+
+    #[test]
+    fn none_default_joins_to_real_payload() {
+        // `if c { None } else { work_store }`: the None
+        // branch infers Option<usize>; joining must not
+        // truncate the struct payload to usize.
+        let joined = join_result_ty(
+            &opt(Ty::Int(IntTy::usize())),
+            &opt(Ty::Struct("StoreReq".to_string())),
+        );
+        assert_eq!(joined, Some(opt(Ty::Struct("StoreReq".to_string()))));
+        let joined = join_result_ty(
+            &opt(Ty::Tuple(vec![
+                Ty::Int(IntTy::usize()),
+                Ty::Int(IntTy::usize()),
+            ])),
+            &opt(Ty::Int(IntTy::usize())),
+        );
+        assert!(matches!(joined, Some(Ty::Option(e)) if matches!(*e, Ty::Tuple(_))));
+    }
+
+    #[test]
+    fn int_payloads_still_join_by_width() {
+        let joined = join_result_ty(
+            &opt(Ty::Int(IntTy::usize())),
+            &opt(Ty::Int(IntTy::new(false, 32))),
+        );
+        assert_eq!(joined, Some(opt(Ty::Int(IntTy::usize()))));
     }
 }

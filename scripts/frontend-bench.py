@@ -247,10 +247,10 @@ def main():
 
             # Alias-CompHandle fixture: generic-enum
             # inherent methods over CompHandle<Alias<C,G,H>>
-            # (Nova L1CPredHandle::perf/counter_count)
-            # resolve borrow through the alias's fixed
-            # arguments to the unique collected
-            # instantiation.
+            # (Nova L1CPredHandle::perf/counter_count) are
+            # specialized per collected enum instantiation
+            # (PredHandle<16, 8, 4> field), so the mangled
+            # per-instantiation objects must exist.
             alias_out = tmp / "alias-handle"
             alias_fixture = (
                 root / "frontend/ratchet-frontend/fixtures/alias_handle.rs"
@@ -261,8 +261,8 @@ def main():
                 env,
             )
             for obj in (
-                "model_method_PredHandle_perf.o",
-                "model_method_PredHandle_counter_count.o",
+                "model_method_PredHandle__16__8__4_perf.o",
+                "model_method_PredHandle__16__8__4_counter_count.o",
             ):
                 if not (alias_out / obj).is_file():
                     raise SystemExit(
