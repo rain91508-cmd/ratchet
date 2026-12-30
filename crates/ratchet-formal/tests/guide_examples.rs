@@ -2244,6 +2244,64 @@ fn guide_signoff_example() {
 }
 
 #[test]
+fn guide_requirements_example() {
+    // docs/FORMAL_GUIDE.md "Requirement traceability":
+    // requirements linked to signoff evidence, status
+    // derived, gaps folded back into the bundle.
+    use ratchet_formal::requirements::{
+        trace_requirements, EvidenceLink, Requirement, RequirementKind, RequirementSet,
+        RequirementStatus,
+    };
+    use ratchet_formal::signoff::{SignoffBundle, SignoffObligation, SignoffObligationStatus};
+    let mut bundle = SignoffBundle::new("release");
+    bundle.add_obligation(SignoffObligation::new(
+        "count-safety",
+        "ic3",
+        SignoffObligationStatus::Proven,
+        "ic3 proven",
+    ));
+    bundle.add_obligation(SignoffObligation::new(
+        "grant-cover",
+        "closure",
+        SignoffObligationStatus::Bounded,
+        "cover bins hit within bound",
+    ));
+    let mut set = RequirementSet::new("counter");
+    set.add(
+        Requirement::new(
+            "REQ-1",
+            "Count saturates",
+            "count shall not exceed LIMIT",
+            "spec §3.2",
+        )
+        .kind(RequirementKind::Safety)
+        .evidence(&[EvidenceLink::verifies("count-safety")]),
+    );
+    set.add(
+        Requirement::new(
+            "REQ-2",
+            "Grant latency",
+            "grant within 4 cycles of req",
+            "spec §3.3",
+        )
+        .evidence(&[EvidenceLink::covers("grant-cover")]),
+    );
+    let trace = trace_requirements(&set, &bundle).expect("trace");
+    assert_eq!(trace.row("REQ-1").unwrap().status, RequirementStatus::Verified);
+    assert_eq!(
+        trace.row("REQ-2").unwrap().status,
+        RequirementStatus::Conditional
+    );
+    assert!(trace.signoff_ready(), "{}", trace.summary());
+    let matrix = trace.render();
+    assert!(matrix.contains("REQ-1"), "{matrix}");
+    let json = trace.to_json();
+    assert!(json.contains("ratchet.requirement-trace/1"), "{json}");
+    trace.add_to_bundle(&mut bundle);
+    assert!(bundle.signoff_ready(), "{}", bundle.summary());
+}
+
+#[test]
 fn guide_temporal_coverage_example() {
     // docs/FORMAL_GUIDE.md temporal coverpoints snippet.
     let row = |req: u128, grant: u128, state: u128| {
@@ -2621,4 +2679,77 @@ fn guide_nonlinear_example() {
     };
     let synth = synthesize_parametric_invariant(&sys, &bad, &nonlinear).unwrap();
     assert!(synth.proven(), "{}", synth.summary());
+}
+
+#[test]
+fn guide_connectivity_example() {
+    use ratchet_formal::connectivity::{
+        check_connectivity, connectivity_census, ConnectivityCheck,
+    };
+    if !solver_gate("guide_connectivity_example") {
+        return;
+    }
+    let din = Expr::bv_var("din", 4);
+    let mode = Expr::bv_var("mode", 2);
+    let ts = TransitionSystem {
+        name: "guide-conn".into(),
+        state: vec![
+            Var { name: "stage".into(), sort: Sort::Bv(4) },
+            Var { name: "mode".into(), sort: Sort::Bv(2) },
+        ],
+        inputs: vec![Var { name: "din".into(), sort: Sort::Bv(4) }],
+        init: vec![
+            ("stage".into(), Expr::bv(0, 4)),
+            ("mode".into(), Expr::bv(0, 2)),
+        ],
+        step: Vec::new(),
+        constraints: Vec::new(),
+        next_state: vec![
+            ("stage".into(), din),
+            (
+                "mode".into(),
+                Expr::ite(
+                    Expr::eq(mode.clone(), Expr::bv(2, 2)),
+                    Expr::bv(0, 2),
+                    Expr::add(mode.clone(), Expr::bv(1, 2)),
+                ),
+            ),
+        ],
+        post_commit: Vec::new(),
+        outputs: vec![
+            ("dout".into(), Expr::bv_var("stage", 4)),
+            ("grant0".into(), Expr::eq(mode.clone(), Expr::bv(0, 2))),
+            ("grant1".into(), Expr::eq(mode, Expr::bv(0, 2)).not()),
+        ],
+        leaves: BTreeMap::new(),
+        obligations: Vec::new(),
+        auto_invariant: None,
+        schedule: Vec::new(),
+        assumptions: Vec::new(),
+        shapes: Vec::new(),
+    };
+    let checks = vec![
+        ConnectivityCheck::Connected {
+            name: "pipe".into(),
+            sink: "dout".into(),
+            source: "din".into(),
+            delay: 1,
+            invert: false,
+            when: None,
+        },
+        ConnectivityCheck::OneHot {
+            name: "grants".into(),
+            signals: vec!["grant0".into(), "grant1".into()],
+            exactly: true,
+        },
+        ConnectivityCheck::DeadState {
+            name: "mode3-dead".into(),
+            state: "mode".into(),
+            value: 3,
+        },
+    ];
+    let report = check_connectivity(&ts, &checks).expect("guide connectivity");
+    assert!(report.proven(), "{}", report.summary());
+    let census = connectivity_census(&ts);
+    assert!(census.clean(), "{}", census.summary());
 }

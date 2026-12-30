@@ -3120,6 +3120,78 @@ obligation and ledger tables, proof-cache stats when
 data: it records verdicts other routes discharged, it
 does not discharge anything itself.
 
+## Requirement traceability (`crate::requirements`)
+
+Signoff says which obligations discharged; traceability
+says which *requirements* those obligations verify. A
+`RequirementSet` is the requirement side as data: stable
+id, title, normative text, source reference, kind
+(functional/safety/performance/interface/constraint),
+optional decomposition parent, evidence links naming
+signoff obligations with a role (`verifies`/`covers` can
+carry a requirement to Verified; `supports` — mutation
+score, fault campaign, a neighbouring proof — caps it at
+Conditional on its own), and an optional waiver with
+owner and reason. The set persists as JSON (schema
+`ratchet.requirements/1`) next to the spec it traces;
+wrong schema, unknown kind/role, duplicate ids/keys and
+malformed JSON refuse by name.
+
+`trace_requirements(set, bundle)` joins the set against a
+signoff bundle and derives each requirement's status:
+`Verified` (linked evidence all Proven, at least one
+verifying-role link, no ledger condition naming a linked
+obligation), `Conditional` (bounded/axiom-assumed
+evidence, modulo named ledger conditions, or
+supporting-role evidence only), `Partial` (decomposed
+requirement with evidenced and unevidenced children),
+`Failed`/`Unknown` (linked obligation failed or
+undischarged), `Unverified` (no evidence), `Waived`
+(explicit waiver; a parent waiver waives its subtree).
+Parent status rolls up from children plus the parent's
+own evidence when it has any. The reverse direction is
+censused too: bundle obligations no requirement links to
+are orphan evidence, listed by name. A link naming an
+obligation the bundle does not contain refuses by name —
+dangling evidence is exactly the ambiguity traceability
+exists to remove.
+
+```rust
+let mut set = RequirementSet::new("counter");
+set.add(Requirement::new(
+    "REQ-1", "Count saturates",
+    "count shall not exceed LIMIT", "spec §3.2")
+    .kind(RequirementKind::Safety)
+    .evidence(&[EvidenceLink::verifies("count-safety")]));
+set.add(Requirement::new(
+    "REQ-2", "Grant latency",
+    "grant within 4 cycles of req", "spec §3.3")
+    .evidence(&[EvidenceLink::covers("grant-cover")]));
+let trace = trace_requirements(&set, &bundle)?;
+assert!(trace.signoff_ready(), "{}", trace.summary());
+let matrix = trace.render();       // trace matrix + gaps
+let json = trace.to_json();        // ratchet.requirement-trace/1
+trace.add_to_bundle(&mut bundle);  // gaps block signoff
+```
+
+Requirement text is a regression-impact input:
+`impact_inputs()` digests each requirement's canonical
+form (evidence links and waiver excluded — re-linking
+does not change what the requirement says), and
+`wire_impact(&mut extracted)` / `extract_impact(&bundle)`
+wire every evidence obligation to the requirements it
+verifies, so editing a requirement's text stales exactly
+the verdicts discharged against the old text.
+
+Boundary: the trace records and joins claims, it
+discharges nothing. A `Verified` requirement is exactly
+as strong as its linked obligations; that the linked
+proof really is about that requirement is the author's
+assertion, made explicit and auditable here instead of
+implicit in prose. Orphan evidence does not block
+traceability signoff (it may serve requirements outside
+the set), but it is always listed.
+
 ## Regression impact selection (`crate::impact`)
 
 The proof cache reuses a discharge of the *identical*
@@ -3224,6 +3296,90 @@ manifest.record_verdict("counter-safety", "proven")?;
 let current = extract_rust_file_impact(
     "counter-safety", "ic3", root, &["src/lib.rs"])?;
 let selection = manifest.select(&current.inputs)?;
+```
+
+## Connectivity / structural checks (`crate::connectivity`)
+
+The formal-connectivity application pack over a
+transition system and its census leaves:
+`check_connectivity(ts, checks)` discharges, per
+named check,
+
+- **port connection** — `sink(t) == source(t-delay)`
+  (delay 0 = same cycle; a pipeline register is
+  delay 1), optionally inverted, optionally only
+  while a named boolean condition holds (mux select
+  / enable). Ticks before the source history exists
+  are exempt by construction.
+- **tie-off** — `sink == constant`, optionally
+  conditional.
+- **one-hot group** — exactly-one or at-most-one of
+  a boolean signal set every tick (grants, decoder
+  outputs, FSM state bits).
+- **dead state** — a state variable never takes a
+  named value on a reachable tick (unreachable FSM
+  encoding); **reachable state** is the complement:
+  a concretely replayed witness within a stated
+  depth, where no witness within the bound is a
+  bounded verdict, never a dead-state proof.
+
+Connection / tie-off / one-hot / dead-state are
+unbounded safety: the one-tick violation (over
+state, inputs, and step internals — where a
+mis-wired port shows) is latched into an augmented
+system and proven unreachable by IC3 under the
+agreement policy. A counterexample replays
+concretely on the original system and names the
+first violating cycle with endpoint values; a
+latch counterexample that does not replay reports
+`Unknown`, never `Failed`. Conditional checks
+carry a vacuity guard: a condition proven
+unreachable makes the check vacuous (`Unknown`,
+named), never a silent proof.
+
+Endpoints resolve by name against leaves, outputs,
+state, and inputs; a name in several census
+classes refuses unless qualified
+(`leaf:`/`output:`/`state:`/`input:`). Width
+mismatch, non-boolean condition/one-hot member,
+identical sink/source, unknown names, datatype or
+spec/quantifier endpoints, and delay over the cap
+refuse by name. Multi-driver resolution, tri-state
+/ wired logic, and sub-cycle connectivity are
+outside the cycle model and not claimed.
+
+`connectivity_census(ts)` is the no-solver
+structural half: unconnected inputs, dead state
+(read by nothing but its own next-state), undriven
+state (no init/next), constant outputs, duplicate
+drivers, unknown reads — findings named for
+disposition, never dropped. Signoff:
+`add_connectivity` (witnessed reachable-state is
+definite `Proven`; no-witness is `Bounded`) and
+`add_connectivity_census` (findings as ledger
+exclusions).
+
+```rust
+let checks = vec![
+    ConnectivityCheck::Connected {
+        name: "pipe".into(), sink: "dout".into(),
+        source: "din".into(), delay: 1,
+        invert: false, when: None,
+    },
+    ConnectivityCheck::OneHot {
+        name: "grants".into(),
+        signals: vec!["grant0".into(), "grant1".into()],
+        exactly: true,
+    },
+    ConnectivityCheck::DeadState {
+        name: "mode3-dead".into(),
+        state: "mode".into(), value: 3,
+    },
+];
+let report = check_connectivity(&ts, &checks)?;
+assert!(report.proven());
+let census = connectivity_census(&ts);
+assert!(census.clean());
 ```
 
 ## Refusals
