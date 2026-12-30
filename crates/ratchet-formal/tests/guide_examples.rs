@@ -1897,6 +1897,7 @@ fn guide_structural_example() {
     let sys = StructuralSystem::new(StructuralSystem {
         name: "slots".into(),
         size_param: "N".into(),
+        second_size_param: None,
         params: vec![Var {
             name: "LIMIT".into(),
             sort: Sort::Int,
@@ -1969,6 +1970,90 @@ fn guide_structural_example() {
         ]))
         .unwrap();
     assert_eq!(inst.name, "slots[N=8, LIMIT=3]");
+}
+
+#[test]
+fn guide_structural_neighbour_aggregate_example() {
+    // docs/FORMAL_GUIDE.md "Structural proofs": a
+    // neighbour pipeline (cell 0 takes the capped shared
+    // input, every other cell its clamped @prev
+    // neighbour) with an aggregate count invariant,
+    // proved for every N >= 1 and LIMIT >= 0 at once.
+    use ratchet_formal::structural::{
+        prove_safety_structural, structural_count, structural_prev, FamilyField,
+        StructuralProperty, StructuralSystem,
+    };
+    if !solver_gate("guide_structural_neighbour_aggregate_example") {
+        return;
+    }
+    let limit = Expr::int_var("LIMIT");
+    let pipeline = StructuralSystem::new(StructuralSystem {
+        name: "pipeline".into(),
+        size_param: "N".into(),
+        second_size_param: None,
+        params: vec![Var {
+            name: "LIMIT".into(),
+            sort: Sort::Int,
+        }],
+        domain: Expr::and(vec![
+            Expr::uge(Expr::int_var("N"), Expr::int(1)),
+            Expr::uge(limit.clone(), Expr::int(0)),
+        ]),
+        scalar_state: vec![],
+        scalar_init: vec![],
+        scalar_next: vec![],
+        shared_inputs: vec![Var {
+            name: "inp".into(),
+            sort: Sort::Int,
+        }],
+        family_inputs: vec![Var {
+            name: "fill".into(),
+            sort: Sort::Bool,
+        }],
+        fields: vec![
+            FamilyField {
+                name: "val".into(),
+                sort: Sort::Int,
+                init: Expr::int(0),
+                next: Expr::ite(
+                    Expr::eq(Expr::int_var("i"), Expr::int(0)),
+                    Expr::int_var("inp"),
+                    structural_prev("val", Sort::Int),
+                ),
+            },
+            FamilyField {
+                name: "occ".into(),
+                sort: Sort::Bool,
+                init: Expr::Bool(false),
+                next: Expr::bool_var("fill"),
+            },
+        ],
+        scalar_constraints: vec![
+            Expr::uge(Expr::int_var("inp"), Expr::int(0)),
+            Expr::ule(Expr::int_var("inp"), limit),
+        ],
+        cell_constraints: vec![],
+        assumptions: vec![],
+    })
+    .unwrap();
+    let pipeline_prop = StructuralProperty {
+        scalar_invariant: Expr::ule(structural_count("occ"), Expr::int_var("N")),
+        cell_invariant: Expr::and(vec![
+            Expr::uge(Expr::int_var("val"), Expr::int(0)),
+            Expr::ule(Expr::int_var("val"), Expr::int_var("LIMIT")),
+        ]),
+        scalar_bad: Expr::ugt(structural_count("occ"), Expr::int_var("N")),
+        cell_bad: Expr::ugt(Expr::int_var("val"), Expr::int_var("LIMIT")),
+    };
+    let report = prove_safety_structural(&pipeline, &pipeline_prop).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    let inst = pipeline
+        .instantiate(&BTreeMap::from([
+            ("N".to_string(), 4),
+            ("LIMIT".to_string(), 3),
+        ]))
+        .unwrap();
+    assert_eq!(inst.name, "pipeline[N=4, LIMIT=3]");
 }
 
 #[test]

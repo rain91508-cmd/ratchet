@@ -1673,67 +1673,123 @@ system, and proving 4, then 8, then 16 lanes is not a
 theorem about the family. A `StructuralSystem` is a
 replicated-cell family: a structural size parameter
 `N` (an `Int` length, `N >= 0` by definition, further
-restricted by a domain predicate), optional scalar
-value parameters beside it, shared scalar state and
-inputs (control), per-cell family inputs, and
-per-cell state fields. Cell templates (`init`,
+restricted by a domain predicate), an optional second
+structural size `M` making the family a grid of `N`
+rows by `M` columns (second index `j`), optional
+scalar value parameters beside them, shared scalar
+state and inputs (control), per-cell family inputs,
+and per-cell state fields. Cell templates (`init`,
 `next`, legality constraints, invariant, bad) are
-expressions over the cell index `i`, `N`, the
-parameters, the shared scalar state/inputs, and the
-cell's own field and family-input values.
+expressions over the cell indices `i` (and `j`), the
+sizes, the parameters, the shared scalar
+state/inputs, and the cell's own field and
+family-input values. A cell may also read its
+immediate neighbours -- `structural_prev("val", sort)`
+/ `structural_next` along `i`, `structural_left` /
+`structural_right` along `j` in a grid, for fields
+and (outside the invariant) family inputs -- with
+clamped boundary semantics: an edge cell reads itself
+(`@prev` at `i = 0` is the cell's own value, `@next`
+at `i = N - 1` likewise). Scalar and cell templates
+may read aggregate reductions over the whole family:
+`structural_sum(field)` (Int field),
+`structural_count(field)`, `structural_any(field)`,
+and `structural_all(field)` (Bool field).
 `prove_safety_structural(sys, &prop)` discharges,
-pair-required, one induction for every length in the
+pair-required, one induction for every size in the
 domain at once: `domain` (satisfiable -- empty
 reports `VacuousDomain`), `base` (scalar init and
 every cell's init imply the invariant), `safety`
 (invariant and a legal tick imply no scalar bad and
 no cell bad), and `step` (invariant, legal tick, and
 no bad imply the invariant at the next boundary).
-Negations are stated at a distinguished witness
-cell, so a SAT leg names the length, the parameters,
-and the witness cell's values, replayed concretely
-against the templates before `NotProven` is reported;
-it is an induction witness, not a reachable
-counterexample. `check_structural_bmc(sys, depth,
-&prop)` is the bounded companion.
-`sys.instantiate(&values)` expands a concrete length
-into an ordinary transition system (`field[i]` state,
-`input[i]` inputs, length capped at 1024 for the
-expansion only), and `sys.instantiated_property`
-expands the invariant/bad pair with it, so the
-structural theorem differential-checks against its
-instances. Signoff adapters are `add_structural` /
-`add_structural_bmc` (the latter `Bounded`, never
-folded into `Proven`).
+Negations are stated at a distinguished witness cell,
+so a SAT leg names the sizes, the parameters, and the
+witness cell's own, neighbour, and aggregate values,
+replayed concretely against the templates before
+`NotProven` is reported; it is an induction witness,
+not a reachable counterexample.
+`check_structural_bmc(sys, depth, &prop)` is the
+bounded companion. `sys.instantiate(&values)` expands
+concrete sizes into an ordinary transition system
+(`field[i]` / `field[i,j]` state, per-cell inputs
+likewise, neighbour reads substituted at the clamped
+concrete neighbour, aggregates expanded to the
+concrete reduction over the cells -- empty family:
+sum/count 0, any false, all true; cell count capped
+at 1024 for the expansion only), and
+`sys.instantiated_property` expands the invariant/bad
+pair with it, so the structural theorem
+differential-checks against its instances. Signoff
+adapters are `add_structural` / `add_structural_bmc`
+(the latter `Bounded`, never folded into `Proven`).
 
 The encoding is exact in both forms.
-Index-independent cells (no template reads `i`, the
-replicated-lane common case) discharge
-quantifier-free at the witness cell: a family
-violation restricts to that cell, and a witness-cell
-violation extends to a constant family, so the
+Index-independent cells (no template reads `i`, `j`, a
+neighbour, or an aggregate, the replicated-lane common
+case) discharge quantifier-free at the witness cell:
+a family violation restricts to that cell, and a
+witness-cell violation extends to a constant family
+(a cell violation needs both sizes `>= 1`), so the
 ground encoding is equisatisfiable with the
-quantified one. Index-dependent templates encode the
-family as SMT-LIB arrays indexed by `Int` with
-per-cell statements quantified over `0 <= i < N`
-(quantified array theory, capability-gated by name);
-proof legs discharge pair-required, and a witness
-leg may report `Unknown` under an engine incomplete
-on quantified arrays -- named, never a false verdict.
+quantified one. Otherwise the family encodes as
+SMT-LIB arrays indexed by `Int` (nested
+`(Array Int (Array Int T))` for a grid) with per-cell
+statements quantified over the index ranges,
+neighbour reads as selects at the clamped index term
+(quantified array theory, capability-gated by name).
+`any` / `all` aggregates encode exactly as the
+quantified exists / forall. `sum` / `count` do not
+encode by recursive definition (measured: both
+engines time out on `count <= N` through
+`define-fun-rec`); they are uninterpreted functions
+of the family array and the size(s), constrained only
+by generated lemma asserts that are theorems of the
+intended reduction -- count bounds, zero/full, subset
+monotonicity; sum zero-array, conditional upper/lower
+bounds (every cell `<= hi` implies `sum <= N * hi`,
+with instances at the bound terms the templates
+mention), pointwise-equal arrays give equal sums, and
+delta bounds -- the cross-array lemmas as instances
+between the family arrays at adjacent ticks, since
+the forall-array forms are measured to make both
+engines report Unknown on minimal aggregate SAT legs.
+Every lemma is valid, so `Proven` is
+sound; the abstraction is incomplete, so a SAT leg
+whose witness depends on abstract aggregate values is
+never `NotProven` on the abstract model alone.
+Quantified-array SAT legs are also where engines are
+incomplete (cvc5 reports Unknown on neighbour SAT
+legs z3 decides), so a SAT leg that is not
+pair-confirmed, or whose replay fails, or that reads
+`sum` / `count` aggregates is confirmed concretely
+before any `NotProven`: the leg is re-discharged
+pair-required on the concrete instantiation at the
+model's sizes and parameters (aggregates exact there,
+confirmation capped at 256 cells), and only a
+pair-confirmed concrete SAT reports `NotProven`, with
+the witness rebuilt from the concrete model (the
+model's size capped at 256 cells, then a small-size
+instance search, since an abstract model may name a
+huge family for a one-cell failure).
+Otherwise the verdict is `Unknown`, named -- never a
+false verdict either way.
 
-Boundaries, named: a cell reads its own
-fields/inputs, the shared scalar state/inputs, its
-index, `N`, and the parameters. Neighbour reads
-(`field[i-1]`, shift/pipeline coupling), aggregate
-reductions over the family (a scalar next-state or
-invariant reading a sum/count over cells), and a
-second structural dimension are outside the fragment
-and refuse by name at validation. A bit *width* that
-changes a sort remains encoder specialization,
-proved per instantiation -- family *length* is
-structural here, width is not. Quantifiers, spec
-applications, and datatype applications in templates
-refuse by name.
+Boundaries, named: neighbour reads reach offset 1
+along an axis only; a wider offset, a diagonal
+neighbour, or a neighbour read in `init`, the domain,
+or scalar scope refuses by name, as do `@left` /
+`@right` and the index `j` without a second
+dimension. Aggregates reduce family *fields* only, in
+scalar next / constraints / bad / invariant and cell
+next / constraints / bad / invariant; an aggregate
+over family inputs, of an unknown field, or at the
+wrong field sort refuses by name. There are at most
+two structural dimensions. A bit *width* that changes
+a sort remains encoder specialization, proved per
+instantiation -- family *shape* is structural here,
+width is not. Quantifiers, spec applications, and
+datatype applications in templates refuse by name.
 
 ```rust
 let report = prove_safety_structural(&sys, &prop)?;
@@ -1743,6 +1799,9 @@ let inst = sys.instantiate(&BTreeMap::from([
     ("LIMIT".to_string(), 3),
 ]))?;
 assert_eq!(inst.name, "slots[N=8, LIMIT=3]");
+// Neighbour pipeline + aggregate invariant, same route:
+let report = prove_safety_structural(&pipeline, &pipeline_prop)?;
+assert!(report.proven(), "{}", report.summary());
 ```
 
 ## Protocol property packs (`crate::protocol`)

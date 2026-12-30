@@ -147,10 +147,12 @@ pub use rank::{
 };
 pub use structural::{
     check_structural_bmc, check_structural_bmc_with, prove_safety_structural,
-    prove_safety_structural_with, FamilyField, StructuralBmcReport, StructuralBmcVerdict,
-    StructuralCounterexample, StructuralObligation, StructuralOptions, StructuralProperty,
-    StructuralReport, StructuralSystem, StructuralVerdict, StructuralWitness,
-    STRUCTURAL_INDEX, STRUCTURAL_INSTANTIATE_CAP,
+    prove_safety_structural_with, structural_all, structural_any, structural_count,
+    structural_left, structural_next, structural_prev, structural_right, structural_sum,
+    FamilyField, StructuralBmcReport, StructuralBmcVerdict, StructuralCounterexample,
+    StructuralObligation, StructuralOptions, StructuralProperty, StructuralReport,
+    StructuralSystem, StructuralVerdict, StructuralWitness, STRUCTURAL_INDEX,
+    STRUCTURAL_INDEX2, STRUCTURAL_INSTANTIATE_CAP,
 };
 pub use schedule::{
     check_miter, check_pair_commutativity, check_schedule_invariance, check_two_orders,
