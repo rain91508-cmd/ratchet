@@ -175,11 +175,23 @@ Evidence routes, by verdict:
   reordering/contraction set-checked, `symm`/`trans`/
   `refl` shape-checked, boolean tautology rules
   brute-force checked over the clause's atoms, and the
-  final step must derive the empty clause. Any
-  `trust`/`undefined`/unknown/theory step makes the leg
-  `Unchecked`, named by rule and count — the pinned cvc5
-  emits `undefined` steps for BV theory lemmas, so a
-  general BV proof is recorded, not claimed checked.
+  final step must derive the empty clause. Theory steps
+  (`trust`/`undefined`/unknown rule — the pinned cvc5
+  emits `undefined` steps for BV theory lemmas) are
+  checked independently when they lie in the Bool/BV
+  fragment: the premise clauses must entail the
+  conclusion clause, decided by bit-blasting the
+  entailment to CNF (arithmetic, comparison, shift,
+  division, extract/concat/extend circuits with exact
+  SMT-LIB zero-divisor and overshift semantics) and
+  running an in-tree CDCL SAT solver. UNSAT checks the
+  step (`bv_theory_steps` in the report); SAT is a
+  counterexample assignment and fails the step by name.
+  A theory step outside Bool/BV (Int, quantifiers,
+  datatypes, uninterpreted applications, undeclared
+  names) or over the encoding/conflict caps makes the
+  leg `Unchecked`, named by rule and count
+  (`trust_steps` counts only unchecked trust steps).
   Z3 native proofs have no in-tree checker and are
   recorded-unchecked, named.
 - UNSAT over Int/Bool: a Lean export (theorem `False`
