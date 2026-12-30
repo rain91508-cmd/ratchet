@@ -1373,3 +1373,484 @@ pub fn check_mutation_score(
     let cfg = SolverConfig::from_env()?;
     check_mutation_score_with(ts, props, depth, &MutationOptions::default(), &cfg)
 }
+
+// ---------------------------------------------------------------------------
+// Unbounded (all-lengths) mutation score (2026-12-30).
+//
+// The bounded score above answers within a depth: survival
+// may be a too-small bound and equivalence is
+// equivalent-within-bound. The unbounded route discharges
+// the same classification over every length by IC3 safety
+// over a history-monitor augmentation
+// (`crate::history_monitor`): each assertion attempt
+// becomes a latched state event, assumptions become tick
+// constraints, and `bad = kill latch` is proved
+// unreachable (no violation at any cycle) or refuted by a
+// concretely replayed counterexample prefix (killed, with
+// the killing assertion/attempt named by replay).
+// Survivors are classified by an unbounded divergence
+// product against the original: divergence reachable is
+// proven property weakness, divergence proven unreachable
+// is equivalence over all lengths. IC3 caps / solver
+// Unknowns report Unknown with the reason named -- never
+// survival, never equivalence.
+//
+// Boundaries, named: liveness criteria refuse (ranking /
+// Büchi discharge liveness); `expect` criteria refuse
+// (a cycle-0 attempt is a finite check -- the bounded
+// route discharges it exactly); the baseline must prove
+// clean over all lengths for a non-provisional score, a
+// baseline counterexample refuses by name, and a baseline
+// Unknown makes the score provisional and says so.
+
+use crate::history_monitor::{
+    augment, compile_attempt, divergence_predicates, divergence_product, MonitorEvent,
+};
+use crate::ic3::{prove_safety_ic3_with, Ic3Options, Ic3Report, Ic3Verdict};
+
+/// Discharge status of one mutant over all lengths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnboundedMutationStatus {
+    /// An assertion (or included obligation) is violated
+    /// at some cycle: IC3 counterexample, replayed
+    /// concretely. `by`/`attempt` name the killing
+    /// criterion when the witness replays.
+    Killed {
+        by: Option<String>,
+        attempt: Option<usize>,
+    },
+    /// No violation at any cycle (IC3-proven), and the
+    /// mutant observably diverges from the original at
+    /// some cycle (divergence counterexample), or survivor
+    /// classification is off: proven property weakness.
+    Survived,
+    /// No violation and no observable divergence (leaves,
+    /// outputs, state) at any cycle, both IC3-proven:
+    /// equivalent over all lengths, excluded from the
+    /// adjusted denominator.
+    Equivalent,
+    /// No counted verdict: an IC3 leg was Unknown, reason
+    /// named. Never survival or equivalence.
+    Unknown(String),
+    /// This mutant cannot discharge on the unbounded
+    /// route, named; sibling mutants still ran.
+    Refused(String),
+}
+
+impl UnboundedMutationStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            UnboundedMutationStatus::Killed { .. } => "killed",
+            UnboundedMutationStatus::Survived => "survived",
+            UnboundedMutationStatus::Equivalent => "equivalent",
+            UnboundedMutationStatus::Unknown(_) => "unknown",
+            UnboundedMutationStatus::Refused(_) => "refused",
+        }
+    }
+}
+
+/// One mutant discharged over all lengths.
+#[derive(Clone, Debug)]
+pub struct UnboundedMutationLeg {
+    pub id: String,
+    pub kind: MutationKind,
+    pub site: MutationSiteKind,
+    pub site_name: String,
+    pub description: String,
+    pub status: UnboundedMutationStatus,
+    /// Final-verification solver legs of the IC3 proofs
+    /// behind the verdict (empty for a pure
+    /// counterexample kill).
+    pub results: Vec<SolverResult>,
+    /// IC3 verdict summaries behind the classification.
+    pub notes: Vec<String>,
+}
+
+/// Baseline verdict of the unmutated design, all lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnboundedMutationBaseline {
+    /// No assertion violation at any cycle (IC3-proven).
+    CleanProven,
+    /// No counted baseline verdict; the score is
+    /// provisional and says so.
+    Unknown,
+}
+
+impl UnboundedMutationBaseline {
+    pub fn name(&self) -> &'static str {
+        match self {
+            UnboundedMutationBaseline::CleanProven => "clean-proven",
+            UnboundedMutationBaseline::Unknown => "unknown",
+        }
+    }
+}
+
+/// Unbounded mutation-score report.
+#[derive(Clone, Debug)]
+pub struct UnboundedMutationReport {
+    pub name: String,
+    pub baseline: UnboundedMutationBaseline,
+    pub baseline_notes: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub ignored_covers: Vec<String>,
+    pub criteria: Vec<String>,
+    pub generated: usize,
+    pub truncated: bool,
+    pub legs: Vec<UnboundedMutationLeg>,
+}
+
+impl UnboundedMutationReport {
+    pub fn killed(&self) -> usize {
+        self.legs
+            .iter()
+            .filter(|l| matches!(l.status, UnboundedMutationStatus::Killed { .. }))
+            .count()
+    }
+    pub fn survived(&self) -> usize {
+        self.legs
+            .iter()
+            .filter(|l| l.status == UnboundedMutationStatus::Survived)
+            .count()
+    }
+    pub fn equivalent(&self) -> usize {
+        self.legs
+            .iter()
+            .filter(|l| l.status == UnboundedMutationStatus::Equivalent)
+            .count()
+    }
+    pub fn unknown(&self) -> usize {
+        self.legs
+            .iter()
+            .filter(|l| matches!(l.status, UnboundedMutationStatus::Unknown(_)))
+            .count()
+    }
+    pub fn refused(&self) -> usize {
+        self.legs
+            .iter()
+            .filter(|l| matches!(l.status, UnboundedMutationStatus::Refused(_)))
+            .count()
+    }
+    /// Adjusted score: killed / (killed + survived).
+    /// Equivalent, unknown, and refused mutants leave the
+    /// denominator; None when nothing was decided.
+    pub fn score(&self) -> Option<f64> {
+        let denom = self.killed() + self.survived();
+        if denom == 0 {
+            None
+        } else {
+            Some(self.killed() as f64 / denom as f64)
+        }
+    }
+    pub fn raw_score(&self) -> Option<f64> {
+        if self.legs.is_empty() {
+            None
+        } else {
+            Some(self.killed() as f64 / self.legs.len() as f64)
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}: unbounded mutation score {} (killed {}, survived {}, equivalent {}, unknown {}, refused {}; {} mutants{}; baseline {})",
+            self.name,
+            match self.score() {
+                Some(s) => format!("{:.1}%", s * 100.0),
+                None => "n/a".to_string(),
+            },
+            self.killed(),
+            self.survived(),
+            self.equivalent(),
+            self.unknown(),
+            self.refused(),
+            self.legs.len(),
+            if self.truncated {
+                format!(" of {} generated, capped", self.generated)
+            } else {
+                String::new()
+            },
+            self.baseline.name(),
+        )
+    }
+    pub fn render(&self) -> String {
+        let mut s = self.summary();
+        s.push('\n');
+        for leg in &self.legs {
+            s.push_str(&format!("  [{}] {}", leg.status.name(), leg.description));
+            match &leg.status {
+                UnboundedMutationStatus::Killed {
+                    by: Some(by),
+                    attempt,
+                } => {
+                    s.push_str(&format!(" (killed by {by}"));
+                    if let Some(t) = attempt {
+                        s.push_str(&format!(", attempt {t}"));
+                    }
+                    s.push(')');
+                }
+                UnboundedMutationStatus::Unknown(e) | UnboundedMutationStatus::Refused(e) => {
+                    s.push_str(&format!(" ({e})"));
+                }
+                _ => {}
+            }
+            s.push('\n');
+        }
+        s
+    }
+}
+
+fn ic3_results(report: &Ic3Report) -> Vec<SolverResult> {
+    report
+        .final_obligations
+        .iter()
+        .flat_map(|o| o.results.iter().cloned())
+        .collect()
+}
+
+/// Monitored kill query for one system: assumptions as
+/// tick constraints, one latch per assertion attempt
+/// decided false (plus one latch for included
+/// obligations). Returns the monitored system and the
+/// `bad` expression (any latch).
+fn kill_monitor(
+    ts: &TransitionSystem,
+    criteria: &Criteria,
+    include_obligations: bool,
+) -> Result<(TransitionSystem, Expr), String> {
+    let mut assumptions = Vec::new();
+    for (name, a) in criteria
+        .assumption_names
+        .iter()
+        .zip(criteria.assumptions.iter())
+    {
+        assumptions.push(compile_attempt(
+            ts,
+            a,
+            false,
+            &format!("mutation: assumption {name}"),
+        )?);
+    }
+    let mut events = Vec::new();
+    for (name, prop, expect) in &criteria.asserts {
+        if *expect {
+            return Err(format!(
+                "mutation: assertion {name} is an expect (refused by name on the unbounded route; a cycle-0 attempt is finite -- use the bounded score)"
+            ));
+        }
+        let mut attempt = compile_attempt(ts, prop, false, &format!("mutation: assertion {name}"))?;
+        attempt.expr = attempt.expr.not();
+        events.push(MonitorEvent::Attempt(attempt));
+    }
+    if include_obligations && !ts.obligations.is_empty() {
+        events.push(MonitorEvent::OneTick(Expr::or(
+            ts.obligations.iter().map(|(_, e)| e.clone()).collect(),
+        )));
+    }
+    if events.is_empty() {
+        return Err(
+            "mutation: no kill criterion (refused by name; give at least one assert statement, or include_obligations)"
+                .into(),
+        );
+    }
+    let monitored = augment(ts, &assumptions, &events, "mutation")?;
+    let bad = Expr::or(
+        monitored
+            .latches
+            .iter()
+            .map(|n| Expr::bool_var(n.clone()))
+            .collect(),
+    );
+    Ok((monitored.ts, bad))
+}
+
+fn replay_ic3_violation(
+    ts: &TransitionSystem,
+    criteria: &Criteria,
+    include_obligations: bool,
+    report: &Ic3Report,
+) -> Option<(String, usize)> {
+    let Ic3Verdict::Counterexample(cex) = &report.verdict else {
+        return None;
+    };
+    let depth = cex.inputs.len();
+    if depth == 0 {
+        return None;
+    }
+    let mut model = BTreeMap::new();
+    for (t, row) in cex.inputs.iter().enumerate() {
+        for (n, v) in row {
+            model.insert(format!("{n}@{t}"), *v);
+        }
+    }
+    replay_violation(ts, criteria, depth, include_obligations, &model)
+}
+
+/// Unbounded formal mutation score under explicit IC3
+/// options (caps, predicates, solver policy). Assertions
+/// are kill criteria, assume/restrict are assumptions,
+/// covers are named as ignored. Refuses by name when the
+/// baseline already violates a criterion at some cycle,
+/// when there is no kill criterion, or when a
+/// criterion/assumption is liveness or an `expect`.
+pub fn check_mutation_score_unbounded_with(
+    ts: &TransitionSystem,
+    props: &[NamedProp],
+    options: &MutationOptions,
+    ic3: &Ic3Options,
+) -> Result<UnboundedMutationReport, String> {
+    let criteria = split_block(props)?;
+    let mut criteria_names: Vec<String> =
+        criteria.asserts.iter().map(|(n, _, _)| n.clone()).collect();
+    if options.include_obligations {
+        criteria_names.extend(
+            ts.obligation_classes()
+                .iter()
+                .map(|c| format!("obligation:{c}")),
+        );
+    }
+    if criteria_names.is_empty() {
+        return Err(
+            "mutation: no kill criterion (refused by name; give at least one assert statement, or include_obligations)"
+                .into(),
+        );
+    }
+    // Baseline first: a violated baseline makes kill
+    // attribution meaningless.
+    let (baseline_ts, baseline_bad) = kill_monitor(ts, &criteria, options.include_obligations)?;
+    let baseline_report = prove_safety_ic3_with(&baseline_ts, &baseline_bad, ic3)?;
+    let baseline_notes = vec![format!("baseline: {}", baseline_report.summary())];
+    let baseline = match &baseline_report.verdict {
+        Ic3Verdict::Counterexample(_) => {
+            let by =
+                replay_ic3_violation(ts, &criteria, options.include_obligations, &baseline_report)
+                    .map(|(name, t)| format!("{name} at attempt {t}"))
+                    .unwrap_or_else(|| "an assertion".to_string());
+            return Err(format!(
+                "mutation: baseline design already violates {by} (refused by name; fix the design or the assertion before scoring mutants)"
+            ));
+        }
+        Ic3Verdict::Proven => UnboundedMutationBaseline::CleanProven,
+        Ic3Verdict::Unknown(_) => UnboundedMutationBaseline::Unknown,
+    };
+
+    let all = generate_all(ts, options);
+    let generated = all.len();
+    let truncated = options.max_mutants.is_some_and(|cap| generated > cap);
+    let mutants: Vec<Mutant> = match options.max_mutants {
+        Some(cap) => all.into_iter().take(cap).collect(),
+        None => all,
+    };
+
+    // Assumptions compiled on the original, for the
+    // divergence product (bounded route: same side).
+    let product_assumptions: Result<Vec<_>, String> = criteria
+        .assumption_names
+        .iter()
+        .zip(criteria.assumptions.iter())
+        .map(|(name, a)| compile_attempt(ts, a, false, &format!("mutation: assumption {name}")))
+        .collect();
+    let product_assumptions = product_assumptions?;
+
+    let mut legs = Vec::new();
+    for mutant in &mutants {
+        let mut leg = UnboundedMutationLeg {
+            id: mutant.id.clone(),
+            kind: mutant.kind,
+            site: mutant.site,
+            site_name: mutant.site_name.clone(),
+            description: mutant.description.clone(),
+            status: UnboundedMutationStatus::Unknown("not discharged".into()),
+            results: Vec::new(),
+            notes: Vec::new(),
+        };
+        match kill_monitor(&mutant.ts, &criteria, options.include_obligations) {
+            Err(e) => leg.status = UnboundedMutationStatus::Refused(e),
+            Ok((monitored_ts, bad)) => {
+                let report = prove_safety_ic3_with(&monitored_ts, &bad, ic3)?;
+                leg.results.extend(ic3_results(&report));
+                leg.notes.push(format!("kill: {}", report.summary()));
+                match &report.verdict {
+                    Ic3Verdict::Counterexample(_) => {
+                        let hit = replay_ic3_violation(
+                            &mutant.ts,
+                            &criteria,
+                            options.include_obligations,
+                            &report,
+                        );
+                        leg.status = UnboundedMutationStatus::Killed {
+                            by: hit.as_ref().map(|(n, _)| n.clone()),
+                            attempt: hit.map(|(_, t)| t),
+                        };
+                    }
+                    Ic3Verdict::Unknown(reason) => {
+                        leg.status = UnboundedMutationStatus::Unknown(format!(
+                            "kill discharge unknown: {reason}"
+                        ));
+                    }
+                    Ic3Verdict::Proven => {
+                        if !options.classify_survivors {
+                            leg.status = UnboundedMutationStatus::Survived;
+                            leg.notes.push(
+                                "survivor classification off: divergence unclassified".into(),
+                            );
+                        } else {
+                            match divergence_product(
+                                ts,
+                                &mutant.ts,
+                                "mut_",
+                                &product_assumptions,
+                                "mutation",
+                            ) {
+                                Err(e) => leg.status = UnboundedMutationStatus::Refused(e),
+                                Ok(product) => {
+                                    let bad = Expr::bool_var(product.latches[0].clone());
+                                    let mut product_ic3 = ic3.clone();
+                                    product_ic3
+                                        .predicates
+                                        .extend(divergence_predicates(ts, &mutant.ts, "mut_"));
+                                    let report =
+                                        prove_safety_ic3_with(&product.ts, &bad, &product_ic3)?;
+                                    leg.results.extend(ic3_results(&report));
+                                    leg.notes.push(format!("divergence: {}", report.summary()));
+                                    leg.status = match &report.verdict {
+                                        Ic3Verdict::Counterexample(_) => {
+                                            UnboundedMutationStatus::Survived
+                                        }
+                                        Ic3Verdict::Proven => UnboundedMutationStatus::Equivalent,
+                                        Ic3Verdict::Unknown(reason) => {
+                                            UnboundedMutationStatus::Unknown(format!(
+                                                "divergence discharge unknown: {reason}"
+                                            ))
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        legs.push(leg);
+    }
+
+    Ok(UnboundedMutationReport {
+        name: ts.name.clone(),
+        baseline,
+        baseline_notes,
+        assumptions: criteria.assumption_names.clone(),
+        ignored_covers: criteria.ignored_covers.clone(),
+        criteria: criteria_names,
+        generated,
+        truncated,
+        legs,
+    })
+}
+
+/// Unbounded formal mutation score under the environment
+/// solver configuration, default options.
+pub fn check_mutation_score_unbounded(
+    ts: &TransitionSystem,
+    props: &[NamedProp],
+) -> Result<UnboundedMutationReport, String> {
+    let mut ic3 = Ic3Options::default();
+    ic3.solver = SolverConfig::from_env()?;
+    check_mutation_score_unbounded_with(ts, props, &MutationOptions::default(), &ic3)
+}

@@ -1397,6 +1397,148 @@ fn guide_fault_example() {
 }
 
 #[test]
+fn guide_mutation_unbounded_example() {
+    // docs/FORMAL_GUIDE.md unbounded mutation paragraph:
+    // all-lengths kill discharge by IC3.
+    use ratchet_formal::ic3::Ic3Options;
+    use ratchet_formal::mutation::{
+        check_mutation_score_unbounded_with, MutationKind, MutationOptions, MutationSiteKind,
+    };
+    if !solver_gate("guide_mutation_unbounded_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q")] {
+        leaves.insert(
+            name.to_string(),
+            Expr::eq(Expr::int_var(var), Expr::int(1)),
+        );
+    }
+    let ts = TransitionSystem {
+        name: "guide-mutation-unbounded".into(),
+        state: vec![Var {
+            name: "grant_q".into(),
+            sort: Sort::Int,
+        }],
+        inputs: vec![Var {
+            name: "req".into(),
+            sort: Sort::Int,
+        }],
+        init: vec![("grant_q".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("grant_q".into(), Expr::int_var("req"))],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let props = ratchet::sva! {
+        census(req, grant);
+        resp: assert property (@(posedge clk) req |=> grant);
+    };
+    // Guide snippet is the plain call; the test caps the
+    // mutant set for suite time.
+    let report = check_mutation_score_unbounded_with(
+        &ts,
+        &props,
+        &MutationOptions {
+            kinds: vec![MutationKind::StuckAtZero],
+            sites: vec![MutationSiteKind::NextState],
+            ..Default::default()
+        },
+        &Ic3Options::default(),
+    )
+    .unwrap();
+    assert!(report.killed() > 0, "{}", report.render());
+    assert!(report.summary().contains("unbounded mutation score"));
+}
+
+#[test]
+fn guide_fault_unbounded_example() {
+    // docs/FORMAL_GUIDE.md unbounded fault paragraph:
+    // any-cycle transient injection, all-lengths
+    // classification. Count saturates at 3 so detection
+    // never fires unfaulted; dead_q flips are masked.
+    use ratchet_formal::fault::{
+        check_fault_campaign_unbounded_with, FaultKind, FaultOptions, FaultSiteKind,
+    };
+    use ratchet_formal::ic3::Ic3Options;
+    if !solver_gate("guide_fault_unbounded_example") {
+        return;
+    }
+    let mut leaves = BTreeMap::new();
+    for (name, var) in [("req", "req"), ("grant", "grant_q")] {
+        leaves.insert(name.to_string(), Expr::bool_var(var));
+    }
+    leaves.insert("count".to_string(), Expr::bv_var("count", 3));
+    let ts = TransitionSystem {
+        name: "guide-fault-unbounded".into(),
+        state: vec![
+            Var { name: "count".into(), sort: Sort::Bv(3) },
+            Var { name: "grant_q".into(), sort: Sort::Bool },
+            Var { name: "dead_q".into(), sort: Sort::Bv(2) },
+        ],
+        inputs: vec![Var { name: "req".into(), sort: Sort::Bool }],
+        init: vec![
+            ("count".into(), Expr::bv(0, 3)),
+            ("grant_q".into(), Expr::Bool(false)),
+            ("dead_q".into(), Expr::bv(0, 2)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "count".into(),
+                Expr::ite(
+                    Expr::ult(Expr::bv_var("count", 3), Expr::bv(3, 3)),
+                    Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3)),
+                    Expr::bv_var("count", 3),
+                ),
+            ),
+            ("grant_q".into(), Expr::bool_var("req")),
+            ("dead_q".into(), Expr::bv(0, 2)),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let correctness = ratchet::sva! {
+        census(req, grant, count);
+        resp: assert property (@(posedge clk) req |=> grant);
+    };
+    let detection = ratchet::sva! {
+        census(req, grant, count);
+        over: assert property (@(posedge clk) count > 3);
+    };
+    // Guide snippet is the plain call; the test caps the
+    // fault set for suite time.
+    let report = check_fault_campaign_unbounded_with(
+        &ts,
+        &correctness,
+        &detection,
+        &FaultOptions {
+            kinds: vec![FaultKind::TransientStateFlip],
+            sites: vec![FaultSiteKind::State],
+            ..Default::default()
+        },
+        &Ic3Options::default(),
+    )
+    .unwrap();
+    assert!(report.masked() > 0, "{}", report.render());
+    assert!(report.summary().contains("unbounded fault campaign"));
+}
+
+#[test]
 fn guide_protocol_example() {
     // docs/FORMAL_GUIDE.md protocol packs paragraph.
     use ratchet_formal::protocol::{ready_valid, ReadyValid};

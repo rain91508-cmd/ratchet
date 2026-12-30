@@ -20,6 +20,7 @@ pub mod crg;
 pub mod encode;
 pub mod fault;
 pub mod float;
+pub(crate) mod history_monitor;
 pub mod ic3;
 pub mod impact;
 pub mod info_flow;
@@ -92,9 +93,11 @@ pub use float::{
     FpNanPolicy, FpPred, FpReport, FpVerdict, RoundingMode,
 };
 pub use fault::{
-    check_fault_campaign, check_fault_campaign_with, fault_exclusions, generate_faults, Fault,
-    FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport, FaultSiteKind,
-    FaultStatus,
+    check_fault_campaign, check_fault_campaign_unbounded, check_fault_campaign_unbounded_with,
+    check_fault_campaign_with, fault_exclusions, generate_faults, generate_faults_unbounded,
+    Fault, FaultBaseline, FaultExclusion, FaultKind, FaultLeg, FaultOptions, FaultReport,
+    FaultSiteKind, FaultStatus, UnboundedFaultBaseline, UnboundedFaultLeg, UnboundedFaultReport,
+    UnboundedFaultStatus,
 };
 pub use info_flow::{
     check_info_flow, check_info_flow_with, prove_info_flow_step, prove_info_flow_step_with,
@@ -123,9 +126,11 @@ pub use encode::{
     ScheduleDag, TyRes, ValueTyDeriv,
 };
 pub use mutation::{
-    check_mutation_score, check_mutation_score_with, generate_mutants, Mutant,
-    MutationBaseline, MutationKind, MutationLeg, MutationOptions, MutationReport,
-    MutationSiteKind, MutationStatus,
+    check_mutation_score, check_mutation_score_unbounded, check_mutation_score_unbounded_with,
+    check_mutation_score_with, generate_mutants, Mutant, MutationBaseline, MutationKind,
+    MutationLeg, MutationOptions, MutationReport, MutationSiteKind, MutationStatus,
+    UnboundedMutationBaseline, UnboundedMutationLeg, UnboundedMutationReport,
+    UnboundedMutationStatus,
 };
 pub use parametric::{
     check_parametric_bmc, check_parametric_bmc_with, prove_safety_parametric,

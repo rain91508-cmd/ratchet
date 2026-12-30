@@ -276,26 +276,68 @@ fn fault_ts(
             substitute_reads(&mut out, &var.name, replacement);
         }
         FaultKind::TransientStateFlip | FaultKind::TransientInputFlip => {
-            let k = cycle.expect("transient fault cycle");
-            // Cycle counter state, collision-free name.
-            let mut counter = "__fault_cycle".to_string();
-            while out.state.iter().any(|v| v.name == counter)
-                || out.inputs.iter().any(|v| v.name == counter)
-            {
-                counter.push('_');
+            match cycle {
+                Some(k) => {
+                    // Cycle counter state, collision-free name.
+                    let mut counter = "__fault_cycle".to_string();
+                    while out.state.iter().any(|v| v.name == counter)
+                        || out.inputs.iter().any(|v| v.name == counter)
+                    {
+                        counter.push('_');
+                    }
+                    let at_k = Expr::eq(Expr::int_var(counter.clone()), Expr::int(k as i128));
+                    let replacement = Expr::ite(at_k, flip_expr(read.clone(), var.sort, bit), read);
+                    substitute_reads(&mut out, &var.name, replacement);
+                    out.state.push(Var {
+                        name: counter.clone(),
+                        sort: Sort::Int,
+                    });
+                    out.init.push((counter.clone(), Expr::int(0)));
+                    out.next_state.push((
+                        counter.clone(),
+                        Expr::add(Expr::int_var(counter), Expr::int(1)),
+                    ));
+                }
+                None => {
+                    // Any-cycle transient (unbounded route): a
+                    // nondeterministic injection selector input
+                    // chooses the single flip cycle, or never.
+                    // `__fault_fired` latches once injected, so
+                    // the flip reads for exactly one cycle.
+                    let mut fired = "__fault_fired".to_string();
+                    while out.state.iter().any(|v| v.name == fired)
+                        || out.inputs.iter().any(|v| v.name == fired)
+                    {
+                        fired.push('_');
+                    }
+                    let mut inject = "__fault_inject".to_string();
+                    while out.state.iter().any(|v| v.name == inject)
+                        || out.inputs.iter().any(|v| v.name == inject)
+                    {
+                        inject.push('_');
+                    }
+                    let active = Expr::and(vec![
+                        Expr::bool_var(inject.clone()),
+                        Expr::bool_var(fired.clone()).not(),
+                    ]);
+                    let replacement =
+                        Expr::ite(active, flip_expr(read.clone(), var.sort, bit), read);
+                    substitute_reads(&mut out, &var.name, replacement);
+                    out.inputs.push(Var {
+                        name: inject.clone(),
+                        sort: Sort::Bool,
+                    });
+                    out.state.push(Var {
+                        name: fired.clone(),
+                        sort: Sort::Bool,
+                    });
+                    out.init.push((fired.clone(), Expr::Bool(false)));
+                    out.next_state.push((
+                        fired.clone(),
+                        Expr::or(vec![Expr::bool_var(fired), Expr::bool_var(inject)]),
+                    ));
+                }
             }
-            let at_k = Expr::eq(Expr::int_var(counter.clone()), Expr::int(k as i128));
-            let replacement = Expr::ite(at_k, flip_expr(read.clone(), var.sort, bit), read);
-            substitute_reads(&mut out, &var.name, replacement);
-            out.state.push(Var {
-                name: counter.clone(),
-                sort: Sort::Int,
-            });
-            out.init.push((counter.clone(), Expr::int(0)));
-            out.next_state.push((
-                counter.clone(),
-                Expr::add(Expr::int_var(counter), Expr::int(1)),
-            ));
         }
     }
     out.name = format!("{}+fault", ts.name);
@@ -350,6 +392,10 @@ pub fn fault_exclusions(ts: &TransitionSystem) -> Vec<FaultExclusion> {
 }
 
 fn generate_all(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
+    generate_all_mode(ts, options, false)
+}
+
+fn generate_all_mode(ts: &TransitionSystem, options: &FaultOptions, any_cycle: bool) -> Vec<Fault> {
     let kinds: Vec<FaultKind> = if options.kinds.is_empty() {
         FaultKind::all()
     } else {
@@ -388,7 +434,7 @@ fn generate_all(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
             }
             let bits = bit_count(v.sort).expect("non-excluded sort has bits");
             for bit in 0..bits {
-                let fault_cycles: Vec<Option<usize>> = if kind.is_transient() {
+                let fault_cycles: Vec<Option<usize>> = if kind.is_transient() && !any_cycle {
                     cycles.iter().map(|c| Some(*c)).collect()
                 } else {
                     vec![None]
@@ -397,6 +443,9 @@ fn generate_all(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
                     let id = match cycle {
                         Some(k) => {
                             format!("{}:{}[{}]:{}@{}", site.name(), v.name, bit, kind.name(), k)
+                        }
+                        None if kind.is_transient() => {
+                            format!("{}:{}[{}]:{}@any", site.name(), v.name, bit, kind.name())
                         }
                         None => format!("{}:{}[{}]:{}", site.name(), v.name, bit, kind.name()),
                     };
@@ -408,6 +457,13 @@ fn generate_all(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
                             site.name(),
                             v.name,
                             k
+                        ),
+                        None if kind.is_transient() => format!(
+                            "{} bit {} of {} {} at any cycle",
+                            kind.name(),
+                            bit,
+                            site.name(),
+                            v.name
                         ),
                         None => {
                             format!("{} bit {} of {} {}", kind.name(), bit, site.name(), v.name)
@@ -1265,4 +1321,647 @@ pub fn check_fault_campaign(
         &FaultOptions::default(),
         &cfg,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Unbounded (all-lengths) fault campaign (2026-12-30).
+//
+// The bounded campaign above answers within a depth:
+// masked/tolerated are within-depth statements and a
+// transient fault is injected at named cycles. The
+// unbounded route discharges the classification over
+// every length by IC3 safety over a history-monitor
+// augmentation (`crate::history_monitor`): correctness
+// attempts decided false and detection attempts decided
+// true (plus included obligations) become latched state
+// events, assumptions become tick constraints, and each
+// classification leg is an IC3 proof or a concretely
+// replayed counterexample prefix. Transient faults with
+// no named injection cycles inject at *any* cycle (a
+// nondeterministic selector input chooses the single flip
+// cycle, or never); named injection cycles keep the
+// fixed-cycle fault systems.
+//
+// Detection semantics, named precisely because they
+// differ from the bounded route: unbounded detection
+// must fire no later than the correctness violation
+// (same cycle counts). The bounded route also credits
+// detection that fires after the violation but within
+// the depth; over all lengths that is a liveness
+// statement ("detection eventually"), not safety, so
+// this route reports a correctness violation reached
+// with no detection up to that cycle as
+// silent-corruption -- detection before corruption is
+// the signoff shape. Masked/tolerated additionally
+// require correctness proven at every cycle and
+// detection proven never to fire, then split by an
+// unbounded divergence product against golden.
+//
+// Boundaries, named: liveness criteria refuse (ranking /
+// Büchi discharge liveness); `expect` criteria refuse
+// (a cycle-0 attempt is finite -- the bounded campaign
+// discharges it exactly); IC3 caps / solver Unknowns
+// report Unknown with the reason named, never a
+// classification; the baseline must prove correctness
+// and no detection over all lengths for a
+// non-provisional campaign, a baseline counterexample
+// refuses by name, a baseline Unknown is provisional.
+
+use crate::history_monitor::{
+    augment, compile_attempt, divergence_predicates, divergence_product, MonitorEvent,
+};
+use crate::ic3::{prove_safety_ic3_with, Ic3Options, Ic3Report, Ic3Verdict};
+
+/// Classification of one fault over all lengths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnboundedFaultStatus {
+    /// No observable divergence from golden at any cycle
+    /// (IC3-proven), correctness holds, detection never
+    /// fires.
+    Masked,
+    /// Diverges at some cycle, but correctness holds at
+    /// every cycle and detection never fires (both
+    /// IC3-proven).
+    Tolerated,
+    /// Detection fires no later than any correctness
+    /// violation (IC3-proven), and detection or a
+    /// contained violation is reachable. `by`/`attempt`
+    /// name the replayed witness criterion.
+    Detected {
+        by: Option<String>,
+        attempt: Option<usize>,
+    },
+    /// A legal trace reaches a correctness violation with
+    /// no detection firing up to that cycle (IC3
+    /// counterexample, replayed concretely).
+    SilentCorruption {
+        by: Option<String>,
+        attempt: Option<usize>,
+    },
+    /// A discharge leg was Unknown, reason named. Never a
+    /// classification.
+    Unknown(String),
+    /// Refused by name (criterion window, ...).
+    Refused(String),
+}
+
+impl UnboundedFaultStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            UnboundedFaultStatus::Masked => "masked",
+            UnboundedFaultStatus::Tolerated => "tolerated",
+            UnboundedFaultStatus::Detected { .. } => "detected",
+            UnboundedFaultStatus::SilentCorruption { .. } => "silent-corruption",
+            UnboundedFaultStatus::Unknown(_) => "unknown",
+            UnboundedFaultStatus::Refused(_) => "refused",
+        }
+    }
+}
+
+/// One fault discharged over all lengths.
+#[derive(Clone, Debug)]
+pub struct UnboundedFaultLeg {
+    pub id: String,
+    pub kind: FaultKind,
+    pub site: FaultSiteKind,
+    pub site_name: String,
+    pub bit: u32,
+    /// Injection cycle for fixed-cycle transient faults;
+    /// None for permanent and any-cycle transient faults.
+    pub cycle: Option<usize>,
+    pub description: String,
+    pub status: UnboundedFaultStatus,
+    /// Final-verification solver legs of the IC3 proofs
+    /// behind the verdict.
+    pub results: Vec<SolverResult>,
+    /// IC3 verdict summaries behind the classification.
+    pub notes: Vec<String>,
+}
+
+/// Baseline discharge state, all lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnboundedFaultBaseline {
+    /// Correctness holds and detection never fires at any
+    /// cycle (IC3-proven).
+    CleanProven,
+    Unknown,
+}
+
+impl UnboundedFaultBaseline {
+    pub fn name(&self) -> &'static str {
+        match self {
+            UnboundedFaultBaseline::CleanProven => "clean-proven",
+            UnboundedFaultBaseline::Unknown => "unknown",
+        }
+    }
+}
+
+/// Unbounded campaign report.
+#[derive(Clone, Debug)]
+pub struct UnboundedFaultReport {
+    pub name: String,
+    pub baseline: UnboundedFaultBaseline,
+    pub baseline_notes: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub ignored_covers: Vec<String>,
+    pub correctness: Vec<String>,
+    pub detection: Vec<String>,
+    pub excluded: Vec<FaultExclusion>,
+    pub generated: usize,
+    pub truncated: bool,
+    pub legs: Vec<UnboundedFaultLeg>,
+}
+
+impl UnboundedFaultReport {
+    fn count(&self, f: impl Fn(&UnboundedFaultStatus) -> bool) -> usize {
+        self.legs.iter().filter(|l| f(&l.status)).count()
+    }
+    pub fn masked(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::Masked))
+    }
+    pub fn tolerated(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::Tolerated))
+    }
+    pub fn detected(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::Detected { .. }))
+    }
+    pub fn silent(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::SilentCorruption { .. }))
+    }
+    pub fn unknown(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::Unknown(_)))
+    }
+    pub fn refused(&self) -> usize {
+        self.count(|s| matches!(s, UnboundedFaultStatus::Refused(_)))
+    }
+    /// (masked + tolerated + detected) / classified,
+    /// where classified excludes unknown/refused.
+    pub fn coverage(&self) -> Option<f64> {
+        let classified = self.masked() + self.tolerated() + self.detected() + self.silent();
+        if classified == 0 {
+            None
+        } else {
+            Some((self.masked() + self.tolerated() + self.detected()) as f64 / classified as f64)
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "unbounded fault campaign {}: {} faults ({} generated{}), masked {}, tolerated {}, detected {}, silent {}, unknown {}, refused {}, coverage {}, baseline {}",
+            self.name,
+            self.legs.len(),
+            self.generated,
+            if self.truncated { ", truncated by cap" } else { "" },
+            self.masked(),
+            self.tolerated(),
+            self.detected(),
+            self.silent(),
+            self.unknown(),
+            self.refused(),
+            match self.coverage() {
+                Some(c) => format!("{:.1}%", c * 100.0),
+                None => "n/a".to_string(),
+            },
+            self.baseline.name(),
+        )
+    }
+    pub fn render(&self) -> String {
+        let mut s = self.summary();
+        s.push('\n');
+        for e in &self.excluded {
+            s.push_str(&format!(
+                "  [excluded] {} {}: {}\n",
+                e.site.name(),
+                e.site_name,
+                e.reason
+            ));
+        }
+        for leg in &self.legs {
+            s.push_str(&format!("  [{}] {}", leg.status.name(), leg.description));
+            match &leg.status {
+                UnboundedFaultStatus::Detected {
+                    by: Some(by),
+                    attempt,
+                }
+                | UnboundedFaultStatus::SilentCorruption {
+                    by: Some(by),
+                    attempt,
+                } => {
+                    s.push_str(&format!(" ({by}"));
+                    if let Some(t) = attempt {
+                        s.push_str(&format!(", attempt {t}"));
+                    }
+                    s.push(')');
+                }
+                UnboundedFaultStatus::Unknown(e) | UnboundedFaultStatus::Refused(e) => {
+                    s.push_str(&format!(" ({e})"));
+                }
+                _ => {}
+            }
+            s.push('\n');
+        }
+        s
+    }
+}
+
+/// Generate faults for the unbounded campaign: transient
+/// faults inject at any cycle unless
+/// `options.injection_cycles` names fixed cycles.
+pub fn generate_faults_unbounded(ts: &TransitionSystem, options: &FaultOptions) -> Vec<Fault> {
+    let any_cycle = options.injection_cycles.is_empty();
+    let all = generate_all_mode(ts, options, any_cycle);
+    match options.max_faults {
+        Some(cap) => all.into_iter().take(cap).collect(),
+        None => all,
+    }
+}
+
+fn ic3_results(report: &Ic3Report) -> Vec<SolverResult> {
+    report
+        .final_obligations
+        .iter()
+        .flat_map(|o| o.results.iter().cloned())
+        .collect()
+}
+
+/// Monitored correctness/detection query for one system.
+/// Returns the monitored system, the correctness `bad`
+/// expression (any correctness latch), and the detection
+/// expression (any detection latch; `false` when there is
+/// no detection criterion).
+fn fault_monitor(
+    ts: &TransitionSystem,
+    criteria: &Criteria,
+    include_obligations: bool,
+) -> Result<(TransitionSystem, Expr, Expr), String> {
+    let mut assumptions = Vec::new();
+    for (name, a) in criteria
+        .assumption_names
+        .iter()
+        .zip(criteria.assumptions.iter())
+    {
+        assumptions.push(compile_attempt(
+            ts,
+            a,
+            false,
+            &format!("fault: assumption {name}"),
+        )?);
+    }
+    let mut events = Vec::new();
+    let mut corr_latches = Vec::new();
+    for (name, prop, expect) in &criteria.correctness {
+        if *expect {
+            return Err(format!(
+                "fault: correctness assertion {name} is an expect (refused by name on the unbounded route; a cycle-0 attempt is finite -- use the bounded campaign)"
+            ));
+        }
+        let mut attempt = compile_attempt(
+            ts,
+            prop,
+            false,
+            &format!("fault: correctness assertion {name}"),
+        )?;
+        attempt.expr = attempt.expr.not();
+        corr_latches.push(events.len());
+        events.push(MonitorEvent::Attempt(attempt));
+    }
+    let mut det_latches = Vec::new();
+    for (name, prop, expect) in &criteria.detection {
+        if *expect {
+            return Err(format!(
+                "fault: detection assertion {name} is an expect (refused by name on the unbounded route; a cycle-0 attempt is finite -- use the bounded campaign)"
+            ));
+        }
+        let attempt = compile_attempt(
+            ts,
+            prop,
+            true,
+            &format!("fault: detection assertion {name}"),
+        )?;
+        det_latches.push(events.len());
+        events.push(MonitorEvent::Attempt(attempt));
+    }
+    if include_obligations && !ts.obligations.is_empty() {
+        det_latches.push(events.len());
+        events.push(MonitorEvent::OneTick(Expr::or(
+            ts.obligations.iter().map(|(_, e)| e.clone()).collect(),
+        )));
+    }
+    let monitored = augment(ts, &assumptions, &events, "fault")?;
+    let latch_or = |idxs: &[usize]| {
+        Expr::or(
+            idxs.iter()
+                .map(|i| Expr::bool_var(monitored.latches[*i].clone()))
+                .collect(),
+        )
+    };
+    Ok((
+        monitored.ts,
+        latch_or(&corr_latches),
+        latch_or(&det_latches),
+    ))
+}
+
+fn replay_ic3_hit(
+    ts: &TransitionSystem,
+    set: &[(String, Prop, bool)],
+    obligations: bool,
+    negate: bool,
+    report: &Ic3Report,
+) -> Option<(String, usize)> {
+    let Ic3Verdict::Counterexample(cex) = &report.verdict else {
+        return None;
+    };
+    let depth = cex.inputs.len();
+    if depth == 0 {
+        return None;
+    }
+    let mut model = BTreeMap::new();
+    for (t, row) in cex.inputs.iter().enumerate() {
+        for (n, v) in row {
+            model.insert(format!("{n}@{t}"), *v);
+        }
+    }
+    replay_hit(ts, set, depth, obligations, negate, &model)
+}
+
+/// Unbounded formal fault campaign under explicit IC3
+/// options (caps, predicates, solver policy).
+/// Correctness assertions must hold; detection assertions
+/// are firing conditions that must fire no later than any
+/// correctness violation. Covers are named as ignored.
+/// Refuses by name when the baseline violates correctness
+/// or fires detection at some cycle, when there is no
+/// correctness criterion, or when a criterion/assumption
+/// is liveness or an `expect`.
+pub fn check_fault_campaign_unbounded_with(
+    ts: &TransitionSystem,
+    correctness: &[NamedProp],
+    detection: &[NamedProp],
+    options: &FaultOptions,
+    ic3: &Ic3Options,
+) -> Result<UnboundedFaultReport, String> {
+    let criteria = split_blocks(correctness, detection)?;
+    if criteria.correctness.is_empty() {
+        return Err(
+            "fault: no correctness criterion (refused by name; give at least one assert statement in the correctness block)"
+                .into(),
+        );
+    }
+    let correctness_names: Vec<String> = criteria
+        .correctness
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .collect();
+    let mut detection_names: Vec<String> = criteria
+        .detection
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .collect();
+    if options.include_obligations {
+        detection_names.extend(
+            ts.obligation_classes()
+                .iter()
+                .map(|c| format!("obligation:{c}")),
+        );
+    }
+
+    // Baseline first: violated correctness or firing
+    // detection unfaulted makes attribution meaningless.
+    let (baseline_ts, baseline_corr, baseline_det) =
+        fault_monitor(ts, &criteria, options.include_obligations)?;
+    let mut baseline = UnboundedFaultBaseline::CleanProven;
+    let mut baseline_notes = Vec::new();
+    let corr_report = prove_safety_ic3_with(&baseline_ts, &baseline_corr, ic3)?;
+    baseline_notes.push(format!("baseline correctness: {}", corr_report.summary()));
+    match &corr_report.verdict {
+        Ic3Verdict::Counterexample(_) => {
+            let by = replay_ic3_hit(ts, &criteria.correctness, false, true, &corr_report)
+                .map(|(name, t)| format!("{name} at attempt {t}"))
+                .unwrap_or_else(|| "a correctness assertion".to_string());
+            return Err(format!(
+                "fault: baseline design already violates {by} (refused by name; fix the design or the assertion before injecting faults)"
+            ));
+        }
+        Ic3Verdict::Proven => {}
+        Ic3Verdict::Unknown(_) => baseline = UnboundedFaultBaseline::Unknown,
+    }
+    if !detection_names.is_empty() {
+        let det_report = prove_safety_ic3_with(&baseline_ts, &baseline_det, ic3)?;
+        baseline_notes.push(format!("baseline detection: {}", det_report.summary()));
+        match &det_report.verdict {
+            Ic3Verdict::Counterexample(_) => {
+                let by = replay_ic3_hit(
+                    ts,
+                    &criteria.detection,
+                    options.include_obligations,
+                    false,
+                    &det_report,
+                )
+                .map(|(name, t)| format!("{name} at attempt {t}"))
+                .unwrap_or_else(|| "a detection criterion".to_string());
+                return Err(format!(
+                    "fault: detection already fires unfaulted ({by}) (refused by name; a detector that fires without a fault cannot attribute detection)"
+                ));
+            }
+            Ic3Verdict::Proven => {}
+            Ic3Verdict::Unknown(_) => baseline = UnboundedFaultBaseline::Unknown,
+        }
+    }
+
+    let any_cycle = options.injection_cycles.is_empty();
+    let all = generate_all_mode(ts, options, any_cycle);
+    let generated = all.len();
+    let truncated = options.max_faults.is_some_and(|cap| generated > cap);
+    let faults: Vec<Fault> = match options.max_faults {
+        Some(cap) => all.into_iter().take(cap).collect(),
+        None => all,
+    };
+
+    // Assumptions compiled on golden, for the divergence
+    // product (bounded route: same side).
+    let product_assumptions: Result<Vec<_>, String> = criteria
+        .assumption_names
+        .iter()
+        .zip(criteria.assumptions.iter())
+        .map(|(name, a)| compile_attempt(ts, a, false, &format!("fault: assumption {name}")))
+        .collect();
+    let product_assumptions = product_assumptions?;
+
+    let mut legs = Vec::new();
+    for fault in &faults {
+        legs.push(discharge_fault_unbounded(
+            ts,
+            fault,
+            &criteria,
+            options,
+            ic3,
+            &product_assumptions,
+        )?);
+    }
+
+    Ok(UnboundedFaultReport {
+        name: ts.name.clone(),
+        baseline,
+        baseline_notes,
+        assumptions: criteria.assumption_names.clone(),
+        ignored_covers: criteria.ignored_covers.clone(),
+        correctness: correctness_names,
+        detection: detection_names,
+        excluded: fault_exclusions(ts),
+        generated,
+        truncated,
+        legs,
+    })
+}
+
+fn discharge_fault_unbounded(
+    golden: &TransitionSystem,
+    fault: &Fault,
+    criteria: &Criteria,
+    options: &FaultOptions,
+    ic3: &Ic3Options,
+    product_assumptions: &[crate::history_monitor::CompiledAttempt],
+) -> Result<UnboundedFaultLeg, String> {
+    let ts = &fault.ts;
+    let mut leg = UnboundedFaultLeg {
+        id: fault.id.clone(),
+        kind: fault.kind,
+        site: fault.site,
+        site_name: fault.site_name.clone(),
+        bit: fault.bit,
+        cycle: fault.cycle,
+        description: fault.description.clone(),
+        status: UnboundedFaultStatus::Unknown("not discharged".into()),
+        results: Vec::new(),
+        notes: Vec::new(),
+    };
+    let (monitored_ts, corr_bad, det_bad) =
+        match fault_monitor(ts, criteria, options.include_obligations) {
+            Ok(m) => m,
+            Err(e) => {
+                leg.status = UnboundedFaultStatus::Refused(e);
+                return Ok(leg);
+            }
+        };
+    // Silent corruption: correctness violated with no
+    // detection up to that cycle.
+    let silent_bad = Expr::and(vec![corr_bad.clone(), det_bad.clone().not()]);
+    let silent = prove_safety_ic3_with(&monitored_ts, &silent_bad, ic3)?;
+    leg.results.extend(ic3_results(&silent));
+    leg.notes.push(format!("silent: {}", silent.summary()));
+    match &silent.verdict {
+        Ic3Verdict::Counterexample(_) => {
+            let hit = replay_ic3_hit(ts, &criteria.correctness, false, true, &silent);
+            leg.status = UnboundedFaultStatus::SilentCorruption {
+                by: hit.as_ref().map(|(n, _)| n.clone()),
+                attempt: hit.map(|(_, t)| t),
+            };
+            return Ok(leg);
+        }
+        Ic3Verdict::Proven => {}
+        Ic3Verdict::Unknown(reason) => {
+            leg.status = UnboundedFaultStatus::Unknown(format!(
+                "silent-corruption discharge unknown: {reason}"
+            ));
+            return Ok(leg);
+        }
+    }
+    // No silent trace: can correctness be violated at all
+    // (then detection fired no later than the violation)?
+    let corr = prove_safety_ic3_with(&monitored_ts, &corr_bad, ic3)?;
+    leg.results.extend(ic3_results(&corr));
+    leg.notes.push(format!("correctness: {}", corr.summary()));
+    match &corr.verdict {
+        Ic3Verdict::Counterexample(_) => {
+            let hit = replay_ic3_hit(
+                ts,
+                &criteria.detection,
+                options.include_obligations,
+                false,
+                &corr,
+            );
+            leg.status = UnboundedFaultStatus::Detected {
+                by: hit.as_ref().map(|(n, _)| n.clone()),
+                attempt: hit.map(|(_, t)| t),
+            };
+            return Ok(leg);
+        }
+        Ic3Verdict::Proven => {}
+        Ic3Verdict::Unknown(reason) => {
+            leg.status =
+                UnboundedFaultStatus::Unknown(format!("correctness discharge unknown: {reason}"));
+            return Ok(leg);
+        }
+    }
+    // Correctness holds at every cycle: does detection
+    // fire (contained)?
+    let has_detection = !criteria.detection.is_empty()
+        || (options.include_obligations && !ts.obligations.is_empty());
+    if has_detection {
+        let det = prove_safety_ic3_with(&monitored_ts, &det_bad, ic3)?;
+        leg.results.extend(ic3_results(&det));
+        leg.notes.push(format!("detection: {}", det.summary()));
+        match &det.verdict {
+            Ic3Verdict::Counterexample(_) => {
+                let hit = replay_ic3_hit(
+                    ts,
+                    &criteria.detection,
+                    options.include_obligations,
+                    false,
+                    &det,
+                );
+                leg.status = UnboundedFaultStatus::Detected {
+                    by: hit.as_ref().map(|(n, _)| n.clone()),
+                    attempt: hit.map(|(_, t)| t),
+                };
+                return Ok(leg);
+            }
+            Ic3Verdict::Proven => {}
+            Ic3Verdict::Unknown(reason) => {
+                leg.status =
+                    UnboundedFaultStatus::Unknown(format!("detection discharge unknown: {reason}"));
+                return Ok(leg);
+            }
+        }
+    }
+    // Neither: masked or tolerated by divergence product.
+    if !options.classify_masked {
+        leg.status = UnboundedFaultStatus::Tolerated;
+        leg.notes
+            .push("masked classification off: divergence unclassified".into());
+        return Ok(leg);
+    }
+    match divergence_product(golden, ts, "fault_", product_assumptions, "fault") {
+        Err(e) => leg.status = UnboundedFaultStatus::Refused(e),
+        Ok(product) => {
+            let bad = Expr::bool_var(product.latches[0].clone());
+            let mut product_ic3 = ic3.clone();
+            product_ic3
+                .predicates
+                .extend(divergence_predicates(golden, ts, "fault_"));
+            let report = prove_safety_ic3_with(&product.ts, &bad, &product_ic3)?;
+            leg.results.extend(ic3_results(&report));
+            leg.notes.push(format!("divergence: {}", report.summary()));
+            leg.status = match &report.verdict {
+                Ic3Verdict::Counterexample(_) => UnboundedFaultStatus::Tolerated,
+                Ic3Verdict::Proven => UnboundedFaultStatus::Masked,
+                Ic3Verdict::Unknown(reason) => {
+                    UnboundedFaultStatus::Unknown(format!("divergence discharge unknown: {reason}"))
+                }
+            };
+        }
+    }
+    Ok(leg)
+}
+
+/// Unbounded formal fault campaign under the environment
+/// solver configuration, default options.
+pub fn check_fault_campaign_unbounded(
+    ts: &TransitionSystem,
+    correctness: &[NamedProp],
+    detection: &[NamedProp],
+) -> Result<UnboundedFaultReport, String> {
+    let mut ic3 = Ic3Options::default();
+    ic3.solver = SolverConfig::from_env()?;
+    check_fault_campaign_unbounded_with(ts, correctness, detection, &FaultOptions::default(), &ic3)
 }

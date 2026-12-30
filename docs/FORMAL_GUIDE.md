@@ -1205,6 +1205,30 @@ assert!(report.killed() > 0);
 println!("{}", report.summary());
 ```
 
+`check_mutation_score_unbounded(ts, props)` discharges
+the same classification over all lengths: assertion
+attempts become latched events of a history-monitor
+augmentation and IC3 proves the kill latch unreachable
+or refutes it with a replayed counterexample prefix;
+survivors split by an unbounded divergence product into
+survived (proven property weakness) and equivalent
+(proven no divergence at any cycle, out of the adjusted
+denominator). IC3 caps and solver Unknowns report
+unknown with the reason named, never survival. Liveness
+criteria refuse (ranking/Büchi discharge liveness), as
+do `expect` criteria (a cycle-0 attempt is finite; the
+bounded score discharges it exactly). The baseline must
+prove clean over all lengths for a non-provisional
+score. Signoff `add_mutation_unbounded` maps killed to
+Bounded, survived to Failed, and equivalent to a
+proven-equivalence exclusion.
+
+```rust
+let report = check_mutation_score_unbounded(&ts, &props)?;
+assert!(report.killed() > 0);
+println!("{}", report.summary());
+```
+
 Formal fault injection (`crate::fault`): fault-tolerance
 signoff, the runtime-fault dual of mutation score -- the
 design is correct and the fault is in the running
@@ -1247,6 +1271,34 @@ fault tolerance.
 ```rust
 let report = check_fault_campaign(&ts, &correctness, &detection, 4)?;
 assert!(report.silent() > 0);
+println!("{}", report.summary());
+```
+
+`check_fault_campaign_unbounded(ts, correctness,
+detection)` discharges the classification over all
+lengths by IC3 over the same history-monitor
+augmentation. Transient faults with no named injection
+cycles inject at any cycle (a nondeterministic selector
+chooses the single flip cycle, or never;
+`generate_faults_unbounded` exposes the fault set, ids
+suffixed `@any`); named injection cycles keep the
+fixed-cycle systems. Detection must fire no later than
+any correctness violation (same cycle counts): the
+bounded route also credits later detection within the
+depth, but over all lengths that is liveness, so a
+violation reached with no detection up to that cycle is
+silent-corruption here. Masked/tolerated require
+correctness proven at every cycle and detection proven
+never to fire, then split by unbounded divergence from
+golden. IC3 caps and solver Unknowns report unknown,
+never a classification; liveness and `expect` criteria
+refuse by name. Signoff `add_fault_unbounded` maps
+masked/tolerated/detected to Proven and silent to
+Failed.
+
+```rust
+let report = check_fault_campaign_unbounded(&ts, &correctness, &detection)?;
+assert!(report.masked() > 0);
 println!("{}", report.summary());
 ```
 

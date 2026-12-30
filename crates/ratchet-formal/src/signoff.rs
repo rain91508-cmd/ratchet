@@ -37,12 +37,14 @@ use crate::cert::{CertCheckReport, CertCheckStatus, ProofCertificate};
 use crate::closure::{ClosureReport, ClosureStatus};
 use crate::contract::ContractProof;
 use crate::coverage::CoverReport;
-use crate::fault::{FaultReport, FaultStatus};
+use crate::fault::{FaultReport, FaultStatus, UnboundedFaultReport, UnboundedFaultStatus};
 use crate::float::{FpReport, FpVerdict};
 use crate::ic3::{Ic3Report, Ic3Verdict};
 use crate::impact::ImpactSelection;
 use crate::info_flow::{InfoFlowReport, InfoFlowVerdict};
-use crate::mutation::{MutationReport, MutationStatus};
+use crate::mutation::{
+    MutationReport, MutationStatus, UnboundedMutationReport, UnboundedMutationStatus,
+};
 use crate::parametric::{ParametricReport, ParametricVerdict};
 use crate::proof_cache::ProofCacheStats;
 use crate::smt::SolverResult;
@@ -727,6 +729,111 @@ impl SignoffBundle {
         self
     }
 
+    /// One obligation per mutant, all lengths. Killed is
+    /// Bounded (a concrete kill witness; adequacy over the
+    /// mutant set is still the score, not a proof);
+    /// survived is Failed (proven property weakness);
+    /// equivalent over all lengths is an exclusion with
+    /// the proven-equivalence reason, out of the
+    /// denominator exactly as the score treats it.
+    /// Truncation by cap is an exclusion, never silent.
+    pub fn add_mutation_unbounded(&mut self, report: &UnboundedMutationReport) -> &mut Self {
+        for leg in &report.legs {
+            let name = format!("{}:{}", report.name, leg.id);
+            match &leg.status {
+                UnboundedMutationStatus::Equivalent => {
+                    self.add_exclusion(
+                        &name,
+                        &report.name,
+                        "mutant equivalent over all lengths (IC3-proven); excluded \
+                         from the adjusted mutation denominator",
+                    );
+                }
+                status => {
+                    let mapped = match status {
+                        UnboundedMutationStatus::Killed { .. } => SignoffObligationStatus::Bounded,
+                        UnboundedMutationStatus::Survived => SignoffObligationStatus::Failed,
+                        UnboundedMutationStatus::Unknown(_) => SignoffObligationStatus::Unknown,
+                        UnboundedMutationStatus::Refused(_) => SignoffObligationStatus::Refused,
+                        UnboundedMutationStatus::Equivalent => unreachable!(),
+                    };
+                    self.add_obligation(
+                        SignoffObligation::new(
+                            &name,
+                            "mutation-unbounded",
+                            mapped,
+                            &format!("{} ({})", leg.description, status.name()),
+                        )
+                        .with_legs(&leg.results),
+                    );
+                    self.add_report_assumptions(&report.name, &name, &report.assumptions);
+                }
+            }
+        }
+        if report.truncated {
+            self.add_exclusion(
+                &format!("{}:mutant-cap", report.name),
+                &report.name,
+                &format!(
+                    "mutant cap truncated the generated set ({} generated)",
+                    report.generated
+                ),
+            );
+        }
+        for cover in &report.ignored_covers {
+            self.add_exclusion(
+                &format!("{}:cover:{}", report.name, cover),
+                &report.name,
+                "cover statement is not a mutation kill criterion",
+            );
+        }
+        self
+    }
+
+    /// One obligation per fault, all lengths.
+    /// Masked/tolerated/detected are Proven (IC3
+    /// classification over every length, modulo the named
+    /// assumptions); silent corruption is Failed. Excluded
+    /// signals and cap truncation enter the ledger with
+    /// their reasons.
+    pub fn add_fault_unbounded(&mut self, report: &UnboundedFaultReport) -> &mut Self {
+        for leg in &report.legs {
+            let status = match &leg.status {
+                UnboundedFaultStatus::Masked
+                | UnboundedFaultStatus::Tolerated
+                | UnboundedFaultStatus::Detected { .. } => SignoffObligationStatus::Proven,
+                UnboundedFaultStatus::SilentCorruption { .. } => SignoffObligationStatus::Failed,
+                UnboundedFaultStatus::Unknown(_) => SignoffObligationStatus::Unknown,
+                UnboundedFaultStatus::Refused(_) => SignoffObligationStatus::Refused,
+            };
+            let name = format!("{}:{}", report.name, leg.id);
+            self.add_obligation(
+                SignoffObligation::new(
+                    &name,
+                    "fault-injection-unbounded",
+                    status,
+                    &format!("{} ({})", leg.description, leg.status.name()),
+                )
+                .with_legs(&leg.results),
+            );
+            self.add_report_assumptions(&report.name, &name, &report.assumptions);
+        }
+        for excluded in &report.excluded {
+            self.add_exclusion(&excluded.site_name, &report.name, &excluded.reason);
+        }
+        if report.truncated {
+            self.add_exclusion(
+                &format!("{}:fault-cap", report.name),
+                &report.name,
+                &format!(
+                    "fault cap truncated the generated set ({} generated)",
+                    report.generated
+                ),
+            );
+        }
+        self
+    }
+
     /// Functional coverage as one obligation: full hit
     /// with no illegal hits is Proven; partial is Failed;
     /// a disabled collector or an empty group is Unknown —
@@ -830,9 +937,7 @@ impl SignoffBundle {
         check: &CertCheckReport,
     ) -> &mut Self {
         let status = match check.status {
-            CertCheckStatus::Checked if cert.policy == "pair" => {
-                SignoffObligationStatus::Proven
-            }
+            CertCheckStatus::Checked if cert.policy == "pair" => SignoffObligationStatus::Proven,
             CertCheckStatus::Checked | CertCheckStatus::Unchecked => {
                 SignoffObligationStatus::Bounded
             }
