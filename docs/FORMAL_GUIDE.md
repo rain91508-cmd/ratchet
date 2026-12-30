@@ -318,8 +318,23 @@ are undecided in SMT and evaluator alike, never a
 pass or a fail; boolean and arithmetic positions,
 negation, implication, and sequence operands all
 compile through the three-valued decided pair.
-Monitor RTL refuses the enable by name (streaming
-history search); native SVA spells it natively
+Monitor RTL is exact streaming state, not a history
+search: each distinct enabled-past occurrence gets an
+enabled-sample shift register of depth `n` (the operand
+is sampled only on ticks where the enable is decided
+true; an undecided enable tick clears the register,
+matching the evaluator's scan), presented as a
+synthetic value+valid leaf pair and history-shifted
+like any leaf, so attempts at every offset see the
+value as of their own cycle; fewer than `n` enabled
+ticks, or an undecided sampled operand, is undecided
+through the three-valued pair, never a pass or fail
+(boolean and arithmetic positions, negation,
+implication, sequence operands, nested enabled-past,
+and `$past` inside operand/enable all included; an
+undecided enabled-past action argument reads the
+register's zero value, verdicts stay exact). Native
+SVA spells it natively
 (native `$past` returns `x` before `n` enabled ticks
 in a 4-state tool, and Verilator 5.055 rejects the
 enable argument, checked — native enable text is

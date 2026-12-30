@@ -11,7 +11,9 @@
 //! over pre-attempt unroll cycles; insufficient
 //! enabled ticks or an undecided enable in the scan
 //! is undecided, matching the evaluator); monitor
-//! RTL refuses by name (streaming history search).
+//! RTL is exact enabled-sample shift-register state
+//! (2026-12-29), Verilator-differential-verified
+//! against the evaluator below.
 //! Verilator 5.055
 //! rejects the enable argument (checked: "Unsupported:
 //! $past expr2 argument"), so native enable text is
@@ -26,8 +28,8 @@
 //! concrete differential over every a/en trace
 //! (boolean/arithmetic/negated/implication/sequence
 //! forms) + pair-required solver legs, monitor
-//! refusal, native Verilator exact cycles for
-//! depth/$sampled.
+//! Verilator exact cycles for the enable forms,
+//! native Verilator exact cycles for depth/$sampled.
 
 use ratchet_formal::prop::{NamedProp, Prop, PropExpr, PropKind};
 use ratchet_formal::smt::{check_both, Expr, Query, Sort};
@@ -632,7 +634,7 @@ fn named(name: &str, prop: Prop) -> NamedProp {
 }
 
 #[test]
-fn past_args_monitor_native_text_and_enable_refusal() {
+fn past_args_monitor_native_text_and_enable_state() {
     let binds = vec![binding("a", 1), binding("en", 1), binding("count", 8)];
     // Depth spells $past(x, 2) natively, past depth 2.
     let out = emit_native_sva(
@@ -652,18 +654,20 @@ fn past_args_monitor_native_text_and_enable_refusal() {
     .unwrap();
     assert_eq!(mon.past, 2);
     // Enable spells natively (external-tool text;
-    // Verilator rejects the enable argument, checked)
-    // and refuses the monitor by name.
+    // Verilator rejects the enable argument, checked);
+    // the monitor lowers it to enabled-sample
+    // shift-register state (no enable input port of
+    // its own: a/en stay census leaf inputs).
     let en_prop = Prop::past_enabled(leaf("a"), 1, leaf("en"));
     let out = emit_native_sva("chk", &named("p_en", en_prop.clone()), &binds)
         .unwrap();
     assert!(out.property.contains("$past("), "{}", out.property);
     assert!(out.property.contains(", 1,"), "{}", out.property);
     assert!(out.property.contains("leaf_en"), "{}", out.property);
-    let e = emit_monitor("mon", &named("p_en", en_prop), &binds)
-        .err()
-        .unwrap();
-    assert!(e.contains("gating expression"), "{e}");
+    let mon = emit_monitor("mon", &named("p_en", en_prop), &binds).unwrap();
+    assert!(mon.sv.contains("pe0_s1"), "{}", mon.sv);
+    assert!(mon.sv.contains("pe0_ok"), "{}", mon.sv);
+    assert!(!mon.sv.contains("in___pe"), "{}", mon.sv);
     // Arithmetic enable likewise.
     let arith_en = Prop::ArithCmp {
         lhs: PropExpr::PastEnabled(
@@ -677,10 +681,9 @@ fn past_args_monitor_native_text_and_enable_refusal() {
     let out = emit_native_sva("chk", &named("p_aen", arith_en.clone()), &binds)
         .unwrap();
     assert!(out.property.contains("$past(leaf_count, 1,"), "{}", out.property);
-    let e = emit_monitor("mon", &named("p_aen", arith_en), &binds)
-        .err()
-        .unwrap();
-    assert!(e.contains("gating expression"), "{e}");
+    let mon = emit_monitor("mon", &named("p_aen", arith_en), &binds).unwrap();
+    assert!(mon.sv.contains("pe0_s1"), "{}", mon.sv);
+    assert!(mon.sv.contains("logic [7:0] pe0_s1"), "{}", mon.sv);
     println!("past args monitor/native text as expected");
 }
 
@@ -880,4 +883,183 @@ fn past_args_monitor_native_differential() {
             pasts[i], mon_bad[i], sva_fail[i]
         );
     }
+}
+
+/// Monitor RTL enabled-past vs evaluator under
+/// Verilator, exact bad/hit cycles: boolean n=1/n=2,
+/// negation, implication, arithmetic, delay and goto
+/// sequence operands, nested enabled-past, $past
+/// inside operand and inside enable (undecided scan
+/// clears the register). Native SVA cannot oracle
+/// the enable (Verilator rejects it, checked), so the
+/// concrete evaluator is the oracle: decided true =>
+/// hit only, decided false => bad only, undecided =>
+/// neither, at every deciding cycle at/after
+/// window+past.
+#[test]
+fn past_enable_monitor_differential() {
+    let rows: Vec<[u128; 3]> = vec![
+        [1, 1, 10], [0, 0, 20], [1, 0, 30], [0, 1, 40],
+        [1, 0, 50], [0, 1, 60], [0, 0, 70], [1, 0, 80],
+        [0, 1, 90], [1, 0, 100], [0, 1, 0], [1, 1, 0],
+        [0, 0, 0], [1, 0, 0],
+    ];
+    let pe = |n: u32| Prop::past_enabled(leaf("a"), n, leaf("en"));
+    let cases: Vec<(&str, Prop)> = vec![
+        ("pe1", pe(1)),
+        ("pe2", pe(2)),
+        ("pe_not", Prop::Not(Box::new(pe(1)))),
+        (
+            "pe_impl",
+            Prop::Implies(Box::new(leaf("en")), Box::new(pe(1))),
+        ),
+        (
+            "pe_arith",
+            Prop::ArithCmp {
+                lhs: PropExpr::PastEnabled(
+                    Box::new(PropExpr::Leaf("count".into())),
+                    1,
+                    Box::new(leaf("en")),
+                ),
+                op: "==",
+                rhs: PropExpr::Const(30),
+            },
+        ),
+        ("pe_delay", Prop::Delay(2, Box::new(pe(1)))),
+        ("pe_goto", Prop::Goto(Box::new(pe(1)), 2, 4)),
+        (
+            "pe_nested",
+            Prop::past_enabled(pe(1), 1, leaf("en")),
+        ),
+        (
+            "pe_operand_past",
+            Prop::past_enabled(Prop::past_n(leaf("a"), 1), 1, leaf("en")),
+        ),
+        (
+            "pe_enable_past",
+            Prop::past_enabled(leaf("a"), 1, Prop::past_n(leaf("en"), 1)),
+        ),
+        (
+            "pe_triggered",
+            Prop::Triggered(Box::new(Prop::Concat(
+                Box::new(pe(1)),
+                1,
+                Some(1),
+                Box::new(leaf("a")),
+            ))),
+        ),
+    ];
+    let binds = vec![binding("a", 1), binding("en", 1), binding("count", 8)];
+    let cycles = rows.len() + 6;
+    let mut design = String::new();
+    let mut tb = String::new();
+    tb.push_str("`timescale 1ns/1ps\nmodule tb;\n    logic clk = 0;\n    logic rst = 1;\n    logic en = 0, a = 0;\n    logic [7:0] count = 0;\n");
+    let mut meta = Vec::new();
+    for (i, (name, prop)) in cases.iter().enumerate() {
+        let mon = emit_monitor(&format!("pemon{i}"), &named(name, prop.clone()), &binds)
+            .unwrap_or_else(|e| panic!("case {name}: {e}"));
+        meta.push((mon.window as usize, mon.past as usize));
+        design.push_str(&mon.sv);
+        tb.push_str(&format!("    logic bad{i}, hit{i}, valid{i};\n"));
+        let mut leaves = BTreeSet::new();
+        prop.leaves(&mut leaves);
+        let conns: Vec<String> =
+            leaves.iter().map(|l| format!(".in_{l}({l})")).collect();
+        tb.push_str(&format!(
+            "    pemon{i} u{i} (.clk(clk), .rst(rst), {}, .bad(bad{i}), .hit(hit{i}), .attempt_valid(valid{i}));\n",
+            conns.join(", ")
+        ));
+    }
+    tb.push_str("    initial begin\n        #2 clk = 1; #5 clk = 0; rst = 0;\n");
+    for cyc in 0..cycles {
+        let row = rows.get(cyc).copied().unwrap_or([0, 0, 0]);
+        tb.push_str(&format!(
+            "        en = {}; a = {}; count = {};\n",
+            row[0], row[1], row[2]
+        ));
+        for i in 0..cases.len() {
+            tb.push_str(&format!(
+                "        #0 $display(\"PEMON {i} {cyc} bad=%0d hit=%0d valid=%0d\", bad{i}, hit{i}, valid{i});\n"
+            ));
+        }
+        tb.push_str("        #4; #1 clk = 1; #5 clk = 0;\n");
+    }
+    tb.push_str("        $finish;\n    end\nendmodule\n");
+    let Some(verilator) = tool_gate(
+        "past_enable_monitor_differential",
+        "RATCHET_FORMAL_VERILATOR",
+        "verilator",
+    ) else {
+        return;
+    };
+    let dir = temp_dir("pe-diff");
+    std::fs::write(dir.join("design.sv"), &design).unwrap();
+    std::fs::write(dir.join("tb.sv"), &tb).unwrap();
+    let build = run_tool(
+        &verilator,
+        &[
+            "--binary", "-Wno-fatal", "-j", "2",
+            "--top-module", "tb", "-Mdir", "obj", "design.sv", "tb.sv",
+        ],
+        &dir,
+        Duration::from_secs(300),
+    );
+    assert!(build.success, "verilator build failed:\n{}\n{}", build.stdout, build.stderr);
+    let run = run_tool(&dir.join("obj/Vtb"), &[], &dir, Duration::from_secs(60));
+    assert!(run.success, "verilator run failed:\n{}\n{}", run.stdout, run.stderr);
+    let padded: Vec<BTreeMap<String, u128>> = (0..cycles + 8)
+        .map(|cyc| {
+            let row = rows.get(cyc).copied().unwrap_or([0, 0, 0]);
+            BTreeMap::from([
+                ("en".to_string(), row[0]),
+                ("a".to_string(), row[1]),
+                ("count".to_string(), row[2]),
+            ])
+        })
+        .collect();
+    let mut checked = 0usize;
+    let mut bad_cycles: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); cases.len()];
+    for line in run.stdout.lines() {
+        let Some(rest) = line.strip_prefix("PEMON ") else { continue };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let i: usize = parts[0].parse().unwrap();
+        let cyc: usize = parts[1].parse().unwrap();
+        let get = |k: &str| {
+            parts.iter().find_map(|p| p.strip_prefix(k)).map(|v| v == "1").unwrap_or(false)
+        };
+        let (window, past) = meta[i];
+        if cyc < window + past {
+            continue;
+        }
+        let attempt = cyc - window;
+        let verdict = cases[i].1.eval(&padded, attempt);
+        assert!(get("valid="), "case {} cyc {cyc} attempt_valid low", cases[i].0);
+        assert_eq!(
+            (get("bad="), get("hit=")),
+            match verdict {
+                Some(true) => (false, true),
+                Some(false) => (true, false),
+                None => (false, false),
+            },
+            "case {} attempt {attempt} deciding cyc {cyc} evaluator {verdict:?}",
+            cases[i].0
+        );
+        if get("bad=") {
+            bad_cycles[i].insert(attempt);
+        }
+        checked += 1;
+    }
+    assert!(checked > 100, "checked {checked}");
+    // Mutation control: pe1 bad attempts are exactly the
+    // evaluator's false attempts; enable-ignored $past(a,1)
+    // and current-tick-counted forms differ on this trace.
+    let pe1_false: BTreeSet<usize> = (0..cycles)
+        .filter(|&t| cases[0].1.eval(&padded, t) == Some(false))
+        .collect();
+    assert_eq!(bad_cycles[0], pe1_false);
+    let ignored_false: BTreeSet<usize> = (0..cycles)
+        .filter(|&t| Prop::past_n(leaf("a"), 1).eval(&padded, t) == Some(false))
+        .collect();
+    assert_ne!(bad_cycles[0], ignored_false);
+    println!("past enable monitor differential exact x{checked}");
 }

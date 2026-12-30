@@ -330,8 +330,9 @@ pub enum PropExpr {
     /// search ranges over the unroll's cycles before
     /// the attempt, and fewer than n enabled ticks (or
     /// an undecided enable in the scan) is undecided,
-    /// matching the evaluator. Monitor RTL refuses by
-    /// name; native SVA spells it natively.
+    /// matching the evaluator. Monitor RTL is exact
+    /// enabled-sample shift-register state; native SVA
+    /// spells it natively.
     PastEnabled(Box<PropExpr>, u32, Box<Prop>),
     /// Concatenation `{a, b, ..}` (replication
     /// `{n{a}}` expands to n copies at parse): operand
@@ -1427,8 +1428,9 @@ pub enum Prop {
     /// SMT compilation over a finite unroll is exact
     /// (search over pre-attempt unroll cycles;
     /// insufficient enabled ticks is undecided);
-    /// monitor RTL refuses by name, native SVA spells
-    /// it natively.
+    /// monitor RTL is exact enabled-sample
+    /// shift-register state, native SVA spells it
+    /// natively.
     PastEnabled(Box<Prop>, u32, Box<Prop>),
     /// Sampled-value system function over an expression:
     /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`,
