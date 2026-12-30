@@ -72,9 +72,8 @@
 //! (`ratchet.code-coverage/1`), and UCIS 1.0 XML
 //! code-coverage sections (statement/branch/toggle/FSM/
 //! assertion) next to the functional subset in
-//! `coverage.rs`. Boundary: UCIS output is not validated
-//! against `ucis.xsd` (no schema or consumer on the build
-//! host), same as the functional export. Spec-application,
+//! `coverage.rs`. Both UCIS exports validate against
+//! the vendored UCIS 1.0 schema (`crate::ucis`). Spec-application,
 //! datatype, and quantified expressions in design or
 //! obligation positions refuse by name at census time --
 //! they have no concrete evaluation to instrument.
@@ -556,125 +555,318 @@ impl CodeCoverageReport {
         out
     }
 
-    /// UCIS 1.0 XML code-coverage sections: one
-    /// `instanceCoverages` holding `statementCoverage`,
-    /// `branchCoverage`, `conditionCoverage`,
-    /// `toggleCoverage`, `fsmCoverage`, and
-    /// `assertionCoverage`, every census point with its
-    /// count including zeros. Ratchet-only data (stable
-    /// point id, samples, enabled, exclusions) rides
-    /// `userAttr`. Boundary: not validated against
-    /// `ucis.xsd`, same as the functional export.
+    /// UCIS 1.0 XML code-coverage sections, in schema
+    /// order inside one `instanceCoverages` (with its
+    /// required `id`): `toggleCoverage` (one
+    /// `toggleObject` per signal, `toggleBit` per bit,
+    /// `toggle` per direction), `blockCoverage`
+    /// (`statement` per statement point), `conditionCoverage`
+    /// (`expr` per condition / MC/DC independence point,
+    /// distinguished by `ratchet_id`), `branchCoverage`
+    /// (one `statement` per `ite` site, `branch` per
+    /// arm), `fsmCoverage` (one `fsm` per variable,
+    /// `state` / `stateTransition`), and
+    /// `assertionCoverage` (one `assertion` per
+    /// obligation class with `passBin`/`failBin`). Every
+    /// census point carries its count including zeros;
+    /// spanned points put file/line in the schema `id`
+    /// element and the full span in `ratchet_span`.
+    /// Ratchet-only data (stable point id, samples,
+    /// enabled, exclusions) rides `userAttr`. The
+    /// document validates against the vendored UCIS 1.0
+    /// schema (`crate::ucis::validate_ucis_xml`); debug
+    /// builds assert that on every export.
     pub fn to_ucis_xml(&self) -> String {
-        let mut out = String::new();
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str("<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n");
-        out.push_str("  <sourceFiles>\n");
-        if self.source_names.is_empty() {
-            out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
+        let written = crate::ucis::ucis_now();
+        let files: Vec<(u64, &str)> = if self.source_names.is_empty() {
+            vec![(1, "ratchet-formal")]
         } else {
-            for (i, name) in self.source_names.iter().enumerate() {
-                out.push_str(&format!(
-                    "    <sourceFile id=\"{}\" fileName=\"{}\"/>\n",
-                    i + 1,
-                    xml_attr(name)
-                ));
-            }
-        }
-        out.push_str("  </sourceFiles>\n");
-        out.push_str("  <historyNodes>\n");
-        out.push_str("    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n");
-        out.push_str("  </historyNodes>\n");
+            self.source_names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as u64 + 1, n.as_str()))
+                .collect()
+        };
+        let mut out = crate::ucis::ucis_prolog(&files, &written);
         out.push_str(&format!(
             "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
             xml_attr(&self.design)
         ));
-        let sections: [(CodeCoverageKind, &str, &str); 9] = [
-            (
-                CodeCoverageKind::Statement,
-                "statementCoverage",
-                "statement",
-            ),
-            (CodeCoverageKind::Branch, "branchCoverage", "branchBin"),
-            (
-                CodeCoverageKind::Condition,
-                "conditionCoverage",
-                "conditionBin",
-            ),
-            // MC/DC independence rides conditionCoverage;
-            // the ratchet_id distinguishes it from operand
-            // outcome bins.
-            (CodeCoverageKind::McDc, "conditionCoverage", "conditionBin"),
-            // Masking MC/DC rides conditionCoverage too;
-            // the ratchet_id distinguishes it.
-            (
-                CodeCoverageKind::McDcMasking,
-                "conditionCoverage",
-                "conditionBin",
-            ),
-            (CodeCoverageKind::Toggle, "toggleCoverage", "toggleBin"),
-            (CodeCoverageKind::FsmState, "fsmCoverage", "fsmState"),
-            (
-                CodeCoverageKind::FsmTransition,
-                "fsmCoverage",
-                "fsmTransition",
-            ),
-            (
-                CodeCoverageKind::Assertion,
-                "assertionCoverage",
-                "assertionBin",
-            ),
-        ];
-        // fsm-state and fsm-transition share one section.
-        let mut fsm_open = false;
-        for (kind, section, elem) in sections {
-            let pts: Vec<&CodeCoveragePoint> =
-                self.points.iter().filter(|p| p.kind == kind).collect();
-            if pts.is_empty() {
-                continue;
+        out.push_str("    <id file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
+        let pts = |kind: CodeCoverageKind| -> Vec<&CodeCoveragePoint> {
+            self.points.iter().filter(|p| p.kind == kind).collect()
+        };
+        // Schema STATEMENT_ID for a point: its span when
+        // attributed, else the placeholder source.
+        let id_xml = |indent: &str, p: &CodeCoveragePoint| -> String {
+            match p.span {
+                Some(span) => format!(
+                    "{indent}<id file=\"{}\" line=\"{}\" inlineCount=\"1\"/>\n",
+                    span.source + 1,
+                    span.start_line.max(1)
+                ),
+                None => format!("{indent}<id file=\"1\" line=\"1\" inlineCount=\"1\"/>\n"),
             }
-            if kind == CodeCoverageKind::FsmTransition && fsm_open {
-                // continue inside the open fsmCoverage
-            } else {
-                if fsm_open {
-                    out.push_str("    </fsmCoverage>\n");
-                    fsm_open = false;
-                }
-                out.push_str(&format!("    <{section}>\n"));
-                if kind == CodeCoverageKind::FsmState {
-                    fsm_open = true;
+        };
+        // A BIN element: contents count plus the stable
+        // id / span userAttrs.
+        let bin_xml = |out: &mut String, indent: &str, elem: &str, p: &CodeCoveragePoint| {
+            out.push_str(&format!("{indent}<{elem}>\n"));
+            out.push_str(&format!(
+                "{indent}  <contents coverageCount=\"{}\"/>\n",
+                p.count
+            ));
+            xml_user_attr(out, &format!("{indent}  "), "ratchet_id", &p.id);
+            if let Some(span) = p.span {
+                xml_user_attr(
+                    out,
+                    &format!("{indent}  "),
+                    "ratchet_span",
+                    &span.render(&self.source_name(span.source)),
+                );
+            }
+            out.push_str(&format!("{indent}</{elem}>\n"));
+        };
+        // Group points by a key, first-seen order.
+        fn group<'a>(
+            points: Vec<&'a CodeCoveragePoint>,
+            key: impl Fn(&CodeCoveragePoint) -> String,
+        ) -> Vec<(String, Vec<&'a CodeCoveragePoint>)> {
+            let mut groups: Vec<(String, Vec<&CodeCoveragePoint>)> = Vec::new();
+            for p in points {
+                let k = key(p);
+                match groups.iter_mut().find(|(g, _)| *g == k) {
+                    Some((_, v)) => v.push(p),
+                    None => groups.push((k, vec![p])),
                 }
             }
-            for (key, p) in pts.iter().enumerate() {
+            groups
+        }
+
+        // Toggle: "state:mode[0] 0->1" grouped by signal.
+        let toggles = pts(CodeCoverageKind::Toggle);
+        if !toggles.is_empty() {
+            out.push_str("    <toggleCoverage>\n");
+            let signal = |p: &CodeCoveragePoint| {
+                let lhs = p.name.rsplit_once(' ').map(|(l, _)| l).unwrap_or(&p.name);
+                lhs.split_once('[')
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| lhs.to_string())
+            };
+            for (sig, points) in group(toggles, signal) {
                 out.push_str(&format!(
-                    "      <{elem} name=\"{}\" key=\"{key}\">\n",
+                    "      <toggleObject name=\"{0}\" key=\"{0}\">\n",
+                    xml_attr(&sig)
+                ));
+                out.push_str(&id_xml("        ", points[0]));
+                let bit = |p: &CodeCoveragePoint| {
+                    p.name
+                        .rsplit_once(' ')
+                        .map(|(l, _)| l.to_string())
+                        .unwrap_or_else(|| p.name.clone())
+                };
+                for (bit_name, bit_points) in group(points, bit) {
+                    out.push_str(&format!(
+                        "        <toggleBit name=\"{0}\" key=\"{0}\">\n",
+                        xml_attr(&bit_name)
+                    ));
+                    for p in bit_points {
+                        let dir = p.name.rsplit_once(' ').map(|(_, d)| d).unwrap_or("");
+                        let (from, to) = dir.split_once("->").unwrap_or(("0", "1"));
+                        out.push_str(&format!(
+                            "          <toggle from=\"{}\" to=\"{}\">\n",
+                            xml_attr(from),
+                            xml_attr(to)
+                        ));
+                        bin_xml(&mut out, "            ", "bin", p);
+                        out.push_str("          </toggle>\n");
+                    }
+                    out.push_str("        </toggleBit>\n");
+                }
+                out.push_str("      </toggleObject>\n");
+            }
+            out.push_str("    </toggleCoverage>\n");
+        }
+
+        // Statement: blockCoverage > statement.
+        let statements = pts(CodeCoverageKind::Statement);
+        if !statements.is_empty() {
+            out.push_str("    <blockCoverage>\n");
+            for p in statements {
+                out.push_str("      <statement>\n");
+                out.push_str(&id_xml("        ", p));
+                bin_xml(&mut out, "        ", "bin", p);
+                xml_user_attr(&mut out, "        ", "ratchet_name", &p.name);
+                out.push_str("      </statement>\n");
+            }
+            out.push_str("    </blockCoverage>\n");
+        }
+
+        // Condition + MC/DC (unique-cause and masking):
+        // conditionCoverage > expr, one per point.
+        let conditions: Vec<&CodeCoveragePoint> = self
+            .points
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    CodeCoverageKind::Condition
+                        | CodeCoverageKind::McDc
+                        | CodeCoverageKind::McDcMasking
+                )
+            })
+            .collect();
+        if !conditions.is_empty() {
+            out.push_str("    <conditionCoverage>\n");
+            for (i, p) in conditions.iter().enumerate() {
+                out.push_str(&format!(
+                    "      <expr name=\"{}\" key=\"{}\" exprString=\"{}\" \
+                     index=\"{i}\" width=\"1\">\n",
+                    xml_attr(&p.name),
+                    xml_attr(&p.id),
                     xml_attr(&p.name)
                 ));
+                out.push_str(&id_xml("        ", p));
                 out.push_str(&format!(
-                    "        <contents coverageCount=\"{}\"/>\n",
-                    p.count
+                    "        <subExpr>{}</subExpr>\n",
+                    xml_attr(&p.name)
                 ));
-                xml_user_attr(&mut out, "        ", "ratchet_id", &p.id);
-                if let Some(span) = p.span {
-                    xml_user_attr(
-                        &mut out,
-                        "        ",
-                        "ratchet_span",
-                        &span.render(&self.source_name(span.source)),
-                    );
-                }
-                out.push_str(&format!("      </{elem}>\n"));
+                bin_xml(&mut out, "        ", "bin", p);
+                out.push_str("      </expr>\n");
             }
-            if kind != CodeCoverageKind::FsmState {
-                out.push_str(&format!("    </{section}>\n"));
-                if kind == CodeCoverageKind::FsmTransition {
-                    fsm_open = false;
-                }
-            }
+            out.push_str("    </conditionCoverage>\n");
         }
-        if fsm_open {
+
+        // Branch: one statement per ite site, branch per arm.
+        let branches = pts(CodeCoverageKind::Branch);
+        if !branches.is_empty() {
+            out.push_str("    <branchCoverage>\n");
+            let site = |p: &CodeCoveragePoint| {
+                p.name
+                    .split_once(" ite@")
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| p.name.clone())
+            };
+            for (site_name, points) in group(branches, site) {
+                out.push_str(&format!(
+                    "      <statement statementType=\"ite\" branchExpr=\"{}\">\n",
+                    xml_attr(&site_name)
+                ));
+                out.push_str(&id_xml("        ", points[0]));
+                for p in points {
+                    out.push_str("        <branch>\n");
+                    out.push_str(&id_xml("          ", p));
+                    bin_xml(&mut out, "          ", "branchBin", p);
+                    xml_user_attr(&mut out, "          ", "ratchet_name", &p.name);
+                    out.push_str("        </branch>\n");
+                }
+                out.push_str("      </statement>\n");
+            }
+            out.push_str("    </branchCoverage>\n");
+        }
+
+        // FSM: one fsm per variable; states then transitions.
+        let fsm_states = pts(CodeCoverageKind::FsmState);
+        let fsm_trans = pts(CodeCoverageKind::FsmTransition);
+        if !fsm_states.is_empty() || !fsm_trans.is_empty() {
+            out.push_str("    <fsmCoverage>\n");
+            let state_var = |p: &CodeCoveragePoint| {
+                p.name
+                    .split_once('=')
+                    .map(|(v, _)| v.to_string())
+                    .unwrap_or_else(|| p.name.clone())
+            };
+            let trans_var = |p: &CodeCoveragePoint| {
+                p.name
+                    .split_once(' ')
+                    .map(|(v, _)| v.to_string())
+                    .unwrap_or_else(|| p.name.clone())
+            };
+            let mut vars: Vec<String> = Vec::new();
+            for p in fsm_states.iter().chain(fsm_trans.iter()) {
+                let v = if p.kind == CodeCoverageKind::FsmState {
+                    state_var(p)
+                } else {
+                    trans_var(p)
+                };
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            for var in vars {
+                out.push_str(&format!(
+                    "      <fsm name=\"{}\">\n",
+                    xml_attr(&var)
+                ));
+                for p in fsm_states.iter().filter(|p| state_var(p) == var) {
+                    let value = p.name.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    out.push_str(&format!(
+                        "        <state stateName=\"{}\" stateValue=\"{}\">\n",
+                        xml_attr(&p.name),
+                        xml_attr(value)
+                    ));
+                    bin_xml(&mut out, "          ", "stateBin", p);
+                    out.push_str("        </state>\n");
+                }
+                for p in fsm_trans.iter().filter(|p| trans_var(p) == var) {
+                    let dir = p.name.split_once(' ').map(|(_, d)| d).unwrap_or("");
+                    let (from, to) = dir.split_once("->").unwrap_or(("0", "0"));
+                    out.push_str("        <stateTransition>\n");
+                    out.push_str(&format!(
+                        "          <state>{}</state>\n",
+                        xml_attr(from)
+                    ));
+                    out.push_str(&format!("          <state>{}</state>\n", xml_attr(to)));
+                    bin_xml(&mut out, "          ", "transitionBin", p);
+                    out.push_str("        </stateTransition>\n");
+                }
+                out.push_str("      </fsm>\n");
+            }
             out.push_str("    </fsmCoverage>\n");
         }
+
+        // Assertion: one assertion per obligation class.
+        let assertions = pts(CodeCoverageKind::Assertion);
+        if !assertions.is_empty() {
+            out.push_str("    <assertionCoverage>\n");
+            let class = |p: &CodeCoveragePoint| {
+                p.name
+                    .rsplit_once(' ')
+                    .map(|(c, _)| c.to_string())
+                    .unwrap_or_else(|| p.name.clone())
+            };
+            for (class_name, points) in group(assertions, class) {
+                out.push_str(&format!(
+                    "      <assertion name=\"{}\" assertionKind=\"obligation\">\n",
+                    xml_attr(&class_name)
+                ));
+                for p in points
+                    .iter()
+                    .filter(|p| {
+                        !matches!(
+                            p.name.rsplit_once(' ').map(|(_, s)| s),
+                            Some("pass") | Some("fail")
+                        )
+                    })
+                {
+                    bin_xml(&mut out, "        ", "coverBin", p);
+                }
+                // Schema order: cover, pass, fail, ... --
+                // emit pass before fail regardless of census
+                // order.
+                for (suffix, elem) in [("pass", "passBin"), ("fail", "failBin")] {
+                    for p in points
+                        .iter()
+                        .filter(|p| p.name.rsplit_once(' ').map(|(_, s)| s) == Some(suffix))
+                    {
+                        bin_xml(&mut out, "        ", elem, p);
+                    }
+                }
+                out.push_str("      </assertion>\n");
+            }
+            out.push_str("    </assertionCoverage>\n");
+        }
+
         xml_user_attr(
             &mut out,
             "    ",
@@ -692,8 +884,14 @@ impl CodeCoverageReport {
         }
         out.push_str("  </instanceCoverages>\n");
         out.push_str("</UCIS>\n");
+        debug_assert!(
+            crate::ucis::validate_ucis_xml(&out).is_ok(),
+            "code-coverage UCIS export must validate against the vendored schema: {:?}",
+            crate::ucis::validate_ucis_xml(&out)
+        );
         out
     }
+
 }
 
 /// Merge runs over the identical census: counts and samples

@@ -290,7 +290,8 @@ fn guide_crg_and_coverage_examples() {
     let _ = std::fs::remove_file(&path);
     // UCIS 1.0 XML interchange export (guide text).
     let ucis = g.export_ucis_xml();
-    assert!(ucis.contains("<UCIS ucisVersion=\"1.0\""));
+    assert!(ucis.contains("<UCIS xmlns=\"UCIS\" ucisVersion=\"1.0\""));
+    ratchet_formal::validate_ucis_xml(&ucis).expect("ucis validates");
     assert!(ucis.contains("<cgInstance name=\"bypass_cg\""));
     assert!(ucis.contains("coverageCount=\"1\""));
     let xpath = std::env::temp_dir().join(format!(
@@ -298,7 +299,8 @@ fn guide_crg_and_coverage_examples() {
         std::process::id()
     ));
     g.export_ucis_xml_to(&xpath).expect("export ucis");
-    assert_eq!(std::fs::read_to_string(&xpath).expect("read xml"), ucis);
+    let from_file = std::fs::read_to_string(&xpath).expect("read xml");
+    ratchet_formal::validate_ucis_xml(&from_file).expect("file ucis validates");
     let _ = std::fs::remove_file(&xpath);
     // Consolidating the same run twice doubles counts.
     let merged =

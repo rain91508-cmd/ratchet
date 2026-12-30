@@ -2067,26 +2067,43 @@ lo/hi as decimal strings so u128 bounds stay exact), and
 `g.export_ucis_xml()` / `report.to_ucis_xml()` emit the
 same report as UCIS 1.0 XML interchange (Accellera Unified
 Coverage Interoperability Standard), functional-coverage
-subset: one `instanceCoverages` / `covergroupCoverage`
-with a single `cgInstance` (type data,
+subset: namespace-qualified root (`xmlns="UCIS"`, with the
+schema-required `writtenTime`), one `sourceFiles` element
+per source file and one `historyNodes` element (the schema
+types are the singular records, repeated — no wrappers),
+one `instanceCoverages` (with its required `id`) /
+`covergroupCoverage` with a single `cgInstance` (type data,
 `per_instance="false"` — no design hierarchy or
-per-instance covergroups), coverpoints with every bin
-(`type="bins"`/`"ignore"`/`"illegal"`, exact decimal
-`range from/to`, `contents coverageCount` incl. zeros,
-`auto_bin_max="0"` so consumers do not auto-bin; the
-sampled leaf rides the coverpoint `options comment`),
-crosses with `crossExpr` per point and one `crossBin`
-per regular combination (bin indices into each point's
-regular bins) plus ignore/illegal combinations (indices
--1, count 0), and weights as `options weight`.
-Ratchet-only data with no UCIS home (stable hierarchical
-id, enabled, samples, illegal_hits) rides `userAttr`;
-`g.export_ucis_xml_to(path)` writes it to a file.
-Boundary: not validated against `ucis.xsd` (no schema or
-UCIS consumer on the build host); element/attribute
-shapes follow the UCIS 1.0 XML schema chapter.
-Code-coverage sections are emitted separately by the
-code-coverage collector below.
+per-instance covergroups; a group with no coverpoints
+emits no `cgInstance`, whose schema type requires one),
+coverpoints (regular, then temporal — the schema orders
+every coverpoint before every cross) with every bin
+(`alias` is the bin name — the schema allows no `name`/`key`
+on a bin — `type="bins"`/`"ignore"`/`"illegal"`, exact
+decimal `range from/to`, `contents coverageCount` incl.
+zeros, `auto_bin_max="0"` so consumers do not auto-bin; the
+sampled leaf rides `exprString`), crosses with `crossExpr`
+per point and one `crossBin` per regular combination (bin
+indices into each point's regular bins) plus ignore/illegal
+combinations (indices -1, count 0), and weights as
+`options weight`. Ratchet-only data with no UCIS home
+(stable hierarchical id, enabled, samples, illegal_hits)
+rides `userAttr`; `g.export_ucis_xml_to(path)` writes it
+to a file.
+
+Both UCIS exports validate against the UCIS 1.0 schema.
+Accellera prints the schema in section 9.14 of the
+standard but publishes no schema file; the vendored
+`crates/ratchet-formal/src/ucis-1.0.xsd` (Apache-2.0,
+notices in its header) is the machine-readable copy of
+that schema, and `validate_ucis_xml(&xml)` parses it and
+validates a document against it — namespace, required
+attributes, content-model order/occurrence, and simple
+types (including the `userAttr` type enumeration and
+`xs:dateTime`) — refusing violations by name. It
+implements the XSD subset the UCIS schema uses, not
+general XSD. Code-coverage sections are emitted
+separately by the code-coverage collector below.
 
 Multiple runs of the same covergroup consolidate into one
 full test-run report: samples/illegal_hits and every
@@ -2121,6 +2138,7 @@ g.set_enabled(true);           // resume, counts preserved
 let json = g.export_json();    // ratchet.coverage/1
 g.export_json_to("coverage.json")?;
 let ucis = g.export_ucis_xml(); // UCIS 1.0 XML interchange
+ratchet_formal::validate_ucis_xml(&ucis)?; // vendored schema
 g.export_ucis_xml_to("coverage.xml")?;
 ```
 
@@ -2255,12 +2273,20 @@ returns next state/outputs exactly as `eval_tick`;
 missing or out-of-range values refuse by name. Runs over
 the identical census consolidate with
 `merge_code_coverage_reports` (mismatch refuses by name).
-UCIS export emits `statementCoverage` / `branchCoverage` /
-`conditionCoverage` (operand outcomes and MC/DC
-independence, distinguished by `ratchet_id`) /
-`toggleCoverage` / `fsmCoverage` / `assertionCoverage`
-with every point count including zeros; same
-not-XSD-validated boundary as above.
+UCIS export emits the schema sections in schema order:
+`toggleCoverage` (one `toggleObject` per signal,
+`toggleBit` per bit, `toggle` per direction),
+`blockCoverage` (`statement` per statement point),
+`conditionCoverage` (`expr` per condition / MC/DC
+independence point, distinguished by `ratchet_id`),
+`branchCoverage` (one `statement` per `ite` site,
+`branch` per arm), `fsmCoverage` (one `fsm` per
+variable, `state` / `stateTransition`), and
+`assertionCoverage` (one `assertion` per obligation
+class with `passBin`/`failBin`), every point count
+including zeros; spanned points put file/line in the
+schema `id` element. It validates against the vendored
+schema exactly like the functional export.
 
 ## Register-mapped two-design equivalence (SV<->SV)
 

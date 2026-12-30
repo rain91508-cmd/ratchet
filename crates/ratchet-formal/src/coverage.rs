@@ -904,268 +904,263 @@ fn xml_user_attr(out: &mut String, indent: &str, key: &str, value: &str) {
 impl CoverReport {
     /// UCIS 1.0 XML interchange export (Accellera Unified
     /// Coverage Interoperability Standard), functional
-    /// coverage subset: one `instanceCoverages` holding one
-    /// `covergroupCoverage` with a single `cgInstance`
-    /// (type data, `per_instance="false"` — Ratchet has no
-    /// design hierarchy or per-instance covergroups).
-    /// Coverpoints carry every bin (`type="bins"` /
-    /// `"ignore"` / `"illegal"`, `range from/to` exact
-    /// decimal, `contents coverageCount` incl. zeros) with
-    /// `auto_bin_max="0"` (all bins explicit, no consumer
-    /// auto-binning); crosses carry `crossExpr` per point
-    /// and one `crossBin` per regular combination (bin
-    /// indices into each point's regular bins) plus
-    /// ignore/illegal combinations (indices -1, count 0).
-    /// Weights map to `options weight`; the sampled leaf
-    /// rides the coverpoint `options comment`. Ratchet-only
-    /// data with no UCIS home (stable hierarchical id,
-    /// enabled, samples, illegal_hits) rides `userAttr`.
-    /// Hand-rolled: no new dependency. Boundary: not
-    /// validated against `ucis.xsd` (no schema or UCIS
-    /// consumer on the build host); element/attribute
-    /// shapes follow the UCIS 1.0 XML schema chapter.
+    /// coverage subset: namespace-qualified root with
+    /// `writtenTime`, one `instanceCoverages` (with its
+    /// required `id`) holding one `covergroupCoverage`
+    /// with a single `cgInstance` (type data,
+    /// `per_instance="false"` — Ratchet has no design
+    /// hierarchy or per-instance covergroups; a group
+    /// with no coverpoints emits no `cgInstance`, whose
+    /// schema type requires at least one coverpoint).
+    /// Coverpoints (regular, then temporal — the schema
+    /// orders every coverpoint before every cross) carry
+    /// every bin (`alias` is the bin name, the schema
+    /// allows no `name`/`key` on a bin;
+    /// `type="bins"`/`"ignore"`/`"illegal"`, `range
+    /// from/to` exact decimal, `contents coverageCount`
+    /// incl. zeros) with `auto_bin_max="0"` (all bins
+    /// explicit, no consumer auto-binning); the sampled
+    /// leaf rides `exprString`. Crosses carry `crossExpr`
+    /// per point and one `crossBin` per regular
+    /// combination (bin indices into each point's regular
+    /// bins) plus ignore/illegal combinations (indices
+    /// -1, count 0). Weights map to `options weight`.
+    /// Ratchet-only data with no UCIS home (stable
+    /// hierarchical id, enabled, samples, illegal_hits)
+    /// rides `userAttr`. Hand-rolled: no new dependency.
+    /// The document validates against the vendored UCIS
+    /// 1.0 schema (`crate::ucis::validate_ucis_xml`);
+    /// debug builds assert that on every export.
     pub fn to_ucis_xml(&self) -> String {
-        let mut out = String::new();
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str("<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n");
-        out.push_str("  <sourceFiles>\n");
-        out.push_str("    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n");
-        out.push_str("  </sourceFiles>\n");
-        out.push_str("  <historyNodes>\n");
-        out.push_str("    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n");
-        out.push_str("  </historyNodes>\n");
+        let written = crate::ucis::ucis_now();
+        let mut out = crate::ucis::ucis_prolog(&[(1, "ratchet-formal")], &written);
         out.push_str(&format!(
             "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
             xml_attr(&self.name)
         ));
+        out.push_str("    <id file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
         out.push_str("    <covergroupCoverage weight=\"1\">\n");
-        out.push_str(&format!(
-            "      <cgInstance name=\"{}\" key=\"0\">\n",
-            xml_attr(&self.name)
-        ));
-        out.push_str(
-            "        <options weight=\"1\" goal=\"100\" at_least=\"1\" \
-             per_instance=\"false\" merge_instances=\"true\" auto_bin_max=\"0\"/>\n",
-        );
-        out.push_str(&format!(
-            "        <cgId cgName=\"{0}\" moduleName=\"{0}\">\n",
-            xml_attr(&self.name)
-        ));
-        out.push_str("          <cginstSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
-        out.push_str("          <cgSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
-        out.push_str("        </cgId>\n");
-        for (pi, point) in self.point_details.iter().enumerate() {
+        let has_points =
+            !self.point_details.is_empty() || !self.temporal_point_details.is_empty();
+        if has_points {
             out.push_str(&format!(
-                "        <coverpoint name=\"{}\" key=\"{pi}\">\n",
-                xml_attr(&point.name)
+                "      <cgInstance name=\"{}\" key=\"0\">\n",
+                xml_attr(&self.name)
             ));
+            out.push_str(
+                "        <options weight=\"1\" goal=\"100\" at_least=\"1\" \
+                 per_instance=\"false\" merge_instances=\"true\" auto_bin_max=\"0\"/>\n",
+            );
             out.push_str(&format!(
-                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
-                 auto_bin_max=\"0\" comment=\"{}\"/>\n",
-                point.weight,
-                xml_attr(&format!("leaf={}", point.leaf))
+                "        <cgId cgName=\"{0}\" moduleName=\"{0}\">\n",
+                xml_attr(&self.name)
             ));
-            let mut key = 0usize;
-            for (bins, kind) in [
-                (&point.bins, "bins"),
-                (&point.ignore_bins, "ignore"),
-                (&point.illegal_bins, "illegal"),
-            ] {
-                for bin in bins {
-                    out.push_str(&format!(
-                        "          <coverpointBin name=\"{}\" key=\"{key}\" \
-                         type=\"{kind}\">\n",
-                        xml_attr(&bin.name)
-                    ));
-                    key += 1;
-                    out.push_str(&format!(
-                        "            <range from=\"{}\" to=\"{}\">\n",
-                        bin.lo, bin.hi
-                    ));
-                    out.push_str(&format!(
-                        "              <contents coverageCount=\"{}\"/>\n",
-                        bin.count
-                    ));
-                    out.push_str("            </range>\n");
-                    xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
-                    out.push_str("          </coverpointBin>\n");
-                }
-            }
-            out.push_str("        </coverpoint>\n");
-        }
-        for (ci, cross) in self.cross_details.iter().enumerate() {
-            out.push_str(&format!(
-                "        <cross name=\"{}\" key=\"{ci}\">\n",
-                xml_attr(&cross.name)
-            ));
-            out.push_str(&format!(
-                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
-                cross.weight
-            ));
-            for point in &cross.points {
+            out.push_str("          <cginstSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
+            out.push_str("          <cgSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
+            out.push_str("        </cgId>\n");
+            for (pi, point) in self.point_details.iter().enumerate() {
                 out.push_str(&format!(
-                    "          <crossExpr>{}</crossExpr>\n",
-                    xml_text(point)
+                    "        <coverpoint name=\"{}\" key=\"{pi}\" exprString=\"{}\">\n",
+                    xml_attr(&point.name),
+                    xml_attr(&point.leaf)
                 ));
-            }
-            // Bin index of a combination component within
-            // its coverpoint's regular bins (-1 when the
-            // report does not resolve it, and for every
-            // ignore/illegal combination).
-            let bin_index = |point_name: &str, bin_name: &str| -> i64 {
-                self.point_details
-                    .iter()
-                    .find(|p| p.name == point_name)
-                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
-                    .map(|i| i as i64)
-                    .unwrap_or(-1)
-            };
-            let mut key = 0usize;
-            let mut cross_bin =
-                |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
-                    out.push_str(&format!(
-                        "          <crossBin name=\"&lt;{}&gt;\" key=\"{key}\" \
-                     type=\"{kind}\">\n",
-                        xml_attr(&bins.join(","))
-                    ));
-                    key += 1;
-                    for (point, bin) in cross.points.iter().zip(bins.iter()) {
-                        let index = if indices { bin_index(point, bin) } else { -1 };
-                        out.push_str(&format!("            <index>{index}</index>\n"));
+                out.push_str(&format!(
+                    "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
+                     auto_bin_max=\"0\" comment=\"{}\"/>\n",
+                    point.weight,
+                    xml_attr(&format!("leaf={}", point.leaf))
+                ));
+                for (bins, kind) in [
+                    (&point.bins, "bins"),
+                    (&point.ignore_bins, "ignore"),
+                    (&point.illegal_bins, "illegal"),
+                ] {
+                    for bin in bins {
+                        out.push_str(&format!(
+                            "          <coverpointBin alias=\"{}\" type=\"{kind}\">\n",
+                            xml_attr(&bin.name)
+                        ));
+                        out.push_str(&format!(
+                            "            <range from=\"{}\" to=\"{}\">\n",
+                            bin.lo, bin.hi
+                        ));
+                        out.push_str(&format!(
+                            "              <contents coverageCount=\"{}\"/>\n",
+                            bin.count
+                        ));
+                        out.push_str("            </range>\n");
+                        xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
+                        out.push_str("          </coverpointBin>\n");
                     }
-                    out.push_str(&format!(
-                        "            <contents coverageCount=\"{count}\"/>\n"
-                    ));
-                    out.push_str("          </crossBin>\n");
-                };
-            for combo in &cross.combos {
-                cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
-            }
-            for combo in &cross.ignore_combos {
-                cross_bin(&mut out, combo, "ignore", 0, false);
-            }
-            for combo in &cross.illegal_combos {
-                cross_bin(&mut out, combo, "illegal", 0, false);
-            }
-            out.push_str("        </cross>\n");
-        }
-        // Temporal coverpoints/crosses: UCIS has no
-        // sequence-bin element in the functional subset,
-        // so they ride coverpoint/cross shapes with the
-        // sequence definition in userAttr (range 0..0 is
-        // a placeholder, never a value range).
-        for (pi, point) in self.temporal_point_details.iter().enumerate() {
-            out.push_str(&format!(
-                "        <coverpoint name=\"{}\" key=\"t{pi}\">\n",
-                xml_attr(&point.name)
-            ));
-            out.push_str(&format!(
-                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
-                 auto_bin_max=\"0\" comment=\"temporal\"/>\n",
-                point.weight
-            ));
-            let mut key = 0usize;
-            for (bins, kind) in [
-                (&point.bins, "bins"),
-                (&point.ignore_bins, "ignore"),
-                (&point.illegal_bins, "illegal"),
-            ] {
-                for bin in bins {
-                    out.push_str(&format!(
-                        "          <coverpointBin name=\"{}\" key=\"{key}\" \
-                         type=\"{kind}\">\n",
-                        xml_attr(&bin.name)
-                    ));
-                    key += 1;
-                    out.push_str("            <range from=\"0\" to=\"0\">\n");
-                    out.push_str(&format!(
-                        "              <contents coverageCount=\"{}\"/>\n",
-                        bin.count
-                    ));
-                    out.push_str("            </range>\n");
-                    xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
-                    xml_user_attr(&mut out, "            ", "ratchet_temporal", "true");
-                    xml_user_attr(
-                        &mut out,
-                        "            ",
-                        "ratchet_sequence",
-                        &bin.description,
-                    );
-                    xml_user_attr(
-                        &mut out,
-                        "            ",
-                        "ratchet_window",
-                        &bin.window.to_string(),
-                    );
-                    out.push_str("          </coverpointBin>\n");
                 }
+                out.push_str("        </coverpoint>\n");
             }
-            out.push_str("        </coverpoint>\n");
-        }
-        for (ci, cross) in self.temporal_cross_details.iter().enumerate() {
-            out.push_str(&format!(
-                "        <cross name=\"{}\" key=\"t{ci}\">\n",
-                xml_attr(&cross.name)
-            ));
-            out.push_str(&format!(
-                "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
-                cross.weight
-            ));
-            for expr in [&cross.temporal_point, &cross.point] {
+            // Temporal coverpoints: UCIS has no sequence-bin
+            // element in the functional subset, so they ride
+            // coverpoint shapes with the sequence definition
+            // in userAttr (range 0..0 is a placeholder, never
+            // a value range). They precede the crosses: the
+            // schema orders coverpoints before crosses.
+            for (pi, point) in self.temporal_point_details.iter().enumerate() {
                 out.push_str(&format!(
-                    "          <crossExpr>{}</crossExpr>\n",
-                    xml_text(expr)
+                    "        <coverpoint name=\"{}\" key=\"t{pi}\">\n",
+                    xml_attr(&point.name)
                 ));
+                out.push_str(&format!(
+                    "          <options weight=\"{}\" goal=\"100\" at_least=\"1\" \
+                     auto_bin_max=\"0\" comment=\"temporal\"/>\n",
+                    point.weight
+                ));
+                for (bins, kind) in [
+                    (&point.bins, "bins"),
+                    (&point.ignore_bins, "ignore"),
+                    (&point.illegal_bins, "illegal"),
+                ] {
+                    for bin in bins {
+                        out.push_str(&format!(
+                            "          <coverpointBin alias=\"{}\" type=\"{kind}\">\n",
+                            xml_attr(&bin.name)
+                        ));
+                        out.push_str("            <range from=\"0\" to=\"0\">\n");
+                        out.push_str(&format!(
+                            "              <contents coverageCount=\"{}\"/>\n",
+                            bin.count
+                        ));
+                        out.push_str("            </range>\n");
+                        xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
+                        xml_user_attr(&mut out, "            ", "ratchet_temporal", "true");
+                        xml_user_attr(
+                            &mut out,
+                            "            ",
+                            "ratchet_sequence",
+                            &bin.description,
+                        );
+                        xml_user_attr(
+                            &mut out,
+                            "            ",
+                            "ratchet_window",
+                            &bin.window.to_string(),
+                        );
+                        out.push_str("          </coverpointBin>\n");
+                    }
+                }
+                out.push_str("        </coverpoint>\n");
             }
-            let seq_index = |bin_name: &str| -> i64 {
-                self.temporal_point_details
-                    .iter()
-                    .find(|p| p.name == cross.temporal_point)
-                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
-                    .map(|i| i as i64)
-                    .unwrap_or(-1)
-            };
-            let val_index = |bin_name: &str| -> i64 {
-                self.point_details
-                    .iter()
-                    .find(|p| p.name == cross.point)
-                    .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
-                    .map(|i| i as i64)
-                    .unwrap_or(-1)
-            };
-            let mut key = 0usize;
-            let mut cross_bin =
-                |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
+            for (ci, cross) in self.cross_details.iter().enumerate() {
+                out.push_str(&format!(
+                    "        <cross name=\"{}\" key=\"{ci}\">\n",
+                    xml_attr(&cross.name)
+                ));
+                out.push_str(&format!(
+                    "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
+                    cross.weight
+                ));
+                for point in &cross.points {
                     out.push_str(&format!(
-                        "          <crossBin name=\"&lt;{}&gt;\" key=\"{key}\" \
-                     type=\"{kind}\">\n",
-                        xml_attr(&bins.join(","))
+                        "          <crossExpr>{}</crossExpr>\n",
+                        xml_text(point)
                     ));
-                    key += 1;
-                    let (a, b) = if indices && bins.len() == 2 {
-                        (seq_index(&bins[0]), val_index(&bins[1]))
-                    } else {
-                        (-1, -1)
-                    };
-                    out.push_str(&format!("            <index>{a}</index>\n"));
-                    out.push_str(&format!("            <index>{b}</index>\n"));
-                    out.push_str(&format!(
-                        "            <contents coverageCount=\"{count}\"/>\n"
-                    ));
-                    out.push_str("          </crossBin>\n");
+                }
+                // Bin index of a combination component within
+                // its coverpoint's regular bins (-1 when the
+                // report does not resolve it, and for every
+                // ignore/illegal combination).
+                let bin_index = |point_name: &str, bin_name: &str| -> i64 {
+                    self.point_details
+                        .iter()
+                        .find(|p| p.name == point_name)
+                        .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                        .map(|i| i as i64)
+                        .unwrap_or(-1)
                 };
-            for combo in &cross.combos {
-                cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+                let cross_bin =
+                    |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
+                        out.push_str(&format!(
+                            "          <crossBin alias=\"&lt;{}&gt;\" type=\"{kind}\">\n",
+                            xml_attr(&bins.join(","))
+                        ));
+                        for (point, bin) in cross.points.iter().zip(bins.iter()) {
+                            let index = if indices { bin_index(point, bin) } else { -1 };
+                            out.push_str(&format!("            <index>{index}</index>\n"));
+                        }
+                        out.push_str(&format!(
+                            "            <contents coverageCount=\"{count}\"/>\n"
+                        ));
+                        out.push_str("          </crossBin>\n");
+                    };
+                for combo in &cross.combos {
+                    cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+                }
+                for combo in &cross.ignore_combos {
+                    cross_bin(&mut out, combo, "ignore", 0, false);
+                }
+                for combo in &cross.illegal_combos {
+                    cross_bin(&mut out, combo, "illegal", 0, false);
+                }
+                out.push_str("        </cross>\n");
             }
-            for combo in &cross.ignore_combos {
-                cross_bin(&mut out, combo, "ignore", 0, false);
+            for (ci, cross) in self.temporal_cross_details.iter().enumerate() {
+                out.push_str(&format!(
+                    "        <cross name=\"{}\" key=\"t{ci}\">\n",
+                    xml_attr(&cross.name)
+                ));
+                out.push_str(&format!(
+                    "          <options weight=\"{}\" goal=\"100\" at_least=\"1\"/>\n",
+                    cross.weight
+                ));
+                for expr in [&cross.temporal_point, &cross.point] {
+                    out.push_str(&format!(
+                        "          <crossExpr>{}</crossExpr>\n",
+                        xml_text(expr)
+                    ));
+                }
+                let seq_index = |bin_name: &str| -> i64 {
+                    self.temporal_point_details
+                        .iter()
+                        .find(|p| p.name == cross.temporal_point)
+                        .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                        .map(|i| i as i64)
+                        .unwrap_or(-1)
+                };
+                let val_index = |bin_name: &str| -> i64 {
+                    self.point_details
+                        .iter()
+                        .find(|p| p.name == cross.point)
+                        .and_then(|p| p.bins.iter().position(|b| b.name == bin_name))
+                        .map(|i| i as i64)
+                        .unwrap_or(-1)
+                };
+                let cross_bin =
+                    |out: &mut String, bins: &[String], kind: &str, count: u64, indices: bool| {
+                        out.push_str(&format!(
+                            "          <crossBin alias=\"&lt;{}&gt;\" type=\"{kind}\">\n",
+                            xml_attr(&bins.join(","))
+                        ));
+                        let (a, b) = if indices && bins.len() == 2 {
+                            (seq_index(&bins[0]), val_index(&bins[1]))
+                        } else {
+                            (-1, -1)
+                        };
+                        out.push_str(&format!("            <index>{a}</index>\n"));
+                        out.push_str(&format!("            <index>{b}</index>\n"));
+                        out.push_str(&format!(
+                            "            <contents coverageCount=\"{count}\"/>\n"
+                        ));
+                        out.push_str("          </crossBin>\n");
+                    };
+                for combo in &cross.combos {
+                    cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+                }
+                for combo in &cross.ignore_combos {
+                    cross_bin(&mut out, combo, "ignore", 0, false);
+                }
+                for combo in &cross.illegal_combos {
+                    cross_bin(&mut out, combo, "illegal", 0, false);
+                }
+                out.push_str("        </cross>\n");
             }
-            for combo in &cross.illegal_combos {
-                cross_bin(&mut out, combo, "illegal", 0, false);
-            }
-            out.push_str("        </cross>\n");
+            out.push_str("      </cgInstance>\n");
         }
-        out.push_str("      </cgInstance>\n");
         xml_user_attr(&mut out, "      ", "ratchet_id", &self.id);
         xml_user_attr(
             &mut out,
@@ -1188,8 +1183,14 @@ impl CoverReport {
         out.push_str("    </covergroupCoverage>\n");
         out.push_str("  </instanceCoverages>\n");
         out.push_str("</UCIS>\n");
+        debug_assert!(
+            crate::ucis::validate_ucis_xml(&out).is_ok(),
+            "functional UCIS export must validate against the vendored schema: {:?}",
+            crate::ucis::validate_ucis_xml(&out)
+        );
         out
     }
+
 }
 
 /// One uncovered bin/combination as a directed-generation

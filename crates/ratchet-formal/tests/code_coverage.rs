@@ -394,7 +394,7 @@ fn merge_json_ucis_and_refusals() {
     assert!(json.contains("toggle big") || json.contains("big"));
     let xml = merged.to_ucis_xml();
     for section in [
-        "statementCoverage",
+        "blockCoverage",
         "branchCoverage",
         "conditionCoverage",
         "toggleCoverage",

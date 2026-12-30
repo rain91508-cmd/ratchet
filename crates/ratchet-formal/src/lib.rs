@@ -44,6 +44,7 @@ pub mod spec;
 pub mod sv;
 pub mod syn_parse;
 pub mod ts;
+pub mod ucis;
 pub mod vacuity;
 pub mod vcgen;
 
@@ -73,6 +74,7 @@ pub use data_induction::{
     prove_forall_by_induction_with, InductionLeg, InductionMotive, InductionObligation,
     InductionReport, InductionVerdict,
 };
+pub use ucis::{validate_ucis_xml, UCIS_XSD};
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
 pub use closure::{
     check_coverage_closure, check_coverage_closure_with, ClosureKind, ClosureLeg,

@@ -65,20 +65,34 @@ fn coverage_counts(xml: &str) -> Vec<u64> {
     out
 }
 
+/// Replace the export timestamps (writtenTime/date, the
+/// schema-required xs:dateTime values) with a placeholder
+/// so exact-text comparisons stay deterministic.
+fn normalize_time(xml: &str) -> String {
+    let mut out = xml.to_string();
+    for attr in ["writtenTime", "date"] {
+        let pat = format!("{attr}=\"");
+        if let Some(i) = out.find(&pat) {
+            let start = i + pat.len();
+            if let Some(j) = out[start..].find('"') {
+                out.replace_range(start..start + j, "TIME");
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn exact_ucis_xml_and_count_differential() {
     let g = sampled_small();
     let xml = g.export_ucis_xml();
     let expected = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-        "<UCIS ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\">\n",
-        "  <sourceFiles>\n",
-        "    <sourceFile id=\"1\" fileName=\"ratchet-formal\"/>\n",
-        "  </sourceFiles>\n",
-        "  <historyNodes>\n",
-        "    <historyNode id=\"1\" logicalName=\"ratchet\" kind=\"TEST\"/>\n",
-        "  </historyNodes>\n",
+        "<UCIS xmlns=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"ratchet-formal\" writtenTime=\"TIME\">\n",
+        "  <sourceFiles id=\"1\" fileName=\"ratchet-formal\"/>\n",
+        "  <historyNodes historyNodeId=\"1\" logicalName=\"ratchet\" kind=\"TEST\" testStatus=\"true\" date=\"TIME\" toolCategory=\"formal\" ucisVersion=\"1.0\" vendorId=\"ratchet\" vendorTool=\"ratchet-formal\" vendorToolVersion=\"0.1.0\"/>\n",
         "  <instanceCoverages name=\"cg\" moduleName=\"cg\" key=\"0\">\n",
+        "    <id file=\"1\" line=\"1\" inlineCount=\"1\"/>\n",
         "    <covergroupCoverage weight=\"1\">\n",
         "      <cgInstance name=\"cg\" key=\"0\">\n",
         "        <options weight=\"1\" goal=\"100\" at_least=\"1\" per_instance=\"false\" merge_instances=\"true\" auto_bin_max=\"0\"/>\n",
@@ -86,42 +100,42 @@ fn exact_ucis_xml_and_count_differential() {
         "          <cginstSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n",
         "          <cgSourceId file=\"1\" line=\"1\" inlineCount=\"1\"/>\n",
         "        </cgId>\n",
-        "        <coverpoint name=\"x_cp\" key=\"0\">\n",
+        "        <coverpoint name=\"x_cp\" key=\"0\" exprString=\"x\">\n",
         "          <options weight=\"1\" goal=\"100\" at_least=\"1\" auto_bin_max=\"0\" comment=\"leaf=x\"/>\n",
-        "          <coverpointBin name=\"lo\" key=\"0\" type=\"bins\">\n",
+        "          <coverpointBin alias=\"lo\" type=\"bins\">\n",
         "            <range from=\"0\" to=\"3\">\n",
         "              <contents coverageCount=\"2\"/>\n",
         "            </range>\n",
         "            <userAttr key=\"ratchet_id\" type=\"str\">cg/x_cp/lo</userAttr>\n",
         "          </coverpointBin>\n",
-        "          <coverpointBin name=\"hi\" key=\"1\" type=\"bins\">\n",
+        "          <coverpointBin alias=\"hi\" type=\"bins\">\n",
         "            <range from=\"4\" to=\"7\">\n",
         "              <contents coverageCount=\"1\"/>\n",
         "            </range>\n",
         "            <userAttr key=\"ratchet_id\" type=\"str\">cg/x_cp/hi</userAttr>\n",
         "          </coverpointBin>\n",
-        "          <coverpointBin name=\"skip\" key=\"2\" type=\"ignore\">\n",
+        "          <coverpointBin alias=\"skip\" type=\"ignore\">\n",
         "            <range from=\"8\" to=\"15\">\n",
         "              <contents coverageCount=\"0\"/>\n",
         "            </range>\n",
         "            <userAttr key=\"ratchet_id\" type=\"str\">cg/x_cp/skip</userAttr>\n",
         "          </coverpointBin>\n",
-        "          <coverpointBin name=\"reserved\" key=\"3\" type=\"illegal\">\n",
+        "          <coverpointBin alias=\"reserved\" type=\"illegal\">\n",
         "            <range from=\"16\" to=\"16\">\n",
         "              <contents coverageCount=\"0\"/>\n",
         "            </range>\n",
         "            <userAttr key=\"ratchet_id\" type=\"str\">cg/x_cp/reserved</userAttr>\n",
         "          </coverpointBin>\n",
         "        </coverpoint>\n",
-        "        <coverpoint name=\"y_cp\" key=\"1\">\n",
+        "        <coverpoint name=\"y_cp\" key=\"1\" exprString=\"y\">\n",
         "          <options weight=\"1\" goal=\"100\" at_least=\"1\" auto_bin_max=\"0\" comment=\"leaf=y\"/>\n",
-        "          <coverpointBin name=\"off\" key=\"0\" type=\"bins\">\n",
+        "          <coverpointBin alias=\"off\" type=\"bins\">\n",
         "            <range from=\"0\" to=\"0\">\n",
         "              <contents coverageCount=\"2\"/>\n",
         "            </range>\n",
         "            <userAttr key=\"ratchet_id\" type=\"str\">cg/y_cp/off</userAttr>\n",
         "          </coverpointBin>\n",
-        "          <coverpointBin name=\"on\" key=\"1\" type=\"bins\">\n",
+        "          <coverpointBin alias=\"on\" type=\"bins\">\n",
         "            <range from=\"1\" to=\"1\">\n",
         "              <contents coverageCount=\"2\"/>\n",
         "            </range>\n",
@@ -132,22 +146,22 @@ fn exact_ucis_xml_and_count_differential() {
         "          <options weight=\"1\" goal=\"100\" at_least=\"1\"/>\n",
         "          <crossExpr>x_cp</crossExpr>\n",
         "          <crossExpr>y_cp</crossExpr>\n",
-        "          <crossBin name=\"&lt;lo,off&gt;\" key=\"0\" type=\"bins\">\n",
+        "          <crossBin alias=\"&lt;lo,off&gt;\" type=\"bins\">\n",
         "            <index>0</index>\n",
         "            <index>0</index>\n",
         "            <contents coverageCount=\"2\"/>\n",
         "          </crossBin>\n",
-        "          <crossBin name=\"&lt;hi,on&gt;\" key=\"1\" type=\"bins\">\n",
+        "          <crossBin alias=\"&lt;hi,on&gt;\" type=\"bins\">\n",
         "            <index>1</index>\n",
         "            <index>1</index>\n",
         "            <contents coverageCount=\"1\"/>\n",
         "          </crossBin>\n",
-        "          <crossBin name=\"&lt;hi,off&gt;\" key=\"2\" type=\"ignore\">\n",
+        "          <crossBin alias=\"&lt;hi,off&gt;\" type=\"ignore\">\n",
         "            <index>-1</index>\n",
         "            <index>-1</index>\n",
         "            <contents coverageCount=\"0\"/>\n",
         "          </crossBin>\n",
-        "          <crossBin name=\"&lt;lo,on&gt;\" key=\"3\" type=\"illegal\">\n",
+        "          <crossBin alias=\"&lt;lo,on&gt;\" type=\"illegal\">\n",
         "            <index>-1</index>\n",
         "            <index>-1</index>\n",
         "            <contents coverageCount=\"0\"/>\n",
@@ -162,8 +176,8 @@ fn exact_ucis_xml_and_count_differential() {
         "  </instanceCoverages>\n",
         "</UCIS>\n",
     );
-    assert_eq!(xml, expected);
-    assert_eq!(g.report().to_ucis_xml(), expected);
+    assert_eq!(normalize_time(&xml), expected);
+    assert_eq!(normalize_time(&g.report().to_ucis_xml()), expected);
 
     // Differential: counts re-parsed from the XML equal the
     // report's per-bin (regular/ignore/illegal) and
@@ -198,7 +212,7 @@ fn exact_ucis_xml_and_count_differential() {
     let path =
         std::env::temp_dir().join(format!("ratchet-coverage-ucis-{}.xml", std::process::id()));
     g.export_ucis_xml_to(&path).expect("write ucis");
-    assert_eq!(std::fs::read_to_string(&path).expect("read ucis"), expected);
+    assert_eq!(normalize_time(&std::fs::read_to_string(&path).expect("read ucis")), expected);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -215,7 +229,7 @@ fn ucis_escaping_u128_and_disabled() {
         "escaped group name: {xml}"
     );
     assert!(xml.contains("name=\"x&amp;cp\""), "escaped point: {xml}");
-    assert!(xml.contains("name=\"lo&lt;\""), "escaped bin: {xml}");
+    assert!(xml.contains("alias=\"lo&lt;\""), "escaped bin: {xml}");
     assert!(
         xml.contains(&format!("to=\"{}\"", u128::MAX)),
         "u128 hi exact: {xml}"
@@ -257,12 +271,12 @@ fn ucis_merge_differential_and_cli() {
     let (ja, jb) = (ga.export_json(), gb.export_json());
     let all = sampled_small().export_ucis_xml();
     assert_eq!(
-        merge_coverage_ucis_xml(&[&ja, &jb]).expect("merge ucis"),
-        all
+        normalize_time(&merge_coverage_ucis_xml(&[&ja, &jb]).expect("merge ucis")),
+        normalize_time(&all)
     );
     assert_eq!(
-        merge_coverage_ucis_xml(&[&jb, &ja]).expect("merge ucis swapped"),
-        all
+        normalize_time(&merge_coverage_ucis_xml(&[&jb, &ja]).expect("merge ucis swapped")),
+        normalize_time(&all)
     );
     // Refusals carry over from the JSON merge.
     let err = merge_coverage_ucis_xml(&[]).unwrap_err().to_string();
@@ -286,7 +300,7 @@ fn ucis_merge_differential_and_cli() {
         .output()
         .expect("run cli ucis");
     assert!(out.status.success(), "cli ucis: {:?}", out.stderr);
-    assert_eq!(String::from_utf8(out.stdout).expect("utf8"), all);
+    assert_eq!(normalize_time(&String::from_utf8(out.stdout).expect("utf8")), normalize_time(&all));
     let out = Command::new(bin)
         .arg("--format=json")
         .arg(&pa)
