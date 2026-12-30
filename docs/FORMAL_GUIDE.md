@@ -2044,14 +2044,27 @@ Temporal bins join report totals/weights, the
 `temporal_crosses`, additive; older exports without
 them merge only with temporal-free runs), UCIS export
 (sequence definition in `userAttr`), run merge, and
-coverage closure (bounded discharge: reachable with a
-replay-verified witness, or unreachable-within-bound —
-no unbounded temporal proof route yet, so a bounded
-verdict never closes). Cover-directed campaigns sample
-temporal bins every cycle but do not yet plan
-multi-cycle stimulus toward them;
-`uncovered_temporal_targets()` exposes them for
-transaction-mode generation.
+coverage closure (bounded discharge first: reachable
+with a replay-verified witness; otherwise unbounded
+temporal unreachability by invariant + window — a
+discharged candidate invariant, named or
+Houdini-synthesized over boundary state, plus one
+window unroll from any invariant state showing no
+attempt hit, covering all lengths; a bounded UNSAT
+whose invariant routes fail stays
+unreachable-within-bound and never closes).
+Cover-directed campaigns plan multi-cycle stimulus
+toward uncovered temporal bins/crosses: bounded-unroll
+planning from the current state
+(`plan_temporal_target`, replay-verified plan;
+`run_cover_directed_with_horizon` sets the horizon,
+default 16), executing the plan and sampling every
+cycle; no plan within the horizon falls back to a
+plain cycle and retries. Soft constraints/dist shape
+proposals and do not bind plans; hard constraints,
+legality, and assume properties bind every planned
+tick. `uncovered_temporal_targets()` exposes the
+targets (temporal-cross value bin in `value`).
 
 Collection is a runtime option, on by default
 (`g.set_enabled(false)` / `Covergroup::new(..).with_enabled(false)`,
@@ -2157,7 +2170,9 @@ with the witness replayed concretely; `witness.rows` feeds
 `sample_trace` to actually close it), `ProvenUnreachable`
 (no legal trace at any length, discharged by a one-tick /
 user-invariant / auto-invariant / direct-induction proof
-or by IC3/PDR for state-only targets),
+or by IC3/PDR for state-only targets; temporal legs by
+the invariant+window route above, route names
+`temporal-*`),
 `UnreachableWithinBound` (no witness within the depth and
 no unbounded proof -- explicitly not closure), `Unknown`,
 or `Refused` by name (datatype leaf, out-of-domain bin,
@@ -2182,7 +2197,9 @@ assumption set with no legal trace of the depth refuses
 by name -- vacuous assumptions never close coverage), a
 candidate invariant (discharged, never assumed;
 auto-invariant likewise, rejected with a note when it
-does not discharge), IC3 caps/predicates, and the solver
+does not discharge), `synthesize_temporal_invariant`
+(Houdini candidate synthesis for temporal legs, on by
+default), IC3 caps/predicates, and the solver
 configuration governing every leg.
 
 Code coverage (`crate::code_coverage`) is the structural

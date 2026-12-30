@@ -386,7 +386,7 @@ fn handshake_ts() -> TransitionSystem {
 }
 
 #[test]
-fn closure_temporal_bounded_discharge() {
+fn closure_temporal_discharge() {
     if !solver_gate("closure_temporal_bounded_discharge") {
         return;
     }
@@ -420,10 +420,11 @@ fn closure_temporal_bounded_discharge() {
     // grant 2-3 cycles after a req that then drops: req
     // held also satisfies it (grant_q follows req), so
     // reachable too; the illegal state_skip (0=>2 in one
-    // cycle) is unreachable within bound, never closure.
+    // cycle) is proven unreachable unboundedly by the
+    // invariant+window route (state steps by at most 1).
     assert_eq!(
         leg("handshake_tp.state_skip").status,
-        ClosureStatus::UnreachableWithinBound,
+        ClosureStatus::ProvenUnreachable,
         "{}",
         report.summary()
     );
@@ -431,5 +432,5 @@ fn closure_temporal_bounded_discharge() {
         leg("handshake_tp.state_skip").kind,
         ClosureKind::IllegalTemporalBin
     );
-    assert!(!report.closed(), "bounded temporal verdicts never close");
+    assert!(!report.closed(), "reachable legs still to sample");
 }
