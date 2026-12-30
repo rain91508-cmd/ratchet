@@ -1212,7 +1212,7 @@ impl<'a> InstCollector<'a> {
 /// hits, any relevant shape/const/alias change misses.
 /// Stored in the output cache dir (like parse fragments);
 /// disable with RATCHET_FRONTEND_NO_MODEL_CACHE=1.
-const MODEL_INST_CACHE_VERSION: u64 = 6;
+const MODEL_INST_CACHE_VERSION: u64 = 7;
 
 fn hash_tokens_model(h: &mut crate::hash::FastHasher, ts: proc_macro2::TokenStream) {
     use std::fmt::Write as _;
@@ -5941,8 +5941,18 @@ fn parse_model_inner(
     }
 
     let mut generic_plain_methods: BTreeMap<(String, String), PlainMethodDef> = BTreeMap::new();
-    if compile_plain_methods {
+    {
+    // TB mode collects every non-component plain method.
+    // Core mode collects only `#[cl_pure]` impls: those are
+    // the plain methods a CL body may call (Nova CHI
+    // flit/wire `pure::Type::step(w, ..)`), and the helper
+    // collection only covers their associated functions, so
+    // receiver methods need the plain-method / plaincall
+    // path in core emit too.
     for imp in &inherent_impls {
+        if !compile_plain_methods && !has_attr(&imp.attrs, "cl_pure") {
+            continue;
+        }
         let Some(cname) = type_name(&imp.self_ty) else {
             continue;
         };
@@ -6036,6 +6046,9 @@ fn parse_model_inner(
         }
     }
     for imp in &trait_impls {
+        if !compile_plain_methods {
+            continue;
+        }
         let Some(cname) = type_name(&imp.self_ty) else {
             continue;
         };

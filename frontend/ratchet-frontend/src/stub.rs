@@ -113,7 +113,9 @@ const MANIFEST_VERSION: u32 = 8;
 // 53: canonical tuple destructure rewriting in retained
 // bodies (tuple args, pure-ret tuples, container-of-tuple
 // for loops; stub text changes under the same hashes).
-const STUB_MODULE_CACHE_VERSION: &str = "63";
+// 64: pure::Type::method UFCS conversion in retained
+// bodies; cl_pure plain methods collected in core emit.
+const STUB_MODULE_CACHE_VERSION: &str = "64";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -2972,7 +2974,7 @@ impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
                     }
                     let model = self.model?;
                     let (arg_tys, ret_ty) =
-                        find_helper_any(model, segs.last()?, c.args.len())?;
+                        find_pure_call_sig(model, p, c.args.len())?;
                     if !arg_tys.iter().any(ty_needs_conv)
                         && !ty_needs_conv(&ret_ty)
                     {
@@ -3110,7 +3112,7 @@ impl syn::visit_mut::VisitMut for CanonBodyRewrite<'_> {
                             return None;
                         }
                         let (_, ret_ty) =
-                            find_helper_any(self.model?, segs.last()?, c.args.len())?;
+                            find_pure_call_sig(self.model?, p, c.args.len())?;
                         Some(
                             matches!(ret_ty, Ty::Tuple(_)) && ty_needs_conv(&ret_ty),
                         )
@@ -4343,6 +4345,111 @@ fn find_helper_any(
     }
 }
 
+/// Signature of a `pure::...` call from a retained canonical
+/// body, for std<->canonical conversion at the boundary:
+/// a pure helper (`pure::fn(..)`), or a plain / generic
+/// plain method through the re-export
+/// (`pure::Flit::encode(flit)`,
+/// `pure::Packer::<2>::put_step(p, ..)`), whose receiver is
+/// the first explicit argument. The retained stub body of
+/// such a method keeps its std signature, so its
+/// Option/Result/tuple return needs the same conversion a
+/// helper return does (match patterns in the canonical
+/// body are ClOpt/ClRes).
+fn find_pure_call_sig(
+    model: &Model,
+    p: &syn::ExprPath,
+    arity: usize,
+) -> Option<(Vec<Ty>, Ty)> {
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if let Some(sig) = find_helper_any(model, segs.last()?, arity) {
+        return Some(sig);
+    }
+    if segs.len() < 3 {
+        return None;
+    }
+    let tname = &segs[segs.len() - 2];
+    let mname = segs.last()?;
+    let (pm, generic_owner) = match model
+        .plain_methods
+        .get(&(tname.clone(), mname.clone()))
+    {
+        Some(pm) => (pm, false),
+        None => (
+            model
+                .generic_plain_methods
+                .get(&(tname.clone(), mname.clone()))?,
+            true,
+        ),
+    };
+    let receiver = !matches!(pm.self_kind, SelfKind::None);
+    if arity != pm.args.len() + usize::from(receiver) {
+        return None;
+    }
+    // Exact instantiation name from literal turbofish
+    // consts (`Packer::<2>` -> `Packer__2`); conversion
+    // only needs the shape, so a parameter-dependent
+    // turbofish keeps the base name.
+    let mangled = if generic_owner {
+        let seg = &p.path.segments[segs.len() - 2];
+        let mut parts: Vec<String> = Vec::new();
+        if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+            for a in &ab.args {
+                match a {
+                    syn::GenericArgument::Const(syn::Expr::Lit(l)) => {
+                        if let syn::Lit::Int(i) = &l.lit {
+                            parts.push(i.base10_digits().to_string());
+                        }
+                    }
+                    syn::GenericArgument::Const(syn::Expr::Path(cp))
+                        if cp.path.segments.len() == 1 =>
+                    {
+                        let n = cp.path.segments[0].ident.to_string();
+                        if let Some(c) = model.consts.get(&n) {
+                            if c.value_known {
+                                parts.push(c.value.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if parts.is_empty() {
+            tname.clone()
+        } else {
+            format!("{tname}__{}", parts.join("__"))
+        }
+    } else {
+        tname.clone()
+    };
+    let owner_ty = if model.enums.contains_key(tname) {
+        Ty::Enum(tname.clone())
+    } else {
+        Ty::Struct(mangled.clone())
+    };
+    let mut arg_tys: Vec<Ty> = Vec::new();
+    if receiver {
+        arg_tys.push(match pm.self_kind {
+            SelfKind::Ref => Ty::Ref(Box::new(owner_ty)),
+            SelfKind::MutRef => Ty::RefMut(Box::new(owner_ty)),
+            _ => owner_ty,
+        });
+    }
+    arg_tys.extend(
+        pm.args
+            .iter()
+            .map(|(_, t)| codegen::subst_self_ty(t, tname, &mangled)),
+    );
+    let ret_ty = codegen::subst_self_ty(&pm.ret, tname, &mangled);
+    Some((arg_tys, ret_ty))
+}
+
 fn find_helper(
     model: &Model,
     module: Option<&str>,
@@ -5310,24 +5417,73 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         // A generic plain method with a receiver is called
         // on the self value at self_ptr; an associated
-        // function (and every generic-struct plaincall)
-        // ignores it.
+        // function ignores it. A generic-struct plaincall
+        // receiver method (`Packer::<2>::put_step(p, ..)`)
+        // likewise binds self at self_ptr, at the exact
+        // instantiation recorded in the shim.
         let generic_pm = if shim.generic_method {
             model
                 .plain_methods
                 .get(&(shim.base.clone(), shim.method.clone()))
         } else {
-            None
+            model
+                .generic_plain_methods
+                .get(&(shim.base.clone(), shim.method.clone()))
         };
         let self_kind = generic_pm.map(|pm| pm.self_kind);
         let mut lets: Vec<String> = Vec::new();
         let mut write_back = String::new();
         match self_kind {
             Some(SelfKind::Ref) | Some(SelfKind::MutRef) | Some(SelfKind::Value) => {
-                let cty = if let Some(comp) = model.components.get(&shim.base) {
-                    comp.rust_path.clone()
+                let cty = if shim.generic_method {
+                    if let Some(comp) = model.components.get(&shim.base) {
+                        comp.rust_path.clone()
+                    } else if let Some(sd) = model.structs.get(&shim.base) {
+                        sd.rust_path.clone()
+                    } else {
+                        shim.base.clone()
+                    }
                 } else if let Some(sd) = model.structs.get(&shim.base) {
-                    sd.rust_path.clone()
+                    // Exact generic-struct instantiation:
+                    // shim type/const args are the owner's, in
+                    // declaration order.
+                    let mut generic_strs: Vec<String> = Vec::new();
+                    let mut ti = 0;
+                    let mut ci = 0;
+                    for param in &sd.generics.params {
+                        match param {
+                            syn::GenericParam::Type(_) => {
+                                if let Some(t) = shim.type_args.get(ti) {
+                                    generic_strs.push(rust_type(t, &model.structs));
+                                }
+                                ti += 1;
+                            }
+                            syn::GenericParam::Const(cp) => {
+                                if let Some(v) = shim.const_args.get(ci) {
+                                    let is_bool = matches!(
+                                        &cp.ty,
+                                        syn::Type::Path(tp) if tp.path.is_ident("bool")
+                                    );
+                                    generic_strs.push(if is_bool {
+                                        if *v != 0 {
+                                            "true".to_string()
+                                        } else {
+                                            "false".to_string()
+                                        }
+                                    } else {
+                                        v.to_string()
+                                    });
+                                }
+                                ci += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if generic_strs.is_empty() {
+                        sd.rust_path.clone()
+                    } else {
+                        format!("{}<{}>", sd.rust_path, generic_strs.join(", "))
+                    }
                 } else {
                     shim.base.clone()
                 };
@@ -5342,9 +5498,11 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                         lets.push(format!(
                             "let mut s = unsafe {{ std::ptr::read(self_ptr as *const {cty}) }};"
                         ));
-                        write_back = format!(
-                            "    unsafe {{ std::ptr::write(self_ptr as *mut {cty}, s); }}\n"
-                        );
+                        if shim.generic_method {
+                            write_back = format!(
+                                "    unsafe {{ std::ptr::write(self_ptr as *mut {cty}, s); }}\n"
+                            );
+                        }
                     }
                 }
             }
@@ -5394,7 +5552,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                 // generic arguments were validated at the
                 // call site and are recorded in the shim.
                 let mut generic_strs: Vec<String> = Vec::new();
-                if let Some(pm) = generic_pm {
+                if let Some(pm) = generic_pm.filter(|_| shim.generic_method) {
                     let mut ti = 0;
                     let mut ci = 0;
                     for param in &pm.sig.generics.params {

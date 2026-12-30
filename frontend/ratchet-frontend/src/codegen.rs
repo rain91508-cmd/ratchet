@@ -6051,10 +6051,18 @@ fn lower_let(
             Ok(())
         }
         syn::Pat::Tuple(tp) => {
+            if tp.elems.is_empty() && matches!(ty, Ty::Unit) {
+                return Ok(());
+            }
+            let init_expr = &init.expr;
             let elems = ty
                 .tuple_elems()
                 .ok_or_else(|| {
-                    format!("tuple pattern on non-tuple {}", ty.key())
+                    format!(
+                        "tuple pattern on non-tuple {} from {}",
+                        ty.key(),
+                        quote::quote!(#init_expr)
+                    )
                 })?
                 .to_vec();
             let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
@@ -6644,6 +6652,10 @@ fn lower_expr(
             | syn::Expr::Group(_)
             | syn::Expr::Match(_)
             | syn::Expr::If(_)
+            | syn::Expr::Struct(_)
+            | syn::Expr::Tuple(_)
+            | syn::Expr::Array(_)
+            | syn::Expr::Repeat(_)
     ) {
         state.dest_hint = None;
     }
@@ -8904,6 +8916,7 @@ fn lower_struct_lit(
     s: &syn::ExprStruct,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    let dest_hint = state.dest_hint.take();
     let mut name = match s.path.segments.last() {
         Some(seg) => seg.ident.to_string(),
         None => return Err("empty struct path".to_string()),
@@ -9060,7 +9073,15 @@ fn lower_struct_lit(
         .get(&name)
         .ok_or_else(|| format!("unknown struct {name}"))?
         .clone();
-    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    // Destination sharing: construct in the caller's slot
+    // (out_ptr / field / let slot) instead of a fresh temp
+    // the size of the whole struct -- a 512 KB const state
+    // literal otherwise needs two 2048-slot temps (struct +
+    // repeat field) and overflows the 1 MB frame ceiling.
+    let addr = match dest_for_result(&dest_hint, &ty) {
+        Some(a) => a,
+        None => alloc_local(builder, state, &ty, shared.model)?,
+    };
     // Struct-update syntax (`S { a: 1, ..BASE }`): unlisted
     // fields take BASE's values. Copy the whole base first;
     // listed fields overwrite below. Without this the
@@ -9085,12 +9106,16 @@ fn lower_struct_lit(
             .iter()
             .find(|f| f.name == fname)
             .ok_or_else(|| format!("unknown field {name}.{fname}"))?;
-        let val = lower_expr(builder, module, shared, state, &fv.expr, Some(&fd.ty))?;
-        let val = coerce_val_state(builder, module, shared, state, &val, &fd.ty)?;
         let key = format!("ty.{}.f.{fname}.off", Ty::Struct(name.clone()).key());
         let off = load_layout(builder, shared, state, &key)?;
         let faddr = builder.ins().iadd(addr, off);
-        store_value_state(builder, module, shared, state, &val, faddr)?;
+        state.dest_hint = Some((fd.ty.clone(), faddr));
+        let val = lower_expr(builder, module, shared, state, &fv.expr, Some(&fd.ty))?;
+        state.dest_hint = None;
+        let val = coerce_val_state(builder, module, shared, state, &val, &fd.ty)?;
+        if !matches!(&val.kind, ValKind::Addr(a) if *a == faddr) {
+            store_value_state(builder, module, shared, state, &val, faddr)?;
+        }
     }
     let _ = expected;
     Ok(Val {
@@ -9107,6 +9132,7 @@ fn lower_tuple_lit(
     t: &syn::ExprTuple,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    let dest = state.dest_hint.take();
     if t.elems.is_empty() {
         return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
     }
@@ -9125,7 +9151,10 @@ fn lower_tuple_lit(
     }
     let ty = Ty::Tuple(tys.clone());
     let offsets = tuple_offsets_dynamic(builder, shared, state, &tys)?;
-    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let addr = match dest_for_result(&dest, &ty) {
+        Some(a) => a,
+        None => alloc_local(builder, state, &ty, shared.model)?,
+    };
     for (i, v) in vals.iter().enumerate() {
         let faddr = builder.ins().iadd(addr, offsets[i]);
         store_value_state(builder, module, shared, state, v, faddr)?;
@@ -9144,12 +9173,16 @@ fn lower_repeat_lit(
     rep: &syn::ExprRepeat,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    let dest = state.dest_hint.take();
     let exp_elem = expected.and_then(|e| e.array_elem().map(|(t, _)| t.clone()));
     let v = lower_expr(builder, module, shared, state, &rep.expr, exp_elem.as_ref())?;
     let consts = state_const_vals(shared, state);
     let len = eval_const_int(&rep.len, &consts)? as usize;
     let ty = Ty::Array(Box::new(v.ty.clone()), ArrayLen::Const(len));
-    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let addr = match dest_for_result(&dest, &ty) {
+        Some(a) => a,
+        None => alloc_local(builder, state, &ty, shared.model)?,
+    };
     let esize = size_of_ty(builder, shared, state, &v.ty)?;
     for i in 0..len {
         let off = builder.ins().imul_imm_s(esize, i as i64);
@@ -9167,6 +9200,7 @@ fn lower_array_lit(
     a: &syn::ExprArray,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    let dest = state.dest_hint.take();
     // Expected may be `&[T]` / `[T]` (empty-array slice
     // argument `&[]`) as well as `[T; N]`.
     let exp_elem = expected.and_then(|e| {
@@ -9185,7 +9219,10 @@ fn lower_array_lit(
             let consts = state_const_vals(shared, state);
             let len = eval_const_int(&rep.len, &consts)? as usize;
             let ty = Ty::Array(Box::new(v.ty.clone()), ArrayLen::Const(len));
-            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            let addr = match dest_for_result(&dest, &ty) {
+                Some(a) => a,
+                None => alloc_local(builder, state, &ty, shared.model)?,
+            };
             let esize = size_of_ty(builder, shared, state, &v.ty)?;
             for i in 0..len {
                 let off = builder.ins().imul_imm_s(esize, i as i64);
@@ -9209,7 +9246,10 @@ fn lower_array_lit(
     }
     let elem_ty = elem_ty.ok_or("empty array literal")?;
     let ty = Ty::Array(Box::new(elem_ty.clone()), ArrayLen::Const(vals.len()));
-    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let addr = match dest_for_result(&dest, &ty) {
+        Some(a) => a,
+        None => alloc_local(builder, state, &ty, shared.model)?,
+    };
     let esize = size_of_ty(builder, shared, state, &elem_ty)?;
     for (i, v) in vals.iter().enumerate() {
         let off = builder.ins().imul_imm_s(esize, i as i64);
@@ -9872,7 +9912,82 @@ fn infer_expr_ty(
                     int_ty_from_suffix(&p.path.segments[0].ident.to_string())
                 }
                 "var" if is_env_var_path(p) && c.args.len() == 1 => Some(env_var_ty()),
-                _ => None,
+                _ => {
+                    // `Type::method(..)` / `pure::Type::method(..)`
+                    // / `pure::Packer::<2>::new()`: plain or
+                    // generic-struct plain method return type,
+                    // with `Self` and the owner's const
+                    // arguments substituted.
+                    let n = p.path.segments.len();
+                    if n < 2 {
+                        return None;
+                    }
+                    let tname = p.path.segments[n - 2].ident.to_string();
+                    let tname = if tname == "Self" {
+                        state
+                            .impl_type
+                            .clone()
+                            .unwrap_or_else(|| state.comp_name.clone())
+                    } else {
+                        tname
+                    };
+                    if let Some(pm) = shared
+                        .model
+                        .plain_methods
+                        .get(&(tname.clone(), name.clone()))
+                    {
+                        if pm_is_generic(pm) {
+                            return None;
+                        }
+                        return Some(match &pm.ret {
+                            Ty::Struct(r) if r == "Self" => {
+                                plain_owner_ty(shared.model, &tname)
+                                    .unwrap_or_else(|| Ty::Struct(tname.clone()))
+                            }
+                            other => other.clone(),
+                        });
+                    }
+                    let pm = shared
+                        .model
+                        .generic_plain_methods
+                        .get(&(tname.clone(), name.clone()))?;
+                    let sd = shared.model.structs.get(&tname)?;
+                    let seg = &p.path.segments[n - 2];
+                    let (type_args, const_args) =
+                        eval_assoc_generic_args(shared, state, seg, &sd.generics).ok()?;
+                    let type_map: FastMap<String, Ty> = sd
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(type_args.iter().cloned())
+                        .collect();
+                    let const_map: FastMap<String, i128> = sd
+                        .const_params
+                        .iter()
+                        .cloned()
+                        .zip(const_args.iter().copied())
+                        .collect();
+                    let mangled = shared
+                        .model
+                        .struct_instantiations
+                        .iter()
+                        .find(|si| {
+                            si.base == tname
+                                && si.type_args == type_args
+                                && si.const_args == const_args
+                        })
+                        .map(|si| si.mangled.clone());
+                    let ret = subst_ty(&pm.ret, &type_map, &const_map);
+                    let ret = match mangled {
+                        Some(m) => subst_self_ty(&ret, &tname, &m),
+                        None => ret,
+                    };
+                    if crate::model::ty_has_param(&ret) {
+                        None
+                    } else {
+                        Some(rewrite_ty_struct_insts(&ret, &shared.model.structs))
+                    }
+                }
             }
         }
         syn::Expr::Repeat(r) => {
@@ -10926,6 +11041,86 @@ fn unify_helper_syn_ty(
 /// plaincall instance. `self_addr` is None for an associated
 /// function.
 #[allow(clippy::too_many_arguments)]
+/// Receiver address for a UFCS call `Type::method(recv, ..)`,
+/// mirroring method-call dispatch: the compiled body binds
+/// `self` at this address (value, `&self`, and `&mut self`
+/// alike; a thin reference value already carries the pointee
+/// address). `owner` is the receiver type when known, used as
+/// the expected type so literals / enum constants materialize.
+#[allow(clippy::too_many_arguments)]
+fn lower_ufcs_receiver(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    expr: &syn::Expr,
+    owner: Option<Ty>,
+    self_kind: SelfKind,
+) -> Result<Value, String> {
+    let expected = owner.map(|ty| match self_kind {
+        SelfKind::Ref => Ty::Ref(Box::new(ty)),
+        SelfKind::MutRef => Ty::RefMut(Box::new(ty)),
+        _ => ty,
+    });
+    let v = lower_expr(builder, module, shared, state, expr, expected.as_ref())?;
+    val_ptr(builder, module, shared, state, &v)
+}
+
+/// Receiver type of a plain-method owner name, when the model
+/// knows it as a struct/component or an enum.
+fn plain_owner_ty(model: &Model, tname: &str) -> Option<Ty> {
+    if model.structs.contains_key(tname) || model.components.contains_key(tname) {
+        Some(Ty::Struct(tname.to_string()))
+    } else if model.enums.contains_key(tname) {
+        Some(Ty::Enum(tname.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Replace `Self` / the generic owner's bare name with the
+/// exact instantiation's mangled name, recursively: a plain
+/// method returning `Result<Self, E>` or `(Self, u64)` must
+/// not leave the unspecialized base struct in the signature
+/// (its layout keys do not exist).
+pub(crate) fn subst_self_ty(ty: &Ty, base: &str, mangled: &str) -> Ty {
+    let one = |t: &Ty| subst_self_ty(t, base, mangled);
+    match ty {
+        Ty::Struct(n) if n == "Self" || n == base => Ty::Struct(mangled.to_string()),
+        Ty::Array(e, l) => Ty::Array(Box::new(one(e)), l.clone()),
+        Ty::Slice(e) => Ty::Slice(Box::new(one(e))),
+        Ty::Vec(e) => Ty::Vec(Box::new(one(e))),
+        Ty::VecDeque(e) => Ty::VecDeque(Box::new(one(e))),
+        Ty::Box(e) => Ty::Box(Box::new(one(e))),
+        Ty::Option(e) => Ty::Option(Box::new(one(e))),
+        Ty::Pending(e) => Ty::Pending(Box::new(one(e))),
+        Ty::Next(e) => Ty::Next(Box::new(one(e))),
+        Ty::Poison(e) => Ty::Poison(Box::new(one(e))),
+        Ty::Probe(e) => Ty::Probe(Box::new(one(e))),
+        Ty::ProbeState(e) => Ty::ProbeState(Box::new(one(e))),
+        Ty::ProbeVal(e) => Ty::ProbeVal(Box::new(one(e))),
+        Ty::PendingBatch(e, l) => Ty::PendingBatch(Box::new(one(e)), l.clone()),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(one).collect()),
+        Ty::Caller(a, r) => Ty::Caller(Box::new(one(a)), Box::new(one(r))),
+        Ty::LatencyCaller(a, r) => {
+            Ty::LatencyCaller(Box::new(one(a)), Box::new(one(r)))
+        }
+        Ty::HashMap(a, r) => Ty::HashMap(Box::new(one(a)), Box::new(one(r))),
+        Ty::Result(a, r) => Ty::Result(Box::new(one(a)), Box::new(one(r))),
+        Ty::Ref(e) => Ty::Ref(Box::new(one(e))),
+        Ty::RefMut(e) => Ty::RefMut(Box::new(one(e))),
+        Ty::StructInst(n, ts, cs) => Ty::StructInst(
+            n.clone(),
+            ts.iter().map(one).collect(),
+            cs.clone(),
+        ),
+        Ty::EnumInst(n, ts, cs) => {
+            Ty::EnumInst(n.clone(), ts.iter().map(one).collect(), cs.clone())
+        }
+        other => other.clone(),
+    }
+}
+
 fn lower_generic_plain_method_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -11315,12 +11510,7 @@ fn lower_generic_struct_plaincall(
         .collect();
     let subst = |ty: &Ty| -> Ty {
         let t = subst_ty(ty, &type_map, &const_map);
-        let t = match &t {
-            Ty::Struct(n) if n == "Self" || n == &inst.base => {
-                Ty::Struct(inst.mangled.clone())
-            }
-            other => other.clone(),
-        };
+        let t = subst_self_ty(&t, &inst.base, &inst.mangled);
         rewrite_ty_struct_insts(&t, &shared.model.structs)
     };
     let arg_tys: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();
@@ -11556,9 +11746,26 @@ fn lower_generic_assoc_call(
             .ok_or_else(|| {
                 format!("no specialized plain method {}::{mname}", inst.mangled)
             })?;
-        if !matches!(pm.self_kind, SelfKind::None) {
-            return Err(format!("{}::{mname} is not an associated function", inst.mangled));
-        }
+        // UFCS form: a receiver method takes its receiver as
+        // the first explicit argument.
+        let (self_addr, call_args): (Option<Value>, Vec<syn::Expr>) =
+            if matches!(pm.self_kind, SelfKind::None) {
+                (None, c.args.iter().cloned().collect())
+            } else {
+                if c.args.len() != pm.args.len() + 1 {
+                    return Err(format!("method {}::{mname} arity mismatch", inst.mangled));
+                }
+                let addr = lower_ufcs_receiver(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    &c.args[0],
+                    Some(Ty::Struct(inst.mangled.clone())),
+                    pm.self_kind,
+                )?;
+                (Some(addr), c.args.iter().skip(1).cloned().collect())
+            };
         if pm_is_generic(&pm) {
             let turbofish = match &*c.func {
                 syn::Expr::Path(p) => match p.path.segments.last() {
@@ -11570,7 +11777,6 @@ fn lower_generic_assoc_call(
                 },
                 _ => None,
             };
-            let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
             let v = lower_generic_plain_method_call(
                 builder,
                 module,
@@ -11578,19 +11784,19 @@ fn lower_generic_assoc_call(
                 state,
                 &inst.mangled.clone(),
                 &pm,
-                None,
+                self_addr,
                 &call_args,
                 turbofish.as_ref(),
                 expected,
             )?;
             return Ok(Some(v));
         }
-        if c.args.len() != pm.args.len() {
+        if call_args.len() != pm.args.len() {
             return Err(format!("method {}::{mname} arity mismatch", inst.mangled));
         }
-        let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
+        let mut ptrs = vec![self_addr.unwrap_or_else(|| builder.ins().iconst(types::I64, 0))];
         for (i, (_, aty)) in pm.args.iter().enumerate() {
-            let av = lower_expr(builder, module, shared, state, &c.args[i], Some(aty))?;
+            let av = lower_expr(builder, module, shared, state, &call_args[i], Some(aty))?;
             let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
             ptrs.push(arg_ptr(builder, module, shared, state, &av)?);
         }
@@ -11636,10 +11842,11 @@ fn lower_generic_assoc_call(
             Some(pm) => pm,
             None => return Ok(None),
         };
-        if !matches!(pm.self_kind, SelfKind::None) {
-            return Err(format!("{tname}::{mname} is not an associated function"));
-        }
-        if c.args.len() != pm.args.len() {
+        // UFCS form: a receiver method takes its receiver as
+        // the first explicit argument (`Packer::<2>::put_step(p, ..)`).
+        let ufcs_self = !matches!(pm.self_kind, SelfKind::None);
+        let want_args = pm.args.len() + usize::from(ufcs_self);
+        if c.args.len() != want_args {
             return Err(format!("method {tname}::{mname} arity mismatch"));
         }
         // Exact instantiation: turbofish if given, else expected type.
@@ -11738,10 +11945,7 @@ fn lower_generic_assoc_call(
             .collect();
         let subst = |ty: &Ty| -> Ty {
             let t = subst_ty(ty, &type_map, &const_map);
-            let t = match &t {
-                Ty::Struct(n) if n == &tname || n == "Self" => Ty::Struct(mangled.clone()),
-                other => other.clone(),
-            };
+            let t = subst_self_ty(&t, &tname, &mangled);
             rewrite_ty_struct_insts(&t, &shared.model.structs)
         };
         let arg_tys: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();
@@ -11800,9 +12004,29 @@ fn lower_generic_assoc_call(
             const_args: const_args.clone(),
             generic_method: false,
         });
-        let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
+        let self_addr = if ufcs_self {
+            lower_ufcs_receiver(
+                builder,
+                module,
+                shared,
+                state,
+                &c.args[0],
+                Some(Ty::Struct(mangled.clone())),
+                pm.self_kind,
+            )?
+        } else {
+            builder.ins().iconst(types::I64, 0)
+        };
+        let mut ptrs = vec![self_addr];
         for (i, aty) in arg_tys.iter().enumerate() {
-            let av = lower_expr(builder, module, shared, state, &c.args[i], Some(aty))?;
+            let av = lower_expr(
+                builder,
+                module,
+                shared,
+                state,
+                &c.args[i + usize::from(ufcs_self)],
+                Some(aty),
+            )?;
             let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
             // arg_ptr, not val_ptr: a frontend-compiled
             // plaincall body binds each argument as a pointer
@@ -12807,9 +13031,46 @@ fn lower_call(
         }
     }
     if let syn::Expr::Path(p) = &*c.func {
-        if p.path.segments.len() == 2 {
-            let mut tname = p.path.segments[0].ident.to_string();
-            let mname = p.path.segments[1].ident.to_string();
+        // Associated call `Type::method(..)`, possibly module-
+        // qualified (`pure::ChiSnoopWire::configure_step(..)`,
+        // `pure::Packer::<2>::new()`): the last two segments
+        // name the owner type and method. A longer path only
+        // enters here when the owner segment is a known type
+        // (or alias) and the method segment is lowercase, so
+        // module helper calls (`pure::fn(..)`,
+        // `types::pure::fn(..)`) and enum-variant constructors
+        // keep their existing resolution below.
+        let assoc_path = if p.path.segments.len() == 2 {
+            true
+        } else if p.path.segments.len() > 2 {
+            let n = p.path.segments.len();
+            let t = p.path.segments[n - 2].ident.to_string();
+            let m = p.path.segments[n - 1].ident.to_string();
+            (t == "Self"
+                || t.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()))
+                && m.chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+                && (shared
+                    .model
+                    .plain_methods
+                    .contains_key(&(t.clone(), m.clone()))
+                    || shared
+                        .model
+                        .generic_plain_methods
+                        .contains_key(&(t.clone(), m))
+                    || shared.model.structs.contains_key(&t)
+                    || shared.model.components.contains_key(&t)
+                    || shared.model.enums.contains_key(&t)
+                    || shared.model.alias_defs.contains_key(&t)
+                    || state.local_aliases.contains_key(&t))
+        } else {
+            false
+        };
+        if assoc_path {
+            let nseg = p.path.segments.len();
+            let mut tname = p.path.segments[nseg - 2].ident.to_string();
+            let mname = p.path.segments[nseg - 1].ident.to_string();
             if tname == "Self" {
                 tname = state
                     .impl_type
@@ -13065,16 +13326,31 @@ fn lower_call(
                     .cloned()
             } {
                 if pm_is_generic(&pm) {
-                    if !matches!(pm.self_kind, SelfKind::None) {
-                        return Err(format!(
-                            "generic plain method {tname}::{mname} called in UFCS form"
-                        ));
-                    }
-                    let turbofish = match &p.path.segments[1].arguments {
+                    let turbofish = match &p.path.segments[nseg - 1].arguments {
                         syn::PathArguments::AngleBracketed(ab) => Some(ab),
                         _ => None,
                     };
-                    let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
+                    // UFCS form: receiver is the first argument.
+                    let (self_addr, call_args): (Option<Value>, Vec<syn::Expr>) =
+                        if matches!(pm.self_kind, SelfKind::None) {
+                            (None, c.args.iter().cloned().collect())
+                        } else {
+                            if c.args.len() != pm.args.len() + 1 {
+                                return Err(format!(
+                                    "method {tname}::{mname} arity mismatch"
+                                ));
+                            }
+                            let addr = lower_ufcs_receiver(
+                                builder,
+                                module,
+                                shared,
+                                state,
+                                &c.args[0],
+                                plain_owner_ty(shared.model, &tname),
+                                pm.self_kind,
+                            )?;
+                            (Some(addr), c.args.iter().skip(1).cloned().collect())
+                        };
                     return lower_generic_plain_method_call(
                         builder,
                         module,
@@ -13082,19 +13358,45 @@ fn lower_call(
                         state,
                         &tname,
                         &pm,
-                        None,
+                        self_addr,
                         &call_args,
                         turbofish,
                         expected,
                     );
                 }
-                if matches!(pm.self_kind, SelfKind::None) {
-                    if c.args.len() != pm.args.len() {
+                {
+                    // Associated function, or UFCS receiver
+                    // method (`pure::ChiSnoopWire::live_snoops(w)`,
+                    // `DatFlit::encode(flit)`): the receiver is
+                    // the first explicit argument and binds at
+                    // self_ptr exactly as in method-call form.
+                    let ufcs_self = !matches!(pm.self_kind, SelfKind::None);
+                    if c.args.len() != pm.args.len() + usize::from(ufcs_self) {
                         return Err(format!("method {tname}::{mname} arity mismatch"));
                     }
-                    let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
+                    let self_addr = if ufcs_self {
+                        lower_ufcs_receiver(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &c.args[0],
+                            plain_owner_ty(shared.model, &tname),
+                            pm.self_kind,
+                        )?
+                    } else {
+                        builder.ins().iconst(types::I64, 0)
+                    };
+                    let mut ptrs = vec![self_addr];
                     for (i, (_, aty)) in pm.args.iter().enumerate() {
-                        let av = lower_expr(builder, module, shared, state, &c.args[i], Some(aty))?;
+                        let av = lower_expr(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &c.args[i + usize::from(ufcs_self)],
+                            Some(aty),
+                        )?;
                         let av = coerce_val_state(builder, module, shared, state, &av, aty)?;
                         let ap = arg_ptr(builder, module, shared, state, &av)?;
                         ptrs.push(ap);
@@ -13133,8 +13435,40 @@ fn lower_call(
             }
             // Self::assoc(..) inside a seeded TB entry
             // method: tname is the specialized TB struct.
+            // UFCS receiver form splits the first argument
+            // off when it matches a receiver method exactly.
             {
-                let call_args: Vec<syn::Expr> = c.args.iter().cloned().collect();
+                let ufcs = shared
+                    .model
+                    .struct_instantiations
+                    .iter()
+                    .find(|si| si.mangled == tname)
+                    .and_then(|si| {
+                        shared
+                            .model
+                            .generic_plain_methods
+                            .get(&(si.base.clone(), mname.clone()))
+                    })
+                    .filter(|pm| {
+                        !matches!(pm.self_kind, SelfKind::None)
+                            && c.args.len() == pm.args.len() + 1
+                    })
+                    .map(|pm| pm.self_kind);
+                let (self_addr, call_args): (Option<Value>, Vec<syn::Expr>) =
+                    if let Some(self_kind) = ufcs {
+                        let addr = lower_ufcs_receiver(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &c.args[0],
+                            Some(Ty::Struct(tname.clone())),
+                            self_kind,
+                        )?;
+                        (Some(addr), c.args.iter().skip(1).cloned().collect())
+                    } else {
+                        (None, c.args.iter().cloned().collect())
+                    };
                 if let Some(v) = lower_generic_struct_plaincall(
                     builder,
                     module,
@@ -13142,7 +13476,7 @@ fn lower_call(
                     state,
                     &tname,
                     &mname,
-                    None,
+                    self_addr,
                     &call_args,
                 )? {
                     return Ok(v);
@@ -13155,7 +13489,7 @@ fn lower_call(
                 module,
                 shared,
                 state,
-                &p.path.segments[0],
+                &p.path.segments[nseg - 2],
                 &mname,
                 c,
                 expected,
@@ -22846,6 +23180,10 @@ fn pat_cond_inner(
             Ok(acc)
         }
         syn::Pat::Tuple(tp) => {
+            // `Ok(())`: empty tuple pattern against Unit payload.
+            if tp.elems.is_empty() && matches!(ty, Ty::Unit) {
+                return Ok(None);
+            }
             let elems = ty.tuple_elems().ok_or_else(|| format!("tuple pattern on non-tuple {}", ty.key()))?.to_vec();
             if tp.elems.len() != elems.len() {
                 return Err("tuple pattern arity mismatch".to_string());
@@ -23763,6 +24101,10 @@ fn bind_pat_at(
             bind_pat_at(builder, module, shared, state, &pr.pat, ty, addr)
         }
         syn::Pat::Tuple(tp) => {
+            // `Ok(())`: empty tuple pattern against Unit payload.
+            if tp.elems.is_empty() && matches!(ty, Ty::Unit) {
+                return Ok(());
+            }
             let elems = ty
                 .tuple_elems()
                 .ok_or_else(|| {
@@ -24132,7 +24474,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "90";
+pub(crate) const CACHE_VERSION: &str = "93";
 
 
 
@@ -32007,12 +32349,7 @@ fn seed_tb_entry_plaincalls(
         }
         let subst = |ty: &Ty| -> Ty {
             let t = subst_ty(ty, &type_map, &const_map);
-            let t = match &t {
-                Ty::Struct(n) if n == "Self" || n == cname => {
-                    Ty::Struct(mangled.clone())
-                }
-                other => other.clone(),
-            };
+            let t = subst_self_ty(&t, cname, &mangled);
             rewrite_ty_struct_insts(&t, &model.structs)
         };
         let arg_tys: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();

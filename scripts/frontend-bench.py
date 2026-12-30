@@ -416,6 +416,55 @@ fn struct_update_rest_fields() {
             dt, _ = run(["cargo", "test", "-q"], struct_rest_out, env)
             print(f"verify struct-rest: objects+cargo test ok ({dt:.3f}s)")
 
+            # Pure-UFCS fixture: `pure::Wire::step(w, ..)`,
+            # `pure::Packer::<2>::put_step(p, ..)`,
+            # `pure::Op::opcode(op)` through a #[cl_pure]
+            # re-export module (Nova CHI flit/wire shape)
+            # resolve with the receiver as first argument;
+            # Result<Self> / (Self, u64) plaincall returns
+            # substitute the exact instantiation.
+            pure_ufcs_out = tmp / "pure-ufcs"
+            pure_ufcs_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/pure_ufcs.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(pure_ufcs_fixture), str(pure_ufcs_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_ProbeCL_up.o",
+                "model_method_Builder_build.o",
+                "model_method_Wire_configure_step.o",
+                "model_method_Flit_encode.o",
+                "model_method_Flit_decode.o",
+                "model_plaincall___cl_plaincall_Packer__2_put_step.o",
+                "model_plaincall___cl_plaincall_Unpacker__2_get_step.o",
+                "model_const_BIG_STATE_EMPTY.o",
+            ):
+                if not (pure_ufcs_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: pure-ufcs object {obj} missing "
+                        "(pure::Type::method UFCS call fell back)"
+                    )
+            (pure_ufcs_out / "tests").mkdir(exist_ok=True)
+            (pure_ufcs_out / "tests" / "pure_ufcs.rs").write_text(
+                """
+use retire_m0::{Builder, ProbeCL};
+#[test]
+fn pure_ufcs_round_trip() {
+    assert_eq!(Builder::build(0x1234), 0x0701_0000_0000_1235);
+    let mut p = ProbeCL::cl_new();
+    p.up();
+    assert_eq!(p.total, 1);
+    assert_eq!(p.wire.node, 3);
+    assert_eq!(p.wire.live, 1);
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q"], pure_ufcs_out, env)
+            print(f"verify pure-ufcs: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over
