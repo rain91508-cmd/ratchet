@@ -7018,6 +7018,102 @@ fn lower_lit(
     }
 }
 
+/// Resolve a bare variant name (`ReadClean` after
+/// `use ChiReqOp::*;` in `from_opcode`). Resolution order:
+/// the expected enum type, the enclosing impl's enum
+/// (`Self` owner), then a unique enum in the model with a
+/// variant of this name. Ambiguous or unknown names stay
+/// unresolved (honest fallback at the call site).
+fn resolve_bare_enum_variant(
+    shared: &Shared,
+    state: &State,
+    vname: &str,
+    expected: Option<&Ty>,
+) -> Option<(Ty, String, Vec<Ty>)> {
+    fn fields_of(
+        shared: &Shared,
+        ety: Ty,
+        ename: &str,
+        vname: &str,
+    ) -> Option<(Ty, String, Vec<Ty>)> {
+        let ed = shared.model.enums.get(ename)?;
+        if !ed.variants.iter().any(|v| v == vname) {
+            return None;
+        }
+        let raw = ed.variant_fields.get(vname).cloned().unwrap_or_default();
+        let fields = match &ety {
+            Ty::EnumInst(_, ts, _) if ed.is_generic => {
+                let mut map = FastMap::default();
+                for (tp, arg) in ed.type_params.iter().zip(ts.iter()) {
+                    map.insert(tp.clone(), arg.clone());
+                }
+                raw.iter().map(|t| subst_ty_simple(t, &map)).collect()
+            }
+            _ => raw,
+        };
+        Some((ety, vname.to_string(), fields))
+    }
+    // Expected type (through a reference) names the enum.
+    let mut exp = expected;
+    if let Some(Ty::Ref(inner) | Ty::RefMut(inner)) = exp {
+        exp = Some(inner);
+    }
+    match exp {
+        Some(Ty::Enum(ename)) => {
+            if let Some(r) = fields_of(shared, Ty::Enum(ename.clone()), ename, vname) {
+                return Some(r);
+            }
+        }
+        Some(ety @ Ty::EnumInst(ename, _, _)) => {
+            if let Some(r) = fields_of(shared, ety.clone(), ename, vname) {
+                return Some(r);
+            }
+        }
+        _ => {}
+    }
+    // Enclosing impl owner (`impl ChiReqOp` body).
+    for owner in [state.impl_type.clone(), Some(state.comp_name.clone())]
+        .into_iter()
+        .flatten()
+    {
+        let Some(ed) = shared.model.enums.get(&owner) else {
+            continue;
+        };
+        if ed.is_generic && !ed.type_params.is_empty() {
+            continue;
+        }
+        let ety = if ed.is_generic {
+            Ty::EnumInst(owner.clone(), Vec::new(), Vec::new())
+        } else {
+            Ty::Enum(owner.clone())
+        };
+        if let Some(r) = fields_of(shared, ety, &owner, vname) {
+            return Some(r);
+        }
+    }
+    // Unique enum in the model with this variant name
+    // (glob import in a free function).
+    let mut found: Option<(Ty, String, Vec<Ty>)> = None;
+    for ed in shared.model.enums.values() {
+        if ed.is_generic && !ed.type_params.is_empty() {
+            continue;
+        }
+        if !ed.variants.iter().any(|v| v == vname) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let ety = if ed.is_generic {
+            Ty::EnumInst(ed.name.clone(), Vec::new(), Vec::new())
+        } else {
+            Ty::Enum(ed.name.clone())
+        };
+        found = fields_of(shared, ety, &ed.name.clone(), vname);
+    }
+    found
+}
+
 fn resolve_enum_variant(
     shared: &Shared,
     state: &State,
@@ -7025,6 +7121,9 @@ fn resolve_enum_variant(
     expected: Option<&Ty>,
 ) -> Option<(Ty, String, Vec<Ty>)> {
     let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+    if segs.len() == 1 {
+        return resolve_bare_enum_variant(shared, state, &segs[0], expected);
+    }
     for i in 0..segs.len().saturating_sub(1) {
         let mut ename = segs[i].clone();
         if ename == "Self" {
@@ -7272,6 +7371,20 @@ fn lower_path(
                 ty,
                 kind: ValKind::Addr(addr),
             });
+        }
+        // Bare enum variant via glob import
+        // (`use ChiReqOp::*; ReadClean`).
+        if let Some((ety, vname, fields)) = resolve_bare_enum_variant(shared, state, &name, expected)
+        {
+            if fields.is_empty() {
+                return Ok(Val {
+                    ty: ety.clone(),
+                    kind: ValKind::EnumConst {
+                        enum_key: ety.key(),
+                        variant: vname,
+                    },
+                });
+            }
         }
         return Err(format!("unknown path `{name}`"));
     }
@@ -9202,6 +9315,15 @@ fn infer_expr_ty(
                 let cname = p.path.segments[1].ident.to_string();
                 if let Some((ty, _)) = shared.model.assoc_consts.get(&(tname, cname)) {
                     return Some(ty.clone());
+                }
+            }
+            // Fieldless enum variant path (`FlitError::BadFlit`,
+            // bare glob-imported variant): type is the enum.
+            // Payload variants as bare paths are constructors,
+            // not values of the enum type.
+            if let Some((ety, _, fields)) = resolve_enum_variant(shared, state, p, None) {
+                if fields.is_empty() {
+                    return Some(ety);
                 }
             }
             if p.path.segments.len() == 1 {
@@ -14728,6 +14850,14 @@ fn lower_method_call(
     }
     let recv_addr = match &recv.kind {
         ValKind::Addr(a) => *a,
+        // Method on a bare variant constant
+        // (`ChiReqOp::ReadClean.opcode()`): materialize the
+        // enum value so dispatch sees an address.
+        ValKind::EnumConst { .. } => {
+            let addr = alloc_local(builder, state, &recv_ty, shared.model)?;
+            store_value_state(builder, module, shared, state, &recv, addr)?;
+            addr
+        }
         _ => return Err(format!("method call on non-address value {}", recv_ty.key())),
     };
     if method == "fold" || method == "count" {
@@ -15139,7 +15269,18 @@ fn lower_method_call(
             }
         }
     }
-    if let Ty::Struct(cname) = &recv_ty {
+    // Plain-method owner: struct, or enum / generic-enum
+    // instantiation (`self.is_unique()` on CohState,
+    // `req.op.opcode(..)` on SnoopOp). Enum inherent impls
+    // collect into plain_methods under the enum name and
+    // compile with self at self_ptr, same ABI as structs.
+    let plain_owner: Option<(String, bool)> = match &recv_ty {
+        Ty::Struct(n) => Some((n.clone(), true)),
+        Ty::Enum(n) | Ty::EnumInst(n, _, _) => Some((n.clone(), false)),
+        _ => None,
+    };
+    if let Some((cname, is_struct)) = &plain_owner {
+        let is_struct = *is_struct;
         // Receiver may carry the unspecialized generic
         // component name (CompHandle<L1DCacheCL<..>> field
         // type loses its args); resolve to the unique
@@ -15229,7 +15370,7 @@ fn lower_method_call(
         // Generic composite struct plain method at a
         // collected instantiation (seeded TB entry methods
         // calling self.load_segment / self.sim_tick / ..).
-        {
+        if is_struct {
             let call_args: Vec<syn::Expr> = m.args.iter().cloned().collect();
             if let Some(v) = lower_generic_struct_plaincall(
                 builder,
@@ -15251,6 +15392,9 @@ fn lower_method_call(
         // specialized component with that action/arity.
         let mut cands: Vec<(String, crate::model::ActionDef)> = Vec::new();
         for comp in shared.model.components.values() {
+            if !is_struct {
+                break;
+            }
             if comp.is_generic {
                 continue;
             }
@@ -17049,6 +17193,109 @@ fn lower_method_call(
                     builder, shared, state, &recv_ty, elem, recv_addr, default_ptr, res_addr,
                 )?;
                 load_from_addr(builder, elem, res_addr)
+            }
+            "ok_or" | "ok_or_else" => {
+                // Option<T> -> Result<T, E>: Some -> Ok,
+                // None -> Err(arg) (ok_or evaluates its
+                // argument eagerly, ok_or_else lazily).
+                if m.args.len() != 1 {
+                    return Err(format!("Option::{method} expects one arg"));
+                }
+                let err_ty = match expected {
+                    Some(Ty::Result(_, e)) => (**e).clone(),
+                    _ if method == "ok_or" => infer_expr_ty(shared, state, &m.args[0])
+                        .ok_or("Option::ok_or needs an expected Result type")?,
+                    _ => {
+                        return Err(
+                            "Option::ok_or_else needs an expected Result type"
+                                .to_string(),
+                        )
+                    }
+                };
+                let out_ty = Ty::Result(elem.clone(), Box::new(err_ty.clone()));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                // Eager argument for ok_or, lowered before
+                // the branch (Rust evaluation order).
+                let eager_err = if method == "ok_or" {
+                    let v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &m.args[0],
+                        Some(&err_ty),
+                    )?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, &err_ty)?;
+                    Some(val_ptr(builder, module, shared, state, &v)?)
+                } else {
+                    None
+                };
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                if matches!(&**elem, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
+                } else {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    tagged_payload_copy(
+                        builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                    )?;
+                    tagged_make(
+                        builder,
+                        shared,
+                        state,
+                        &out_ty,
+                        0,
+                        Some((elem, tmp)),
+                        out_addr,
+                    )?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                let err_ptr = match eager_err {
+                    Some(p) => p,
+                    None => {
+                        let syn::Expr::Closure(closure) = &m.args[0] else {
+                            return Err(
+                                "Option::ok_or_else expects a closure".to_string()
+                            );
+                        };
+                        let v = apply_closure(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            closure,
+                            &[],
+                            Some(&err_ty),
+                        )?;
+                        val_ptr(builder, module, shared, state, &v)?
+                    }
+                };
+                if matches!(err_ty, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 1, None, out_addr)?;
+                } else {
+                    tagged_make(
+                        builder,
+                        shared,
+                        state,
+                        &out_ty,
+                        1,
+                        Some((&err_ty, err_ptr)),
+                        out_addr,
+                    )?;
+                }
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             _ => Err(format!("unsupported Option method `{method}`")),
         },
@@ -18994,6 +19241,29 @@ fn lower_probe_macro(
     lower_expr(builder, module, shared, state, &gated, Some(&Ty::Unit))
 }
 
+/// Parse `matches!(expr, pat [if guard] [,])` tokens.
+fn parse_matches_macro(
+    tokens: proc_macro2::TokenStream,
+) -> Result<(syn::Expr, syn::Pat, Option<syn::Expr>), String> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream| {
+            let scrut: syn::Expr = input.parse()?;
+            input.parse::<syn::Token![,]>()?;
+            let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+            let guard = if input.peek(syn::Token![if]) {
+                input.parse::<syn::Token![if]>()?;
+                Some(input.parse::<syn::Expr>()?)
+            } else {
+                None
+            };
+            let _ = input.parse::<syn::Token![,]>();
+            Ok((scrut, pat, guard))
+        },
+        tokens,
+    )
+    .map_err(|e| format!("parse matches!: {e}"))
+}
+
 fn lower_macro(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -19254,6 +19524,38 @@ fn lower_macro(
                 }
             }
             Ok(Val { ty, kind: ValKind::Addr(out_addr) })
+        }
+        "matches" => {
+            // matches!(expr, pat) / matches!(expr, pat if guard):
+            // desugar to `match expr { pat [if guard] => true,
+            // _ => false }` and reuse match lowering (or-patterns,
+            // ref scrutinees, bindings all behave as in a match;
+            // bindings do not escape, exactly as in matches!).
+            let (scrut, pat, guard) = parse_matches_macro(mac.tokens.clone())?;
+            let arm = |pat: syn::Pat,
+                       guard: Option<syn::Expr>,
+                       body: syn::Expr|
+             -> syn::Arm {
+                syn::Arm {
+                    attrs: Vec::new(),
+                    pat,
+                    guard: guard.map(|g| (Default::default(), Box::new(g))),
+                    fat_arrow_token: Default::default(),
+                    body: Box::new(body),
+                    comma: Some(Default::default()),
+                }
+            };
+            let match_expr = syn::Expr::Match(syn::ExprMatch {
+                attrs: Vec::new(),
+                match_token: Default::default(),
+                expr: Box::new(scrut),
+                brace_token: Default::default(),
+                arms: vec![
+                    arm(pat, guard, syn::parse_quote!(true)),
+                    arm(syn::parse_quote!(_), None, syn::parse_quote!(false)),
+                ],
+            });
+            lower_expr(builder, module, shared, state, &match_expr, Some(&Ty::Bool))
         }
         "probe" => lower_probe_macro(builder, module, shared, state, mac),
         "ghost" => {
@@ -32054,5 +32356,43 @@ mod probe_ctor_tests {
         )));
         assert!(!ty_default_is_zero(&Ty::Struct("S".to_string())));
         assert!(!ty_default_is_zero(&Ty::ProbeState(Box::new(u64ty))));
+    }
+}
+
+#[cfg(test)]
+mod matches_macro_tests {
+    use super::parse_matches_macro;
+    use quote::ToTokens;
+
+    fn parse(src: &str) -> (String, String, Option<String>) {
+        let tokens: proc_macro2::TokenStream = src.parse().unwrap();
+        let (scrut, pat, guard) = parse_matches_macro(tokens).unwrap();
+        (
+            scrut.to_token_stream().to_string(),
+            pat.to_token_stream().to_string(),
+            guard.map(|g| g.to_token_stream().to_string()),
+        )
+    }
+
+    #[test]
+    fn or_pattern_no_guard() {
+        let (scrut, pat, guard) = parse("self, CohState::SharedDirty | CohState::UniqueDirty");
+        assert_eq!(scrut, "self");
+        assert!(pat.contains("SharedDirty") && pat.contains("UniqueDirty"));
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn guard_and_trailing_comma() {
+        let (_, pat, guard) = parse("x, Some(v) if v > 3,");
+        assert!(pat.contains("Some"));
+        assert_eq!(guard.as_deref(), Some("v > 3"));
+    }
+
+    #[test]
+    fn leading_vert_and_binding() {
+        let (_, pat, guard) = parse("op, | Op::Read | Op::Write");
+        assert!(pat.contains("Read") && pat.contains("Write"));
+        assert!(guard.is_none());
     }
 }

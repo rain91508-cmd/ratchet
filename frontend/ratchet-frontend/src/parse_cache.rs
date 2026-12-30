@@ -23,7 +23,7 @@ use quote::ToTokens;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub const PARSE_CACHE_VERSION: u32 = 3;
+pub const PARSE_CACHE_VERSION: u32 = 4;
 
 /// Where a lazy body text lives.
 #[derive(Clone, Debug)]
@@ -445,6 +445,20 @@ impl<'ast> syn::visit::Visit<'ast> for TurboCollector {
             self.exprs.push(e.to_token_stream().to_string());
         }
         syn::visit::visit_generic_argument(self, arg);
+    }
+    fn visit_path_segment(&mut self, seg: &'ast syn::PathSegment) {
+        // Record `Name::<args>` / `Name<args>` segments
+        // (prefixed `seg:`) so generic-struct
+        // specialization can collect instantiations that
+        // appear only in bodies (`Packer::<2>::new()` in a
+        // plain method), without materializing the body.
+        if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+            if !ab.args.is_empty() {
+                self.exprs
+                    .push(format!("seg:{}", seg.to_token_stream()));
+            }
+        }
+        syn::visit::visit_path_segment(self, seg);
     }
 }
 
@@ -1491,4 +1505,31 @@ fn split_file(src: &str) -> Option<SplitFile> {
     }
     let header_src = String::from_utf8(header).ok()?;
     Some(SplitFile { header_src, bodies })
+}
+
+#[cfg(test)]
+mod turbo_segment_tests {
+    use super::TurboCollector;
+
+    #[test]
+    fn records_generic_path_segments() {
+        let block: syn::Block = syn::parse_str(
+            "{ let mut p = Packer::<2>::new(); let q: Unpacker<1> = f(); p.put(1, 2); }",
+        )
+        .unwrap();
+        let mut tc = TurboCollector { exprs: Vec::new() };
+        syn::visit::Visit::visit_block(&mut tc, &block);
+        assert!(
+            tc.exprs.iter().any(|e| e.starts_with("seg:") && e.contains("Packer")),
+            "exprs: {:?}",
+            tc.exprs
+        );
+        assert!(
+            tc.exprs.iter().any(|e| e.starts_with("seg:") && e.contains("Unpacker")),
+            "exprs: {:?}",
+            tc.exprs
+        );
+        // Const generic arguments are still recorded bare.
+        assert!(tc.exprs.iter().any(|e| e == "2"), "exprs: {:?}", tc.exprs);
+    }
 }
