@@ -26,11 +26,11 @@
 //! `map`/`lambda` operator in the portable fragment
 //! (z3/cvc5 extensions differ), so elementwise transforms
 //! are stated as quantified select equations -- that
-//! boundary is stated, not papered over. Structural
-//! parameters (a family length that unrolls slots) remain
-//! encoder config specialization, proved per
-//! instantiation; this surface quantifies over addresses,
-//! not over shapes.
+//! boundary is stated, not papered over. A family
+//! length that unrolls slots is the proof in
+//! [`crate::structural`] (which uses this array
+//! encoding for index-dependent templates); this
+//! surface quantifies over addresses, not over shapes.
 //!
 //! Concrete evaluation ([`ScalarExpr::eval`],
 //! [`ArrExpr::eval`], [`ArrPred::eval`]) is exact over a

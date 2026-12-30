@@ -46,6 +46,9 @@ use crate::mutation::{MutationReport, MutationStatus};
 use crate::parametric::{ParametricReport, ParametricVerdict};
 use crate::proof_cache::ProofCacheStats;
 use crate::smt::SolverResult;
+use crate::structural::{
+    StructuralBmcReport, StructuralBmcVerdict, StructuralReport, StructuralVerdict,
+};
 use crate::vacuity::{VacuityReport, VacuityStatus};
 
 /// Verdict of one signoff obligation. `Bounded` is a
@@ -470,6 +473,52 @@ impl SignoffBundle {
             .collect();
         self.add_obligation(
             SignoffObligation::new(name, "parametric", status, &report.summary()).with_legs(&legs),
+        );
+        self.add_report_assumptions(name, name, &report.assumptions);
+        self
+    }
+
+    pub fn add_structural(&mut self, name: &str, report: &StructuralReport) -> &mut Self {
+        let status = match &report.verdict {
+            StructuralVerdict::Proven => SignoffObligationStatus::Proven,
+            StructuralVerdict::NotProven(_) => SignoffObligationStatus::Failed,
+            // An empty domain proved nothing: Unknown for
+            // signoff, never a vacuous Proven.
+            StructuralVerdict::VacuousDomain => SignoffObligationStatus::Unknown,
+            StructuralVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
+        };
+        let legs: Vec<SolverResult> = report
+            .obligations
+            .iter()
+            .flat_map(|o| o.results.iter().cloned())
+            .collect();
+        self.add_obligation(
+            SignoffObligation::new(name, "structural", status, &report.summary())
+                .with_legs(&legs),
+        );
+        self.add_report_assumptions(name, name, &report.assumptions);
+        self
+    }
+
+    pub fn add_structural_bmc(
+        &mut self,
+        name: &str,
+        report: &StructuralBmcReport,
+    ) -> &mut Self {
+        let status = match &report.verdict {
+            StructuralBmcVerdict::NoBadWithinBound => SignoffObligationStatus::Bounded,
+            StructuralBmcVerdict::Counterexample(_) => SignoffObligationStatus::Failed,
+            StructuralBmcVerdict::VacuousDomain => SignoffObligationStatus::Unknown,
+            StructuralBmcVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
+        };
+        let legs: Vec<SolverResult> = report
+            .obligations
+            .iter()
+            .flat_map(|o| o.results.iter().cloned())
+            .collect();
+        self.add_obligation(
+            SignoffObligation::new(name, "structural-bmc", status, &report.summary())
+                .with_legs(&legs),
         );
         self.add_report_assumptions(name, name, &report.assumptions);
         self

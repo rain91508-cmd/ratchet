@@ -1737,6 +1737,99 @@ fn guide_parametric_example() {
 }
 
 #[test]
+fn guide_structural_example() {
+    // docs/FORMAL_GUIDE.md "Structural proofs, all
+    // family lengths": N slots with saturating age,
+    // proved for every N >= 1 and LIMIT >= 0 at once.
+    use ratchet_formal::structural::{
+        prove_safety_structural, FamilyField, StructuralProperty, StructuralSystem,
+    };
+    if !solver_gate("guide_structural_example") {
+        return;
+    }
+    let occ = Expr::bool_var("occ");
+    let age = Expr::int_var("age");
+    let limit = Expr::int_var("LIMIT");
+    let fill = Expr::bool_var("fill");
+    let drain = Expr::bool_var("drain");
+    let sys = StructuralSystem::new(StructuralSystem {
+        name: "slots".into(),
+        size_param: "N".into(),
+        params: vec![Var {
+            name: "LIMIT".into(),
+            sort: Sort::Int,
+        }],
+        domain: Expr::and(vec![
+            Expr::uge(Expr::int_var("N"), Expr::int(1)),
+            Expr::uge(limit.clone(), Expr::int(0)),
+        ]),
+        scalar_state: vec![],
+        scalar_init: vec![],
+        scalar_next: vec![],
+        shared_inputs: vec![],
+        family_inputs: vec![
+            Var {
+                name: "fill".into(),
+                sort: Sort::Bool,
+            },
+            Var {
+                name: "drain".into(),
+                sort: Sort::Bool,
+            },
+        ],
+        fields: vec![
+            FamilyField {
+                name: "occ".into(),
+                sort: Sort::Bool,
+                init: Expr::Bool(false),
+                next: Expr::or(vec![
+                    fill.clone(),
+                    Expr::and(vec![occ.clone(), drain.clone().not()]),
+                ]),
+            },
+            FamilyField {
+                name: "age".into(),
+                sort: Sort::Int,
+                init: Expr::int(0),
+                next: Expr::ite(
+                    Expr::and(vec![occ, drain.not(), fill.not()]),
+                    Expr::ite(
+                        Expr::ult(age.clone(), limit.clone()),
+                        Expr::add(age, Expr::int(1)),
+                        limit,
+                    ),
+                    Expr::int(0),
+                ),
+            },
+        ],
+        scalar_constraints: vec![],
+        cell_constraints: vec![],
+        assumptions: vec![],
+    })
+    .unwrap();
+    let prop = StructuralProperty::cell_only(
+        Expr::and(vec![
+            Expr::uge(Expr::int_var("age"), Expr::int(0)),
+            Expr::ule(Expr::int_var("age"), Expr::int_var("LIMIT")),
+            Expr::implies(
+                Expr::bool_var("occ").not(),
+                Expr::eq(Expr::int_var("age"), Expr::int(0)),
+            ),
+        ]),
+        Expr::ugt(Expr::int_var("age"), Expr::int_var("LIMIT")),
+    );
+    let report = prove_safety_structural(&sys, &prop).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    let inst = sys
+        .instantiate(&BTreeMap::from([
+            ("N".to_string(), 8),
+            ("LIMIT".to_string(), 3),
+        ]))
+        .unwrap();
+    assert_eq!(inst.name, "slots[N=8, LIMIT=3]");
+}
+
+#[test]
 fn guide_float_example() {
     // docs/FORMAL_GUIDE.md "Floating point": addition
     // commutes under SMT equality (NaN included).

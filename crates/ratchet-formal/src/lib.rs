@@ -40,6 +40,7 @@ pub mod schedule;
 pub mod signoff;
 pub mod smt;
 pub mod solver;
+pub mod structural;
 pub mod spec;
 pub mod sv;
 pub mod syn_parse;
@@ -138,6 +139,13 @@ pub use prop::Prop;
 pub use rank::{
     synthesize_buchi_rank, synthesize_eventually_rank, RankOptions, RankSynthesis,
     RankVerdict,
+};
+pub use structural::{
+    check_structural_bmc, check_structural_bmc_with, prove_safety_structural,
+    prove_safety_structural_with, FamilyField, StructuralBmcReport, StructuralBmcVerdict,
+    StructuralCounterexample, StructuralObligation, StructuralOptions, StructuralProperty,
+    StructuralReport, StructuralSystem, StructuralVerdict, StructuralWitness,
+    STRUCTURAL_INDEX, STRUCTURAL_INSTANTIATE_CAP,
 };
 pub use schedule::{
     check_miter, check_pair_commutativity, check_schedule_invariance, check_two_orders,
