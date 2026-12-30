@@ -1,15 +1,16 @@
 //! Proof certificate gates: capture binds query/legs/
 //! evidence by SHA-256; independent check replays SAT
 //! models, verifies the Alethe propositional/equality
-//! fragment step by step, bit-blasts BV theory steps
-//! (`trust`/`undefined`) and decides their entailment
-//! with the in-tree CDCL solver, kernel-checks Lean
-//! exports, and names every unchecked route (theory
-//! steps outside Bool/BV, z3 native proofs, absent Lean)
-//! instead of folding it into Checked. Mutations
-//! (tampered query/proof/model, broken resolution,
-//! foreign assume, false BV theory lemma) must fail by
-//! name.
+//! fragment (including anchor subproofs) step by step,
+//! bit-blasts BV theory steps (`trust`/`undefined`) and
+//! decides their entailment with the in-tree CDCL
+//! solver, decides Int/array/datatype/FP theory steps
+//! with the ground theory checker, kernel-checks Lean
+//! exports, and names every unchecked route (abstracted
+//! theory steps, z3 native proofs, absent Lean) instead
+//! of folding it into Checked. Mutations (tampered
+//! query/proof/model, broken resolution, foreign
+//! assume, false BV/FP theory lemma) must fail by name.
 
 use ratchet_formal::cert::{
     certify_query, check_certificate, check_certificate_with_lean, lean_export_query, sha256_hex,
@@ -555,10 +556,12 @@ fn single_policy_and_unknown_refusal_and_signoff() {
     assert_eq!(bundle.census().proven, 0);
 
     // Pair-checked certificates sign off Proven/Clean --
-    // including BV, whose theory steps now check by
-    // bit-blasting. An unchecked certificate (LIA checked
-    // without Lean: Int theory step outside Bool/BV) is
-    // Bounded with ledger.
+    // including BV (theory steps check by bit-blasting)
+    // and Int (theory steps check by the ground theory
+    // checker). An unchecked certificate (here: cvc5
+    // captures no proof text for the LIA query, so the
+    // verdict rests on the engine pair) is Bounded with
+    // ledger.
     let pair_cfg = SolverConfig::from_env().expect("env config");
     let pair_cert = certify_query(&pair_cfg, "bool-pair", &q).expect("certify pair");
     let pair_report = check_certificate(&pair_cert, Some(&q));
@@ -576,6 +579,24 @@ fn single_policy_and_unknown_refusal_and_signoff() {
     );
     bundle.add_certificate("bv-pair", &bv_cert, &bv_report);
     assert_eq!(bundle.census().proven, 2, "{}", bundle.summary());
+    let int_cert = ratchet_formal::cert::certify_smtlib(
+        &pair_cfg,
+        "int-pair",
+        "(set-logic QF_LIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+         (assert (> x 3))\n(assert (<= x y))\n(assert (<= y 3))\n(check-sat)\n",
+        ratchet_formal::QueryNeeds::from_logic_name("QF_LIA").expect("logic"),
+    )
+    .expect("certify int");
+    let int_report = check_certificate(&int_cert, None);
+    assert_eq!(
+        int_report.status,
+        CertCheckStatus::Checked,
+        "{}",
+        int_report.summary()
+    );
+    assert!(int_report.theory_steps >= 1, "{}", int_report.summary());
+    bundle.add_certificate("int-pair", &int_cert, &int_report);
+    assert_eq!(bundle.census().proven, 3, "{}", bundle.summary());
     let lia_q = lia_unsat_query();
     let lia_cert = certify_query(&pair_cfg, "lia-pair", &lia_q).expect("certify lia");
     let lia_report = check_certificate(&lia_cert, Some(&lia_q));
@@ -610,4 +631,117 @@ fn single_policy_and_unknown_refusal_and_signoff() {
     };
     let err = certify_query(&absent, "absent", &q).expect_err("absent refuses");
     assert!(err.contains("no counted definite verdict"), "{err}");
+}
+
+#[test]
+fn theory_certificates_int_array_fp_datatype_check() {
+    if !solver_gate("theory_certificates") {
+        return;
+    }
+    let cfg = SolverConfig::from_env().expect("env config");
+    // Real cvc5 Alethe proofs for Int / array / FP /
+    // datatype UNSAT queries: anchor subproofs, theory
+    // lemmas (`la_generic`, `cong`, `undefined`, ...)
+    // checked by the ground theory checker, never by
+    // rule name. Each certificate must reach Checked
+    // with at least one ground-theory step and no trust.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "int-lia",
+            "QF_LIA",
+            "(set-logic QF_LIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+             (assert (> x 3))\n(assert (<= x y))\n(assert (<= y 3))\n(check-sat)\n",
+        ),
+        (
+            "array-row",
+            "QF_ABV",
+            "(set-logic QF_ABV)\n(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))\n\
+             (declare-const i (_ BitVec 8))\n(declare-const j (_ BitVec 8))\n\
+             (assert (distinct i j))\n\
+             (assert (not (= (select (store a i #x01) j) (select a j))))\n(check-sat)\n",
+        ),
+        (
+            "array-cong",
+            "QF_ALIA",
+            "(set-logic QF_ALIA)\n(declare-const a (Array Int Int))\n\
+             (declare-const b (Array Int Int))\n(assert (= a b))\n\
+             (assert (not (= (select a 3) (select b 3))))\n(check-sat)\n",
+        ),
+        (
+            "array-quantified",
+            "ALL",
+            "(set-logic ALL)\n(declare-const a (Array Int Int))\n\
+             (declare-const b (Array Int Int))\n(assert (not (= a b)))\n\
+             (assert (forall ((i Int)) (= (select a i) (select b i))))\n(check-sat)\n",
+        ),
+        (
+            "fp-classify",
+            "QF_FP",
+            "(set-logic QF_FP)\n(declare-const x (_ FloatingPoint 8 24))\n\
+             (assert (fp.isNaN x))\n(assert (fp.eq x x))\n(check-sat)\n",
+        ),
+        (
+            "datatype-tester",
+            "ALL",
+            "(set-logic ALL)\n(declare-datatypes ((Lst 0)) (((nil) (cons (head Int) (tail Lst)))))\n\
+             (declare-const xs Lst)\n(assert ((_ is cons) xs))\n\
+             (assert ((_ is nil) xs))\n(check-sat)\n",
+        ),
+        (
+            "datatype-selector",
+            "ALL",
+            "(set-logic ALL)\n(declare-datatypes ((Lst 0)) (((nil) (cons (head Int) (tail Lst)))))\n\
+             (declare-const xs Lst)\n(assert (= xs (cons 3 nil)))\n\
+             (assert (= (head xs) 4))\n(check-sat)\n",
+        ),
+    ];
+    let mut fp_cert = None;
+    for (name, logic, text) in cases {
+        let needs = ratchet_formal::QueryNeeds::from_logic_name(logic).expect("logic");
+        let cert = ratchet_formal::cert::certify_smtlib(&cfg, name, text, needs)
+            .unwrap_or_else(|e| panic!("certify {name}: {e}"));
+        assert_eq!(cert.verdict, CertVerdict::Unsat, "{name}");
+        let report = check_certificate(&cert, None);
+        assert_eq!(
+            report.status,
+            CertCheckStatus::Checked,
+            "{name}: {}",
+            report.summary()
+        );
+        assert!(
+            report.theory_steps >= 1,
+            "{name}: ground-theory step counted: {}",
+            report.summary()
+        );
+        assert_eq!(report.trust_steps, 0, "{name}: {}", report.summary());
+        if *name == "fp-classify" {
+            fp_cert = Some(cert);
+        }
+    }
+
+    // Mutation: flip the FP theory lemma's sign inside
+    // the cvc5 proof and recompute the proof hash. The
+    // mutated lemma is false, so checking must Fail by
+    // name -- not degrade to Unchecked.
+    let mut mutated = fp_cert.expect("fp cert");
+    let leg = mutated
+        .legs
+        .iter_mut()
+        .find(|l| l.engine == "cvc5")
+        .expect("cvc5 leg");
+    let proof = leg.proof_text.clone().expect("cvc5 proof");
+    let flipped = proof.replace(
+        "(= (fp.eq x x) (not (fp.isNaN x)))",
+        "(= (fp.eq x x) (fp.isNaN x))",
+    );
+    assert_ne!(flipped, proof, "mutation anchor present in proof:\n{proof}");
+    leg.proof_sha256 = Some(sha256_hex(flipped.as_bytes()));
+    leg.proof_text = Some(flipped);
+    let report = check_certificate(&mutated, None);
+    assert_eq!(
+        report.status,
+        CertCheckStatus::Failed,
+        "mutated FP lemma must fail: {}",
+        report.summary()
+    );
 }

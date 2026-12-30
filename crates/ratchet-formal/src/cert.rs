@@ -22,21 +22,36 @@
 //!   and the boolean tautology rules (`and_pos`, `or_pos`,
 //!   `equiv_pos1`, ...) are brute-force checked over the
 //!   clause's atoms. The final step must derive the empty
-//!   clause. `trust`/`undefined`/unknown theory steps --
-//!   the pinned cvc5 emits `undefined` steps for BV theory
-//!   lemmas -- are checked independently when they lie in
-//!   the Bool/BV fragment: the step's premises must entail
-//!   its conclusion, decided by bit-blasting the entailment
-//!   to CNF and running an in-tree CDCL SAT solver (UNSAT
-//!   checks the step, SAT is a counterexample and fails it
-//!   by name). A theory step outside that fragment (Int,
-//!   quantifiers, datatypes, uninterpreted applications)
-//!   or over the encoding/conflict caps makes the leg
-//!   **unchecked, named by rule and count**; cvc5 also
-//!   crashes on some LIA proof production, so a general
-//!   LIA proof is recorded, not claimed checked. Z3 native
-//!   proofs have no in-tree checker and are likewise
-//!   recorded-unchecked, named.
+//!   clause (or the single `false` literal). Anchored subproofs are scope-checked: inner
+//!   assumptions must be discharged by the matching
+//!   `subproof` step, whose conclusion is the negated
+//!   assumptions plus the inner clause. `trust`/
+//!   `undefined`/unknown theory steps -- the pinned cvc5
+//!   emits `undefined` steps for theory lemmas -- are
+//!   checked independently: the step's premises must
+//!   entail its conclusion. Bool/BV steps are decided by
+//!   bit-blasting the entailment to CNF and running an
+//!   in-tree CDCL SAT solver; Int (linear arithmetic),
+//!   array (select/store/const, extensionality), datatype
+//!   (constructors/selectors/testers, injectivity,
+//!   acyclicity), floating-point (classification,
+//!   comparison, equality, abs/neg/min/max over bit
+//!   patterns), equality/uninterpreted-function, and
+//!   quantified steps (instantiation plus skolem
+//!   witnesses) are decided by the ground theory checker
+//!   in `cert_theory` (lazy SMT over the same CDCL core,
+//!   congruence closure, an exact rational simplex with
+//!   integer branching, and FP bit-pattern circuits).
+//!   UNSAT checks the step; a genuine counterexample
+//!   fails it by name. A step outside those fragments
+//!   (nonlinear Int, FP arithmetic/conversions,
+//!   Real/String arithmetic, recursive definitions) or over
+//!   the encoding/conflict caps makes the leg
+//!   **unchecked, named by rule and count** -- an
+//!   abstracted step is never folded into Checked, and a
+//!   merely abstract counterexample never fails it. Z3
+//!   native proofs have no in-tree checker and are
+//!   likewise recorded-unchecked, named.
 //! - UNSAT, Int/Bool fragment: a Lean export of the query
 //!   (theorem `False` from the asserts, `omega` / Bool
 //!   case split), kernel-checked by running Lean and
@@ -59,6 +74,7 @@
 //! single definite leg under pair policy, and definite
 //! disagreement is a hard failure at capture and at check.
 
+use crate::cert_theory::{check_ground_theory_step, prop_entails, TheoryDecls};
 use crate::smt::{Expr, Query, Sort, Verdict};
 use crate::solver::{AgreementPolicy, EngineKind, QueryNeeds, SolverConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,6 +341,10 @@ pub struct CertCheckReport {
     /// premises-entail-conclusion obligation to CNF and
     /// deciding it with the in-tree CDCL solver.
     pub bv_theory_steps: usize,
+    /// Theory steps independently checked by the ground
+    /// theory checker (Int/array/datatype/FP/equality/
+    /// quantified entailment; see `cert_theory`).
+    pub theory_steps: usize,
     /// Total Alethe steps examined.
     pub steps: usize,
     pub model_replayed: bool,
@@ -357,8 +377,8 @@ impl CertCheckReport {
         }
         if self.steps > 0 {
             parts.push(format!(
-                "alethe {} steps, {} trust/undefined unchecked, {} bv-theory checked",
-                self.steps, self.trust_steps, self.bv_theory_steps
+                "alethe {} steps, {} trust/undefined unchecked, {} bv-theory checked, {} ground-theory checked",
+                self.steps, self.trust_steps, self.bv_theory_steps, self.theory_steps
             ));
         }
         for r in &self.unchecked_reasons {
@@ -687,6 +707,7 @@ fn check_inner(
         rule_census: BTreeMap::new(),
         trust_steps: 0,
         bv_theory_steps: 0,
+        theory_steps: 0,
         steps: 0,
         model_replayed: false,
         lean_checked: false,
@@ -832,12 +853,13 @@ fn replay_model(
 fn check_unsat(cert: &ProofCertificate, report: &mut CertCheckReport) {
     let asserts = query_asserts(&cert.query_smtlib);
     let decls = query_decls(&cert.query_smtlib);
+    let theory_decls = TheoryDecls::from_query_text(&cert.query_smtlib);
     let mut any_proof = false;
     for leg in cert.legs.iter().filter(|l| l.is_unsat()) {
         match (&leg.proof_format, &leg.proof_text) {
             (Some(format), Some(text)) if format == "alethe" => {
                 any_proof = true;
-                match check_alethe(text, &asserts, &decls, report) {
+                match check_alethe(text, &asserts, &decls, &theory_decls, report) {
                     Ok(()) => report.checked_legs.push(leg.engine.clone()),
                     Err(AletheOutcome::Unchecked(reason)) => {
                         report
@@ -886,13 +908,13 @@ enum AletheOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Sexpr {
+pub(crate) enum Sexpr {
     Atom(String),
     List(Vec<Sexpr>),
 }
 
 impl Sexpr {
-    fn print(&self) -> String {
+    pub(crate) fn print(&self) -> String {
         match self {
             Sexpr::Atom(a) => a.clone(),
             Sexpr::List(items) => {
@@ -901,7 +923,7 @@ impl Sexpr {
             }
         }
     }
-    fn head(&self) -> Option<&str> {
+    pub(crate) fn head(&self) -> Option<&str> {
         match self {
             Sexpr::List(items) => match items.first() {
                 Some(Sexpr::Atom(a)) => Some(a),
@@ -910,12 +932,24 @@ impl Sexpr {
             Sexpr::Atom(_) => None,
         }
     }
-    fn is_atom(&self, s: &str) -> bool {
+    pub(crate) fn is_atom(&self, s: &str) -> bool {
         matches!(self, Sexpr::Atom(a) if a == s)
+    }
+    pub(crate) fn items(&self) -> &[Sexpr] {
+        match self {
+            Sexpr::List(items) => items,
+            Sexpr::Atom(_) => &[],
+        }
+    }
+    pub(crate) fn atom(&self) -> Option<&str> {
+        match self {
+            Sexpr::Atom(a) => Some(a),
+            Sexpr::List(_) => None,
+        }
     }
 }
 
-fn parse_sexprs(text: &str) -> Result<Vec<Sexpr>, String> {
+pub(crate) fn parse_sexprs(text: &str) -> Result<Vec<Sexpr>, String> {
     let mut toks: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = text.chars().peekable();
@@ -988,9 +1022,23 @@ fn parse_sexprs(text: &str) -> Result<Vec<Sexpr>, String> {
 /// Normalize for assume/assert matching: expand `let`,
 /// spell `(_ bvN W)` as `#b...` (cvc5's proof spelling),
 /// drop redundant `not (not x)`.
-fn normalize(e: &Sexpr) -> Sexpr {
+pub(crate) fn normalize(e: &Sexpr) -> Sexpr {
     match e {
-        Sexpr::Atom(a) => Sexpr::Atom(a.clone()),
+        Sexpr::Atom(a) => {
+            // Canonical BV literal spelling: cvc5 proofs
+            // spell `#x01` as `#b00000001` (via
+            // `(_ bv1 8)`), so hex literals canonicalize
+            // to binary for clause matching.
+            if let Some(hex) = a.strip_prefix("#x") {
+                if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(value) = u128::from_str_radix(hex, 16) {
+                        let width = hex.len() * 4;
+                        return Sexpr::Atom(format!("#b{value:0width$b}"));
+                    }
+                }
+            }
+            Sexpr::Atom(a.clone())
+        }
         Sexpr::List(items) => {
             if e.head() == Some("let") && items.len() == 3 {
                 if let Sexpr::List(bindings) = &items[1] {
@@ -1029,7 +1077,7 @@ fn normalize(e: &Sexpr) -> Sexpr {
     }
 }
 
-fn subst_atom(e: &Sexpr, name: &str, value: &Sexpr) -> Sexpr {
+pub(crate) fn subst_atom(e: &Sexpr, name: &str, value: &Sexpr) -> Sexpr {
     match e {
         Sexpr::Atom(a) if a == name => value.clone(),
         Sexpr::Atom(_) => e.clone(),
@@ -1122,10 +1170,21 @@ fn resolution_derives(premises: &[Vec<Sexpr>], conclusion: &[Sexpr]) -> bool {
     if premises.is_empty() {
         return false;
     }
-    // Alethe resolution drops  literals implicitly:
-    // a false literal never satisfies a clause, so it is
-    // inert in every premise and in the conclusion.
+    // Alethe resolution drops `false` literals
+    // implicitly: a false literal never satisfies a
+    // clause, so it is inert in every premise and in
+    // the conclusion -- unless a `(not false)` literal
+    // is present, in which case `false` is a real
+    // resolution pivot and must be kept.
+    let has_not_false = premises
+        .iter()
+        .chain(std::iter::once(&conclusion.to_vec()))
+        .flatten()
+        .any(|l| complement(l).is_atom("false") && !l.is_atom("true"));
     let strip_false = |clause: &[Sexpr]| -> Vec<Sexpr> {
+        if has_not_false {
+            return clause.to_vec();
+        }
         clause
             .iter()
             .filter(|l| !l.is_atom("false"))
@@ -1303,20 +1362,42 @@ const TAUTOLOGY_RULES: &[&str] = &[
     "ite_pos2",
     "ite_neg1",
     "ite_neg2",
+    "equiv1",
+    "equiv2",
+    "equiv_simplify",
+    "implies_simplify",
+    "implies",
+    "not_and",
+    "not_or",
+    "not_not",
+    "not_implies",
     "true",
     "false",
 ];
+
+/// One anchored subproof scope: assumptions introduced
+/// after `(anchor :step ID)` must be discharged by the
+/// matching `subproof` step, whose conclusion is the
+/// negated assumptions plus the inner proof's last
+/// clause (`false` when the inner clause is empty).
+struct ProofScope {
+    step_id: String,
+    assumes: Vec<(String, Sexpr)>,
+    inner_last: Option<Vec<Sexpr>>,
+}
 
 fn check_alethe(
     text: &str,
     asserts: &BTreeMap<String, usize>,
     decls: &BTreeMap<String, DeclSort>,
+    theory_decls: &TheoryDecls,
     report: &mut CertCheckReport,
 ) -> Result<(), AletheOutcome> {
     // Proof-local declarations (skolems) extend the
     // query declarations for theory-step checking; the
     // SAT conflict budget is shared across the proof.
     let mut decls = decls.clone();
+    let mut theory_decls = theory_decls.clone();
     let mut conflict_budget = 2_000_000usize;
     let forms =
         parse_sexprs(text).map_err(|e| AletheOutcome::Failed(format!("unparseable proof: {e}")))?;
@@ -1326,10 +1407,16 @@ fn check_alethe(
         ));
     }
     let mut remaining_asserts = asserts.clone();
-    // step id -> clause literals
-    let mut clauses: BTreeMap<String, Vec<Sexpr>> = BTreeMap::new();
+    // step id -> (clause literals, scope path). A premise
+    // is usable only from its own scope or a descendant:
+    // inner subproof steps do not leak outward.
+    let mut clauses: BTreeMap<String, (Vec<Sexpr>, Vec<String>)> = BTreeMap::new();
     let mut unchecked: Vec<String> = Vec::new();
+    let mut scopes: Vec<ProofScope> = Vec::new();
     let mut last_clause: Option<Vec<Sexpr>> = None;
+    let scope_path = |scopes: &[ProofScope]| -> Vec<String> {
+        scopes.iter().map(|s| s.step_id.clone()).collect()
+    };
     for form in &forms {
         let Sexpr::List(items) = form else {
             return Err(AletheOutcome::Failed(format!(
@@ -1338,6 +1425,60 @@ fn check_alethe(
             )));
         };
         match form.head() {
+            Some("anchor") => {
+                // (anchor :step ID [:args (...)]): opens a
+                // subproof scope. Binder args (quantifier
+                // proofs) declare scope-local variables;
+                // the discharge shape is still verified,
+                // but the binder semantics are a named
+                // boundary unless the args are plain
+                // (name sort) pairs we can declare.
+                let mut step_id: Option<String> = None;
+                let mut i = 1;
+                while i < items.len() {
+                    match items[i].atom() {
+                        Some(":step") => {
+                            step_id = items.get(i + 1).and_then(|e| e.atom()).map(str::to_string);
+                            i += 2;
+                        }
+                        Some(":args") => {
+                            if let Some(args) = items.get(i + 1) {
+                                for arg in args.items() {
+                                    let pair = arg.items();
+                                    if pair.len() == 2 {
+                                        if let Some(name) = pair[0].atom() {
+                                            theory_decls.add_var(name, pair[1].clone());
+                                        }
+                                    } else {
+                                        unchecked.push(format!(
+                                            "anchor binder `{}` is outside the checked Alethe fragment (named boundary)",
+                                            arg.print()
+                                        ));
+                                    }
+                                }
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let Some(step_id) = step_id else {
+                    return Err(AletheOutcome::Failed(format!(
+                        "anchor `{}` names no :step (named failure)",
+                        form.print()
+                    )));
+                };
+                if scopes.len() >= 64 {
+                    return Err(AletheOutcome::Failed(
+                        "proof subproof nesting exceeds 64 scopes (named failure)".into(),
+                    ));
+                }
+                scopes.push(ProofScope {
+                    step_id,
+                    assumes: Vec::new(),
+                    inner_last: None,
+                });
+            }
             Some("assume") => {
                 if items.len() != 3 {
                     return Err(AletheOutcome::Failed(format!(
@@ -1349,21 +1490,33 @@ fn check_alethe(
                     return Err(AletheOutcome::Failed("assume id is not an atom".into()));
                 };
                 let body = normalize(&items[2]);
-                let key = body.print();
-                match remaining_asserts.get_mut(&key) {
-                    Some(n) if *n > 0 => *n -= 1,
-                    _ => {
-                        return Err(AletheOutcome::Failed(format!(
-                            "assume {id} `{key}` is not a query assert (or is assumed more times than asserted; named failure)"
-                        )));
+                if scopes.is_empty() {
+                    // Top-level assumptions must be query
+                    // asserts, consumed once each.
+                    let key = body.print();
+                    match remaining_asserts.get_mut(&key) {
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => {
+                            return Err(AletheOutcome::Failed(format!(
+                                "assume {id} `{key}` is not a query assert (or is assumed more times than asserted; named failure)"
+                            )));
+                        }
                     }
+                } else if let Some(scope) = scopes.last_mut() {
+                    scope.assumes.push((id.clone(), body.clone()));
                 }
-                if clauses.insert(id.clone(), vec![body]).is_some() {
+                let path = scope_path(&scopes);
+                if clauses.insert(id.clone(), (vec![body], path)).is_some() {
                     return Err(AletheOutcome::Failed(format!(
                         "duplicate proof step id {id}"
                     )));
                 }
-                last_clause = clauses.get(id).cloned();
+                let clause = clauses.get(id).map(|(c, _)| c.clone());
+                if let Some(scope) = scopes.last_mut() {
+                    scope.inner_last = clause;
+                } else {
+                    last_clause = clause;
+                }
             }
             Some("step") => {
                 report.steps += 1;
@@ -1388,9 +1541,10 @@ fn check_alethe(
                         clause_form.print()
                     )));
                 }
-                let conclusion: Vec<Sexpr> = clause_items[1..].to_vec();
+                let mut conclusion: Vec<Sexpr> = clause_items[1..].to_vec();
                 let mut rule = String::new();
                 let mut premises: Vec<String> = Vec::new();
+                let mut discharge: Vec<String> = Vec::new();
                 let mut i = 3;
                 while i < items.len() {
                     match &items[i] {
@@ -1410,6 +1564,16 @@ fn check_alethe(
                             }
                             i += 2;
                         }
+                        Sexpr::Atom(a) if a == ":discharge" => {
+                            if let Some(Sexpr::List(ps)) = items.get(i + 1) {
+                                for p in ps {
+                                    if let Sexpr::Atom(name) = p {
+                                        discharge.push(name.clone());
+                                    }
+                                }
+                            }
+                            i += 2;
+                        }
                         Sexpr::Atom(a) if a == ":args" => {
                             i += 2;
                         }
@@ -1420,38 +1584,145 @@ fn check_alethe(
                     return Err(AletheOutcome::Failed(format!("step {id} names no rule")));
                 }
                 *report.rule_census.entry(rule.clone()).or_insert(0) += 1;
-                let mut premise_clauses: Vec<Vec<Sexpr>> = Vec::new();
-                for p in &premises {
-                    match clauses.get(p) {
-                        Some(c) => premise_clauses.push(c.clone()),
-                        None => {
-                            return Err(AletheOutcome::Failed(format!(
-                                "step {id} premise {p} is unknown or forward-referenced (named failure)"
-                            )));
+                if rule == "subproof" {
+                    // Close the innermost scope: it must be
+                    // this step's anchor, discharge exactly
+                    // its assumptions, and conclude the
+                    // negated assumptions plus the inner
+                    // last clause (false when empty).
+                    let Some(scope) = scopes.pop() else {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} is a subproof with no open anchor scope (named failure)"
+                        )));
+                    };
+                    if scope.step_id != *id {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} subproof closes anchor {} (named failure)",
+                            scope.step_id
+                        )));
+                    }
+                    let assumed: BTreeSet<&str> =
+                        scope.assumes.iter().map(|(a, _)| a.as_str()).collect();
+                    let discharged: BTreeSet<&str> = discharge.iter().map(String::as_str).collect();
+                    if assumed != discharged {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} subproof discharges {discharge:?} but its scope assumed {:?} (named failure)",
+                            scope.assumes.iter().map(|(a, _)| a).collect::<Vec<_>>()
+                        )));
+                    }
+                    let mut expected: Vec<Sexpr> = scope
+                        .assumes
+                        .iter()
+                        .map(|(_, body)| normalize(&complement(body)))
+                        .collect();
+                    match &scope.inner_last {
+                        Some(inner) if !inner.is_empty() => expected.extend(inner.iter().cloned()),
+                        _ => expected.push(Sexpr::Atom("false".into())),
+                    }
+                    if clause_set(&expected) != clause_set(&conclusion) {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} subproof conclusion `{}` is not the negated discharged assumptions plus the inner clause (named failure)",
+                            clause_set(&conclusion)
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )));
+                    }
+                } else {
+                    let path = scope_path(&scopes);
+                    let mut premise_clauses: Vec<Vec<Sexpr>> = Vec::new();
+                    for p in &premises {
+                        match clauses.get(p) {
+                            Some((c, premise_path))
+                                if path.starts_with(premise_path.as_slice()) =>
+                            {
+                                premise_clauses.push(c.clone())
+                            }
+                            Some(_) => {
+                                return Err(AletheOutcome::Failed(format!(
+                                    "step {id} premise {p} belongs to a closed or sibling subproof scope (named failure)"
+                                )));
+                            }
+                            None => {
+                                return Err(AletheOutcome::Failed(format!(
+                                    "step {id} premise {p} is unknown or forward-referenced (named failure)"
+                                )));
+                            }
                         }
                     }
+                    // cvc5 prints `la_generic` antecedent
+                    // literals unnegated: the clause as
+                    // printed, `(< y 4) (<= y 3)`, is not
+                    // valid, while the clause downstream
+                    // resolution consumes,
+                    // `(not (< y 4)) (<= y 3)`, is. Try the
+                    // printed clause first; if it does not
+                    // hold, try the antecedent-negated
+                    // reading and store that clause. Either
+                    // stored clause is independently
+                    // entailed, so this cannot manufacture
+                    // a lemma.
+                    let mut la_reinterpreted = false;
+                    if rule == "la_generic" && conclusion.len() >= 2 {
+                        let printed_holds = check_ground_theory_step(
+                            &theory_decls,
+                            &premise_clauses,
+                            &conclusion,
+                            &mut conflict_budget,
+                        ) == Ok(true);
+                        if !printed_holds {
+                            let mut reinterpreted: Vec<Sexpr> = conclusion[..conclusion.len() - 1]
+                                .iter()
+                                .map(|l| normalize(&complement(l)))
+                                .collect();
+                            reinterpreted.push(conclusion.last().unwrap().clone());
+                            if check_ground_theory_step(
+                                &theory_decls,
+                                &premise_clauses,
+                                &reinterpreted,
+                                &mut conflict_budget,
+                            ) == Ok(true)
+                            {
+                                conclusion = reinterpreted;
+                                report.theory_steps += 1;
+                                la_reinterpreted = true;
+                            }
+                        }
+                    }
+                    if !la_reinterpreted {
+                        check_alethe_step(
+                            id,
+                            &rule,
+                            &conclusion,
+                            &premise_clauses,
+                            &decls,
+                            &theory_decls,
+                            &mut conflict_budget,
+                            report,
+                            &mut unchecked,
+                        )?;
+                    }
                 }
-                check_alethe_step(
-                    id,
-                    &rule,
-                    &conclusion,
-                    &premise_clauses,
-                    &decls,
-                    &mut conflict_budget,
-                    report,
-                    &mut unchecked,
-                )?;
-                if clauses.insert(id.clone(), conclusion.clone()).is_some() {
+                let path = scope_path(&scopes);
+                if clauses
+                    .insert(id.clone(), (conclusion.clone(), path))
+                    .is_some()
+                {
                     return Err(AletheOutcome::Failed(format!(
                         "duplicate proof step id {id}"
                     )));
                 }
-                last_clause = Some(conclusion);
+                if let Some(scope) = scopes.last_mut() {
+                    scope.inner_last = Some(conclusion);
+                } else {
+                    last_clause = Some(conclusion);
+                }
             }
             Some("declare-const") | Some("declare-fun") => {
                 for (name, sort) in query_decls(&form.print()) {
                     decls.entry(name).or_insert(sort);
                 }
+                theory_decls.add_form(form);
             }
             Some(other) => {
                 unchecked.push(format!(
@@ -1466,8 +1737,16 @@ fn check_alethe(
             }
         }
     }
+    if let Some(scope) = scopes.last() {
+        return Err(AletheOutcome::Failed(format!(
+            "proof ends inside anchor scope {} with no subproof discharge (named failure)",
+            scope.step_id
+        )));
+    }
     match last_clause {
-        Some(clause) if clause.is_empty() => {}
+        // The empty clause, or the single `false`
+        // literal cvc5 derives as its final theory step.
+        Some(clause) if clause.is_empty() || (clause.len() == 1 && clause[0].is_atom("false")) => {}
         Some(clause) => {
             return Err(AletheOutcome::Failed(format!(
                 "proof does not derive the empty clause (last clause has {} literal(s); named failure)",
@@ -1496,6 +1775,7 @@ fn check_alethe_step(
     conclusion: &[Sexpr],
     premises: &[Vec<Sexpr>],
     decls: &BTreeMap<String, DeclSort>,
+    theory_decls: &TheoryDecls,
     conflict_budget: &mut usize,
     report: &mut CertCheckReport,
     unchecked: &mut Vec<String>,
@@ -1606,37 +1886,38 @@ fn check_alethe_step(
                 ))
             }
         }
-        "trust" | "undefined" => check_theory_step(
-            id,
-            rule,
-            conclusion,
-            premises,
-            decls,
-            conflict_budget,
-            report,
-            unchecked,
-        ),
         other if TAUTOLOGY_RULES.contains(&other) => match clause_is_tautology(conclusion) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(failed(format!(
-                "conclusion clause is not a propositional tautology (named failure)"
-            ))),
+            // Some tautology-named rules carry premises
+            // (equiv1/equiv2 over an equality premise):
+            // propositional entailment from the premises
+            // is the same check, generalized.
+            _ if prop_entails(premises, conclusion, conflict_budget) == Some(true) => Ok(()),
+            Ok(false) => Err(failed(
+                "conclusion clause is not a propositional tautology (named failure)".into(),
+            )),
             Err(reason) => {
                 unchecked.push(format!("step {id} rule {rule}: {reason}"));
                 Ok(())
             }
         },
         other => {
-            // An unknown rule name is not trusted either:
-            // the step still only counts if its premises
-            // independently entail its conclusion in the
-            // Bool/BV fragment.
+            // `trust`/`undefined` and every other rule
+            // name (cong, la_generic, lia_generic,
+            // implies, not_and, equiv1, ...): the step
+            // counts only if its premises independently
+            // entail its conclusion -- propositionally,
+            // over Bool/BV by bit-blasting, or over the
+            // ground Int/array/datatype/FP/equality
+            // fragment. The rule name itself is never
+            // trusted.
             check_theory_step(
                 id,
                 other,
                 conclusion,
                 premises,
                 decls,
+                theory_decls,
                 conflict_budget,
                 report,
                 unchecked,
@@ -1645,11 +1926,12 @@ fn check_alethe_step(
     }
 }
 
-/// One theory step (`trust`/`undefined`/unknown rule):
-/// checked iff the premise clauses entail the conclusion
-/// clause over Bool/BV, decided by bit-blasting + CDCL.
-/// A counterexample fails the step by name; outside the
-/// fragment or over a cap is unchecked, named.
+/// One theory step: checked iff the premise clauses
+/// entail the conclusion clause, decided propositionally,
+/// by Bool/BV bit-blasting, or by the ground theory
+/// checker. A genuine counterexample fails the step by
+/// name; outside every fragment or over a cap is
+/// unchecked, named.
 #[allow(clippy::too_many_arguments)]
 fn check_theory_step(
     id: &str,
@@ -1657,24 +1939,40 @@ fn check_theory_step(
     conclusion: &[Sexpr],
     premises: &[Vec<Sexpr>],
     decls: &BTreeMap<String, DeclSort>,
+    theory_decls: &TheoryDecls,
     conflict_budget: &mut usize,
     report: &mut CertCheckReport,
     unchecked: &mut Vec<String>,
 ) -> Result<(), AletheOutcome> {
-    match check_bv_theory_step(decls, premises, conclusion, conflict_budget) {
+    if prop_entails(premises, conclusion, conflict_budget) == Some(true) {
+        return Ok(());
+    }
+    let bv_reason = match check_bv_theory_step(decls, premises, conclusion, conflict_budget) {
         Ok(true) => {
             report.bv_theory_steps += 1;
+            return Ok(());
+        }
+        Ok(false) => {
+            return Err(AletheOutcome::Failed(format!(
+                "step {id} rule {rule}: BV theory step does not hold -- premise clauses do not entail the conclusion clause (counterexample assignment exists; named failure)"
+            )));
+        }
+        Err(reason) => reason,
+    };
+    match check_ground_theory_step(theory_decls, premises, conclusion, conflict_budget) {
+        Ok(true) => {
+            report.theory_steps += 1;
             Ok(())
         }
         Ok(false) => Err(AletheOutcome::Failed(format!(
-            "step {id} rule {rule}: BV theory step does not hold -- premise clauses do not entail the conclusion clause (counterexample assignment exists; named failure)"
+            "step {id} rule {rule}: theory step does not hold -- premise clauses do not entail the conclusion clause (counterexample exists; named failure)"
         ))),
         Err(reason) => {
             if rule == "trust" || rule == "undefined" {
                 report.trust_steps += 1;
             }
             unchecked.push(format!(
-                "step {id} rule `{rule}` is not independently checked: {reason}"
+                "step {id} rule `{rule}` is not independently checked: {reason} (BV route: {bv_reason})"
             ));
             Ok(())
         }
@@ -1697,7 +1995,7 @@ fn check_theory_step(
 // conflict caps is unchecked, named -- never assumed.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeclSort {
+pub(crate) enum DeclSort {
     Bool,
     Bv(usize),
     /// Declared, but outside the BV theory fragment
@@ -1766,19 +2064,19 @@ const BV_MAX_VARS: i32 = 400_000;
 const BV_MAX_CLAUSES: usize = 1_200_000;
 const BV_MAX_NODES: usize = 200_000;
 
-struct Blaster<'a> {
+pub(crate) struct Blaster<'a> {
     decls: &'a BTreeMap<String, DeclSort>,
-    clauses: Vec<Vec<i32>>,
-    nvars: i32,
+    pub(crate) clauses: Vec<Vec<i32>>,
+    pub(crate) nvars: i32,
     cache: BTreeMap<String, i32>,
     bool_vars: BTreeMap<String, i32>,
     bv_vars: BTreeMap<String, Vec<i32>>,
     nodes: usize,
-    overflow: bool,
+    pub(crate) overflow: bool,
 }
 
 impl<'a> Blaster<'a> {
-    fn new(decls: &'a BTreeMap<String, DeclSort>) -> Blaster<'a> {
+    pub(crate) fn new(decls: &'a BTreeMap<String, DeclSort>) -> Blaster<'a> {
         Blaster {
             decls,
             clauses: vec![vec![BV_TRUE]],
@@ -1799,7 +2097,7 @@ impl<'a> Blaster<'a> {
         self.nvars
     }
 
-    fn clause(&mut self, lits: &[i32]) {
+    pub(crate) fn clause(&mut self, lits: &[i32]) {
         if self.clauses.len() >= BV_MAX_CLAUSES {
             self.overflow = true;
             return;
@@ -2041,7 +2339,7 @@ impl<'a> Blaster<'a> {
         }
     }
 
-    fn eval_bool(&mut self, e: &Sexpr) -> Result<i32, String> {
+    pub(crate) fn eval_bool(&mut self, e: &Sexpr) -> Result<i32, String> {
         self.tick()?;
         match e {
             Sexpr::Atom(a) => match a.as_str() {
@@ -3037,6 +3335,18 @@ fn luby(i: usize) -> usize {
 /// `Some(true)` SAT, `Some(false)` UNSAT, `None` conflict
 /// budget exhausted.
 fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> Option<bool> {
+    cdcl_solve_model(clauses, nvars, conflict_budget).map(|m| m.is_some())
+}
+
+/// Like [`cdcl_solve`], but SAT returns the assignment
+/// (indexed by variable, index 0 unused; unassigned
+/// variables read false). Outer `None` is budget
+/// exhaustion, inner `None` is UNSAT.
+pub(crate) fn cdcl_solve_model(
+    clauses: &[Vec<i32>],
+    nvars: i32,
+    conflict_budget: &mut usize,
+) -> Option<Option<Vec<bool>>> {
     let n = nvars.max(0) as usize;
     let mut solver = Cdcl {
         clauses: Vec::new(),
@@ -3057,10 +3367,10 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
             solver.activity[lit.unsigned_abs() as usize] += 1.0;
         }
         match clause.len() {
-            0 => return Some(false),
+            0 => return Some(None),
             1 => {
                 if !solver.enqueue(clause[0], None) {
-                    return Some(false);
+                    return Some(None);
                 }
             }
             _ => {
@@ -3072,7 +3382,7 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
         }
     }
     if solver.propagate().is_some() {
-        return Some(false);
+        return Some(None);
     }
     let mut restarts = 0usize;
     let mut conflicts_since_restart = 0usize;
@@ -3080,7 +3390,7 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
         match solver.propagate() {
             Some(conflict) => {
                 if solver.decision_level() == 0 {
-                    return Some(false);
+                    return Some(None);
                 }
                 if *conflict_budget == 0 {
                     return None;
@@ -3091,7 +3401,7 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
                 solver.cancel_until(backtrack);
                 if learnt.len() == 1 {
                     if !solver.enqueue(learnt[0], None) {
-                        return Some(false);
+                        return Some(None);
                     }
                 } else {
                     let cid = solver.clauses.len();
@@ -3099,7 +3409,7 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
                     solver.watches[Cdcl::lit_index(learnt[1])].push(cid);
                     solver.clauses.push(learnt.clone());
                     if !solver.enqueue(learnt[0], Some(cid)) {
-                        return Some(false);
+                        return Some(None);
                     }
                 }
                 if conflicts_since_restart >= luby(restarts + 1) * 100 {
@@ -3109,7 +3419,7 @@ fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> 
                 }
             }
             None => match solver.pick_var() {
-                None => return Some(true),
+                None => return Some(Some(solver.assign.iter().map(|&v| v > 0).collect())),
                 Some(var) => {
                     solver.trail_lim.push(solver.trail.len());
                     let lit = if solver.phase[var] {

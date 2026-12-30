@@ -7,6 +7,7 @@
 pub mod array;
 pub mod buchi;
 pub mod cert;
+mod cert_theory;
 pub mod cegar;
 pub mod code_coverage;
 pub mod cex;

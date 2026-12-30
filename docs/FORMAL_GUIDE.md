@@ -168,31 +168,48 @@ Evidence routes, by verdict:
   replayed. Quantified/datatype asserts refuse replay
   by name.
 - UNSAT: captured proof text (cvc5 Alethe, z3 native).
-  The in-tree Alethe checker verifies the
-  propositional/equality fragment step by step:
-  assumptions must be query asserts consumed once each,
+  The in-tree Alethe checker verifies the proof step by
+  step, including `(anchor ...)` subproof scopes:
+  top-level assumptions must be query asserts consumed
+  once each, inner assumptions belong to their scope and
+  a `subproof` step must discharge exactly them and
+  conclude their negations plus the inner clause,
   resolution is chain-checked pivot by pivot,
   reordering/contraction set-checked, `symm`/`trans`/
   `refl` shape-checked, boolean tautology rules
   brute-force checked over the clause's atoms, and the
-  final step must derive the empty clause. Theory steps
-  (`trust`/`undefined`/unknown rule — the pinned cvc5
-  emits `undefined` steps for BV theory lemmas) are
-  checked independently when they lie in the Bool/BV
-  fragment: the premise clauses must entail the
-  conclusion clause, decided by bit-blasting the
-  entailment to CNF (arithmetic, comparison, shift,
-  division, extract/concat/extend circuits with exact
-  SMT-LIB zero-divisor and overshift semantics) and
-  running an in-tree CDCL SAT solver. UNSAT checks the
-  step (`bv_theory_steps` in the report); SAT is a
-  counterexample assignment and fails the step by name.
-  A theory step outside Bool/BV (Int, quantifiers,
-  datatypes, uninterpreted applications, undeclared
-  names) or over the encoding/conflict caps makes the
-  leg `Unchecked`, named by rule and count
-  (`trust_steps` counts only unchecked trust steps).
-  Z3 native proofs have no in-tree checker and are
+  final step must derive the empty clause (or the single
+  `false` literal cvc5 derives). No rule name is trusted:
+  theory steps (`trust`/`undefined`/`la_generic`/
+  `lia_generic`/`cong`/`forall_inst`/unknown rules) count
+  only when their premise clauses independently entail
+  the conclusion clause. Bool/BV steps are decided by
+  bit-blasting the entailment to CNF (arithmetic,
+  comparison, shift, division, extract/concat/extend
+  circuits with exact SMT-LIB zero-divisor and overshift
+  semantics) and running an in-tree CDCL SAT solver
+  (`bv_theory_steps` in the report). Int/array/datatype/
+  FP steps are decided by a ground theory checker
+  (`theory_steps`): lazy SMT over the step's atoms with
+  exact rational-simplex + branch-and-bound linear Int
+  arithmetic (div/mod by constant, abs, disequalities),
+  congruence closure with equality sharing, array
+  read-over-write and extensionality (including the
+  proof's skolem witness index), datatype constructor
+  distinctness/injectivity/selector/tester/acyclicity,
+  and FP classification/comparison/equality/abs/neg/
+  min/max decided over bit patterns (all NaNs equal,
+  `+0` distinct from `-0`). Quantified formulas are
+  instantiated at the step's ground terms with skolem
+  witnesses for the dual polarity. A step the checker
+  can only abstract -- nonlinear Int, FP
+  arithmetic/conversions, Real/String arithmetic,
+  recursive definitions, an undeclared name it cannot
+  place, or any encoding/branching cap -- makes the leg
+  `Unchecked`, named by rule and reason (`trust_steps`
+  counts only unchecked trust steps); a genuine
+  counterexample fails the step by name. Z3 native
+  proofs have no in-tree checker and are
   recorded-unchecked, named.
 - UNSAT over Int/Bool: a Lean export (theorem `False`
   from the asserts, `omega` / Bool case split) attaches
