@@ -422,7 +422,7 @@ void __cl_host_add_named(void *sim_addr, void *name_addr, void *comp_addr,
     char missing[256] = "";
     if (!desc->hook_compiled) strcat(missing, "hook trampolines, ");
     if (!desc->trace_covered) strcat(missing, "trace sections, ");
-    if (desc->instance_size == 0) strcat(missing, "instance layout, ");
+    if (desc->instance_size == 0 && desc->n_fields > 0) strcat(missing, "instance layout, ");
     size_t ml = strlen(missing);
     if (ml >= 2) missing[ml - 2] = 0;
     cl_host_fatal("__cl_host_add_named %s: descriptor incomplete (%s)",

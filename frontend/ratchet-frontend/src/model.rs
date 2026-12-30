@@ -188,6 +188,12 @@ pub struct HelperDef {
     pub module: Option<String>,
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
+    /// Syntactic arg/return types: `Ty` erases
+    /// `CompHandle<Comp<NUM_SETS, ..>>` generic arguments,
+    /// which const-generic inference at a call site needs
+    /// (actual handle carries the mangled specialization).
+    pub arg_tys_syn: Vec<syn::Type>,
+    pub ret_ty_syn: Option<syn::Type>,
     pub is_generic: bool,
     pub generic_order: Vec<(bool, String)>,
     pub const_param_types: Vec<(String, Ty)>,
@@ -5576,6 +5582,19 @@ fn parse_model_inner(
             },
         };
         let pos = f.sig.ident.span().start();
+        let arg_tys_syn: Vec<syn::Type> = f
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|i| match i {
+                syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                _ => None,
+            })
+            .collect();
+        let ret_ty_syn = match &f.sig.output {
+            syn::ReturnType::Type(_, t) => Some((**t).clone()),
+            syn::ReturnType::Default => None,
+        };
         let is_pure = match &module {
             Some(m) if m.starts_with("ratchet_stdlib") => true,
             Some(m) => {
@@ -5594,6 +5613,8 @@ fn parse_model_inner(
             module: module.clone(),
             args,
             ret,
+            arg_tys_syn,
+            ret_ty_syn,
             is_generic: !tps.is_empty() || !cps.is_empty(),
             generic_order,
             const_param_types,
@@ -5687,6 +5708,19 @@ fn parse_model_inner(
                 module: Some(format!("impl::{tname}")),
                 args,
                 ret,
+                arg_tys_syn: f
+                    .sig
+                    .inputs
+                    .iter()
+                    .filter_map(|i| match i {
+                        syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                ret_ty_syn: match &f.sig.output {
+                    syn::ReturnType::Type(_, t) => Some((**t).clone()),
+                    syn::ReturnType::Default => None,
+                },
                 is_generic: false,
                 generic_order: Vec::new(),
                 const_param_types: Vec::new(),

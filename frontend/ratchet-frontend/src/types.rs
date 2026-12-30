@@ -2051,8 +2051,17 @@ fn eval_const_path(
         let mut found: Option<(String, i128)> = None;
         for (k, v) in consts {
             if k.ends_with(&suffix) {
-                if found.is_some() {
-                    return Err(format!("ambiguous const `{name}`"));
+                // Bare + qualified keys of one definition
+                // (or same-value duplicates) agree; only a
+                // value/type disagreement is ambiguous.
+                if let Some((fk, fv)) = &found {
+                    if fv != v
+                        || const_type_lookup(types, fk)
+                            != const_type_lookup(types, k)
+                    {
+                        return Err(format!("ambiguous const `{name}`"));
+                    }
+                    continue;
                 }
                 found = Some((k.clone(), *v));
             }
@@ -2097,8 +2106,13 @@ fn eval_const_path(
     let mut found: Option<(String, i128)> = None;
     for (k, v) in consts {
         if k.ends_with(&suffix) {
-            if found.is_some() {
-                return Err(format!("ambiguous const path `{key}`"));
+            if let Some((fk, fv)) = &found {
+                if fv != v
+                    || const_type_lookup(types, fk) != const_type_lookup(types, k)
+                {
+                    return Err(format!("ambiguous const path `{key}`"));
+                }
+                continue;
             }
             found = Some((k.clone(), *v));
         }
@@ -2113,8 +2127,13 @@ fn eval_const_path(
     let mut bare: Option<(String, i128)> = None;
     for (k, v) in consts {
         if k == &last || k.ends_with(&format!("::{last}")) {
-            if bare.is_some() {
-                return Err(format!("ambiguous const path `{key}`"));
+            if let Some((fk, fv)) = &bare {
+                if fv != v
+                    || const_type_lookup(types, fk) != const_type_lookup(types, k)
+                {
+                    return Err(format!("ambiguous const path `{key}`"));
+                }
+                continue;
             }
             bare = Some((k.clone(), *v));
         }

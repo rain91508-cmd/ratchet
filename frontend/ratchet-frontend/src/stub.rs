@@ -6546,7 +6546,7 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
         let Some(canon) = layouts.canonical.get(&format!("s_{cname}")) else {
             return false;
         };
-        if canon.size == 0
+        if (canon.size == 0 && !comp.fields.is_empty())
             || !reg
                 .caller_fields
                 .iter()
@@ -8489,7 +8489,9 @@ fn runtime_abi_sidecar(
             // table), not completeness exclusions.
             let complete = reg.is_some()
                 && hook_compiled
-                && canon.map(|c| c.size > 0).unwrap_or(false)
+                && canon
+                    .map(|c| c.size > 0 || comp.fields.is_empty())
+                    .unwrap_or(false)
                 && reg
                     .map(|r| r.caller_fields.iter().all(|n| offset_of(n).is_some()))
                     .unwrap_or(false)
