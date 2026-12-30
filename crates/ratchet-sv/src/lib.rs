@@ -63,6 +63,16 @@
 //! group per instance. Only a blackbox external body keeps
 //! textual groups, with a mutual-exclusion obligation for
 //! repeated evaluations (its instance count is not static).
+//! Multi-call form: one `#[once]` action calling the same callee
+//! several times per cycle (bounded loop or sequential calls)
+//! expands to a flattened port array `<field>_s0.._sN` in
+//! execution order — no caller syntax selects the index — with
+//! the callee body cloned per site and chained in program order,
+//! so each site ready sees prior sites batch-room/slot effects
+//! (partial acceptance falls out). A `rdy()` check is its own
+//! ready-only site before its `call` site. Flattened scalar
+//! names (not SV unpacked arrays) keep VPP defsl/PPIO parity.
+//! Unbounded repetition is a named refusal.
 //! Div/mod sites are collected into the mandatory cost report
 //! (D4), including compound-assign and wrapping/checked forms.
 //!
