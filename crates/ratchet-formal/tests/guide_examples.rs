@@ -2343,6 +2343,31 @@ fn guide_regression_impact_example() {
 }
 
 #[test]
+fn guide_impact_auto_example() {
+    // docs/FORMAL_GUIDE.md "Auto-dependency extraction".
+    use ratchet_formal::impact_auto::extract_rust_file_impact;
+    let root = std::env::temp_dir().join(format!(
+        "ratchet-guide-impact-auto-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub mod counter;\n").unwrap();
+    std::fs::write(root.join("src/counter.rs"), "pub struct Counter;\n").unwrap();
+    let extracted = extract_rust_file_impact(
+        "counter-safety", "ic3", &root, &["src/lib.rs"]).unwrap();
+    let mut manifest = extracted.into_manifest("nightly").unwrap();
+    manifest.record_verdict("counter-safety", "proven").unwrap();
+    std::fs::write(root.join("src/counter.rs"), "pub struct Counter; // v2\n").unwrap();
+    let current = extract_rust_file_impact(
+        "counter-safety", "ic3", &root, &["src/lib.rs"]).unwrap();
+    let selection = manifest.select(&current.inputs).unwrap();
+    assert_eq!(selection.changed_inputs, vec!["src/counter.rs"]);
+    assert_eq!(selection.affected_names(), vec!["counter-safety"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn guide_nonlinear_example() {
     // docs/FORMAL_GUIDE.md rank/invariant synthesis:
     // nonlinear_basis / nonlinear_predicates opt-ins.

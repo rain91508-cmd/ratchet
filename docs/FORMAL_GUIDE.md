@@ -3007,6 +3007,58 @@ reported rather than ignored. It selects re-runs; it does
 not discharge them, and a carry-forward verdict is exactly
 as strong as the discharge that recorded it.
 
+### Auto-dependency extraction (`crate::impact_auto`)
+
+Hand-wiring that graph is the soundness-flavoured tail,
+so `impact_auto` derives it from artifacts that already
+carry the dependency identity. `extract_encoded_impact`
+wires every source text the encoder consumed (spanned
+or not — census/spec/contract lowering reads them all)
+plus an `encoded:<component>` digest of the artifact
+itself, so an encoder or config change that moves the
+transition system stales the verdict under identical
+sources. `extract_query_impact` binds the exact SMT-LIB
+text; `extract_solver_config_impact` binds engines,
+program, args, the resolved solver binary's bytes,
+policy, timeout and portfolio budget (proof-cache
+provenance excluded, named). `extract_certificate_impact`
+binds query hash, verdict/policy and per-leg
+program/args/version/evidence hashes (elapsed/cache
+excluded, named). `extract_signoff_impact` wires each
+obligation to the ledger entries naming it and its
+engine legs (versions live in solver-config/certificate
+extraction, named). `extract_rust_file_impact` closes
+over entry files: `mod` declarations including
+`#[path]` and inline modules, literal
+`include!`/`include_str!`/`include_bytes!` paths,
+`self::`/`super::`/`crate::` use paths resolving to
+files, and Cargo path/workspace dependencies.
+Extractions compose with `union` +
+`add_obligation_inputs` and merge into a manifest with
+`merge_into`/`into_manifest`; a same-name input with a
+different digest or obligation with a different
+definition refuses by name and leaves the manifest
+untouched — that is a baseline change for
+`select`/`advance` to judge. Unresolvable boundaries
+(external use roots, cfg-gated modules with no file,
+unresolved solver programs) are named in the
+extraction's `notes`, never silently dropped;
+structural problems (mislabelled encoder source,
+missing module/include file, ambiguous `foo.rs` +
+`foo/mod.rs`, non-literal include path, ledger entry
+naming a ghost obligation) refuse by name.
+
+```rust
+let extracted = extract_rust_file_impact(
+    "counter-safety", "ic3", root, &["src/lib.rs"])?;
+let mut manifest = extracted.into_manifest("nightly")?;
+manifest.record_verdict("counter-safety", "proven")?;
+// Next checkout: re-extract and diff.
+let current = extract_rust_file_impact(
+    "counter-safety", "ic3", root, &["src/lib.rs"])?;
+let selection = manifest.select(&current.inputs)?;
+```
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently

@@ -2001,6 +2001,26 @@ fn action_decl_items(model: &Model) -> Vec<DeclItem> {
     items
 }
 
+/// Unspecialized generic-enum plain method with collected
+/// instantiations: only the per-instantiation copies are
+/// compiled (codegen sweep skip), so no base symbol exists.
+fn is_unspecialized_generic_enum_pm(
+    model: &Model,
+    cname: &str,
+    pm: &crate::model::PlainMethodDef,
+) -> bool {
+    pm.base_comp == cname
+        && model
+            .enums
+            .get(cname)
+            .map(|e| e.is_generic)
+            .unwrap_or(false)
+        && model
+            .enum_instantiations
+            .iter()
+            .any(|i| i.base == cname)
+}
+
 fn method_decl_items(model: &Model, cg: &codegen::CodegenOutput) -> Vec<DeclItem> {
     let mut items = Vec::new();
     for ((cname, mname), pm) in &model.plain_methods {
@@ -2012,6 +2032,9 @@ fn method_decl_items(model: &Model, cg: &codegen::CodegenOutput) -> Vec<DeclItem
         if codegen::pm_is_generic(pm) {
             // Monomorphized per call site as a plaincall
             // instance; no __cl_method_ symbol exists.
+            continue;
+        }
+        if is_unspecialized_generic_enum_pm(model, cname, pm) {
             continue;
         }
         if cg
@@ -6546,7 +6569,7 @@ fn sim_facade_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenO
         let Some(canon) = layouts.canonical.get(&format!("s_{cname}")) else {
             return false;
         };
-        if canon.size == 0
+        if (canon.size == 0 && !comp.fields.is_empty())
             || !reg
                 .caller_fields
                 .iter()
@@ -8489,7 +8512,9 @@ fn runtime_abi_sidecar(
             // table), not completeness exclusions.
             let complete = reg.is_some()
                 && hook_compiled
-                && canon.map(|c| c.size > 0).unwrap_or(false)
+                && canon
+                    .map(|c| c.size > 0 || comp.fields.is_empty())
+                    .unwrap_or(false)
                 && reg
                     .map(|r| r.caller_fields.iter().all(|n| offset_of(n).is_some()))
                     .unwrap_or(false)
@@ -8712,6 +8737,9 @@ fn runtime_abi_sidecar(
                 if comp.is_generic {
                     return false;
                 }
+            }
+            if is_unspecialized_generic_enum_pm(model, cname, pm) {
+                return false;
             }
             !cg.fallback_plain_methods
                 .contains(&format!("{cname}::{mname}"))

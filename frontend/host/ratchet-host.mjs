@@ -638,7 +638,7 @@ export class RatchetHost {
       const missing = [];
       if (!desc.hook_compiled) missing.push('hook trampolines');
       if (!desc.trace_covered) missing.push('trace sections');
-      if (desc.instance_size === 0) missing.push('instance layout');
+      if (desc.instance_size === 0 && desc.fields.length > 0) missing.push('instance layout');
       throw new Error(
         `__cl_host_add_named ${mangled}: descriptor incomplete (${missing.join(', ') || 'see sidecar complete flag'})`);
     }

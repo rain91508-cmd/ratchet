@@ -23,6 +23,7 @@ pub mod float;
 pub(crate) mod history_monitor;
 pub mod ic3;
 pub mod impact;
+pub mod impact_auto;
 pub mod info_flow;
 pub mod inv_synth;
 pub mod lean_corpus;
@@ -116,6 +117,11 @@ pub use ic3::{
 pub use impact::{
     AffectedObligation, ImpactInput, ImpactObligation, ImpactSelection, RecordedVerdict,
     RegressionManifest,
+};
+pub use impact_auto::{
+    extract_certificate_impact, extract_encoded_impact, extract_query_impact,
+    extract_rust_file_impact, extract_signoff_impact, extract_solver_config_impact,
+    ExtractedImpact,
 };
 pub use encode::{
     encode, transcription_details, ActionFaults, ActionProgram, BodyInfer, BodyTySite, CallerSite,

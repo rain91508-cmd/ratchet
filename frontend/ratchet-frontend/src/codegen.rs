@@ -846,6 +846,12 @@ struct State {
     /// snapshot/restore per block in lower_block.
     local_aliases: FastMap<String, syn::ItemType>,
     impl_type: Option<String>,
+    /// Concrete generic arguments of the enclosing impl
+    /// owner when it is a specialized instantiation
+    /// (generic-enum plain method): `self` type and payload
+    /// specialization bind from these.
+    impl_const_args: Vec<(String, Ty, i128)>,
+    impl_type_args: Vec<(String, Ty)>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
     inner_fns: Vec<FastMap<String, InnerFn>>,
     let_closures: Vec<FastMap<String, syn::ExprClosure>>,
@@ -2227,31 +2233,77 @@ fn tagged_payload_off_dynamic(
     Ok(builder.ins().band(sum, neg))
 }
 
+/// Variant field types at a concrete enum instantiation:
+/// substitute type arguments, then specialize syntactic
+/// payload types with the const arguments so
+/// `CompHandle<GshL1T<C,G,H>>` becomes the exact mangled
+/// handle (borrow then resolves field offsets). Const
+/// arguments come from the EnumInst, falling back to the
+/// enclosing specialized method's const scope.
+fn specialize_enum_fields(
+    shared: &Shared,
+    state: &State,
+    ed: &crate::model::EnumDef,
+    ety: &Ty,
+    vname: &str,
+    raw: &[Ty],
+) -> Vec<Ty> {
+    let (type_args, const_args): (Vec<Ty>, Vec<crate::types::ArrayLen>) =
+        match ety {
+            Ty::EnumInst(_, ts, cs) => (ts.clone(), cs.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let mut type_map: FastMap<String, Ty> = FastMap::default();
+    for (tp, arg) in ed.type_params.iter().zip(type_args.iter()) {
+        type_map.insert(tp.clone(), arg.clone());
+    }
+    let mut const_map: FastMap<String, i128> = FastMap::default();
+    for ((name, _), arg) in ed.const_params.iter().zip(const_args.iter()) {
+        if let crate::types::ArrayLen::Const(v) = arg {
+            const_map.insert(name.clone(), *v as i128);
+        }
+    }
+    if const_map.len() < ed.const_params.len() {
+        for (name, _) in &ed.const_params {
+            if let Some(v) = state.const_values.get(name) {
+                const_map.entry(name.clone()).or_insert(*v);
+            }
+        }
+    }
+    let syn_tys = ed.variant_field_tys_syn.get(vname);
+    raw.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let t = subst_ty_simple(t, &type_map);
+            match syn_tys.and_then(|tys| tys.get(i)) {
+                Some(st) if !const_map.is_empty() || !type_map.is_empty() => {
+                    specialize_syn_ty(shared, state, st, &t, &const_map, &type_map)
+                }
+                _ => t,
+            }
+        })
+        .collect()
+}
+
 /// All variants' field types for an enum type (substituted).
-fn enum_all_variant_fields(shared: &Shared, ety: &Ty) -> Vec<(String, Vec<Ty>)> {
-    let (ename, args) = match ety {
-        Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
+fn enum_all_variant_fields(
+    shared: &Shared,
+    state: &State,
+    ety: &Ty,
+) -> Vec<(String, Vec<Ty>)> {
+    let ename = match ety {
+        Ty::Enum(n) => n.clone(),
+        Ty::EnumInst(n, _, _) => n.clone(),
         _ => return Vec::new(),
     };
     let Some(ed) = shared.model.enums.get(&ename) else {
         return Vec::new();
     };
-    let mut map = FastMap::default();
-    for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-        map.insert(tp.clone(), arg.clone());
-    }
     ed.variants
         .iter()
         .map(|v| {
-            let fields = ed
-                .variant_fields
-                .get(v)
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|t| subst_ty_simple(t, &map))
-                .collect();
+            let raw = ed.variant_fields.get(v).cloned().unwrap_or_default();
+            let fields = specialize_enum_fields(shared, state, ed, ety, v, &raw);
             (v.clone(), fields)
         })
         .collect()
@@ -2283,7 +2335,7 @@ fn enum_make_inline(
             emit_copy(builder, state, dst, ptrs[i], len)?;
         }
     } else {
-        let all: Vec<Vec<Ty>> = enum_all_variant_fields(shared, ety)
+        let all: Vec<Vec<Ty>> = enum_all_variant_fields(shared, state, ety)
             .into_iter()
             .map(|(_, f)| f)
             .collect();
@@ -5134,8 +5186,14 @@ fn scan_deferred_expr(
             // bind(&mut candidate, &handle, Comp::action_ref(..))
             // types the candidate as Caller<action arg, ret>.
             if let syn::Expr::Path(p) = &*c.func {
-                if p.path.segments.len() == 1 {
-                    let fname = p.path.segments[0].ident.to_string();
+                let bind_fname = match p.path.segments.len() {
+                    1 => Some(p.path.segments[0].ident.to_string()),
+                    2 if p.path.segments[0].ident == "ratchet" => {
+                        Some(p.path.segments[1].ident.to_string())
+                    }
+                    _ => None,
+                };
+                if let Some(fname) = bind_fname {
                     if (fname == "bind" || fname == "bind_latency")
                         && c.args.len() == 3
                     {
@@ -5995,7 +6053,9 @@ fn lower_let(
         syn::Pat::Tuple(tp) => {
             let elems = ty
                 .tuple_elems()
-                .ok_or_else(|| "tuple pattern on non-tuple".to_string())?
+                .ok_or_else(|| {
+                    format!("tuple pattern on non-tuple {}", ty.key())
+                })?
                 .to_vec();
             let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
             let src = match &val.kind {
@@ -6086,7 +6146,21 @@ fn self_ty(shared: &Shared, state: &State) -> Ty {
         && !shared.model.components.contains_key(&state.comp_name)
     {
         if shared.model.enums[&state.comp_name].is_generic {
-            Ty::EnumInst(state.comp_name.clone(), Vec::new(), Vec::new())
+            Ty::EnumInst(
+                state.comp_name.clone(),
+                state
+                    .impl_type_args
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect(),
+                state
+                    .impl_const_args
+                    .iter()
+                    .map(|(_, _, v)| {
+                        crate::types::ArrayLen::Const(*v as usize)
+                    })
+                    .collect(),
+            )
         } else {
             Ty::Enum(state.comp_name.clone())
         }
@@ -6132,9 +6206,31 @@ fn lower_place(
             if name == "self" {
                 return Ok((state.self_ptr, self_ty(shared, state)));
             }
-            let l = state
-                .lookup(&name)
-                .ok_or_else(|| format!("unknown local `{name}`"))?;
+            let Some(l) = state.lookup(&name) else {
+                // Place of a const (`&CACHE_LINE_ZERO`,
+                // `&L2ReqPerCycle` in a range-contains):
+                // materialize the const value in a temp and
+                // take its address. Assignment through it
+                // cannot occur in valid Rust.
+                if state.const_values.contains_key(&name)
+                    || const_lookup(shared, &name).is_some()
+                {
+                    let v = lower_path(builder, module, shared, state, p, None)?;
+                    let addr = match &v.kind {
+                        ValKind::Addr(a) => *a,
+                        _ => {
+                            let addr =
+                                alloc_local(builder, state, &v.ty, shared.model)?;
+                            store_value_state(
+                                builder, module, shared, state, &v, addr,
+                            )?;
+                            addr
+                        }
+                    };
+                    return Ok((addr, v.ty));
+                }
+                return Err(format!("unknown local `{name}`"));
+            };
             if matches!(l.ty, Ty::Ref(_) | Ty::RefMut(_)) {
                 if is_fat_ref(&l.ty) {
                     return Ok((l.addr, l.ty));
@@ -6191,7 +6287,11 @@ fn lower_place(
                     let key = base_ty.key();
                     key.strip_prefix("s_").unwrap_or(&key).to_string()
                 }
-                _ => return Err(format!("field access on non-struct {}", base_ty.key())),
+                _ => return Err(format!(
+                    "field access .{fname} on non-struct {} in {}",
+                    base_ty.key(),
+                    quote::quote!(#expr)
+                )),
             };
             // A StructInst whose specialized def was never
             // collected (synthetic TapEvent from tap drain)
@@ -6376,6 +6476,28 @@ fn lower_place(
             let off = builder.ins().imul(idx, esize);
             let addr = builder.ins().iadd(base_addr, off);
             Ok((addr, elem_ty))
+        }
+        syn::Expr::Path(p) => {
+            // Qualified const place (`&crate::types::ZERO`):
+            // materialize like the single-segment case.
+            let segs: Vec<String> =
+                p.path.segments.iter().map(|x| x.ident.to_string()).collect();
+            if const_lookup_path(shared, state, &segs).is_none() {
+                return Err(format!(
+                    "unsupported assignment place: {}",
+                    quote::quote!(#expr)
+                ));
+            }
+            let v = lower_path(builder, module, shared, state, p, None)?;
+            let addr = match &v.kind {
+                ValKind::Addr(a) => *a,
+                _ => {
+                    let addr = alloc_local(builder, state, &v.ty, shared.model)?;
+                    store_value_state(builder, module, shared, state, &v, addr)?;
+                    addr
+                }
+            };
+            Ok((addr, v.ty))
         }
         syn::Expr::Paren(p) => lower_place(builder, module, shared, state, &p.expr),
         syn::Expr::Group(g) => lower_place(builder, module, shared, state, &g.expr),
@@ -7018,6 +7140,98 @@ fn lower_lit(
     }
 }
 
+/// Resolve a bare variant name (`ReadClean` after
+/// `use ChiReqOp::*;` in `from_opcode`). Resolution order:
+/// the expected enum type, the enclosing impl's enum
+/// (`Self` owner), then a unique enum in the model with a
+/// variant of this name. Ambiguous or unknown names stay
+/// unresolved (honest fallback at the call site).
+fn resolve_bare_enum_variant(
+    shared: &Shared,
+    state: &State,
+    vname: &str,
+    expected: Option<&Ty>,
+) -> Option<(Ty, String, Vec<Ty>)> {
+    fn fields_of(
+        shared: &Shared,
+        state: &State,
+        ety: Ty,
+        ename: &str,
+        vname: &str,
+    ) -> Option<(Ty, String, Vec<Ty>)> {
+        let ed = shared.model.enums.get(ename)?;
+        if !ed.variants.iter().any(|v| v == vname) {
+            return None;
+        }
+        let raw = ed.variant_fields.get(vname).cloned().unwrap_or_default();
+        let fields = if ed.is_generic {
+            specialize_enum_fields(shared, state, ed, &ety, vname, &raw)
+        } else {
+            raw
+        };
+        Some((ety, vname.to_string(), fields))
+    }
+    // Expected type (through a reference) names the enum.
+    let mut exp = expected;
+    if let Some(Ty::Ref(inner) | Ty::RefMut(inner)) = exp {
+        exp = Some(inner);
+    }
+    match exp {
+        Some(Ty::Enum(ename)) => {
+            if let Some(r) = fields_of(shared, state, Ty::Enum(ename.clone()), ename, vname) {
+                return Some(r);
+            }
+        }
+        Some(ety @ Ty::EnumInst(ename, _, _)) => {
+            if let Some(r) = fields_of(shared, state, ety.clone(), ename, vname) {
+                return Some(r);
+            }
+        }
+        _ => {}
+    }
+    // Enclosing impl owner (`impl ChiReqOp` body).
+    for owner in [state.impl_type.clone(), Some(state.comp_name.clone())]
+        .into_iter()
+        .flatten()
+    {
+        let Some(ed) = shared.model.enums.get(&owner) else {
+            continue;
+        };
+        if ed.is_generic && !ed.type_params.is_empty() {
+            continue;
+        }
+        let ety = if ed.is_generic {
+            Ty::EnumInst(owner.clone(), Vec::new(), Vec::new())
+        } else {
+            Ty::Enum(owner.clone())
+        };
+        if let Some(r) = fields_of(shared, state, ety, &owner, vname) {
+            return Some(r);
+        }
+    }
+    // Unique enum in the model with this variant name
+    // (glob import in a free function).
+    let mut found: Option<(Ty, String, Vec<Ty>)> = None;
+    for ed in shared.model.enums.values() {
+        if ed.is_generic && !ed.type_params.is_empty() {
+            continue;
+        }
+        if !ed.variants.iter().any(|v| v == vname) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let ety = if ed.is_generic {
+            Ty::EnumInst(ed.name.clone(), Vec::new(), Vec::new())
+        } else {
+            Ty::Enum(ed.name.clone())
+        };
+        found = fields_of(shared, state, ety, &ed.name.clone(), vname);
+    }
+    found
+}
+
 fn resolve_enum_variant(
     shared: &Shared,
     state: &State,
@@ -7025,6 +7239,9 @@ fn resolve_enum_variant(
     expected: Option<&Ty>,
 ) -> Option<(Ty, String, Vec<Ty>)> {
     let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+    if segs.len() == 1 {
+        return resolve_bare_enum_variant(shared, state, &segs[0], expected);
+    }
     for i in 0..segs.len().saturating_sub(1) {
         let mut ename = segs[i].clone();
         if ename == "Self" {
@@ -7055,18 +7272,35 @@ fn resolve_enum_variant(
                     (ts.clone(), cs.clone())
                 }
                 Some(_) => return None,
+                // Inside a specialized generic-enum method,
+                // `Self::Variant(..)` carries the impl's
+                // concrete arguments.
+                None if state.comp_name == ename
+                    && (!state.impl_const_args.is_empty()
+                        || !state.impl_type_args.is_empty()) =>
+                {
+                    (
+                        state
+                            .impl_type_args
+                            .iter()
+                            .map(|(_, t)| t.clone())
+                            .collect(),
+                        state
+                            .impl_const_args
+                            .iter()
+                            .map(|(_, _, v)| {
+                                crate::types::ArrayLen::Const(*v as usize)
+                            })
+                            .collect(),
+                    )
+                }
                 None if ed.type_params.is_empty() => (Vec::new(), Vec::new()),
                 None => return None,
             };
-            let mut map = FastMap::default();
-            for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-                map.insert(tp.clone(), arg.clone());
-            }
-            let fields = raw_fields
-                .iter()
-                .map(|t| subst_ty_simple(t, &map))
-                .collect();
-            return Some((Ty::EnumInst(ename, args, cargs), vname, fields));
+            let ety = Ty::EnumInst(ename.clone(), args.clone(), cargs.clone());
+            let fields =
+                specialize_enum_fields(shared, state, ed, &ety, &vname, &raw_fields);
+            return Some((ety, vname, fields));
         }
         return Some((Ty::Enum(ename), vname, raw_fields));
     }
@@ -7272,6 +7506,20 @@ fn lower_path(
                 ty,
                 kind: ValKind::Addr(addr),
             });
+        }
+        // Bare enum variant via glob import
+        // (`use ChiReqOp::*; ReadClean`).
+        if let Some((ety, vname, fields)) = resolve_bare_enum_variant(shared, state, &name, expected)
+        {
+            if fields.is_empty() {
+                return Ok(Val {
+                    ty: ety.clone(),
+                    kind: ValKind::EnumConst {
+                        enum_key: ety.key(),
+                        variant: vname,
+                    },
+                });
+            }
         }
         return Err(format!("unknown path `{name}`"));
     }
@@ -7709,7 +7957,7 @@ fn lower_eq_at(
                 .ins()
                 .store(MemFlagsData::trusted(), same_tag, res_addr, 0);
             let merge_block = new_block(builder, state);
-            let variants = enum_all_variant_fields(shared, ty);
+            let variants = enum_all_variant_fields(shared, state, ty);
             for (vname, fields) in &variants {
                 if fields.is_empty() {
                     continue;
@@ -8905,7 +9153,18 @@ fn lower_array_lit(
     a: &syn::ExprArray,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
-    let exp_elem = expected.and_then(|e| e.array_elem().map(|(t, _)| t.clone()));
+    // Expected may be `&[T]` / `[T]` (empty-array slice
+    // argument `&[]`) as well as `[T; N]`.
+    let exp_elem = expected.and_then(|e| {
+        let inner = match e {
+            Ty::Ref(i) | Ty::RefMut(i) => i.as_ref(),
+            t => t,
+        };
+        match inner {
+            Ty::Array(t, _) | Ty::Slice(t) => Some((**t).clone()),
+            _ => None,
+        }
+    });
     if a.elems.len() == 1 {
         if let syn::Expr::Repeat(rep) = &a.elems[0] {
             let v = lower_expr(builder, module, shared, state, &rep.expr, exp_elem.as_ref())?;
@@ -8978,6 +9237,21 @@ fn join_result_ty(a: &Ty, b: &Ty) -> Option<Ty> {
         }
         (Ty::Float(x), Ty::Float(y)) => Some(Ty::Float((*x).max(*y))),
         (Ty::Option(x), Ty::Option(y)) => {
+            // A bare `None` branch infers as Option<usize>
+            // (default payload); joining it against a
+            // non-integer payload must take the real payload
+            // (`if c { None } else { work_store }` typed the
+            // result Option<usize> and truncated the struct
+            // payload -- L1D/PL2 up_process, FTQ seat).
+            // Option<usize> vs Option<non-int> cannot arise
+            // from valid Rust branches, so this is safe.
+            let usize_ty = Ty::Int(IntTy::usize());
+            if **x == usize_ty && !y.is_int() {
+                return Some(b.clone());
+            }
+            if **y == usize_ty && !x.is_int() {
+                return Some(a.clone());
+            }
             Some(Ty::Option(Box::new(join_result_ty(x, y)?)))
         }
         (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
@@ -9029,6 +9303,80 @@ fn infer_branch_ty(shared: &Shared, state: &State, expr: &syn::Expr) -> Option<T
 fn infer_block_ty(shared: &Shared, state: &State, block: &syn::Block) -> Option<Ty> {
     match block.stmts.last() {
         Some(syn::Stmt::Expr(e, None)) => infer_branch_ty(shared, state, e),
+        _ => Some(Ty::Unit),
+    }
+}
+
+/// Mutable-state variant of branch inference: additionally
+/// resolves `Option::map`/`and_then` closure results and
+/// nested if/match joins through them. `infer_expr_ty`
+/// cannot bind closure parameters (it takes `&State`), so
+/// `if c { None } else { idx.map(|i| (i, off)) }` inferred
+/// the result as Option<usize> (the None default) and the
+/// tuple payload was truncated (FTQ commit seat).
+fn infer_branch_ty_mut(shared: &Shared, state: &mut State, expr: &syn::Expr) -> Option<Ty> {
+    match expr {
+        syn::Expr::MethodCall(m)
+            if (m.method == "map" || m.method == "and_then") && m.args.len() == 1 =>
+        {
+            let recv_ty = infer_branch_ty_mut(shared, state, &m.receiver)?;
+            let syn::Expr::Closure(closure) = &m.args[0] else {
+                return None;
+            };
+            match recv_ty {
+                Ty::Option(elem) => {
+                    let ret = infer_closure_ret_ty(shared, state, closure, &elem)?;
+                    if m.method == "map" {
+                        Some(Ty::Option(Box::new(ret)))
+                    } else {
+                        match ret {
+                            Ty::Option(_) => Some(ret),
+                            _ => None,
+                        }
+                    }
+                }
+                Ty::Result(ok, err) if m.method == "map" => {
+                    let ret = infer_closure_ret_ty(shared, state, closure, &ok)?;
+                    Some(Ty::Result(Box::new(ret), err))
+                }
+                _ => None,
+            }
+        }
+        syn::Expr::If(i) => {
+            let then_ty = infer_block_ty_mut(shared, state, &i.then_branch)?;
+            match &i.else_branch {
+                Some((_, e)) => {
+                    let else_ty = infer_branch_ty_mut(shared, state, e)?;
+                    if then_ty.is_unit() || else_ty.is_unit() {
+                        Some(Ty::Unit)
+                    } else {
+                        join_result_ty(&then_ty, &else_ty)
+                    }
+                }
+                None => Some(Ty::Unit),
+            }
+        }
+        syn::Expr::Match(m) => {
+            let mut acc: Option<Ty> = None;
+            for arm in &m.arms {
+                let t = infer_branch_ty_mut(shared, state, &arm.body)?;
+                acc = Some(match acc {
+                    None => t,
+                    Some(prev) => join_result_ty(&prev, &t)?,
+                });
+            }
+            acc
+        }
+        syn::Expr::Block(b) => infer_block_ty_mut(shared, state, &b.block),
+        syn::Expr::Paren(p) => infer_branch_ty_mut(shared, state, &p.expr),
+        syn::Expr::Group(g) => infer_branch_ty_mut(shared, state, &g.expr),
+        _ => infer_branch_ty(shared, state, expr),
+    }
+}
+
+fn infer_block_ty_mut(shared: &Shared, state: &mut State, block: &syn::Block) -> Option<Ty> {
+    match block.stmts.last() {
+        Some(syn::Stmt::Expr(e, None)) => infer_branch_ty_mut(shared, state, e),
         _ => Some(Ty::Unit),
     }
 }
@@ -9202,6 +9550,15 @@ fn infer_expr_ty(
                 let cname = p.path.segments[1].ident.to_string();
                 if let Some((ty, _)) = shared.model.assoc_consts.get(&(tname, cname)) {
                     return Some(ty.clone());
+                }
+            }
+            // Fieldless enum variant path (`FlitError::BadFlit`,
+            // bare glob-imported variant): type is the enum.
+            // Payload variants as bare paths are constructors,
+            // not values of the enum type.
+            if let Some((ety, _, fields)) = resolve_enum_variant(shared, state, p, None) {
+                if fields.is_empty() {
+                    return Some(ety);
                 }
             }
             if p.path.segments.len() == 1 {
@@ -9579,8 +9936,69 @@ fn unify_ty_infer(
         | (Ty::ProbeState(pe), Ty::ProbeState(ae))
         | (Ty::ProbeVal(pe), Ty::ProbeVal(ae))
         | (Ty::Vec(pe), Ty::Vec(ae)) => unify_ty_infer(pe, ae, type_map, const_map),
-        (Ty::Ref(pe), Ty::Ref(ae)) | (Ty::RefMut(pe), Ty::RefMut(ae)) => {
+        // `&[T; N]` param vs `&mut [T; 16]` actual (reborrow
+        // coercion): mutability does not affect inference.
+        (Ty::Ref(pe), Ty::Ref(ae))
+        | (Ty::Ref(pe), Ty::RefMut(ae))
+        | (Ty::RefMut(pe), Ty::Ref(ae))
+        | (Ty::RefMut(pe), Ty::RefMut(ae)) => {
             unify_ty_infer(pe, ae, type_map, const_map)
+        }
+        // Wrapper actual vs plain param and vice versa:
+        // `arr_inc_u64(self.cancel_count_total, tid)` passes
+        // `ProbeState<[u64; NT]>` where `[u64; NT]` is the
+        // param (probe state derefs to the payload).
+        (
+            param,
+            Ty::ProbeState(ae)
+            | Ty::Probe(ae)
+            | Ty::ProbeVal(ae)
+            | Ty::Pending(ae)
+            | Ty::Next(ae)
+            | Ty::Poison(ae)
+            | Ty::Box(ae),
+        ) if !matches!(
+            param,
+            Ty::ProbeState(_)
+                | Ty::Probe(_)
+                | Ty::ProbeVal(_)
+                | Ty::Pending(_)
+                | Ty::Next(_)
+                | Ty::Poison(_)
+                | Ty::Box(_)
+        ) =>
+        {
+            unify_ty_infer(param, ae, type_map, const_map)
+        }
+        (
+            Ty::ProbeState(pe)
+            | Ty::Probe(pe)
+            | Ty::ProbeVal(pe)
+            | Ty::Pending(pe)
+            | Ty::Next(pe)
+            | Ty::Poison(pe)
+            | Ty::Box(pe),
+            actual,
+        ) => unify_ty_infer(pe, actual, type_map, const_map),
+        // Slice param vs array actual (`&[T]` from `&[T; N]`)
+        // and the reverse for length inference.
+        (Ty::Slice(pe), Ty::Array(ae, _)) | (Ty::Array(pe, _), Ty::Slice(ae)) => {
+            unify_ty_infer(pe, ae, type_map, const_map)
+        }
+        (Ty::Caller(pa, pr), Ty::Caller(aa, ar))
+        | (Ty::LatencyCaller(pa, pr), Ty::LatencyCaller(aa, ar)) => {
+            unify_ty_infer(pa, aa, type_map, const_map);
+            unify_ty_infer(pr, ar, type_map, const_map);
+        }
+        (Ty::EnumInst(pn, pts, pcs), Ty::EnumInst(an, ats, acs)) if pn == an => {
+            for (p, a) in pts.iter().zip(ats.iter()) {
+                unify_ty_infer(p, a, type_map, const_map);
+            }
+            for (p, a) in pcs.iter().zip(acs.iter()) {
+                if let (ArrayLen::Param(pp), ArrayLen::Const(n)) = (p, a) {
+                    const_map.entry(pp.clone()).or_insert(*n as i128);
+                }
+            }
         }
         (Ty::Tuple(ps), Ty::Tuple(as_)) if ps.len() == as_.len() => {
             for (p, a) in ps.iter().zip(as_.iter()) {
@@ -9891,6 +10309,34 @@ fn find_instantiation_mangled(
         {
             return Some(inst.mangled.clone());
         }
+    }
+    // Provided arguments may omit trailing defaulted
+    // parameters (`GshL1T<C,G,H>` expands to
+    // `GshareV2CL<C,G,2,1,H,BANKS>`, six of eight): a
+    // unique instantiation extending the provided prefix
+    // is the match; several stay unresolved.
+    let mut prefix_match: Option<String> = None;
+    for inst in &model.instantiations {
+        if !base_matches(&inst.comp_name) {
+            continue;
+        }
+        let inst_consts: Vec<i128> =
+            inst.const_args.iter().map(|(_, _, v)| *v).collect();
+        if inst.type_args.len() >= type_args.len()
+            && inst.type_args[..type_args.len()] == *type_args
+            && inst_consts.len() >= const_args.len()
+            && inst_consts[..const_args.len()] == *const_args
+            && (inst.type_args.len() > type_args.len()
+                || inst_consts.len() > const_args.len())
+        {
+            if prefix_match.is_some() {
+                return None;
+            }
+            prefix_match = Some(inst.mangled.clone());
+        }
+    }
+    if prefix_match.is_some() {
+        return prefix_match;
     }
     for si in &model.struct_instantiations {
         if base_matches(&si.base) && si.type_args == type_args && si.const_args == const_args {
@@ -10295,6 +10741,42 @@ fn specialize_syn_ty(
                 {
                     if let syn::Type::Path(itp) = inner {
                         if let Some(iseg) = itp.path.segments.last() {
+                            // Expand a generic alias leaf
+                            // (`GshL1T<C,G,H>` =
+                            // `GshareV2CL<C,G,2,1,H,BANKS>`)
+                            // before matching instantiations.
+                            let expanded;
+                            let iseg = if shared
+                                .model
+                                .alias_defs
+                                .get(&iseg.ident.to_string())
+                                .map(|a| !a.ambiguous)
+                                .unwrap_or(false)
+                            {
+                                match shared
+                                    .model
+                                    .type_items
+                                    .iter()
+                                    .find(|t| t.ident == iseg.ident)
+                                {
+                                    Some(item) => {
+                                        expanded = crate::types::expand_alias_item(
+                                            item, iseg, 0,
+                                        );
+                                        match &expanded {
+                                            syn::Type::Path(etp) => etp
+                                                .path
+                                                .segments
+                                                .last()
+                                                .unwrap_or(iseg),
+                                            _ => iseg,
+                                        }
+                                    }
+                                    None => iseg,
+                                }
+                            } else {
+                                iseg
+                            };
                             if let Some((tas, cas)) = eval_syn_generic_args(
                                 shared, state, iseg, const_map, type_map,
                             ) {
@@ -10369,6 +10851,60 @@ fn specialize_syn_ty(
             }
         }
         _ => ty.clone(),
+    }
+}
+
+/// Helper-call const/type inference from the syntactic
+/// signature type (see HelperDef::arg_tys_syn): reuses the
+/// generic plain-method unifier, so
+/// `&CompHandle<PL2CacheCL<NUM_SETS, ..>>` against
+/// `&CompHandle<PL2CacheCL__32__..>` fixes every const.
+/// Conflicting inference records nothing (the caller then
+/// errors honestly on the uninferred generic).
+#[allow(clippy::too_many_arguments)]
+fn unify_helper_syn_ty(
+    shared: &Shared,
+    state: &State,
+    h: &crate::model::HelperDef,
+    syn_ty: &syn::Type,
+    actual: &Ty,
+    type_map: &mut FastMap<String, Ty>,
+    const_map: &mut FastMap<String, i128>,
+) {
+    let method_consts: FastSet<String> = h
+        .generic_order
+        .iter()
+        .filter(|(is_const, _)| *is_const)
+        .map(|(_, n)| n.clone())
+        .collect();
+    let method_types: FastSet<String> = h
+        .generic_order
+        .iter()
+        .filter(|(is_const, _)| !*is_const)
+        .map(|(_, n)| n.clone())
+        .collect();
+    let model = shared.model;
+    let lookup = |mangled: &str, b: &str| instantiation_generic_args(model, mangled, b);
+    let caller_consts = state_const_vals(shared, state);
+    let const_eval = |e: &syn::Expr| eval_const_int(e, &caller_consts).ok();
+    let mut infer = GenericInfer::new();
+    unify_syn_ty(
+        syn_ty,
+        actual,
+        &method_consts,
+        &method_types,
+        &lookup,
+        &const_eval,
+        &mut infer,
+    );
+    if !infer.ok {
+        return;
+    }
+    for (k, v) in infer.consts {
+        const_map.entry(k).or_insert(v);
+    }
+    for (k, v) in infer.types {
+        type_map.entry(k).or_insert(v);
     }
 }
 
@@ -11636,6 +12172,30 @@ fn lower_call(
             return lower_env_var(builder, module, shared, state, c);
         }
     }
+    // `drop(x)`: canonical values have no drop glue (scope
+    // exit does not run destructors either; borrow guards
+    // are inline pointers with no lock to release), so this
+    // is a no-op after evaluating a non-place argument for
+    // its side effects. A user type whose Drop impl has
+    // observable effects is outside the canonical model,
+    // same as at scope exit.
+    if let syn::Expr::Path(p) = &*c.func {
+        let is_drop = match p.path.segments.len() {
+            1 => p.path.segments[0].ident == "drop",
+            3 => {
+                (p.path.segments[0].ident == "std" || p.path.segments[0].ident == "core")
+                    && p.path.segments[1].ident == "mem"
+                    && p.path.segments[2].ident == "drop"
+            }
+            _ => false,
+        };
+        if is_drop && c.args.len() == 1 && state.lookup("drop").is_none() {
+            if !is_place_expr(&c.args[0]) {
+                let _ = lower_expr(builder, module, shared, state, &c.args[0], None)?;
+            }
+            return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+        }
+    }
     if let Some(v) = lower_probe_ctor(builder, module, shared, state, c, expected) {
         return v;
     }
@@ -11725,8 +12285,16 @@ fn lower_call(
         }
     }
     if let syn::Expr::Path(p) = &*c.func {
-        if p.path.segments.len() == 1 {
-            let name = p.path.segments[0].ident.to_string();
+        // `bind(..)` (glob/prelude import) or qualified
+        // `ratchet::bind(..)` (helper in another module).
+        let bind_name = match p.path.segments.len() {
+            1 => Some(p.path.segments[0].ident.to_string()),
+            2 if p.path.segments[0].ident == "ratchet" => {
+                Some(p.path.segments[1].ident.to_string())
+            }
+            _ => None,
+        };
+        if let Some(name) = bind_name {
             if ((name == "bind" || name == "bind_latency" || name == "bind_contract")
                 && c.args.len() == 3)
                 || (name == "bind_declared" && c.args.len() == 4)
@@ -12805,9 +13373,26 @@ fn lower_call(
                             }
                         }
                     } else {
-                        for (arg_expr, (_, pty)) in c.args.iter().zip(h.args.iter()) {
+                        for (i, (arg_expr, (_, pty))) in
+                            c.args.iter().zip(h.args.iter()).enumerate()
+                        {
                             if let Some(actual) = infer_expr_ty(shared, state, arg_expr) {
                                 unify_ty_infer(pty, &actual, &mut type_map, &mut const_map);
+                                if let Some(sty) = h.arg_tys_syn.get(i) {
+                                    unify_helper_syn_ty(
+                                        shared, state, &h, sty, &actual,
+                                        &mut type_map, &mut const_map,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(exp) = expected {
+                            unify_ty_infer(&h.ret, exp, &mut type_map, &mut const_map);
+                            if let Some(sty) = &h.ret_ty_syn {
+                                unify_helper_syn_ty(
+                                    shared, state, &h, sty, exp,
+                                    &mut type_map, &mut const_map,
+                                );
                             }
                         }
                     }
@@ -12855,6 +13440,33 @@ fn lower_call(
                         &subst_ty(&h.ret, &type_map, &const_map),
                         &shared.model.structs,
                     );
+                    // CompHandle<Generic<..>> leaves in the
+                    // signature collapse to the base name in
+                    // Ty; restore the exact instantiation so
+                    // the body can resolve the handle.
+                    concrete_args = concrete_args
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (n, t))| {
+                            let t = match h.arg_tys_syn.get(i) {
+                                Some(sty) => specialize_syn_ty(
+                                    shared, state, sty, &t, &const_map, &type_map,
+                                ),
+                                None => t,
+                            };
+                            (n, t)
+                        })
+                        .collect();
+                    if let Some(sty) = &h.ret_ty_syn {
+                        concrete_ret = specialize_syn_ty(
+                            shared,
+                            state,
+                            sty,
+                            &concrete_ret,
+                            &const_map,
+                            &type_map,
+                        );
+                    }
                     let mangled: String = mangled_parts
                         .iter()
                         .map(|p| sanitize_ident(p))
@@ -13571,7 +14183,12 @@ fn host_wiring_comp(shared: &Shared, comp_name: &str) -> bool {
     else {
         return false;
     };
-    if canon.size == 0 {
+    // Zero-field (ZST) sink components have a canonical
+    // size-0 layout and register/bind descriptor-only like
+    // any other complete component; the host allocators
+    // return a dangling aligned pointer for size 0. A
+    // size-0 layout with fields is an uncovered layout.
+    if canon.size == 0 && !comp.fields.is_empty() {
         return false;
     }
     reg.caller_fields.iter().all(|name| {
@@ -14248,6 +14865,75 @@ fn lower_parse_int(
     Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
 }
 
+/// `[T]::contains(&x)` / slice / Vec contains: linear scan
+/// with elementwise equality (`lower_eq_at`, so Option /
+/// tuple / struct elements compare exactly). `data`/`len`
+/// describe the contiguous element storage.
+#[allow(clippy::too_many_arguments)]
+fn lower_seq_contains(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    elem: &Ty,
+    data: Value,
+    len: Value,
+    arg: &syn::Expr,
+) -> Result<Val, String> {
+    let arg_ty = Ty::Ref(Box::new(elem.clone()));
+    let av = lower_expr(builder, module, shared, state, arg, Some(&arg_ty))?;
+    let av = coerce_val_state(builder, module, shared, state, &av, &arg_ty)?;
+    let arg_addr = match &av.kind {
+        ValKind::Addr(a) => *a,
+        _ => return Err("contains argument must be a reference".to_string()),
+    };
+    let idx_ty = Ty::Int(IntTy::usize());
+    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let data_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+    builder.ins().store(MemFlagsData::trusted(), len, end_addr, 0);
+    builder.ins().store(MemFlagsData::trusted(), data, data_addr, 0);
+    let f8 = builder.ins().iconst(types::I8, 0);
+    builder.ins().store(MemFlagsData::trusted(), f8, res_addr, 0);
+    let header = new_block(builder, state);
+    let body = new_block(builder, state);
+    let step = new_block(builder, state);
+    let exit = new_block(builder, state);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, header);
+    let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+    let end = builder.ins().load(types::I64, MemFlagsData::trusted(), end_addr, 0);
+    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, end);
+    builder.ins().brif(cond, body, &[], exit, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body);
+    let data_cur = builder.ins().load(types::I64, MemFlagsData::trusted(), data_addr, 0);
+    let esize = size_of_ty(builder, shared, state, elem)?;
+    let off = builder.ins().imul(idx, esize);
+    let eaddr = builder.ins().iadd(data_cur, off);
+    let eq = lower_eq_at(builder, module, shared, state, elem, eaddr, arg_addr)?;
+    if !state.terminated {
+        let prev = builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0);
+        let acc = builder.ins().bor(prev, eq);
+        builder.ins().store(MemFlagsData::trusted(), acc, res_addr, 0);
+        builder.ins().jump(step, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, step);
+    let cur = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+    let next = builder.ins().iadd_imm_s(cur, 1);
+    builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, exit);
+    let res = builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0);
+    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(res) })
+}
+
 fn lower_method_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -14420,21 +15106,63 @@ fn lower_method_call(
             }
         }
     }
-    if method == "any" && m.args.len() == 1 {
+    if matches!(method.as_str(), "any" | "all" | "position") && m.args.len() == 1 {
         if let syn::Expr::MethodCall(iter_call) = &*m.receiver {
             if iter_call.method == "iter" && iter_call.args.is_empty() {
-                let vec_val = lower_expr(builder, module, shared, state, &iter_call.receiver, None)?;
-                let vec_addr = match vec_val.kind {
+                // `seq.iter().any/all/position(|x| ..)` over
+                // Vec / array / slice contiguous storage.
+                let seq_val =
+                    lower_expr(builder, module, shared, state, &iter_call.receiver, None)?;
+                let seq_addr = match seq_val.kind {
                     ValKind::Addr(a) => a,
-                    _ => return Err("Vec::iter receiver must be an address".to_string()),
+                    _ => return Err("iter() receiver must be an address".to_string()),
                 };
-                let Ty::Vec(elem) = vec_val.ty.clone() else {
-                    return Err("iter() on non-Vec".to_string());
+                let seq_ty = match &seq_val.ty {
+                    Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
+                    t => t.clone(),
                 };
-                let len = vec_len_value(builder, vec_addr);
-                let data = vec_data_value(builder, vec_addr);
+                let (elem, data, len) = match &seq_ty {
+                    Ty::Vec(elem) => (
+                        (**elem).clone(),
+                        vec_data_value(builder, seq_addr),
+                        vec_len_value(builder, seq_addr),
+                    ),
+                    Ty::Array(elem, alen) => {
+                        let len = match alen {
+                            ArrayLen::Const(n) => {
+                                builder.ins().iconst(types::I64, *n as i64)
+                            }
+                            ArrayLen::Param(_) => {
+                                let key = format!("ty.{}.len", seq_ty.key());
+                                load_layout(builder, shared, state, &key)?
+                            }
+                        };
+                        ((**elem).clone(), seq_addr, len)
+                    }
+                    Ty::Slice(elem) => {
+                        let data = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            seq_addr,
+                            0,
+                        );
+                        let len = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            seq_addr,
+                            8,
+                        );
+                        ((**elem).clone(), data, len)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "iter() on unsupported type {}",
+                            seq_ty.key()
+                        ))
+                    }
+                };
                 let syn::Expr::Closure(closure) = &m.args[0] else {
-                    return Err("any expects a closure".to_string());
+                    return Err(format!("{method} expects a closure"));
                 };
                 let (fid, ctx_addr) = compile_closure_with_captures(
                     builder,
@@ -14442,50 +15170,113 @@ fn lower_method_call(
                     shared,
                     state,
                     closure,
-                    &[(*elem).clone()],
+                    &[elem.clone()],
                     &Ty::Bool,
                 )?;
                 let local = module.declare_func_in_func(fid, builder.func);
                 let faddr = builder.ins().func_addr(types::I64, local);
                 let idx_ty = Ty::Int(IntTy::usize());
                 let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                let data_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
                 let zero = builder.ins().iconst(types::I64, 0);
                 builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
-                let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
-                let f8 = builder.ins().iconst(types::I8, 0);
-                builder.ins().store(MemFlagsData::trusted(), f8, res_addr, 0);
+                builder.ins().store(MemFlagsData::trusted(), len, end_addr, 0);
+                builder.ins().store(MemFlagsData::trusted(), data, data_addr, 0);
+                // Result slot: Bool for any/all (init
+                // false/true), Option<usize> for position.
+                let is_position = method == "position";
+                let res_ty = if is_position {
+                    Ty::Option(Box::new(idx_ty.clone()))
+                } else {
+                    Ty::Bool
+                };
+                let res_addr = alloc_local(builder, state, &res_ty, shared.model)?;
+                if is_position {
+                    tagged_make(builder, shared, state, &res_ty, 0, None, res_addr)?;
+                } else {
+                    let init = builder
+                        .ins()
+                        .iconst(types::I8, if method == "all" { 1 } else { 0 });
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), init, res_addr, 0);
+                }
                 let loop_b = new_block(builder, state);
                 let body_b = new_block(builder, state);
                 let set_b = new_block(builder, state);
                 let next_b = new_block(builder, state);
                 let done_b = new_block(builder, state);
                 builder.ins().jump(loop_b, &[]);
+                state.terminated = true;
                 switch_block(builder, state, loop_b);
-                let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
-                let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                let idx =
+                    builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                let end =
+                    builder.ins().load(types::I64, MemFlagsData::trusted(), end_addr, 0);
+                let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, end);
                 builder.ins().brif(cond, body_b, &[], done_b, &[]);
+                state.terminated = true;
                 switch_block(builder, state, body_b);
+                let data_cur =
+                    builder.ins().load(types::I64, MemFlagsData::trusted(), data_addr, 0);
                 let esize = size_of_ty(builder, shared, state, &elem)?;
                 let off = builder.ins().imul(idx, esize);
-                let elem_ptr = builder.ins().iadd(data, off);
+                let elem_ptr = builder.ins().iadd(data_cur, off);
                 let out_b = alloc_local(builder, state, &Ty::Bool, shared.model)?;
                 let sig = sysv_sig(&[types::I64, types::I64, types::I64], &[types::I32]);
                 let sig_ref = builder.import_signature(sig);
-                let call = builder.ins().call_indirect(sig_ref, faddr, &[ctx_addr, elem_ptr, out_b]);
-                let _ = builder.inst_results(call);
+                let call =
+                    builder.ins().call_indirect(sig_ref, faddr, &[ctx_addr, elem_ptr, out_b]);
+                let fault = builder.inst_results(call)[0];
+                emit_dynamic_fault(builder, state, fault);
                 let bval = builder.ins().load(types::I8, MemFlagsData::trusted(), out_b, 0);
-                let is_true = builder.ins().icmp_imm_s(IntCC::NotEqual, bval, 0);
-                builder.ins().brif(is_true, set_b, &[], next_b, &[]);
+                // Decisive outcome: any/position stop on
+                // true, all stops on false.
+                let decisive = if method == "all" {
+                    builder.ins().icmp_imm_s(IntCC::Equal, bval, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, bval, 0)
+                };
+                builder.ins().brif(decisive, set_b, &[], next_b, &[]);
+                state.terminated = true;
                 switch_block(builder, state, set_b);
-                let one8 = builder.ins().iconst(types::I8, 1);
-                builder.ins().store(MemFlagsData::trusted(), one8, res_addr, 0);
+                if is_position {
+                    let idx_cur = builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                    let tmp = alloc_local(builder, state, &idx_ty, shared.model)?;
+                    builder.ins().store(MemFlagsData::trusted(), idx_cur, tmp, 0);
+                    tagged_make(
+                        builder,
+                        shared,
+                        state,
+                        &res_ty,
+                        1,
+                        Some((&idx_ty, tmp)),
+                        res_addr,
+                    )?;
+                } else {
+                    let v = builder
+                        .ins()
+                        .iconst(types::I8, if method == "all" { 0 } else { 1 });
+                    builder.ins().store(MemFlagsData::trusted(), v, res_addr, 0);
+                }
                 builder.ins().jump(done_b, &[]);
+                state.terminated = true;
                 switch_block(builder, state, next_b);
-                let one = builder.ins().iconst(types::I64, 1);
-                let next_idx = builder.ins().iadd(idx, one);
-                builder.ins().store(MemFlagsData::trusted(), next_idx, idx_addr, 0);
+                let cur =
+                    builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                let next_idx = builder.ins().iadd_imm_s(cur, 1);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), next_idx, idx_addr, 0);
                 builder.ins().jump(loop_b, &[]);
+                state.terminated = true;
                 switch_block(builder, state, done_b);
+                if is_position {
+                    return Ok(Val { ty: res_ty, kind: ValKind::Addr(res_addr) });
+                }
                 let res = builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0);
                 return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(res) });
             }
@@ -14728,6 +15519,14 @@ fn lower_method_call(
     }
     let recv_addr = match &recv.kind {
         ValKind::Addr(a) => *a,
+        // Method on a bare variant constant
+        // (`ChiReqOp::ReadClean.opcode()`): materialize the
+        // enum value so dispatch sees an address.
+        ValKind::EnumConst { .. } => {
+            let addr = alloc_local(builder, state, &recv_ty, shared.model)?;
+            store_value_state(builder, module, shared, state, &recv, addr)?;
+            addr
+        }
         _ => return Err(format!("method call on non-address value {}", recv_ty.key())),
     };
     if method == "fold" || method == "count" {
@@ -15139,7 +15938,48 @@ fn lower_method_call(
             }
         }
     }
-    if let Ty::Struct(cname) = &recv_ty {
+    // Plain-method owner: struct, or enum / generic-enum
+    // instantiation (`self.is_unique()` on CohState,
+    // `req.op.opcode(..)` on SnoopOp). Enum inherent impls
+    // collect into plain_methods under the enum name and
+    // compile with self at self_ptr, same ABI as structs.
+    let plain_owner: Option<(String, bool)> = match &recv_ty {
+        Ty::Struct(n) => Some((n.clone(), true)),
+        Ty::Enum(n) => Some((n.clone(), false)),
+        // Generic-enum receiver with concrete arguments
+        // dispatches to the per-instantiation specialized
+        // plain method when one was collected; otherwise
+        // the unspecialized base method (honest fallback
+        // if its body needs the arguments).
+        Ty::EnumInst(n, ts, cs) => {
+            let const_vals: Option<Vec<i128>> = cs
+                .iter()
+                .map(|c| match c {
+                    crate::types::ArrayLen::Const(v) => Some(*v as i128),
+                    _ => None,
+                })
+                .collect();
+            match const_vals {
+                Some(vals) if !ts.is_empty() || !vals.is_empty() => {
+                    let mangled =
+                        crate::model::enum_inst_mangled(n, ts, &vals);
+                    if shared
+                        .model
+                        .plain_methods
+                        .contains_key(&(mangled.clone(), method.clone()))
+                    {
+                        Some((mangled, false))
+                    } else {
+                        Some((n.clone(), false))
+                    }
+                }
+                _ => Some((n.clone(), false)),
+            }
+        }
+        _ => None,
+    };
+    if let Some((cname, is_struct)) = &plain_owner {
+        let is_struct = *is_struct;
         // Receiver may carry the unspecialized generic
         // component name (CompHandle<L1DCacheCL<..>> field
         // type loses its args); resolve to the unique
@@ -15229,7 +16069,7 @@ fn lower_method_call(
         // Generic composite struct plain method at a
         // collected instantiation (seeded TB entry methods
         // calling self.load_segment / self.sim_tick / ..).
-        {
+        if is_struct {
             let call_args: Vec<syn::Expr> = m.args.iter().cloned().collect();
             if let Some(v) = lower_generic_struct_plaincall(
                 builder,
@@ -15251,6 +16091,9 @@ fn lower_method_call(
         // specialized component with that action/arity.
         let mut cands: Vec<(String, crate::model::ActionDef)> = Vec::new();
         for comp in shared.model.components.values() {
+            if !is_struct {
+                break;
+            }
             if comp.is_generic {
                 continue;
             }
@@ -16088,7 +16931,21 @@ fn lower_method_call(
                 _ => Err(format!("unsupported Caller method `{method}`")),
             }
         }
-        Ty::Slice(_) => match method.as_str() {
+        Ty::Slice(elem) => match method.as_str() {
+            "contains" => {
+                if m.args.len() != 1 {
+                    return Err("slice contains expects one arg".to_string());
+                }
+                let data = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), recv_addr, 0);
+                let len = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), recv_addr, 8);
+                lower_seq_contains(
+                    builder, module, shared, state, elem, data, len, &m.args[0],
+                )
+            }
             "len" => {
                 let v = builder
                     .ins()
@@ -16105,7 +16962,23 @@ fn lower_method_call(
             }
             _ => Err(format!("unsupported slice method `{method}`")),
         },
-        Ty::Array(_, len) => match method.as_str() {
+        Ty::Array(elem, len) => match method.as_str() {
+            "contains" => {
+                if m.args.len() != 1 {
+                    return Err("array contains expects one arg".to_string());
+                }
+                let len_v = match len {
+                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                    ArrayLen::Param(_) => {
+                        let key = format!("ty.{}.len", recv_ty.key());
+                        load_layout(builder, shared, state, &key)?
+                    }
+                };
+                lower_seq_contains(
+                    builder, module, shared, state, elem, recv_addr, len_v,
+                    &m.args[0],
+                )
+            }
             "len" => {
                 let v = match len {
                     ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
@@ -16442,6 +17315,16 @@ fn lower_method_call(
             _ => Err(format!("unsupported PendingBatch method `{method}`")),
         },
         Ty::Vec(elem) => match method.as_str() {
+            "contains" => {
+                if m.args.len() != 1 {
+                    return Err("Vec contains expects one arg".to_string());
+                }
+                let len = vec_len_value(builder, recv_addr);
+                let data = vec_data_value(builder, recv_addr);
+                lower_seq_contains(
+                    builder, module, shared, state, elem, data, len, &m.args[0],
+                )
+            }
             "push" => {
                 if m.args.len() != 1 {
                     return Err("Vec::push expects one arg".to_string());
@@ -17049,6 +17932,109 @@ fn lower_method_call(
                     builder, shared, state, &recv_ty, elem, recv_addr, default_ptr, res_addr,
                 )?;
                 load_from_addr(builder, elem, res_addr)
+            }
+            "ok_or" | "ok_or_else" => {
+                // Option<T> -> Result<T, E>: Some -> Ok,
+                // None -> Err(arg) (ok_or evaluates its
+                // argument eagerly, ok_or_else lazily).
+                if m.args.len() != 1 {
+                    return Err(format!("Option::{method} expects one arg"));
+                }
+                let err_ty = match expected {
+                    Some(Ty::Result(_, e)) => (**e).clone(),
+                    _ if method == "ok_or" => infer_expr_ty(shared, state, &m.args[0])
+                        .ok_or("Option::ok_or needs an expected Result type")?,
+                    _ => {
+                        return Err(
+                            "Option::ok_or_else needs an expected Result type"
+                                .to_string(),
+                        )
+                    }
+                };
+                let out_ty = Ty::Result(elem.clone(), Box::new(err_ty.clone()));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                // Eager argument for ok_or, lowered before
+                // the branch (Rust evaluation order).
+                let eager_err = if method == "ok_or" {
+                    let v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &m.args[0],
+                        Some(&err_ty),
+                    )?;
+                    let v = coerce_val_state(builder, module, shared, state, &v, &err_ty)?;
+                    Some(val_ptr(builder, module, shared, state, &v)?)
+                } else {
+                    None
+                };
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                if matches!(&**elem, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
+                } else {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    tagged_payload_copy(
+                        builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                    )?;
+                    tagged_make(
+                        builder,
+                        shared,
+                        state,
+                        &out_ty,
+                        0,
+                        Some((elem, tmp)),
+                        out_addr,
+                    )?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                let err_ptr = match eager_err {
+                    Some(p) => p,
+                    None => {
+                        let syn::Expr::Closure(closure) = &m.args[0] else {
+                            return Err(
+                                "Option::ok_or_else expects a closure".to_string()
+                            );
+                        };
+                        let v = apply_closure(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            closure,
+                            &[],
+                            Some(&err_ty),
+                        )?;
+                        val_ptr(builder, module, shared, state, &v)?
+                    }
+                };
+                if matches!(err_ty, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 1, None, out_addr)?;
+                } else {
+                    tagged_make(
+                        builder,
+                        shared,
+                        state,
+                        &out_ty,
+                        1,
+                        Some((&err_ty, err_ptr)),
+                        out_addr,
+                    )?;
+                }
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             _ => Err(format!("unsupported Option method `{method}`")),
         },
@@ -18994,6 +19980,29 @@ fn lower_probe_macro(
     lower_expr(builder, module, shared, state, &gated, Some(&Ty::Unit))
 }
 
+/// Parse `matches!(expr, pat [if guard] [,])` tokens.
+fn parse_matches_macro(
+    tokens: proc_macro2::TokenStream,
+) -> Result<(syn::Expr, syn::Pat, Option<syn::Expr>), String> {
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream| {
+            let scrut: syn::Expr = input.parse()?;
+            input.parse::<syn::Token![,]>()?;
+            let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+            let guard = if input.peek(syn::Token![if]) {
+                input.parse::<syn::Token![if]>()?;
+                Some(input.parse::<syn::Expr>()?)
+            } else {
+                None
+            };
+            let _ = input.parse::<syn::Token![,]>();
+            Ok((scrut, pat, guard))
+        },
+        tokens,
+    )
+    .map_err(|e| format!("parse matches!: {e}"))
+}
+
 fn lower_macro(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -19255,6 +20264,38 @@ fn lower_macro(
             }
             Ok(Val { ty, kind: ValKind::Addr(out_addr) })
         }
+        "matches" => {
+            // matches!(expr, pat) / matches!(expr, pat if guard):
+            // desugar to `match expr { pat [if guard] => true,
+            // _ => false }` and reuse match lowering (or-patterns,
+            // ref scrutinees, bindings all behave as in a match;
+            // bindings do not escape, exactly as in matches!).
+            let (scrut, pat, guard) = parse_matches_macro(mac.tokens.clone())?;
+            let arm = |pat: syn::Pat,
+                       guard: Option<syn::Expr>,
+                       body: syn::Expr|
+             -> syn::Arm {
+                syn::Arm {
+                    attrs: Vec::new(),
+                    pat,
+                    guard: guard.map(|g| (Default::default(), Box::new(g))),
+                    fat_arrow_token: Default::default(),
+                    body: Box::new(body),
+                    comma: Some(Default::default()),
+                }
+            };
+            let match_expr = syn::Expr::Match(syn::ExprMatch {
+                attrs: Vec::new(),
+                match_token: Default::default(),
+                expr: Box::new(scrut),
+                brace_token: Default::default(),
+                arms: vec![
+                    arm(pat, guard, syn::parse_quote!(true)),
+                    arm(syn::parse_quote!(_), None, syn::parse_quote!(false)),
+                ],
+            });
+            lower_expr(builder, module, shared, state, &match_expr, Some(&Ty::Bool))
+        }
         "probe" => lower_probe_macro(builder, module, shared, state, mac),
         "ghost" => {
             // ghost!(self.hist += 1): compile the inner statement/expression.
@@ -19440,6 +20481,8 @@ fn compile_closure_fn_predeclared(
         type_subst: outer.type_subst.clone(),
         local_aliases: outer.local_aliases.clone(),
         impl_type: outer.impl_type.clone(),
+        impl_const_args: outer.impl_const_args.clone(),
+        impl_type_args: outer.impl_type_args.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: outer.inner_fns.clone(),
         let_closures: outer.let_closures.clone(),
@@ -20682,13 +21725,35 @@ fn lower_if(
     let cv = load_scalar(builder, &cond)?;
     let mut result_ty = expected.cloned().filter(|t| !t.is_unit());
     if result_ty.is_none() {
+        // `if c { None } else { opt }`: the None branch
+        // would default to Option<usize>; prefer a branch
+        // whose Option payload is statically known (same
+        // pre-infer as lower_match).
+        if let Some((_, else_branch)) = &i.else_branch {
+            for t in [
+                infer_block_ty_mut(shared, state, &i.then_branch),
+                infer_branch_ty_mut(shared, state, else_branch),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if t.is_option()
+                    && !matches!(&t, Ty::Option(e) if **e == Ty::Int(IntTy::usize()))
+                {
+                    result_ty = Some(t);
+                    break;
+                }
+            }
+        }
+    }
+    if result_ty.is_none() {
         // Join both branch types up front: taking the then
         // branch's type alone truncates a wider else branch
         // (`if n == 0 { 0 } else { val_u64 }` -> i32 result).
         if let Some((_, else_branch)) = &i.else_branch {
             if let (Some(t), Some(e)) = (
-                infer_block_ty(shared, state, &i.then_branch),
-                infer_branch_ty(shared, state, else_branch),
+                infer_block_ty_mut(shared, state, &i.then_branch),
+                infer_branch_ty_mut(shared, state, else_branch),
             ) {
                 if !t.is_unit() && !e.is_unit() {
                     result_ty = join_result_ty(&t, &e);
@@ -21010,12 +22075,13 @@ fn variant_disc_cond(
 /// arguments) and register the field-extraction helpers.
 fn enum_variant_fields(
     shared: &mut Shared,
+    state: &State,
     scrut_ty: &Ty,
     vname: &str,
 ) -> Option<(String, Vec<Ty>, Vec<String>)> {
-    let (ename, args) = match scrut_ty {
-        Ty::Enum(n) => (n.clone(), Vec::new()),
-        Ty::EnumInst(n, ts, _) => (n.clone(), ts.clone()),
+    let ename = match scrut_ty {
+        Ty::Enum(n) => n.clone(),
+        Ty::EnumInst(n, _, _) => n.clone(),
         _ => return None,
     };
     let ed = shared.model.enums.get(&ename).cloned()?;
@@ -21024,11 +22090,8 @@ fn enum_variant_fields(
     }
     let raw_fields = ed.variant_fields.get(vname).cloned().unwrap_or_default();
     let field_names = ed.variant_field_names.get(vname).cloned().unwrap_or_default();
-    let mut map = FastMap::default();
-    for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
-        map.insert(tp.clone(), arg.clone());
-    }
-    let fields: Vec<Ty> = raw_fields.iter().map(|t| subst_ty_simple(t, &map)).collect();
+    let fields =
+        specialize_enum_fields(shared, state, &ed, scrut_ty, vname, &raw_fields);
     let ekey = scrut_ty.key();
     Some((ekey, fields, field_names))
 }
@@ -21056,7 +22119,7 @@ fn enum_field_addr(
         let off = builder.ins().iconst(types::I64, offsets[i] as i64);
         return Ok(builder.ins().iadd(scrut_addr, off));
     }
-    let all = enum_all_variant_fields(shared, &ety);
+    let all = enum_all_variant_fields(shared, state, &ety);
     let fields = all
         .iter()
         .find(|(v, _)| v == vname)
@@ -21277,7 +22340,7 @@ fn pat_cond_inner(
                 // (`(Variant, x)`): a discriminant test, not a
                 // binding.
                 let vname = pi.ident.to_string();
-                match enum_variant_fields(shared, ty, &vname) {
+                match enum_variant_fields(shared, state, ty, &vname) {
                     Some((ekey, _, _)) => {
                         let key = format!("ty.{ekey}.v.{vname}.tag");
                         let tag = load_layout(builder, shared, state, &key)?;
@@ -21331,7 +22394,7 @@ fn pat_cond_inner(
             if ty.is_option() && is_none_path {
                 Ok(Some(res_is_ok(builder, addr)))
             } else if ty.is_enum() {
-                match enum_variant_fields(shared, ty, &name) {
+                match enum_variant_fields(shared, state, ty, &name) {
                     Some((ekey, _, _)) => {
                         let key = format!("ty.{ekey}.v.{name}.tag");
                         let tag = load_layout(builder, shared, state, &key)?;
@@ -21415,7 +22478,7 @@ fn pat_cond_inner(
                 return Ok(Some(disc));
             }
             if ty.is_enum() {
-                let Some((ekey, fields, _)) = enum_variant_fields(shared, ty, &vname) else {
+                let Some((ekey, fields, _)) = enum_variant_fields(shared, state, ty, &vname) else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
                 let key = format!("ty.{ekey}.v.{vname}.tag");
@@ -21509,7 +22572,7 @@ fn pat_cond_inner(
         syn::Pat::Struct(ps) => {
             let vname = ps.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
             if ty.is_enum() {
-                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, ty, &vname)
+                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, state, ty, &vname)
                 else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
@@ -21722,7 +22785,7 @@ fn pat_cond_inner(
             Ok(acc)
         }
         syn::Pat::Tuple(tp) => {
-            let elems = ty.tuple_elems().ok_or_else(|| "tuple pattern on non-tuple".to_string())?.to_vec();
+            let elems = ty.tuple_elems().ok_or_else(|| format!("tuple pattern on non-tuple {}", ty.key()))?.to_vec();
             if tp.elems.len() != elems.len() {
                 return Err("tuple pattern arity mismatch".to_string());
             }
@@ -21971,7 +23034,7 @@ fn lower_match(
         // Option<usize>. Pre-infer from a later arm whose body
         // type is statically known (Some(..), struct lit, ...).
         for arm in &m.arms {
-            if let Some(t) = infer_expr_ty(shared, state, &arm.body) {
+            if let Some(t) = infer_branch_ty_mut(shared, state, &arm.body) {
                 // Only Option results need this (None default);
                 // other inferred types may be wrong (e.g. a
                 // comparison arm inferring the operand type).
@@ -21991,7 +23054,7 @@ fn lower_match(
         let mut acc: Option<Ty> = None;
         let mut joinable = !m.arms.is_empty();
         for arm in &m.arms {
-            match infer_branch_ty(shared, state, &arm.body) {
+            match infer_branch_ty_mut(shared, state, &arm.body) {
                 Some(t) if !t.is_unit() => {
                     acc = Some(match acc.take() {
                         None => t,
@@ -22298,7 +23361,7 @@ fn lower_match(
                             if scrut_ty.is_enum()
                                 && pi.by_ref.is_none()
                                 && pi.subpat.is_none()
-                                && enum_variant_fields(shared, &scrut_ty, &name)
+                                && enum_variant_fields(shared, state, &scrut_ty, &name)
                                     .is_some()
                             {
                                 let ekey = scrut_ty.key();
@@ -22599,7 +23662,7 @@ fn bind_pat_at(
             let is_variant = (ty.is_option() && pi.ident == "None")
                 || (ty.is_enum()
                     && pi.subpat.is_none()
-                    && enum_variant_fields(shared, ty, &pi.ident.to_string()).is_some());
+                    && enum_variant_fields(shared, state, ty, &pi.ident.to_string()).is_some());
             if !is_variant {
                 let is_const =
                     const_pat_value(shared, state, &pi.ident.to_string())?.is_some();
@@ -22641,7 +23704,9 @@ fn bind_pat_at(
         syn::Pat::Tuple(tp) => {
             let elems = ty
                 .tuple_elems()
-                .ok_or_else(|| "tuple pattern on non-tuple".to_string())?
+                .ok_or_else(|| {
+                    format!("tuple pattern on non-tuple {}", ty.key())
+                })?
                 .to_vec();
             let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
             for (i, ep) in tp.elems.iter().enumerate() {
@@ -22668,7 +23733,7 @@ fn bind_pat_at(
                 return Ok(());
             }
             if ty.is_enum() {
-                let Some((ekey, fields, _)) = enum_variant_fields(shared, ty, &vname) else {
+                let Some((ekey, fields, _)) = enum_variant_fields(shared, state, ty, &vname) else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
                 for (i, ep) in ts.elems.iter().enumerate() {
@@ -22703,7 +23768,7 @@ fn bind_pat_at(
                 .map(|s| s.ident.to_string())
                 .unwrap_or_default();
             if ty.is_enum() {
-                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, ty, &vname)
+                let Some((ekey, fields, field_names)) = enum_variant_fields(shared, state, ty, &vname)
                 else {
                     return Err(format!("unknown variant `{vname}` in pattern"));
                 };
@@ -22758,7 +23823,7 @@ fn bind_pat_at(
             for n in &names {
                 let is_variant = (ty.is_option() && n == "None")
                     || (ty.is_enum()
-                        && enum_variant_fields(shared, ty, n).is_some());
+                        && enum_variant_fields(shared, state, ty, n).is_some());
                 if !is_variant
                     && const_pat_value(shared, state, n)?.is_none()
                 {
@@ -23300,6 +24365,13 @@ fn plain_method_cache_key(pm: &PlainMethodDef, ctx: u64) -> String {
     for (n, t) in &pm.args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
+    let _ = write!(s, "|{}|", pm.base_comp);
+    for (n, t, v) in &pm.const_args {
+        let _ = write!(s, "{}:{}={},", n, t.key(), v);
+    }
+    for (n, t) in &pm.type_args {
+        let _ = write!(s, "{}:{},", n, t.key());
+    }
     let _ = write!(s, "|{:016x}", body_hash(&pm.body_info, &pm.body));
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
@@ -23379,6 +24451,12 @@ fn context_hash(model: &Model) -> u64 {
     }
     for si in &model.struct_instantiations {
         let _ = write!(s, "SI{}|{}|{}|{:?}|", si.base, si.mangled, si.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","), si.const_args);
+    }
+    for ei in &model.enum_instantiations {
+        let _ = write!(s, "EI{}|{}|{}|", ei.base, ei.mangled, ei.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+        for (n, t, v) in &ei.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
     }
     for (k, g) in &model.generic_structs {
         let _ = write!(s, "G{}|{}|{:?}|", k, g.is_enum, g.params);
@@ -24523,6 +25601,7 @@ fn rdy_dep_hash(
 fn plain_dep_hash(dep: &DepCtx, model: &Model, pm: &PlainMethodDef) -> u64 {
     let mut names = body_idents(&pm.body_info, &pm.body);
     names.insert(pm.comp.clone());
+    names.insert(pm.base_comp.clone());
     names.insert(pm.name.clone());
     let mut tys: Vec<Ty> = pm.args.iter().map(|(_, t)| t.clone()).collect();
     tys.push(pm.ret.clone());
@@ -25082,6 +26161,24 @@ pub fn capture_model(
             if comp.is_generic {
                 continue;
             }
+        }
+        // Unspecialized generic-enum method with collected
+        // instantiations: the per-instantiation copies are
+        // the compiled forms (dispatch keys on the mangled
+        // name); the base body may not even resolve without
+        // its const arguments.
+        if pm.base_comp == *cname
+            && model
+                .enums
+                .get(cname)
+                .map(|e| e.is_generic)
+                .unwrap_or(false)
+            && model
+                .enum_instantiations
+                .iter()
+                .any(|i| &i.base == cname)
+        {
+            continue;
         }
         if pm_is_generic(pm) {
             // Monomorphized per call site as a plaincall
@@ -28432,6 +29529,8 @@ fn compile_helper_fn(
         type_subst,
         local_aliases: FastMap::default(),
         impl_type,
+        impl_const_args: Vec::new(),
+        impl_type_args: Vec::new(),
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
@@ -29452,12 +30551,16 @@ fn compile_one_plain_method(
         c.actions.clear();
         c
     } else if model.structs.get(&pm.comp).is_none()
-        && model.enums.contains_key(&pm.comp)
+        && model.enums.contains_key(&pm.base_comp)
     {
         // Enum inherent method (CPredEngine::from_u8):
         // synthetic owner with no fields; self is the enum
-        // value at self_ptr.
-        let ed = &model.enums[&pm.comp];
+        // value at self_ptr. A specialized generic-enum
+        // method (pm.comp is the mangled instantiation)
+        // carries its concrete const/type arguments on the
+        // owner, so the body binds C/G/H and payload handles
+        // resolve to exact specializations.
+        let ed = &model.enums[&pm.base_comp];
         ComponentDef {
             name: ed.name.clone(),
             module_path: {
@@ -29481,8 +30584,8 @@ fn compile_one_plain_method(
             type_params: Vec::new(),
             const_params: Vec::new(),
             const_param_types: Vec::new(),
-            const_args: Vec::new(),
-            type_args: Vec::new(),
+            const_args: pm.const_args.clone(),
+            type_args: pm.type_args.clone(),
             method_kinds: Vec::new(),
             registration: None,
             registration_error: None,
@@ -31226,6 +32329,24 @@ pub fn emit_object(
                 continue;
             }
         }
+        // Unspecialized generic-enum method with collected
+        // instantiations: the per-instantiation copies are
+        // the compiled forms (dispatch keys on the mangled
+        // name); the base body may not even resolve without
+        // its const arguments.
+        if pm.base_comp == *cname
+            && model
+                .enums
+                .get(cname)
+                .map(|e| e.is_generic)
+                .unwrap_or(false)
+            && model
+                .enum_instantiations
+                .iter()
+                .any(|i| &i.base == cname)
+        {
+            continue;
+        }
         if pm_is_generic(pm) {
             continue;
         }
@@ -31719,6 +32840,8 @@ fn compile_action_named(
         type_subst: comp.type_args.iter().cloned().collect(),
         local_aliases: FastMap::default(),
         impl_type: None,
+        impl_const_args: comp.const_args.clone(),
+        impl_type_args: comp.type_args.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
@@ -32054,5 +33177,83 @@ mod probe_ctor_tests {
         )));
         assert!(!ty_default_is_zero(&Ty::Struct("S".to_string())));
         assert!(!ty_default_is_zero(&Ty::ProbeState(Box::new(u64ty))));
+    }
+}
+
+#[cfg(test)]
+mod matches_macro_tests {
+    use super::parse_matches_macro;
+    use quote::ToTokens;
+
+    fn parse(src: &str) -> (String, String, Option<String>) {
+        let tokens: proc_macro2::TokenStream = src.parse().unwrap();
+        let (scrut, pat, guard) = parse_matches_macro(tokens).unwrap();
+        (
+            scrut.to_token_stream().to_string(),
+            pat.to_token_stream().to_string(),
+            guard.map(|g| g.to_token_stream().to_string()),
+        )
+    }
+
+    #[test]
+    fn or_pattern_no_guard() {
+        let (scrut, pat, guard) = parse("self, CohState::SharedDirty | CohState::UniqueDirty");
+        assert_eq!(scrut, "self");
+        assert!(pat.contains("SharedDirty") && pat.contains("UniqueDirty"));
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn guard_and_trailing_comma() {
+        let (_, pat, guard) = parse("x, Some(v) if v > 3,");
+        assert!(pat.contains("Some"));
+        assert_eq!(guard.as_deref(), Some("v > 3"));
+    }
+
+    #[test]
+    fn leading_vert_and_binding() {
+        let (_, pat, guard) = parse("op, | Op::Read | Op::Write");
+        assert!(pat.contains("Read") && pat.contains("Write"));
+        assert!(guard.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod join_result_ty_tests {
+    use super::join_result_ty;
+    use crate::types::{IntTy, Ty};
+
+    fn opt(t: Ty) -> Ty {
+        Ty::Option(Box::new(t))
+    }
+
+    #[test]
+    fn none_default_joins_to_real_payload() {
+        // `if c { None } else { work_store }`: the None
+        // branch infers Option<usize>; joining must not
+        // truncate the struct payload to usize.
+        let joined = join_result_ty(
+            &opt(Ty::Int(IntTy::usize())),
+            &opt(Ty::Struct("StoreReq".to_string())),
+        );
+        assert_eq!(joined, Some(opt(Ty::Struct("StoreReq".to_string()))));
+        let joined = join_result_ty(
+            &opt(Ty::Tuple(vec![
+                Ty::Int(IntTy::usize()),
+                Ty::Int(IntTy::usize()),
+            ])),
+            &opt(Ty::Int(IntTy::usize())),
+        );
+        assert!(matches!(joined, Some(Ty::Option(e)) if matches!(*e, Ty::Tuple(_))));
+    }
+
+    #[test]
+    fn int_payloads_still_join_by_width() {
+        let joined = join_result_ty(
+            &opt(Ty::Int(IntTy::usize())),
+            &opt(Ty::Int(IntTy::new(false, 32))),
+        );
+        assert_eq!(joined, Some(opt(Ty::Int(IntTy::usize()))));
     }
 }
