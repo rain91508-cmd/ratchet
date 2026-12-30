@@ -1,11 +1,15 @@
 //! Proof certificate gates: capture binds query/legs/
 //! evidence by SHA-256; independent check replays SAT
 //! models, verifies the Alethe propositional/equality
-//! fragment step by step, kernel-checks Lean exports,
-//! and names every unchecked route (trust steps, z3
-//! native proofs, absent Lean) instead of folding it
-//! into Checked. Mutations (tampered query/proof/model,
-//! broken resolution, foreign assume) must fail by name.
+//! fragment step by step, bit-blasts BV theory steps
+//! (`trust`/`undefined`) and decides their entailment
+//! with the in-tree CDCL solver, kernel-checks Lean
+//! exports, and names every unchecked route (theory
+//! steps outside Bool/BV, z3 native proofs, absent Lean)
+//! instead of folding it into Checked. Mutations
+//! (tampered query/proof/model, broken resolution,
+//! foreign assume, false BV theory lemma) must fail by
+//! name.
 
 use ratchet_formal::cert::{
     certify_query, check_certificate, check_certificate_with_lean, lean_export_query, sha256_hex,
@@ -252,15 +256,16 @@ fn sat_model_replay_differential_and_mutation() {
 }
 
 #[test]
-fn bv_unsat_trust_steps_are_unchecked_not_checked() {
-    if !solver_gate("bv_unsat_trust_steps") {
+fn bv_unsat_theory_steps_are_checked_by_bit_blasting() {
+    if !solver_gate("bv_unsat_theory_steps") {
         return;
     }
     let cfg = SolverConfig::from_env().expect("env config");
     let q = bv_unsat_query();
     let cert = certify_query(&cfg, "bv-unsat", &q).expect("certify");
     assert_eq!(cert.verdict, CertVerdict::Unsat);
-    // BV refuses the Lean export by name, recorded as a note.
+    // BV still refuses the Lean export by name, recorded
+    // as a note; the Alethe route now checks instead.
     assert!(cert.lean_text.is_none(), "{}", cert.summary());
     assert!(
         cert.notes.iter().any(|n| n.contains("BitVec 8")),
@@ -268,24 +273,106 @@ fn bv_unsat_trust_steps_are_unchecked_not_checked() {
         cert.notes
     );
     let report = check_certificate(&cert, Some(&q));
-    // Pinned cvc5 emits `undefined` theory steps for BV:
-    // recorded-unchecked with trust count, never Checked,
-    // and not Failed (the proof shape is valid).
+    // Pinned cvc5 emits an `undefined` BV theory step;
+    // bit-blasting its premises-entail-conclusion
+    // obligation and deciding it with the in-tree CDCL
+    // solver checks the leg independently.
     assert_eq!(
         report.status,
-        CertCheckStatus::Unchecked,
+        CertCheckStatus::Checked,
         "{}",
         report.summary()
     );
-    assert!(report.trust_steps >= 1, "{}", report.summary());
+    assert!(
+        report.checked_legs.iter().any(|e| e == "cvc5"),
+        "{}",
+        report.summary()
+    );
+    assert!(report.bv_theory_steps >= 1, "{}", report.summary());
+    assert_eq!(report.trust_steps, 0, "{}", report.summary());
+
+    // Mutation: rewrite the theory lemma's constant so
+    // the step no longer holds (premise x = 3, conclusion
+    // claims (= 3 x) is false), recompute the proof hash
+    // so only the theory checker can catch it. A
+    // counterexample assignment exists, so Failed by
+    // name -- not Unchecked.
+    let mut mutated = cert.clone();
+    let leg = mutated
+        .legs
+        .iter_mut()
+        .find(|l| l.proof_format.as_deref() == Some("alethe"))
+        .expect("alethe leg");
+    let proof = leg.proof_text.clone().unwrap();
+    assert!(proof.contains("undefined"), "{proof}");
+    let proof = proof.replacen(
+        "(= (= #b00000100 x) false)",
+        "(= (= #b00000011 x) false)",
+        1,
+    );
+    leg.proof_sha256 = Some(sha256_hex(proof.as_bytes()));
+    leg.proof_text = Some(proof);
+    let report = check_certificate(&mutated, Some(&q));
+    assert_eq!(
+        report.status,
+        CertCheckStatus::Failed,
+        "{}",
+        report.summary()
+    );
     assert!(
         report
-            .unchecked_reasons
+            .failures
             .iter()
-            .any(|r| r.contains("undefined")),
+            .any(|f| f.contains("BV theory step does not hold")),
         "{}",
         report.summary()
     );
+
+    // Variety: BV facts whose cvc5 proof is one undefined
+    // theory lemma over arithmetic, comparison, shift,
+    // and division circuits all check independently.
+    let x8 = Expr::bv_var("x", 8);
+    let y8 = Expr::bv_var("y", 8);
+    let w64 = Expr::bv_var("w", 64);
+    let mut queries: Vec<(&str, Query)> = Vec::new();
+    let mut add_comm = Query::new();
+    add_comm.assert(Expr::eq(
+        Expr::add(x8.clone(), y8.clone()),
+        Expr::add(y8.clone(), x8.clone()),
+    ));
+    add_comm.assert(
+        Expr::eq(
+            Expr::add(x8.clone(), y8.clone()),
+            Expr::add(y8.clone(), x8.clone()),
+        )
+        .not(),
+    );
+    queries.push(("bv-add-comm", add_comm));
+    let mut cmp = Query::new();
+    cmp.assert(Expr::ult(x8.clone(), Expr::bv(5, 8)));
+    cmp.assert(Expr::uge(x8.clone(), Expr::bv(5, 8)));
+    queries.push(("bv-cmp", cmp));
+    let mut shift = Query::new();
+    shift.assert(Expr::eq(Expr::shl(x8.clone(), Expr::bv(8, 8)), Expr::bv(0, 8)).not());
+    queries.push(("bv-shift", shift));
+    let mut div = Query::new();
+    div.assert(Expr::eq(Expr::udiv(x8.clone(), Expr::bv(1, 8)), x8.clone()).not());
+    queries.push(("bv-div", div));
+    let mut wide = Query::new();
+    wide.assert(Expr::eq(Expr::add(w64.clone(), Expr::bv(1, 64)), w64));
+    queries.push(("bv-wide-add", wide));
+    for (name, query) in &queries {
+        let cert = certify_query(&cfg, name, query).expect("certify variety");
+        let report = check_certificate(&cert, Some(query));
+        assert_eq!(
+            report.status,
+            CertCheckStatus::Checked,
+            "{name}: {}",
+            report.summary()
+        );
+        assert!(report.bv_theory_steps >= 1, "{name}: {}", report.summary());
+        assert_eq!(report.trust_steps, 0, "{name}: {}", report.summary());
+    }
 }
 
 #[test]
@@ -467,8 +554,11 @@ fn single_policy_and_unknown_refusal_and_signoff() {
     assert_eq!(bundle.census().bounded, 1);
     assert_eq!(bundle.census().proven, 0);
 
-    // Pair-checked certificate signs off Proven/Clean;
-    // unchecked BV certificate is Bounded with ledger.
+    // Pair-checked certificates sign off Proven/Clean --
+    // including BV, whose theory steps now check by
+    // bit-blasting. An unchecked certificate (LIA checked
+    // without Lean: Int theory step outside Bool/BV) is
+    // Bounded with ledger.
     let pair_cfg = SolverConfig::from_env().expect("env config");
     let pair_cert = certify_query(&pair_cfg, "bool-pair", &q).expect("certify pair");
     let pair_report = check_certificate(&pair_cert, Some(&q));
@@ -478,7 +568,24 @@ fn single_policy_and_unknown_refusal_and_signoff() {
     let bv_q = bv_unsat_query();
     let bv_cert = certify_query(&pair_cfg, "bv-pair", &bv_q).expect("certify bv");
     let bv_report = check_certificate(&bv_cert, Some(&bv_q));
+    assert_eq!(
+        bv_report.status,
+        CertCheckStatus::Checked,
+        "{}",
+        bv_report.summary()
+    );
     bundle.add_certificate("bv-pair", &bv_cert, &bv_report);
+    assert_eq!(bundle.census().proven, 2, "{}", bundle.summary());
+    let lia_q = lia_unsat_query();
+    let lia_cert = certify_query(&pair_cfg, "lia-pair", &lia_q).expect("certify lia");
+    let lia_report = check_certificate(&lia_cert, Some(&lia_q));
+    assert_eq!(
+        lia_report.status,
+        CertCheckStatus::Unchecked,
+        "{}",
+        lia_report.summary()
+    );
+    bundle.add_certificate("lia-pair", &lia_cert, &lia_report);
     assert_eq!(bundle.census().bounded, 1, "{}", bundle.summary());
     assert!(bundle.census().assumptions >= 1, "{}", bundle.summary());
     assert_eq!(

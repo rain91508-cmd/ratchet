@@ -13,9 +13,17 @@
 //!   unsigned bit decomposition (width <= 64), Bool
 //!   variables as indicators, and Bool-gated numeric
 //!   features `ite(b, f, 0)` (phase-gated countdowns).
-//!   The user may add basis expressions (nonlinear
-//!   features such as `count * count`) or replace the
-//!   state basis entirely.
+//!   With `nonlinear_basis`, quadratic monomials of the
+//!   numeric features join the basis -- squares `f * f`,
+//!   cross products `f * g`, and Bool-gated squares
+//!   `ite(b, f * f, 0)` -- so ranks no linear form can
+//!   spell (an unbounded reload `x := y` under a `y`
+//!   countdown needs `y * y`) are inside the template.
+//!   It is opt-in: nonlinear arithmetic can turn solver
+//!   legs Unknown where the linear template discharges,
+//!   and the wider basis changes which simple rank is
+//!   found first. The user may also add basis
+//!   expressions or replace the state basis entirely.
 //! - The template is `rank = c0 + sum c_i * f_i` with
 //!   bounded integer coefficients. Coefficient bounds
 //!   escalate (1, 2, 4, ...) up to the configured cap,
@@ -46,9 +54,10 @@
 //! prove no coefficient vector inside the configured
 //! bounds satisfies the rank obligations -- it is a
 //! statement about the template, not about the
-//! property (a nonlinear or lexicographic rank, a
-//! wider coefficient, or a user basis feature may
-//! still exist). `Unknown` names the cap or solver
+//! property (a higher-degree or lexicographic rank, a
+//! wider coefficient, `nonlinear_basis`, or a user
+//! basis feature may still exist). `Unknown` names the
+//! cap or solver
 //! result that stopped the search. A synthesized rank
 //! whose invariant legs do not discharge is returned
 //! with the failed proof and an `Unknown` verdict
@@ -64,9 +73,13 @@
 //!
 //! Boundaries: BV features are unsigned (a signed
 //! countdown needs a user basis feature); datatype
-//! state and BV width > 64 contribute no feature (the
-//! omission is noted in the report, and a user basis
-//! can cover them); basis expressions with spec
+//! state and BV width > 64 contribute no feature, and
+//! BV width > 16 no automatic nonlinear feature (the
+//! squared bit decomposition is solver-hostile; both
+//! omissions are noted in the report, and a user basis
+//! can cover them); Bool-gated cross products and
+//! degree > 2 monomials are user-basis territory;
+//! basis expressions with spec
 //! applications, quantifiers, datatype applications,
 //! or division/modulo refuse by name (concrete sample
 //! evaluation must agree with solver semantics).
@@ -80,8 +93,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Synthesis options. Defaults: 200 CEGIS iterations,
 /// coefficients within +-16 (escalating from 1),
-/// constant within +-256, state basis included, at
-/// most 160 features.
+/// constant within +-256, state basis included,
+/// nonlinear basis off, at most 160 features.
 #[derive(Clone, Debug)]
 pub struct RankOptions {
     pub max_iterations: usize,
@@ -92,6 +105,12 @@ pub struct RankOptions {
     /// `__buchi_state` for Büchi synthesis).
     pub basis: Vec<(String, Expr)>,
     pub include_state_basis: bool,
+    /// Add quadratic monomials of the numeric state
+    /// features (squares, cross products, Bool-gated
+    /// squares) to the basis. Opt-in: nonlinear solver
+    /// legs can report Unknown where linear ones
+    /// discharge. No effect without the state basis.
+    pub nonlinear_basis: bool,
     pub max_features: usize,
 }
 
@@ -103,6 +122,7 @@ impl Default for RankOptions {
             constant_bound: 256,
             basis: Vec::new(),
             include_state_basis: true,
+            nonlinear_basis: false,
             max_features: 160,
         }
     }
@@ -333,19 +353,27 @@ fn build_basis(
     notes: &mut Vec<String>,
 ) -> Result<Vec<Feature>, String> {
     let mut features: Vec<Feature> = Vec::new();
-    let mut numeric: Vec<Feature> = Vec::new();
+    // Numeric features with BV width (`None` = Int):
+    // the width gates automatic nonlinear monomials.
+    let mut numeric: Vec<(Feature, Option<u32>)> = Vec::new();
     let mut bools: Vec<(String, Expr)> = Vec::new();
     if opts.include_state_basis {
         for v in &ts.state {
             match v.sort {
-                Sort::Int => numeric.push(Feature {
-                    name: v.name.clone(),
-                    expr: Expr::int_var(v.name.clone()),
-                }),
-                Sort::Bv(w) if w <= 64 => numeric.push(Feature {
-                    name: v.name.clone(),
-                    expr: bv_to_int_exact(&Expr::bv_var(v.name.clone(), w), w),
-                }),
+                Sort::Int => numeric.push((
+                    Feature {
+                        name: v.name.clone(),
+                        expr: Expr::int_var(v.name.clone()),
+                    },
+                    None,
+                )),
+                Sort::Bv(w) if w <= 64 => numeric.push((
+                    Feature {
+                        name: v.name.clone(),
+                        expr: bv_to_int_exact(&Expr::bv_var(v.name.clone(), w), w),
+                    },
+                    Some(w),
+                )),
                 Sort::Bv(w) => notes.push(format!(
                     "state `{}` is BV{w} (> 64): no automatic feature (supply a basis feature)",
                     v.name
@@ -369,15 +397,68 @@ fn build_basis(
     // already in the linear span.
     let mut gated: Vec<Feature> = Vec::new();
     for (bname, bexpr) in &bools {
-        for f in &numeric {
+        for (f, _) in &numeric {
             gated.push(Feature {
                 name: format!("ite({bname},{},0)", f.name),
                 expr: Expr::ite(bexpr.clone(), f.expr.clone(), Expr::int(0)),
             });
         }
     }
-    features.extend(numeric);
+    // Quadratic monomials, opt-in. Squares first, then
+    // cross products, then Bool-gated squares, so a
+    // feature-cap refusal names a basis whose useful
+    // head the caller can reproduce with a user basis.
+    let mut nonlinear: Vec<Feature> = Vec::new();
+    if opts.nonlinear_basis {
+        let quad: Vec<&Feature> = numeric
+            .iter()
+            .filter_map(|(f, w)| match w {
+                Some(w) if *w > 16 => {
+                    notes.push(format!(
+                        "state `{}` is BV{w} (> 16): no automatic nonlinear feature (supply a basis feature)",
+                        f.name
+                    ));
+                    None
+                }
+                _ => Some(f),
+            })
+            .collect();
+        for f in &quad {
+            nonlinear.push(Feature {
+                name: format!("{}*{}", f.name, f.name),
+                expr: Expr::mul(f.expr.clone(), f.expr.clone()),
+            });
+        }
+        for (i, f) in quad.iter().enumerate() {
+            for g in &quad[i + 1..] {
+                nonlinear.push(Feature {
+                    name: format!("{}*{}", f.name, g.name),
+                    expr: Expr::mul(f.expr.clone(), g.expr.clone()),
+                });
+            }
+        }
+        for (bname, bexpr) in &bools {
+            for f in &quad {
+                nonlinear.push(Feature {
+                    name: format!("ite({bname},{}*{},0)", f.name, f.name),
+                    expr: Expr::ite(
+                        bexpr.clone(),
+                        Expr::mul(f.expr.clone(), f.expr.clone()),
+                        Expr::int(0),
+                    ),
+                });
+            }
+        }
+        if nonlinear.is_empty() {
+            notes.push(
+                "nonlinear_basis requested but no numeric state feature can carry a monomial"
+                    .to_string(),
+            );
+        }
+    }
+    features.extend(numeric.into_iter().map(|(f, _)| f));
     features.extend(gated);
+    features.extend(nonlinear);
 
     let allowed: BTreeSet<String> = ts
         .state
@@ -513,6 +594,26 @@ fn solve_coeffs(
     ))
 }
 
+fn contains_mul(e: &Expr) -> bool {
+    match e {
+        Expr::BvBin(op, a, b) => *op == "*" || *op == "bvmul" || contains_mul(a) || contains_mul(b),
+        Expr::Not(a)
+        | Expr::BvNot(a)
+        | Expr::BvNeg(a)
+        | Expr::ZExt(a, _)
+        | Expr::SExt(a, _)
+        | Expr::Extract(a, ..) => contains_mul(a),
+        Expr::And(v) | Expr::Or(v) => v.iter().any(contains_mul),
+        Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+            contains_mul(a) || contains_mul(b)
+        }
+        Expr::Ite(c, a, b) => contains_mul(c) || contains_mul(a) || contains_mul(b),
+        Expr::App(_, args, _) | Expr::DataApp(_, args, _) => args.iter().any(contains_mul),
+        Expr::Forall(_, body) | Expr::Exists(_, body) => contains_mul(body),
+        Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => false,
+    }
+}
+
 /// Feature values at a cycle from a solver model.
 /// Missing variables are named, never defaulted: a
 /// defaulted sample could over-constrain the search.
@@ -531,6 +632,16 @@ fn feature_values(
             if !model.contains_key(var) {
                 return Err(format!(
                     "solver model omits `{var}` needed for feature `{}` (sample unusable; negative Int state is a known model-parse boundary)",
+                    f.name
+                ));
+            }
+            // A quadratic feature evaluated concretely at
+            // a huge model value overflows i128 sample
+            // arithmetic; name the sample unusable rather
+            // than wrap or panic.
+            if contains_mul(&renamed) && (model[var] as i128).unsigned_abs() > (1u128 << 40) {
+                return Err(format!(
+                    "solver model value for `{var}` is too large to evaluate nonlinear feature `{}` concretely (sample unusable)",
                     f.name
                 ));
             }
@@ -651,7 +762,7 @@ fn search(
     Err((
         RankVerdict::NoRankWithinTemplate,
         format!(
-            "no linear rank over {} features with coefficients within +-{}/constant within +-{} satisfies the rank obligations ({} samples prove it); widen bounds or add basis features",
+            "no rank over {} features with coefficients within +-{}/constant within +-{} satisfies the rank obligations ({} samples prove it); widen bounds, enable nonlinear_basis, or add basis features",
             features.len(),
             opts.coeff_bound,
             opts.constant_bound,

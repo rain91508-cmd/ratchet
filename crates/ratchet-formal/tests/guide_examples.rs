@@ -2021,3 +2021,140 @@ fn guide_regression_impact_example() {
     assert_eq!(selection.carry_forward, vec!["fifo-safety"]);
     assert_eq!(selection.stale_verdicts, vec!["counter-safety"]);
 }
+
+#[test]
+fn guide_nonlinear_example() {
+    // docs/FORMAL_GUIDE.md rank/invariant synthesis:
+    // nonlinear_basis / nonlinear_predicates opt-ins.
+    use ratchet_formal::inv_synth::{
+        synthesize_parametric_invariant, InvariantSynthOptions,
+    };
+    use ratchet_formal::parametric::ParametricSystem;
+    use ratchet_formal::rank::{synthesize_eventually_rank, RankOptions};
+    if !solver_gate("guide_nonlinear_example") {
+        return;
+    }
+    // Unbounded reload countdown: rank needs y*y.
+    let x = Expr::int_var("x");
+    let y = Expr::int_var("y");
+    let reload = Expr::and(vec![
+        Expr::eq(x.clone(), Expr::int(0)),
+        Expr::ugt(y.clone(), Expr::int(0)),
+    ]);
+    let ts = TransitionSystem {
+        name: "unbounded-reload".into(),
+        state: vec![
+            Var { name: "x".into(), sort: Sort::Int },
+            Var { name: "y".into(), sort: Sort::Int },
+        ],
+        inputs: vec![],
+        init: vec![("x".into(), Expr::int(0)), ("y".into(), Expr::int(3))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "x".into(),
+                Expr::ite(
+                    Expr::ugt(x.clone(), Expr::int(0)),
+                    Expr::sub(x.clone(), Expr::int(1)),
+                    Expr::ite(
+                        reload.clone(),
+                        Expr::sub(y.clone(), Expr::int(1)),
+                        Expr::int(0),
+                    ),
+                ),
+            ),
+            (
+                "y".into(),
+                Expr::ite(reload, Expr::sub(y.clone(), Expr::int(1)), y.clone()),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let inv = Expr::and(vec![
+        Expr::uge(x.clone(), Expr::int(0)),
+        Expr::uge(y.clone(), Expr::int(0)),
+        Expr::ule(x.clone(), y.clone()),
+    ]);
+    let goal = Expr::and(vec![
+        Expr::eq(x.clone(), Expr::int(0)),
+        Expr::eq(y.clone(), Expr::int(0)),
+    ]);
+    let fair = Expr::Bool(true);
+    let nonlinear = RankOptions {
+        nonlinear_basis: true,
+        ..RankOptions::default()
+    };
+    let synth = synthesize_eventually_rank(
+        &ts, &inv, &goal, &fair, Some("fair: en"), &nonlinear,
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+
+    // Token transfer: invariant needs x + y <= N.
+    let n = Expr::int_var("N");
+    let mv = Expr::bool_var("move");
+    let to_y = Expr::and(vec![mv.clone(), Expr::ugt(x.clone(), Expr::int(0))]);
+    let to_x = Expr::and(vec![mv.not(), Expr::ugt(y.clone(), Expr::int(0))]);
+    let ts = TransitionSystem {
+        name: "token-transfer".into(),
+        state: vec![
+            Var { name: "x".into(), sort: Sort::Int },
+            Var { name: "y".into(), sort: Sort::Int },
+        ],
+        inputs: vec![Var { name: "move".into(), sort: Sort::Bool }],
+        init: vec![("x".into(), n.clone()), ("y".into(), Expr::int(0))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            (
+                "x".into(),
+                Expr::ite(
+                    to_y.clone(),
+                    Expr::sub(x.clone(), Expr::int(1)),
+                    Expr::ite(
+                        to_x.clone(),
+                        Expr::add(x.clone(), Expr::int(1)),
+                        x.clone(),
+                    ),
+                ),
+            ),
+            (
+                "y".into(),
+                Expr::ite(
+                    to_y,
+                    Expr::add(y.clone(), Expr::int(1)),
+                    Expr::ite(to_x, Expr::sub(y.clone(), Expr::int(1)), y.clone()),
+                ),
+            ),
+        ],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let sys = ParametricSystem::new(
+        ts,
+        vec![Var { name: "N".into(), sort: Sort::Int }],
+        Expr::uge(n.clone(), Expr::int(1)),
+    )
+    .unwrap();
+    let bad = Expr::or(vec![Expr::ugt(x, n.clone()), Expr::ugt(y, n)]);
+    let nonlinear = InvariantSynthOptions {
+        nonlinear_predicates: true,
+        ..InvariantSynthOptions::default()
+    };
+    let synth = synthesize_parametric_invariant(&sys, &bad, &nonlinear).unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+}

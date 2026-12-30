@@ -175,11 +175,23 @@ Evidence routes, by verdict:
   reordering/contraction set-checked, `symm`/`trans`/
   `refl` shape-checked, boolean tautology rules
   brute-force checked over the clause's atoms, and the
-  final step must derive the empty clause. Any
-  `trust`/`undefined`/unknown/theory step makes the leg
-  `Unchecked`, named by rule and count — the pinned cvc5
-  emits `undefined` steps for BV theory lemmas, so a
-  general BV proof is recorded, not claimed checked.
+  final step must derive the empty clause. Theory steps
+  (`trust`/`undefined`/unknown rule — the pinned cvc5
+  emits `undefined` steps for BV theory lemmas) are
+  checked independently when they lie in the Bool/BV
+  fragment: the premise clauses must entail the
+  conclusion clause, decided by bit-blasting the
+  entailment to CNF (arithmetic, comparison, shift,
+  division, extract/concat/extend circuits with exact
+  SMT-LIB zero-divisor and overshift semantics) and
+  running an in-tree CDCL SAT solver. UNSAT checks the
+  step (`bv_theory_steps` in the report); SAT is a
+  counterexample assignment and fails the step by name.
+  A theory step outside Bool/BV (Int, quantifiers,
+  datatypes, uninterpreted applications, undeclared
+  names) or over the encoding/conflict caps makes the
+  leg `Unchecked`, named by rule and count
+  (`trust_steps` counts only unchecked trust steps).
   Z3 native proofs have no in-tree checker and are
   recorded-unchecked, named.
 - UNSAT over Int/Bool: a Lean export (theorem `False`
@@ -1303,6 +1315,16 @@ BV variables by exact unsigned bit decomposition,
 Bool indicators, Bool-gated numeric features for
 phase-gated countdowns; user basis expressions such
 as `count * count` can be added or substituted).
+`RankOptions::nonlinear_basis` (opt-in, off by
+default) adds quadratic monomials of the numeric
+features -- squares, cross products, Bool-gated
+squares -- for ranks no linear form spells, such as
+an unbounded reload `x := y` under a `y` countdown
+(rank `y*y + x`); it is opt-in because nonlinear
+solver legs can report Unknown where linear ones
+discharge, and the wider basis changes which simple
+rank is found first. Büchi synthesis gates the
+monomials per automaton state like every feature.
 Coefficients are bounded and the bound escalates, so
 simple ranks are found before weighted
 (lexicographic-by-weight) ones. Search is
@@ -1325,12 +1347,15 @@ synthesis below removes that too).
 `NoRankWithinTemplate` means the accumulated samples
 prove no coefficient vector inside the configured
 bounds works -- a statement about the template, not
-the property; widen bounds or add basis features.
-Caps and solver Unknowns report `Unknown` with the
-reason named. Boundaries: BV features are unsigned
-(signed countdowns need a user basis feature),
-datatype state and BV width over 64 contribute no
-automatic feature (noted in the report), and basis
+the property; widen bounds, enable `nonlinear_basis`,
+or add basis features. Caps and solver Unknowns
+report `Unknown` with the reason named. Boundaries:
+BV features are unsigned (signed countdowns need a
+user basis feature), datatype state and BV width
+over 64 contribute no automatic feature and BV width
+over 16 no automatic nonlinear feature (noted in
+the report), Bool-gated cross products and degree
+over 2 are user-basis territory, and basis
 expressions with spec applications, quantifiers, or
 division/modulo refuse by name.
 
@@ -1342,6 +1367,14 @@ let synth = synthesize_eventually_rank(
 assert!(synth.proven(), "{}", synth.summary());
 let synth = synthesize_buchi_rank(
     &ts, &prop, &fairness, &inv, &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let nonlinear = RankOptions {
+    nonlinear_basis: true,
+    ..RankOptions::default()
+};
+let synth = synthesize_eventually_rank(
+    &ts, &inv, &goal, &fair, Some("fair: en"), &nonlinear,
 )?;
 assert!(synth.proven(), "{}", synth.summary());
 ```
@@ -1370,11 +1403,26 @@ the parametric domain/base/safety/step legs, and
 `synthesize_buchi_invariant` feeds the product
 invariant to rank synthesis and the Büchi discharge,
 so neither invariant nor rank is user-supplied there.
-Boundaries: the pool is comparisons and guarded
-comparisons -- a sum bound `x + y <= N` needs a user
-predicate or seed conjunct; datatype state,
-quantifiers, and spec applications in candidates
-refuse by name; pool/query caps are named.
+`InvariantSynthOptions::nonlinear_predicates`
+(opt-in, off by default) appends polynomial
+comparisons over Int variables -- sums/differences,
+squares, cross products, and sums of squares, each
+`<=` / `>=` a variable or a spelled constant -- for
+conservation bounds such as `x + y <= N` that no
+comparison candidate spells inductively; nonlinear
+candidates are unguarded, append after the guarded
+implications in priority order (sums against
+variables first), and truncate at the pool cap with
+a note, and BV variables contribute none (their
+arithmetic wraps), also noted. Boundaries: without
+the opt-in the pool is comparisons and guarded
+comparisons; with it, degree at most 2 against a
+variable or constant -- a polynomial against another
+polynomial, higher degree, or a guarded polynomial
+needs a user predicate or seed conjunct; datatype
+state, quantifiers, and spec applications in
+candidates refuse by name; pool/query caps are
+named.
 
 ```rust
 let synth = synthesize_parametric_invariant(
@@ -1384,6 +1432,12 @@ assert!(synth.proven(), "{}", synth.summary());
 let synth = synthesize_buchi_invariant(
     &ts, &prop, &fairness, &InvariantSynthOptions::default(),
 )?;
+assert!(synth.proven(), "{}", synth.summary());
+let nonlinear = InvariantSynthOptions {
+    nonlinear_predicates: true,
+    ..InvariantSynthOptions::default()
+};
+let synth = synthesize_parametric_invariant(&sys, &bad, &nonlinear)?;
 assert!(synth.proven(), "{}", synth.summary());
 ```
 

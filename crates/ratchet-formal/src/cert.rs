@@ -22,13 +22,21 @@
 //!   and the boolean tautology rules (`and_pos`, `or_pos`,
 //!   `equiv_pos1`, ...) are brute-force checked over the
 //!   clause's atoms. The final step must derive the empty
-//!   clause. Any `trust`/`undefined`/unknown/theory step
-//!   makes the leg **unchecked, named by rule and count** --
+//!   clause. `trust`/`undefined`/unknown theory steps --
 //!   the pinned cvc5 emits `undefined` steps for BV theory
-//!   lemmas (and crashes on some LIA proof production), so
-//!   a general BV/LIA proof is recorded, not claimed
-//!   checked. Z3 native proofs have no in-tree checker and
-//!   are likewise recorded-unchecked, named.
+//!   lemmas -- are checked independently when they lie in
+//!   the Bool/BV fragment: the step's premises must entail
+//!   its conclusion, decided by bit-blasting the entailment
+//!   to CNF and running an in-tree CDCL SAT solver (UNSAT
+//!   checks the step, SAT is a counterexample and fails it
+//!   by name). A theory step outside that fragment (Int,
+//!   quantifiers, datatypes, uninterpreted applications)
+//!   or over the encoding/conflict caps makes the leg
+//!   **unchecked, named by rule and count**; cvc5 also
+//!   crashes on some LIA proof production, so a general
+//!   LIA proof is recorded, not claimed checked. Z3 native
+//!   proofs have no in-tree checker and are likewise
+//!   recorded-unchecked, named.
 //! - UNSAT, Int/Bool fragment: a Lean export of the query
 //!   (theorem `False` from the asserts, `omega` / Bool
 //!   case split), kernel-checked by running Lean and
@@ -308,8 +316,15 @@ pub struct CertCheckReport {
     pub failures: Vec<String>,
     /// Alethe rule census over every captured Alethe proof.
     pub rule_census: BTreeMap<String, usize>,
-    /// `trust`/`undefined` steps across captured proofs.
+    /// `trust`/`undefined` steps that were NOT
+    /// independently checked (outside the Bool/BV theory
+    /// fragment or over a cap), across captured proofs.
     pub trust_steps: usize,
+    /// Theory steps (`trust`/`undefined`/unknown rule)
+    /// independently checked by bit-blasting the
+    /// premises-entail-conclusion obligation to CNF and
+    /// deciding it with the in-tree CDCL solver.
+    pub bv_theory_steps: usize,
     /// Total Alethe steps examined.
     pub steps: usize,
     pub model_replayed: bool,
@@ -342,8 +357,8 @@ impl CertCheckReport {
         }
         if self.steps > 0 {
             parts.push(format!(
-                "alethe {} steps, {} trust/undefined",
-                self.steps, self.trust_steps
+                "alethe {} steps, {} trust/undefined unchecked, {} bv-theory checked",
+                self.steps, self.trust_steps, self.bv_theory_steps
             ));
         }
         for r in &self.unchecked_reasons {
@@ -671,6 +686,7 @@ fn check_inner(
         failures: Vec::new(),
         rule_census: BTreeMap::new(),
         trust_steps: 0,
+        bv_theory_steps: 0,
         steps: 0,
         model_replayed: false,
         lean_checked: false,
@@ -815,12 +831,13 @@ fn replay_model(
 
 fn check_unsat(cert: &ProofCertificate, report: &mut CertCheckReport) {
     let asserts = query_asserts(&cert.query_smtlib);
+    let decls = query_decls(&cert.query_smtlib);
     let mut any_proof = false;
     for leg in cert.legs.iter().filter(|l| l.is_unsat()) {
         match (&leg.proof_format, &leg.proof_text) {
             (Some(format), Some(text)) if format == "alethe" => {
                 any_proof = true;
-                match check_alethe(text, &asserts, report) {
+                match check_alethe(text, &asserts, &decls, report) {
                     Ok(()) => report.checked_legs.push(leg.engine.clone()),
                     Err(AletheOutcome::Unchecked(reason)) => {
                         report
@@ -999,7 +1016,7 @@ fn normalize(e: &Sexpr) -> Sexpr {
                     }
                 }
             }
-            let items: Vec<Sexpr> = items.iter().map(normalize).collect();
+            let items: Vec<Sexpr> = items.iter().map(|e| normalize(&e)).collect();
             if items.len() == 2 && items[0].is_atom("not") {
                 if let Sexpr::List(inner) = &items[1] {
                     if inner.len() == 2 && inner[0].is_atom("not") {
@@ -1133,9 +1150,35 @@ fn resolution_derives(premises: &[Vec<Sexpr>], conclusion: &[Sexpr]) -> bool {
 /// over-cap is unchecked, never assumed.
 fn clause_is_tautology(lits: &[Sexpr]) -> Result<bool, String> {
     fn is_bool_formula(e: &Sexpr, standalone: &BTreeSet<String>) -> bool {
+        // A subterm that also stands alone as (part of) a
+        // literal is a Bool atom whatever its head -- BV
+        // comparisons (`bvult`, ...) are the common case
+        // in equiv_pos2 clauses over theory atoms.
+        if standalone.contains(&e.print()) {
+            return true;
+        }
         match e {
-            Sexpr::Atom(a) => a == "true" || a == "false" || standalone.contains(&e.print()),
-            Sexpr::List(_) => matches!(e.head(), Some("and" | "or" | "not" | "=>" | "ite" | "=")),
+            Sexpr::Atom(a) => a == "true" || a == "false",
+            Sexpr::List(_) => matches!(
+                e.head(),
+                Some(
+                    "and"
+                        | "or"
+                        | "not"
+                        | "=>"
+                        | "ite"
+                        | "="
+                        | "distinct"
+                        | "bvult"
+                        | "bvule"
+                        | "bvugt"
+                        | "bvuge"
+                        | "bvslt"
+                        | "bvsle"
+                        | "bvsgt"
+                        | "bvsge"
+                )
+            ),
         }
     }
     fn collect_atoms(e: &Sexpr, standalone: &BTreeSet<String>, atoms: &mut BTreeSet<String>) {
@@ -1267,8 +1310,14 @@ const TAUTOLOGY_RULES: &[&str] = &[
 fn check_alethe(
     text: &str,
     asserts: &BTreeMap<String, usize>,
+    decls: &BTreeMap<String, DeclSort>,
     report: &mut CertCheckReport,
 ) -> Result<(), AletheOutcome> {
+    // Proof-local declarations (skolems) extend the
+    // query declarations for theory-step checking; the
+    // SAT conflict budget is shared across the proof.
+    let mut decls = decls.clone();
+    let mut conflict_budget = 2_000_000usize;
     let forms =
         parse_sexprs(text).map_err(|e| AletheOutcome::Failed(format!("unparseable proof: {e}")))?;
     if forms.is_empty() {
@@ -1387,6 +1436,8 @@ fn check_alethe(
                     &rule,
                     &conclusion,
                     &premise_clauses,
+                    &decls,
+                    &mut conflict_budget,
                     report,
                     &mut unchecked,
                 )?;
@@ -1396,6 +1447,11 @@ fn check_alethe(
                     )));
                 }
                 last_clause = Some(conclusion);
+            }
+            Some("declare-const") | Some("declare-fun") => {
+                for (name, sort) in query_decls(&form.print()) {
+                    decls.entry(name).or_insert(sort);
+                }
             }
             Some(other) => {
                 unchecked.push(format!(
@@ -1439,6 +1495,8 @@ fn check_alethe_step(
     rule: &str,
     conclusion: &[Sexpr],
     premises: &[Vec<Sexpr>],
+    decls: &BTreeMap<String, DeclSort>,
+    conflict_budget: &mut usize,
     report: &mut CertCheckReport,
     unchecked: &mut Vec<String>,
 ) -> Result<(), AletheOutcome> {
@@ -1548,13 +1606,16 @@ fn check_alethe_step(
                 ))
             }
         }
-        "trust" | "undefined" => {
-            report.trust_steps += 1;
-            unchecked.push(format!(
-                "step {id} uses `{rule}` (solver-trusted theory step, not independently checked; named boundary)"
-            ));
-            Ok(())
-        }
+        "trust" | "undefined" => check_theory_step(
+            id,
+            rule,
+            conclusion,
+            premises,
+            decls,
+            conflict_budget,
+            report,
+            unchecked,
+        ),
         other if TAUTOLOGY_RULES.contains(&other) => match clause_is_tautology(conclusion) {
             Ok(true) => Ok(()),
             Ok(false) => Err(failed(format!(
@@ -1566,10 +1627,1704 @@ fn check_alethe_step(
             }
         },
         other => {
+            // An unknown rule name is not trusted either:
+            // the step still only counts if its premises
+            // independently entail its conclusion in the
+            // Bool/BV fragment.
+            check_theory_step(
+                id,
+                other,
+                conclusion,
+                premises,
+                decls,
+                conflict_budget,
+                report,
+                unchecked,
+            )
+        }
+    }
+}
+
+/// One theory step (`trust`/`undefined`/unknown rule):
+/// checked iff the premise clauses entail the conclusion
+/// clause over Bool/BV, decided by bit-blasting + CDCL.
+/// A counterexample fails the step by name; outside the
+/// fragment or over a cap is unchecked, named.
+#[allow(clippy::too_many_arguments)]
+fn check_theory_step(
+    id: &str,
+    rule: &str,
+    conclusion: &[Sexpr],
+    premises: &[Vec<Sexpr>],
+    decls: &BTreeMap<String, DeclSort>,
+    conflict_budget: &mut usize,
+    report: &mut CertCheckReport,
+    unchecked: &mut Vec<String>,
+) -> Result<(), AletheOutcome> {
+    match check_bv_theory_step(decls, premises, conclusion, conflict_budget) {
+        Ok(true) => {
+            report.bv_theory_steps += 1;
+            Ok(())
+        }
+        Ok(false) => Err(AletheOutcome::Failed(format!(
+            "step {id} rule {rule}: BV theory step does not hold -- premise clauses do not entail the conclusion clause (counterexample assignment exists; named failure)"
+        ))),
+        Err(reason) => {
+            if rule == "trust" || rule == "undefined" {
+                report.trust_steps += 1;
+            }
             unchecked.push(format!(
-                "step {id} rule `{other}` is outside the checked Alethe fragment (named boundary)"
+                "step {id} rule `{rule}` is not independently checked: {reason}"
             ));
             Ok(())
+        }
+    }
+}
+
+// ---------- BV theory step checking (bit-blast + CDCL) ----------
+//
+// The pinned cvc5 emits `undefined` steps for BV theory
+// lemmas: the step's premises are earlier clauses and its
+// conclusion is the theory fact. Such a step is checked
+// here independently of the solver: bit-blast the
+// entailment (premise clauses true, conclusion clause
+// false) over the Bool/BV fragment and decide it with an
+// in-tree CDCL SAT solver. UNSAT = the step is a valid
+// theory lemma; SAT = a counterexample assignment exists
+// and the step fails by name; anything outside the
+// fragment (Int, quantifiers, datatypes, uninterpreted
+// applications, width mismatch) or over the encoding /
+// conflict caps is unchecked, named -- never assumed.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclSort {
+    Bool,
+    Bv(usize),
+    /// Declared, but outside the BV theory fragment
+    /// (Int, datatype, function with parameters, ...).
+    Other,
+}
+
+/// Nullary declarations of a query text, for BV theory
+/// step checking. A name neither the query nor the proof
+/// declares is outside the fragment: its sort is unknown,
+/// so the step is unchecked by name rather than guessed.
+fn query_decls(text: &str) -> BTreeMap<String, DeclSort> {
+    fn sort_of(e: &Sexpr) -> DeclSort {
+        match e {
+            Sexpr::Atom(a) if a == "Bool" => DeclSort::Bool,
+            Sexpr::List(items)
+                if items.len() == 3 && items[0].is_atom("_") && items[1].is_atom("BitVec") =>
+            {
+                match &items[2] {
+                    Sexpr::Atom(w) => w
+                        .parse::<usize>()
+                        .map(DeclSort::Bv)
+                        .unwrap_or(DeclSort::Other),
+                    _ => DeclSort::Other,
+                }
+            }
+            _ => DeclSort::Other,
+        }
+    }
+    let mut out = BTreeMap::new();
+    if let Ok(forms) = parse_sexprs(text) {
+        for form in &forms {
+            let Sexpr::List(items) = form else { continue };
+            match form.head() {
+                Some("declare-const") if items.len() == 3 => {
+                    if let Sexpr::Atom(name) = &items[1] {
+                        out.insert(name.clone(), sort_of(&items[2]));
+                    }
+                }
+                Some("declare-fun") if items.len() == 4 => {
+                    if let Sexpr::Atom(name) = &items[1] {
+                        let nullary = matches!(&items[2], Sexpr::List(params) if params.is_empty());
+                        out.insert(
+                            name.clone(),
+                            if nullary {
+                                sort_of(&items[3])
+                            } else {
+                                DeclSort::Other
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+const BV_TRUE: i32 = 1;
+const BV_FALSE: i32 = -1;
+/// Encoding caps for one theory step. Over-cap is
+/// unchecked by name, never a verdict.
+const BV_MAX_WIDTH: usize = 512;
+const BV_MAX_VARS: i32 = 400_000;
+const BV_MAX_CLAUSES: usize = 1_200_000;
+const BV_MAX_NODES: usize = 200_000;
+
+struct Blaster<'a> {
+    decls: &'a BTreeMap<String, DeclSort>,
+    clauses: Vec<Vec<i32>>,
+    nvars: i32,
+    cache: BTreeMap<String, i32>,
+    bool_vars: BTreeMap<String, i32>,
+    bv_vars: BTreeMap<String, Vec<i32>>,
+    nodes: usize,
+    overflow: bool,
+}
+
+impl<'a> Blaster<'a> {
+    fn new(decls: &'a BTreeMap<String, DeclSort>) -> Blaster<'a> {
+        Blaster {
+            decls,
+            clauses: vec![vec![BV_TRUE]],
+            nvars: 1,
+            cache: BTreeMap::new(),
+            bool_vars: BTreeMap::new(),
+            bv_vars: BTreeMap::new(),
+            nodes: 0,
+            overflow: false,
+        }
+    }
+
+    fn fresh(&mut self) -> i32 {
+        self.nvars += 1;
+        if self.nvars > BV_MAX_VARS {
+            self.overflow = true;
+        }
+        self.nvars
+    }
+
+    fn clause(&mut self, lits: &[i32]) {
+        if self.clauses.len() >= BV_MAX_CLAUSES {
+            self.overflow = true;
+            return;
+        }
+        // Drop false literals, dedupe; a clause containing
+        // both a literal and its complement is a tautology.
+        let mut out: Vec<i32> = Vec::new();
+        for &l in lits {
+            if l == BV_FALSE {
+                continue;
+            }
+            if l == BV_TRUE || out.contains(&-l) {
+                return;
+            }
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        self.clauses.push(out);
+    }
+
+    fn gate_and(&mut self, a: i32, b: i32) -> i32 {
+        if a == BV_FALSE || b == BV_FALSE || a == -b {
+            return BV_FALSE;
+        }
+        if a == BV_TRUE {
+            return b;
+        }
+        if b == BV_TRUE || a == b {
+            return a;
+        }
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        let key = format!("and {a} {b}");
+        if let Some(&c) = self.cache.get(&key) {
+            return c;
+        }
+        let c = self.fresh();
+        self.clause(&[-c, a]);
+        self.clause(&[-c, b]);
+        self.clause(&[c, -a, -b]);
+        self.cache.insert(key, c);
+        c
+    }
+
+    fn gate_or(&mut self, a: i32, b: i32) -> i32 {
+        -self.gate_and(-a, -b)
+    }
+
+    fn gate_xor(&mut self, a: i32, b: i32) -> i32 {
+        if a == BV_FALSE {
+            return b;
+        }
+        if b == BV_FALSE {
+            return a;
+        }
+        if a == BV_TRUE {
+            return -b;
+        }
+        if b == BV_TRUE {
+            return -a;
+        }
+        if a == b {
+            return BV_FALSE;
+        }
+        if a == -b {
+            return BV_TRUE;
+        }
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        let key = format!("xor {a} {b}");
+        if let Some(&c) = self.cache.get(&key) {
+            return c;
+        }
+        let c = self.fresh();
+        self.clause(&[-c, a, b]);
+        self.clause(&[-c, -a, -b]);
+        self.clause(&[c, a, -b]);
+        self.clause(&[c, -a, b]);
+        self.cache.insert(key, c);
+        c
+    }
+
+    fn gate_ite(&mut self, s: i32, a: i32, b: i32) -> i32 {
+        if s == BV_TRUE {
+            return a;
+        }
+        if s == BV_FALSE {
+            return b;
+        }
+        if a == b {
+            return a;
+        }
+        if a == BV_TRUE && b == BV_FALSE {
+            return s;
+        }
+        if a == BV_FALSE && b == BV_TRUE {
+            return -s;
+        }
+        if a == -b {
+            // ite(s, a, not a) == xnor(s, a)
+            return -self.gate_xor(s, a);
+        }
+        let key = format!("ite {s} {a} {b}");
+        if let Some(&c) = self.cache.get(&key) {
+            return c;
+        }
+        let c = self.fresh();
+        self.clause(&[-c, -s, a]);
+        self.clause(&[-c, s, b]);
+        self.clause(&[c, -s, -a]);
+        self.clause(&[c, s, -b]);
+        self.cache.insert(key, c);
+        c
+    }
+
+    fn bool_var(&mut self, name: &str) -> i32 {
+        if let Some(&v) = self.bool_vars.get(name) {
+            return v;
+        }
+        let v = self.fresh();
+        self.bool_vars.insert(name.to_string(), v);
+        v
+    }
+
+    fn bv_var(&mut self, name: &str, width: usize) -> Vec<i32> {
+        if let Some(bits) = self.bv_vars.get(name) {
+            return bits.clone();
+        }
+        let bits: Vec<i32> = (0..width).map(|_| self.fresh()).collect();
+        self.bv_vars.insert(name.to_string(), bits.clone());
+        bits
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > BV_MAX_NODES {
+            return Err(format!(
+                "BV theory step exceeds the {BV_MAX_NODES}-node encoding cap (named boundary)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sort inference for dispatch (`=` Bool vs BV, ite
+    /// branches). `None` = cannot tell; the evaluator then
+    /// refuses by name rather than guessing.
+    fn sort_of(&self, e: &Sexpr) -> Option<DeclSort> {
+        match e {
+            Sexpr::Atom(a) => {
+                if a == "true" || a == "false" {
+                    Some(DeclSort::Bool)
+                } else if let Some(hex) = a.strip_prefix("#x") {
+                    Some(DeclSort::Bv(hex.len() * 4))
+                } else if let Some(bin) = a.strip_prefix("#b") {
+                    Some(DeclSort::Bv(bin.len()))
+                } else {
+                    self.decls.get(a).copied()
+                }
+            }
+            Sexpr::List(items) => {
+                if let Some((op, _)) = indexed_op(e) {
+                    return match op.as_str() {
+                        "extract" => {
+                            let hi: usize =
+                                items[0].clone().into_items()[2].atom_text()?.parse().ok()?;
+                            let lo: usize =
+                                items[0].clone().into_items()[3].atom_text()?.parse().ok()?;
+                            Some(DeclSort::Bv(hi + 1 - lo))
+                        }
+                        "zero_extend" | "sign_extend" => {
+                            let n: usize =
+                                items[0].clone().into_items()[2].atom_text()?.parse().ok()?;
+                            match self.sort_of(&items[1]) {
+                                Some(DeclSort::Bv(w)) => Some(DeclSort::Bv(w + n)),
+                                _ => None,
+                            }
+                        }
+                        "repeat" => {
+                            let n: usize =
+                                items[0].clone().into_items()[2].atom_text()?.parse().ok()?;
+                            match self.sort_of(&items[1]) {
+                                Some(DeclSort::Bv(w)) => Some(DeclSort::Bv(w * n)),
+                                _ => None,
+                            }
+                        }
+                        "rotate_left" | "rotate_right" => self.sort_of(&items[1]),
+                        "bitOf" => Some(DeclSort::Bool),
+                        _ if op.starts_with("bv") => {
+                            // (_ bvN W)
+                            items[0].clone().into_items()[2]
+                                .atom_text()?
+                                .parse::<usize>()
+                                .ok()
+                                .map(DeclSort::Bv)
+                        }
+                        _ => None,
+                    };
+                }
+                if e.head() == Some("_") && items.len() == 3 {
+                    // (_ bvN W) literal (normalize usually
+                    // respells it #b..., but do not rely on it)
+                    return items[2]
+                        .atom_text()?
+                        .parse::<usize>()
+                        .ok()
+                        .map(DeclSort::Bv);
+                }
+                match e.head()? {
+                    "not" | "and" | "or" | "xor" | "=>" | "=" | "distinct" | "bvult" | "bvule"
+                    | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" => {
+                        Some(DeclSort::Bool)
+                    }
+                    "ite" => self.sort_of(items.get(2)?),
+                    "concat" => {
+                        let mut total = 0usize;
+                        for item in &items[1..] {
+                            match self.sort_of(item) {
+                                Some(DeclSort::Bv(w)) => total += w,
+                                _ => return None,
+                            }
+                        }
+                        Some(DeclSort::Bv(total))
+                    }
+                    "bvcomp" | "bvredand" | "bvredor" | "bvredxor" => Some(DeclSort::Bv(1)),
+                    "bvnot" | "bvneg" | "bvand" | "bvor" | "bvxor" | "bvnand" | "bvnor"
+                    | "bvxnor" | "bvadd" | "bvsub" | "bvmul" | "bvudiv" | "bvurem" | "bvsdiv"
+                    | "bvsrem" | "bvsmod" | "bvshl" | "bvlshr" | "bvashr" => {
+                        // Bv(0) = BV of unknown width (an
+                        // undeclared operand): dispatch to
+                        // the BV evaluator, which refuses
+                        // by name, instead of guessing Bool.
+                        Some(match self.sort_of(items.get(1)?) {
+                            Some(DeclSort::Bv(w)) => DeclSort::Bv(w),
+                            _ => DeclSort::Bv(0),
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn eval_bool(&mut self, e: &Sexpr) -> Result<i32, String> {
+        self.tick()?;
+        match e {
+            Sexpr::Atom(a) => match a.as_str() {
+                "true" => Ok(BV_TRUE),
+                "false" => Ok(BV_FALSE),
+                _ => match self.decls.get(a) {
+                    Some(DeclSort::Bool) => Ok(self.bool_var(a)),
+                    None => Err(format!(
+                        "`{a}` is not declared in the query or proof, so its sort is unknown (named boundary)"
+                    )),
+                    Some(DeclSort::Bv(w)) => Err(format!(
+                        "`{a}` is BitVec {w}, not Bool, in BV theory step (named boundary)"
+                    )),
+                    Some(DeclSort::Other) => Err(format!(
+                        "`{a}` is declared outside the Bool/BV fragment (named boundary)"
+                    )),
+                },
+            },
+            Sexpr::List(items) => {
+                if let Some((op, _)) = indexed_op(e) {
+                    if op == "bitOf" {
+                        let idx: usize = items[0].clone().into_items()[2]
+                            .atom_text()
+                            .and_then(|t| t.parse().ok())
+                            .ok_or("bitOf index is not a numeral (named boundary)")?;
+                        let bits = self.eval_bv(&items[1])?;
+                        return bits.get(idx).copied().ok_or_else(|| {
+                            format!(
+                                "bitOf {idx} outside width {} in BV theory step (named boundary)",
+                                bits.len()
+                            )
+                        });
+                    }
+                    return Err(format!(
+                        "indexed operator `{op}` is not Bool in BV theory step (named boundary)"
+                    ));
+                }
+                let head = e.head().unwrap_or("");
+                let args = &items[1..];
+                let arity = |n: usize| -> Result<(), String> {
+                    if args.len() == n {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "`{head}` with {} argument(s) in BV theory step (named boundary)",
+                            args.len()
+                        ))
+                    }
+                };
+                match head {
+                    "not" => {
+                        arity(1)?;
+                        Ok(-self.eval_bool(&args[0])?)
+                    }
+                    "and" | "or" | "xor" => {
+                        if args.is_empty() {
+                            return Err(format!(
+                                "`{head}` with no arguments in BV theory step (named boundary)"
+                            ));
+                        }
+                        let mut acc = self.eval_bool(&args[0])?;
+                        for arg in &args[1..] {
+                            let v = self.eval_bool(arg)?;
+                            acc = match head {
+                                "and" => self.gate_and(acc, v),
+                                "or" => self.gate_or(acc, v),
+                                _ => self.gate_xor(acc, v),
+                            };
+                        }
+                        Ok(acc)
+                    }
+                    "=>" => {
+                        arity(2)?;
+                        let a = self.eval_bool(&args[0])?;
+                        let b = self.eval_bool(&args[1])?;
+                        Ok(self.gate_or(-a, b))
+                    }
+                    "=" => {
+                        arity(2)?;
+                        match (self.sort_of(&args[0]), self.sort_of(&args[1])) {
+                            (Some(DeclSort::Bv(_)), _) | (_, Some(DeclSort::Bv(_))) => {
+                                let a = self.eval_bv(&args[0])?;
+                                let b = self.eval_bv(&args[1])?;
+                                self.check_widths(&a, &b, "=")?;
+                                Ok(self.eq_bits(&a, &b))
+                            }
+                            _ => {
+                                let a = self.eval_bool(&args[0])?;
+                                let b = self.eval_bool(&args[1])?;
+                                Ok(-self.gate_xor(a, b))
+                            }
+                        }
+                    }
+                    "distinct" => {
+                        if args.len() < 2 {
+                            return Err(
+                                "`distinct` with fewer than two arguments in BV theory step (named boundary)"
+                                    .into(),
+                            );
+                        }
+                        let mut acc = BV_TRUE;
+                        for i in 0..args.len() {
+                            for j in i + 1..args.len() {
+                                let eq = self.eval_bool(&Sexpr::List(vec![
+                                    Sexpr::Atom("=".into()),
+                                    args[i].clone(),
+                                    args[j].clone(),
+                                ]))?;
+                                acc = self.gate_and(acc, -eq);
+                            }
+                        }
+                        Ok(acc)
+                    }
+                    "ite" => {
+                        arity(3)?;
+                        let s = self.eval_bool(&args[0])?;
+                        let a = self.eval_bool(&args[1])?;
+                        let b = self.eval_bool(&args[2])?;
+                        Ok(self.gate_ite(s, a, b))
+                    }
+                    "bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt"
+                    | "bvsge" => {
+                        arity(2)?;
+                        let a = self.eval_bv(&args[0])?;
+                        let b = self.eval_bv(&args[1])?;
+                        self.check_widths(&a, &b, head)?;
+                        let signed = head.starts_with("bvs");
+                        let (a, b) = if signed {
+                            (flip_sign(&a), flip_sign(&b))
+                        } else {
+                            (a, b)
+                        };
+                        Ok(match head {
+                            "bvult" | "bvslt" => self.ult_bits(&a, &b),
+                            "bvule" | "bvsle" => -self.ult_bits(&b, &a),
+                            "bvugt" | "bvsgt" => self.ult_bits(&b, &a),
+                            _ => -self.ult_bits(&a, &b),
+                        })
+                    }
+                    other => Err(format!(
+                        "operator `{other}` is outside the Bool/BV theory fragment (named boundary)"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn check_widths(&self, a: &[i32], b: &[i32], op: &str) -> Result<(), String> {
+        if a.len() == b.len() && !a.is_empty() && a.len() <= BV_MAX_WIDTH {
+            Ok(())
+        } else {
+            Err(format!(
+                "`{op}` operand widths {} and {} in BV theory step (named boundary)",
+                a.len(),
+                b.len()
+            ))
+        }
+    }
+
+    fn eval_bv(&mut self, e: &Sexpr) -> Result<Vec<i32>, String> {
+        self.tick()?;
+        match e {
+            Sexpr::Atom(a) => {
+                if let Some(bin) = a.strip_prefix("#b") {
+                    if bin.is_empty() || bin.len() > BV_MAX_WIDTH {
+                        return Err(format!(
+                            "BV literal `{a}` width outside 1..={BV_MAX_WIDTH} (named boundary)"
+                        ));
+                    }
+                    let mut bits = Vec::new();
+                    for ch in bin.chars().rev() {
+                        bits.push(match ch {
+                            '0' => BV_FALSE,
+                            '1' => BV_TRUE,
+                            _ => {
+                                return Err(format!(
+                                    "BV literal `{a}` is not binary (named boundary)"
+                                ))
+                            }
+                        });
+                    }
+                    return Ok(bits);
+                }
+                if let Some(hex) = a.strip_prefix("#x") {
+                    if hex.is_empty() || hex.len() * 4 > BV_MAX_WIDTH {
+                        return Err(format!(
+                            "BV literal `{a}` width outside 1..={BV_MAX_WIDTH} (named boundary)"
+                        ));
+                    }
+                    let mut bits = Vec::new();
+                    for ch in hex.chars().rev() {
+                        let digit = ch.to_digit(16).ok_or_else(|| {
+                            format!("BV literal `{a}` is not hexadecimal (named boundary)")
+                        })?;
+                        for k in 0..4 {
+                            bits.push(if (digit >> k) & 1 == 1 {
+                                BV_TRUE
+                            } else {
+                                BV_FALSE
+                            });
+                        }
+                    }
+                    return Ok(bits);
+                }
+                match self.decls.get(a) {
+                    Some(DeclSort::Bv(w)) => {
+                        let w = *w;
+                        if w == 0 || w > BV_MAX_WIDTH {
+                            return Err(format!(
+                                "`{a}` width {w} outside 1..={BV_MAX_WIDTH} (named boundary)"
+                            ));
+                        }
+                        Ok(self.bv_var(a, w))
+                    }
+                    Some(DeclSort::Bool) => Err(format!(
+                        "`{a}` is Bool, not BitVec, in BV theory step (named boundary)"
+                    )),
+                    Some(DeclSort::Other) => Err(format!(
+                        "`{a}` is declared outside the Bool/BV fragment (named boundary)"
+                    )),
+                    None => Err(format!(
+                        "`{a}` is not declared in the query, so its BV width is unknown (named boundary)"
+                    )),
+                }
+            }
+            Sexpr::List(items) => {
+                if let Some((op, _)) = indexed_op(e) {
+                    let idx_items = items[0].clone().into_items();
+                    let num = |i: usize| -> Result<usize, String> {
+                        idx_items
+                            .get(i)
+                            .and_then(|s| s.atom_text())
+                            .and_then(|t| t.parse().ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "indexed operator `{op}` argument is not a numeral (named boundary)"
+                                )
+                            })
+                    };
+                    if let Some(rest) = op.strip_prefix("bv") {
+                        // (_ bvN W)
+                        let width = num(2)?;
+                        let value: u128 = rest.parse().map_err(|_| {
+                            format!("BV literal `(_ {op} {width})` is malformed (named boundary)")
+                        })?;
+                        if width == 0 || width > BV_MAX_WIDTH {
+                            return Err(format!(
+                                "BV literal width {width} outside 1..={BV_MAX_WIDTH} (named boundary)"
+                            ));
+                        }
+                        return Ok((0..width)
+                            .map(|k| {
+                                if k < 128 && (value >> k) & 1 == 1 {
+                                    BV_TRUE
+                                } else {
+                                    BV_FALSE
+                                }
+                            })
+                            .collect());
+                    }
+                    let x = self.eval_bv(&items[1])?;
+                    return match op.as_str() {
+                        "extract" => {
+                            let (hi, lo) = (num(2)?, num(3)?);
+                            if lo > hi || hi >= x.len() {
+                                Err(format!(
+                                    "extract {hi} {lo} outside width {} in BV theory step (named boundary)",
+                                    x.len()
+                                ))
+                            } else {
+                                Ok(x[lo..=hi].to_vec())
+                            }
+                        }
+                        "zero_extend" => {
+                            let n = num(2)?;
+                            if x.len() + n > BV_MAX_WIDTH {
+                                return Err("zero_extend over width cap (named boundary)".into());
+                            }
+                            let mut bits = x;
+                            bits.resize(bits.len() + n, BV_FALSE);
+                            Ok(bits)
+                        }
+                        "sign_extend" => {
+                            let n = num(2)?;
+                            if x.len() + n > BV_MAX_WIDTH {
+                                return Err("sign_extend over width cap (named boundary)".into());
+                            }
+                            let sign = *x.last().unwrap_or(&BV_FALSE);
+                            let mut bits = x;
+                            bits.resize(bits.len() + n, sign);
+                            Ok(bits)
+                        }
+                        "repeat" => {
+                            let n = num(2)?;
+                            if n == 0 || x.len() * n > BV_MAX_WIDTH {
+                                return Err("repeat over width cap (named boundary)".into());
+                            }
+                            Ok((0..n).flat_map(|_| x.iter().copied()).collect())
+                        }
+                        "rotate_left" | "rotate_right" => {
+                            let n = num(2)? % x.len();
+                            let mut bits = x.clone();
+                            if op == "rotate_left" {
+                                bits.rotate_right(n);
+                            } else {
+                                bits.rotate_left(n);
+                            }
+                            Ok(bits)
+                        }
+                        other => Err(format!(
+                            "indexed operator `{other}` is outside the Bool/BV theory fragment (named boundary)"
+                        )),
+                    };
+                }
+                let head = e.head().unwrap_or("");
+                let args = &items[1..];
+                if head == "_" && args.len() == 2 {
+                    // (_ bvN W) literal
+                    let (Some(op), Some(wtext)) = (args[0].atom_text(), args[1].atom_text()) else {
+                        return Err("BV literal is malformed (named boundary)".into());
+                    };
+                    let width: usize = wtext.parse().map_err(|_| {
+                        "BV literal width is not a numeral (named boundary)".to_string()
+                    })?;
+                    let value: u128 = op
+                        .strip_prefix("bv")
+                        .and_then(|n| n.parse().ok())
+                        .ok_or_else(|| {
+                            format!("BV literal `(_ {op} {width})` is malformed (named boundary)")
+                        })?;
+                    if width == 0 || width > BV_MAX_WIDTH {
+                        return Err(format!(
+                            "BV literal width {width} outside 1..={BV_MAX_WIDTH} (named boundary)"
+                        ));
+                    }
+                    return Ok((0..width)
+                        .map(|k| {
+                            if k < 128 && (value >> k) & 1 == 1 {
+                                BV_TRUE
+                            } else {
+                                BV_FALSE
+                            }
+                        })
+                        .collect());
+                }
+                let arity = |n: usize| -> Result<(), String> {
+                    if args.len() == n {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "`{head}` with {} argument(s) in BV theory step (named boundary)",
+                            args.len()
+                        ))
+                    }
+                };
+                match head {
+                    "concat" => {
+                        if args.len() < 2 {
+                            return Err(
+                                "`concat` with fewer than two arguments in BV theory step (named boundary)"
+                                    .into(),
+                            );
+                        }
+                        let mut parts = Vec::new();
+                        for arg in args {
+                            parts.push(self.eval_bv(arg)?);
+                        }
+                        let total: usize = parts.iter().map(|p| p.len()).sum();
+                        if total > BV_MAX_WIDTH {
+                            return Err("concat over width cap (named boundary)".into());
+                        }
+                        // First argument is most significant.
+                        Ok(parts.into_iter().rev().flatten().collect())
+                    }
+                    "bvnot" => {
+                        arity(1)?;
+                        Ok(self.eval_bv(&args[0])?.iter().map(|b| -b).collect())
+                    }
+                    "bvneg" => {
+                        arity(1)?;
+                        let x = self.eval_bv(&args[0])?;
+                        Ok(self.neg_bits(&x))
+                    }
+                    "bvand" | "bvor" | "bvxor" | "bvnand" | "bvnor" | "bvxnor" | "bvadd"
+                    | "bvmul" => {
+                        if args.len() < 2 {
+                            return Err(format!(
+                                "`{head}` with fewer than two arguments in BV theory step (named boundary)"
+                            ));
+                        }
+                        let mut acc = self.eval_bv(&args[0])?;
+                        for arg in &args[1..] {
+                            let v = self.eval_bv(arg)?;
+                            self.check_widths(&acc, &v, head)?;
+                            acc = match head {
+                                "bvand" | "bvnand" => acc
+                                    .iter()
+                                    .zip(&v)
+                                    .map(|(&a, &b)| self.gate_and(a, b))
+                                    .collect(),
+                                "bvor" | "bvnor" => acc
+                                    .iter()
+                                    .zip(&v)
+                                    .map(|(&a, &b)| self.gate_or(a, b))
+                                    .collect(),
+                                "bvxor" | "bvxnor" => acc
+                                    .iter()
+                                    .zip(&v)
+                                    .map(|(&a, &b)| self.gate_xor(a, b))
+                                    .collect(),
+                                "bvadd" => self.add_bits(&acc, &v, BV_FALSE).0,
+                                _ => self.mul_bits(&acc, &v),
+                            };
+                        }
+                        if matches!(head, "bvnand" | "bvnor" | "bvxnor") {
+                            acc = acc.iter().map(|b| -b).collect();
+                        }
+                        Ok(acc)
+                    }
+                    "bvsub" | "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem" | "bvsmod" | "bvshl"
+                    | "bvlshr" | "bvashr" => {
+                        arity(2)?;
+                        let a = self.eval_bv(&args[0])?;
+                        let b = self.eval_bv(&args[1])?;
+                        self.check_widths(&a, &b, head)?;
+                        Ok(match head {
+                            "bvsub" => self.sub_bits(&a, &b),
+                            "bvudiv" => self.divmod_unsigned(&a, &b).0,
+                            "bvurem" => self.divmod_unsigned(&a, &b).1,
+                            "bvsdiv" => self.sdiv_bits(&a, &b),
+                            "bvsrem" => self.srem_bits(&a, &b),
+                            "bvsmod" => self.smod_bits(&a, &b),
+                            "bvshl" => self.shift_bits(&a, &b, ShiftKind::Left),
+                            "bvlshr" => self.shift_bits(&a, &b, ShiftKind::RightLogical),
+                            _ => self.shift_bits(&a, &b, ShiftKind::RightArith),
+                        })
+                    }
+                    "ite" => {
+                        arity(3)?;
+                        let s = self.eval_bool(&args[0])?;
+                        let a = self.eval_bv(&args[1])?;
+                        let b = self.eval_bv(&args[2])?;
+                        self.check_widths(&a, &b, head)?;
+                        Ok(a.iter()
+                            .zip(&b)
+                            .map(|(&x, &y)| self.gate_ite(s, x, y))
+                            .collect())
+                    }
+                    "bvcomp" => {
+                        arity(2)?;
+                        let a = self.eval_bv(&args[0])?;
+                        let b = self.eval_bv(&args[1])?;
+                        self.check_widths(&a, &b, head)?;
+                        Ok(vec![self.eq_bits(&a, &b)])
+                    }
+                    "bvredand" | "bvredor" | "bvredxor" => {
+                        arity(1)?;
+                        let x = self.eval_bv(&args[0])?;
+                        let mut acc = x[0];
+                        for &bit in &x[1..] {
+                            acc = match head {
+                                "bvredand" => self.gate_and(acc, bit),
+                                "bvredor" => self.gate_or(acc, bit),
+                                _ => self.gate_xor(acc, bit),
+                            };
+                        }
+                        Ok(vec![acc])
+                    }
+                    other => Err(format!(
+                        "operator `{other}` is outside the Bool/BV theory fragment (named boundary)"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn eq_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
+        let mut acc = BV_TRUE;
+        for (&x, &y) in a.iter().zip(b) {
+            if x != y {
+                let ne = self.gate_xor(x, y);
+                acc = self.gate_and(acc, -ne);
+                if acc == BV_FALSE {
+                    break;
+                }
+            }
+        }
+        acc
+    }
+
+    /// Ripple adder: sum bits and carry out.
+    fn add_bits(&mut self, a: &[i32], b: &[i32], cin: i32) -> (Vec<i32>, i32) {
+        let mut carry = cin;
+        let mut sum = Vec::with_capacity(a.len());
+        for (&x, &y) in a.iter().zip(b) {
+            let xy = self.gate_xor(x, y);
+            sum.push(self.gate_xor(xy, carry));
+            let gen = self.gate_and(x, y);
+            let prop = self.gate_and(xy, carry);
+            carry = self.gate_or(gen, prop);
+        }
+        (sum, carry)
+    }
+
+    fn neg_bits(&mut self, a: &[i32]) -> Vec<i32> {
+        let not: Vec<i32> = a.iter().map(|b| -b).collect();
+        let zero = vec![BV_FALSE; a.len()];
+        self.add_bits(&not, &zero, BV_TRUE).0
+    }
+
+    fn sub_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+        let not_b: Vec<i32> = b.iter().map(|x| -x).collect();
+        self.add_bits(a, &not_b, BV_TRUE).0
+    }
+
+    /// Unsigned `a < b`: carry chain of `a + ~b + 1`
+    /// without materializing sum bits.
+    fn ult_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
+        let mut carry = BV_TRUE;
+        for (&x, &y) in a.iter().zip(b) {
+            // majority(x, ~y, carry)
+            let gen = self.gate_and(x, -y);
+            let prop = self.gate_or(x, -y);
+            let prop = self.gate_and(prop, carry);
+            carry = self.gate_or(gen, prop);
+        }
+        -carry
+    }
+
+    fn mul_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+        let w = a.len();
+        let mut acc = vec![BV_FALSE; w];
+        for (i, &bit) in b.iter().enumerate() {
+            if bit == BV_FALSE {
+                continue;
+            }
+            let mut partial = vec![BV_FALSE; w];
+            for (j, &abit) in a.iter().enumerate() {
+                if i + j < w {
+                    partial[i + j] = self.gate_and(abit, bit);
+                }
+            }
+            acc = self.add_bits(&acc, &partial, BV_FALSE).0;
+        }
+        acc
+    }
+
+    /// Restoring unsigned division. SMT-LIB zero-divisor
+    /// semantics fall out of the circuit: `bvudiv x 0` is
+    /// all-ones and `bvurem x 0` is `x`.
+    fn divmod_unsigned(&mut self, a: &[i32], b: &[i32]) -> (Vec<i32>, Vec<i32>) {
+        let w = a.len();
+        let mut rem = vec![BV_FALSE; w + 1];
+        let mut quot = vec![BV_FALSE; w];
+        let b_ext: Vec<i32> = b.iter().copied().chain([BV_FALSE]).collect();
+        for i in (0..w).rev() {
+            // rem = (rem << 1) | a[i]
+            rem.rotate_right(1);
+            rem[0] = a[i];
+            let ge = -self.ult_bits(&rem, &b_ext);
+            let diff = self.sub_bits(&rem, &b_ext);
+            rem = rem
+                .iter()
+                .zip(&diff)
+                .map(|(&r, &d)| self.gate_ite(ge, d, r))
+                .collect();
+            quot[i] = ge;
+        }
+        rem.truncate(w);
+        (quot, rem)
+    }
+
+    fn abs_bits(&mut self, a: &[i32]) -> Vec<i32> {
+        let sign = *a.last().unwrap_or(&BV_FALSE);
+        let neg = self.neg_bits(a);
+        a.iter()
+            .zip(&neg)
+            .map(|(&x, &y)| self.gate_ite(sign, y, x))
+            .collect()
+    }
+
+    fn sdiv_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+        let abs_a = self.abs_bits(a);
+        let abs_b = self.abs_bits(b);
+        let (q, _) = self.divmod_unsigned(&abs_a, &abs_b);
+        let differ = self.gate_xor(
+            *a.last().unwrap_or(&BV_FALSE),
+            *b.last().unwrap_or(&BV_FALSE),
+        );
+        let neg_q = self.neg_bits(&q);
+        q.iter()
+            .zip(&neg_q)
+            .map(|(&x, &y)| self.gate_ite(differ, y, x))
+            .collect()
+    }
+
+    fn srem_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+        let abs_a = self.abs_bits(a);
+        let abs_b = self.abs_bits(b);
+        let (_, r) = self.divmod_unsigned(&abs_a, &abs_b);
+        let sign = *a.last().unwrap_or(&BV_FALSE);
+        let neg_r = self.neg_bits(&r);
+        r.iter()
+            .zip(&neg_r)
+            .map(|(&x, &y)| self.gate_ite(sign, y, x))
+            .collect()
+    }
+
+    fn smod_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+        let r = self.srem_bits(a, b);
+        let zero = vec![BV_FALSE; a.len()];
+        let r_nonzero = -self.eq_bits(&r, &zero);
+        let sign_diff = self.gate_xor(
+            *r.last().unwrap_or(&BV_FALSE),
+            *b.last().unwrap_or(&BV_FALSE),
+        );
+        let adjust = self.gate_and(r_nonzero, sign_diff);
+        let adjusted = self.add_bits(&r, b, BV_FALSE).0;
+        r.iter()
+            .zip(&adjusted)
+            .map(|(&x, &y)| self.gate_ite(adjust, y, x))
+            .collect()
+    }
+
+    fn shift_bits(&mut self, a: &[i32], amount: &[i32], kind: ShiftKind) -> Vec<i32> {
+        let w = a.len();
+        let fill = match kind {
+            ShiftKind::RightArith => *a.last().unwrap_or(&BV_FALSE),
+            _ => BV_FALSE,
+        };
+        let mut cur = a.to_vec();
+        for (k, &bit) in amount.iter().enumerate() {
+            if bit == BV_FALSE {
+                continue;
+            }
+            let shift = 1usize.checked_shl(k as u32).unwrap_or(usize::MAX);
+            let shifted: Vec<i32> = (0..w)
+                .map(|i| match kind {
+                    ShiftKind::Left => {
+                        if shift <= i {
+                            cur[i - shift]
+                        } else {
+                            BV_FALSE
+                        }
+                    }
+                    _ => {
+                        if i + shift < w {
+                            cur[i + shift]
+                        } else {
+                            fill
+                        }
+                    }
+                })
+                .collect();
+            cur = cur
+                .iter()
+                .zip(&shifted)
+                .map(|(&x, &y)| self.gate_ite(bit, y, x))
+                .collect();
+        }
+        // Amount at or beyond the width: SMT-LIB shift
+        // semantics saturate to zero / sign fill. The
+        // barrel stages above already produce that for
+        // amounts whose binary decomposition reaches the
+        // width, except when width is not a power of two
+        // and the amount lands between width and the next
+        // stage; mux explicitly so the circuit is exact
+        // for every width.
+        let width_const: Vec<i32> = (0..w)
+            .map(|k| {
+                if k < usize::BITS as usize && (w >> k) & 1 == 1 {
+                    BV_TRUE
+                } else {
+                    BV_FALSE
+                }
+            })
+            .collect();
+        let in_range = self.ult_bits(amount, &width_const);
+        cur.iter()
+            .map(|&x| self.gate_ite(in_range, x, fill))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShiftKind {
+    Left,
+    RightLogical,
+    RightArith,
+}
+
+fn flip_sign(bits: &[i32]) -> Vec<i32> {
+    let mut out = bits.to_vec();
+    if let Some(msb) = out.last_mut() {
+        *msb = -*msb;
+    }
+    out
+}
+
+/// `((_ op args...) operand)` shape: returns the indexed
+/// operator name and the operand count check is the
+/// caller's.
+fn indexed_op(e: &Sexpr) -> Option<(String, usize)> {
+    let Sexpr::List(items) = e else { return None };
+    let Sexpr::List(idx) = items.first()? else {
+        return None;
+    };
+    if idx.len() < 2 || !idx[0].is_atom("_") {
+        return None;
+    }
+    match &idx[1] {
+        Sexpr::Atom(op) => Some((op.clone(), items.len() - 1)),
+        _ => None,
+    }
+}
+
+impl Sexpr {
+    fn atom_text(&self) -> Option<&str> {
+        match self {
+            Sexpr::Atom(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn into_items(self) -> Vec<Sexpr> {
+        match self {
+            Sexpr::List(items) => items,
+            Sexpr::Atom(_) => Vec::new(),
+        }
+    }
+}
+
+/// Decide one theory step: do the premise clauses entail
+/// the conclusion clause over Bool/BV? `Ok(true)` =
+/// entailed (checked), `Ok(false)` = counterexample
+/// exists (the step is invalid), `Err(reason)` = outside
+/// the fragment or over a cap (unchecked, named).
+/// `conflict_budget` is shared across a whole proof so a
+/// certificate cannot make the checker run unboundedly.
+fn check_bv_theory_step(
+    decls: &BTreeMap<String, DeclSort>,
+    premises: &[Vec<Sexpr>],
+    conclusion: &[Sexpr],
+    conflict_budget: &mut usize,
+) -> Result<bool, String> {
+    let mut blaster = Blaster::new(decls);
+    // Premise clauses hold; conclusion clause fails.
+    for premise in premises {
+        let mut lits = Vec::new();
+        for lit in premise {
+            lits.push(blaster.eval_bool(lit)?);
+        }
+        blaster.clause(&lits);
+    }
+    for lit in conclusion {
+        let v = blaster.eval_bool(lit)?;
+        blaster.clause(&[-v]);
+    }
+    if blaster.overflow {
+        return Err(format!(
+            "BV theory step exceeds the encoding cap ({BV_MAX_VARS} vars / {BV_MAX_CLAUSES} clauses; named boundary)"
+        ));
+    }
+    match cdcl_solve(&blaster.clauses, blaster.nvars, conflict_budget) {
+        Some(true) => Ok(false),
+        Some(false) => Ok(true),
+        None => Err(
+            "BV theory step exceeds the SAT conflict budget for this certificate (named boundary)"
+                .into(),
+        ),
+    }
+}
+
+// ---------- CDCL SAT solver (in-tree, for theory steps) ----------
+//
+// Watched literals, 1-UIP clause learning, VSIDS-style
+// activity bumping, phase saving, Luby restarts. The
+// conflict budget is the caller's; exhausting it is
+// `None` (unchecked), never a verdict.
+
+struct Cdcl {
+    clauses: Vec<Vec<i32>>,
+    watches: Vec<Vec<usize>>,
+    assign: Vec<i8>,
+    level: Vec<usize>,
+    reason: Vec<Option<usize>>,
+    trail: Vec<i32>,
+    trail_lim: Vec<usize>,
+    qhead: usize,
+    activity: Vec<f64>,
+    var_inc: f64,
+    phase: Vec<bool>,
+    seen: Vec<bool>,
+}
+
+impl Cdcl {
+    fn lit_index(lit: i32) -> usize {
+        (lit.unsigned_abs() as usize) * 2 + usize::from(lit < 0)
+    }
+
+    fn value_lit(&self, lit: i32) -> Option<bool> {
+        match self.assign[lit.unsigned_abs() as usize] {
+            0 => None,
+            v => Some((v > 0) == (lit > 0)),
+        }
+    }
+
+    fn decision_level(&self) -> usize {
+        self.trail_lim.len()
+    }
+
+    fn enqueue(&mut self, lit: i32, reason: Option<usize>) -> bool {
+        match self.value_lit(lit) {
+            Some(v) => v,
+            None => {
+                let var = lit.unsigned_abs() as usize;
+                self.assign[var] = if lit > 0 { 1 } else { -1 };
+                self.level[var] = self.decision_level();
+                self.reason[var] = reason;
+                self.trail.push(lit);
+                true
+            }
+        }
+    }
+
+    fn propagate(&mut self) -> Option<usize> {
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            let false_lit = -p;
+            let ws = std::mem::take(&mut self.watches[Self::lit_index(false_lit)]);
+            let mut kept: Vec<usize> = Vec::with_capacity(ws.len());
+            let mut conflict = None;
+            for (i, &cid) in ws.iter().enumerate() {
+                if conflict.is_some() {
+                    kept.push(cid);
+                    continue;
+                }
+                // Ensure the falsified literal sits at [1].
+                if self.clauses[cid][0] == false_lit {
+                    self.clauses[cid].swap(0, 1);
+                }
+                debug_assert_eq!(self.clauses[cid][1], false_lit);
+                let first = self.clauses[cid][0];
+                if self.value_lit(first) == Some(true) {
+                    kept.push(cid);
+                    continue;
+                }
+                let mut moved = false;
+                for k in 2..self.clauses[cid].len() {
+                    if self.value_lit(self.clauses[cid][k]) != Some(false) {
+                        self.clauses[cid].swap(1, k);
+                        let watch = self.clauses[cid][1];
+                        self.watches[Self::lit_index(watch)].push(cid);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                kept.push(cid);
+                if self.value_lit(first) == Some(false) {
+                    conflict = Some(cid);
+                    let _ = i;
+                } else if !self.enqueue(first, Some(cid)) {
+                    conflict = Some(cid);
+                }
+            }
+            self.watches[Self::lit_index(false_lit)] = kept;
+            if conflict.is_some() {
+                return conflict;
+            }
+        }
+        None
+    }
+
+    fn cancel_until(&mut self, level: usize) {
+        if self.decision_level() <= level {
+            return;
+        }
+        let keep = self.trail_lim[level];
+        for &lit in &self.trail[keep..] {
+            let var = lit.unsigned_abs() as usize;
+            self.phase[var] = self.assign[var] > 0;
+            self.assign[var] = 0;
+            self.reason[var] = None;
+            self.level[var] = 0;
+        }
+        self.trail.truncate(keep);
+        self.trail_lim.truncate(level);
+        // Remaining trail entries were propagated before
+        // the cancelled decisions; unprocessed entries
+        // belonged to the conflict level and are gone.
+        self.qhead = self.trail.len();
+    }
+
+    fn bump(&mut self, var: usize) {
+        self.activity[var] += self.var_inc;
+        if self.activity[var] > 1e100 {
+            for a in self.activity.iter_mut() {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+    }
+
+    /// 1-UIP analysis. Returns the learnt clause (asserting
+    /// literal first, highest-level other literal second)
+    /// and the backtrack level.
+    fn analyze(&mut self, conflict: usize) -> (Vec<i32>, usize) {
+        let mut learnt = vec![0i32];
+        let mut path_c = 0usize;
+        let mut p: Option<i32> = None;
+        let mut idx = self.trail.len() as isize - 1;
+        let mut cid = conflict;
+        loop {
+            let clause = self.clauses[cid].clone();
+            for &q in &clause {
+                // Skip the implied literal itself; watched-
+                // literal swaps may have moved it from [0].
+                if Some(q) == p {
+                    continue;
+                }
+                let var = q.unsigned_abs() as usize;
+                if !self.seen[var] && self.level[var] > 0 {
+                    self.bump(var);
+                    self.seen[var] = true;
+                    if self.level[var] >= self.decision_level() {
+                        path_c += 1;
+                    } else {
+                        learnt.push(q);
+                    }
+                }
+            }
+            while !self.seen[self.trail[idx as usize].unsigned_abs() as usize] {
+                idx -= 1;
+            }
+            let lit = self.trail[idx as usize];
+            idx -= 1;
+            self.seen[lit.unsigned_abs() as usize] = false;
+            path_c -= 1;
+            p = Some(lit);
+            if path_c == 0 {
+                break;
+            }
+            cid = self.reason[lit.unsigned_abs() as usize]
+                .expect("implied literal on the conflict path has a reason clause");
+        }
+        learnt[0] = -p.expect("conflict analysis finds a UIP");
+        self.var_inc *= 1.0 / 0.95;
+        let mut backtrack = 0usize;
+        if learnt.len() > 1 {
+            let mut max_i = 1;
+            for i in 1..learnt.len() {
+                let var = learnt[i].unsigned_abs() as usize;
+                self.seen[var] = false;
+                if self.level[var] > backtrack {
+                    backtrack = self.level[var];
+                    max_i = i;
+                }
+            }
+            learnt.swap(1, max_i);
+        }
+        (learnt, backtrack)
+    }
+
+    fn pick_var(&self) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_activity = -1.0f64;
+        for var in 1..self.assign.len() {
+            if self.assign[var] == 0 && self.activity[var] > best_activity {
+                best_activity = self.activity[var];
+                best = Some(var);
+            }
+        }
+        best
+    }
+}
+
+fn luby(i: usize) -> usize {
+    // Standard Luby sequence.
+    let mut k = 1usize;
+    while (1usize << k) - 1 < i {
+        k += 1;
+    }
+    if i == (1usize << k) - 1 {
+        1usize << (k - 1)
+    } else {
+        luby(i - (1usize << (k - 1)) + 1)
+    }
+}
+
+/// `Some(true)` SAT, `Some(false)` UNSAT, `None` conflict
+/// budget exhausted.
+fn cdcl_solve(clauses: &[Vec<i32>], nvars: i32, conflict_budget: &mut usize) -> Option<bool> {
+    let n = nvars.max(0) as usize;
+    let mut solver = Cdcl {
+        clauses: Vec::new(),
+        watches: vec![Vec::new(); 2 * (n + 1)],
+        assign: vec![0; n + 1],
+        level: vec![0; n + 1],
+        reason: vec![None; n + 1],
+        trail: Vec::new(),
+        trail_lim: Vec::new(),
+        qhead: 0,
+        activity: vec![0.0; n + 1],
+        var_inc: 1.0,
+        phase: vec![false; n + 1],
+        seen: vec![false; n + 1],
+    };
+    for clause in clauses {
+        for &lit in clause {
+            solver.activity[lit.unsigned_abs() as usize] += 1.0;
+        }
+        match clause.len() {
+            0 => return Some(false),
+            1 => {
+                if !solver.enqueue(clause[0], None) {
+                    return Some(false);
+                }
+            }
+            _ => {
+                let cid = solver.clauses.len();
+                solver.watches[Cdcl::lit_index(clause[0])].push(cid);
+                solver.watches[Cdcl::lit_index(clause[1])].push(cid);
+                solver.clauses.push(clause.clone());
+            }
+        }
+    }
+    if solver.propagate().is_some() {
+        return Some(false);
+    }
+    let mut restarts = 0usize;
+    let mut conflicts_since_restart = 0usize;
+    loop {
+        match solver.propagate() {
+            Some(conflict) => {
+                if solver.decision_level() == 0 {
+                    return Some(false);
+                }
+                if *conflict_budget == 0 {
+                    return None;
+                }
+                *conflict_budget -= 1;
+                conflicts_since_restart += 1;
+                let (learnt, backtrack) = solver.analyze(conflict);
+                solver.cancel_until(backtrack);
+                if learnt.len() == 1 {
+                    if !solver.enqueue(learnt[0], None) {
+                        return Some(false);
+                    }
+                } else {
+                    let cid = solver.clauses.len();
+                    solver.watches[Cdcl::lit_index(learnt[0])].push(cid);
+                    solver.watches[Cdcl::lit_index(learnt[1])].push(cid);
+                    solver.clauses.push(learnt.clone());
+                    if !solver.enqueue(learnt[0], Some(cid)) {
+                        return Some(false);
+                    }
+                }
+                if conflicts_since_restart >= luby(restarts + 1) * 100 {
+                    restarts += 1;
+                    conflicts_since_restart = 0;
+                    solver.cancel_until(0);
+                }
+            }
+            None => match solver.pick_var() {
+                None => return Some(true),
+                Some(var) => {
+                    solver.trail_lim.push(solver.trail.len());
+                    let lit = if solver.phase[var] {
+                        var as i32
+                    } else {
+                        -(var as i32)
+                    };
+                    solver.enqueue(lit, None);
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod bv_theory_tests {
+    use super::*;
+
+    fn decls() -> BTreeMap<String, DeclSort> {
+        BTreeMap::from([
+            ("x".to_string(), DeclSort::Bv(8)),
+            ("y".to_string(), DeclSort::Bv(8)),
+            ("w".to_string(), DeclSort::Bv(64)),
+            ("p".to_string(), DeclSort::Bool),
+            ("a".to_string(), DeclSort::Bv(4)),
+            ("b".to_string(), DeclSort::Bv(4)),
+        ])
+    }
+
+    fn clause(text: &str) -> Vec<Sexpr> {
+        parse_sexprs(text)
+            .expect("parse")
+            .into_iter()
+            .map(|e| normalize(&e))
+            .collect()
+    }
+
+    fn entails(premises: &[&str], conclusion: &str) -> Result<bool, String> {
+        let premises: Vec<Vec<Sexpr>> = premises.iter().map(|p| clause(p)).collect();
+        let mut budget = 100_000usize;
+        check_bv_theory_step(&decls(), &premises, &clause(conclusion), &mut budget)
+    }
+
+    #[test]
+    fn valid_bv_lemmas_check_and_mutations_fail() {
+        // Each valid lemma, then the same shape with a
+        // mutated constant/operator that must NOT entail.
+        let cases: &[(&[&str], &str, &str)] = &[
+            (
+                &["(= x #b00000011)"],
+                "(= (= #b00000100 x) false)",
+                "(= (= #b00000011 x) false)",
+            ),
+            (
+                &[],
+                "(= (bvadd x y) (bvadd y x))",
+                "(= (bvadd x y) (bvsub y x))",
+            ),
+            (
+                &[],
+                "(= (bvuge x #b00000101) (not (bvult x #b00000101)))",
+                "(= (bvuge x #b00000101) (not (bvult x #b00000110)))",
+            ),
+            (
+                &[],
+                "(not (= (bvadd w #b0000000000000000000000000000000000000000000000000000000000000001) w))",
+                "(not (= (bvadd w #b0000000000000000000000000000000000000000000000000000000000000000) w))",
+            ),
+            (
+                &[],
+                "(= (concat ((_ extract 7 4) x) ((_ extract 3 0) x)) x)",
+                "(= (concat ((_ extract 3 0) x) ((_ extract 7 4) x)) x)",
+            ),
+            (
+                &[],
+                "(= (bvudiv x #b00000001) x)",
+                "(= (bvudiv x #b00000010) x)",
+            ),
+            (
+                &[],
+                "(= (bvsdiv x #b00000000) (ite (bvslt x #b00000000) #b00000001 #b11111111))",
+                "(= (bvsdiv x #b00000000) #b11111111)",
+            ),
+            (
+                &[],
+                "(= (bvshl x #b00001000) #b00000000)",
+                "(= (bvshl x #b00000111) #b00000000)",
+            ),
+            (
+                &[],
+                "(= (bvashr x #b11111111) (ite (bvslt x #b00000000) #b11111111 #b00000000))",
+                "(= (bvashr x #b11111111) #b00000000)",
+            ),
+            (
+                &["(bvult x y)"],
+                "(not (bvult y x))",
+                "(bvult y x)",
+            ),
+            (
+                &[],
+                "(= ((_ zero_extend 56) x) ((_ zero_extend 56) x))",
+                "(= ((_ sign_extend 56) x) ((_ zero_extend 56) x))",
+            ),
+            (
+                &[],
+                "(= (bvmul a b) (bvmul b a))",
+                "(= (bvmul a b) (bvadd b a))",
+            ),
+            (
+                &[],
+                "(= ((_ rotate_left 3) x) ((_ rotate_right 5) x))",
+                "(= ((_ rotate_left 3) x) ((_ rotate_right 4) x))",
+            ),
+            (
+                &[],
+                "(= ((_ repeat 2) a) (concat a a))",
+                "(= ((_ repeat 2) a) (concat a b))",
+            ),
+            (
+                &[],
+                "(= (bvsub x y) (bvadd x (bvneg y)))",
+                "(= (bvsub x y) (bvadd x y))",
+            ),
+            (
+                &["(distinct x y)"],
+                "(not (= x y))",
+                "(= x y)",
+            ),
+            (
+                &[],
+                "(= (bvand x #b11111111) x)",
+                "(= (bvand x #b00000000) x)",
+            ),
+            (
+                &[],
+                "(or (= (bvsrem x #b00000010) #b00000000) (= (bvsrem x #b00000010) #b00000001) (= (bvsrem x #b00000010) #b11111111))",
+                "(or (= (bvsrem x #b00000010) #b00000000) (= (bvsrem x #b00000010) #b00000001))",
+            ),
+            (
+                &[],
+                "(or (= (bvsmod x #b00000010) #b00000000) (= (bvsmod x #b00000010) #b00000001))",
+                "(= (bvsmod x #b00000010) #b00000000)",
+            ),
+            (
+                &[],
+                "(= (bvcomp x x) #b1)",
+                "(= (bvcomp x x) #b0)",
+            ),
+            (
+                &[],
+                "(= (bvlshr x #b00001000) #b00000000)",
+                "(= (bvlshr x #b00000111) #b00000000)",
+            ),
+        ];
+        for (premises, valid, mutated) in cases {
+            assert_eq!(
+                entails(premises, valid),
+                Ok(true),
+                "valid lemma must check: {valid}"
+            );
+            assert_eq!(
+                entails(premises, mutated),
+                Ok(false),
+                "mutated lemma must not entail: {mutated}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_fragment_is_unchecked_named() {
+        // Undeclared BV variable: width unknown.
+        let err = entails(&[], "(= (bvadd z z) z)").expect_err("undeclared refuses");
+        assert!(err.contains("not declared"), "{err}");
+        // Int operator.
+        let err = entails(&[], "(< x y)").expect_err("int op refuses");
+        assert!(err.contains("outside"), "{err}");
+        // Width mismatch.
+        let err = entails(&[], "(= x w)").expect_err("width mismatch refuses");
+        assert!(err.contains("widths"), "{err}");
+    }
+
+    #[test]
+    fn cdcl_matches_brute_force_on_random_cnf() {
+        // Deterministic LCG; small random 3-CNFs decided
+        // both by CDCL and by exhaustive assignment.
+        let mut state = 0x243f6a8885a308d3u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for trial in 0..300 {
+            let nvars = 12i32;
+            let nclauses = 20 + next() % 60;
+            let mut clauses: Vec<Vec<i32>> = Vec::new();
+            for _ in 0..nclauses {
+                let mut clause = Vec::new();
+                for _ in 0..3 {
+                    let var = 1 + (next() % nvars as usize) as i32;
+                    clause.push(if next() % 2 == 0 { var } else { -var });
+                }
+                clauses.push(clause);
+            }
+            let brute = (0..(1usize << nvars)).any(|mask| {
+                clauses.iter().all(|clause| {
+                    clause.iter().any(|&lit| {
+                        let value = (mask >> (lit.unsigned_abs() - 1)) & 1 == 1;
+                        value == (lit > 0)
+                    })
+                })
+            });
+            let mut budget = 100_000usize;
+            let got = cdcl_solve(&clauses, nvars, &mut budget);
+            assert_eq!(got, Some(brute), "trial {trial}: {clauses:?}");
         }
     }
 }
