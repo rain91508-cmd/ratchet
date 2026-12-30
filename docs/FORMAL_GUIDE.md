@@ -1890,8 +1890,10 @@ assert!(report.proven(), "{}", report.summary());
 ## Protocol property packs (`crate::protocol`)
 
 Ready/valid, AXI channel, credit, APB, and req/ack
-rules, plus deadlock (`eventually_progress`) and
-bounded-latency (`latency_bound`) templates, as named
+rules, plus deadlock (`eventually_progress`),
+bounded-latency (`latency_bound`), and throughput
+(`throughput_at_least` / `throughput_at_most`)
+templates, as named
 `NamedProp` bundles over census leaves. A pack is data,
 not a new discharge route: its asserts, assumptions,
 and covers feed the evaluator, SMT BMC, monitor/native
@@ -1911,9 +1913,12 @@ is a combinational-dependency rule, not observable from
 cycle traces, and is not asserted; APB is the
 single-completer setup/access form; credit counts
 outstanding sends against a fixed capacity. Empty or
-duplicate role bindings, zero capacity, and latency
-bounds over the 128-cycle window cap refuse by name;
-merging packs with duplicate statement names refuses.
+duplicate role bindings, zero capacity, latency
+bounds over the 128-cycle window cap, and trivial
+throughput bounds (at-least 0, at-least over the
+window, at-most at or over the window) refuse by
+name; merging packs with duplicate statement names
+refuses.
 
 ```rust
 let pack = ready_valid(&ReadyValid {
@@ -1923,6 +1928,85 @@ let pack = ready_valid(&ReadyValid {
 })?;
 pack.validate(&ts)?;
 ```
+
+## Throughput bounds (`crate::throughput`)
+
+Latency bounds one request's wait; throughput bounds
+the rate. A `ThroughputBound` is a one-tick Bool
+event (grant, transfer, completion), an optional
+one-tick Bool demand that must hold on every cycle
+of the window, and a count-per-window rate:
+`at_least` is the sustained-service guarantee (at
+least 1 completion in every 4-cycle window while
+work is pending), `at_most` is the bandwidth cap
+(no burst above the rate in any window; demand
+`None` counts every window). A window bound is
+stronger than a long-run average: it bounds burst
+and starvation at the window scale, certifying a
+sustained rate of `count / window` events per cycle.
+Bounds build from `Expr`s or from census names
+(`at_least_leaf` / `at_most_leaf`: leaf, output,
+Bool state, or Bool input, ambiguity refused by
+name), so a transfer event spells
+`valid && ready` as an expression.
+
+`prove_throughput(ts, &bound)` discharges all
+lengths: a bounded witness search first (depth
+`window + 16` by default) refutes most violations
+and witnesses most demand windows in two solver
+legs, and only a bound with no bounded witness
+goes to IC3. The violating window is a finite formula
+over the last `window` cycles, latched into state
+by a history monitor and proved unreachable by IC3
+(pair-required final verification), or refuted by a
+counterexample replayed concretely with the
+violating window named (start/end cycles, event
+cycles inside). `check_throughput_bmc(ts, &bound,
+depth)` is the bounded companion (depth must fit a
+whole window), never folded into the unbounded
+verdict. `bound.trace_violation(rows)` is the
+concrete window predicate both routes replay
+against. The protocol-pack spellings
+`throughput_at_least` / `throughput_at_most` carry
+the same predicate as data (demand at every offset
+implies `event[->count within window - 1]`, resp.
+forbids the `count + 1`-th event in the span) for
+the evaluator / monitor / native SVA routes.
+
+Vacuity is discharged, not assumed away: behind a
+proven verdict a second leg asks whether a
+demand-complete window is reachable at all under
+the same assumptions. Proven unreachable reports
+`Vacuous` (signoff `add_throughput` folds it
+Unknown, never Proven -- a demand that never
+completes a window certifies no service); a
+reachable window is named in the notes; an Unknown
+vacuity leg is named as such. Assumptions are
+`assume`/`restrict` statements in
+`ThroughputOptions`, named in the report; covers
+are named as ignored; assert/expect statements
+refuse by name.
+
+```rust
+let bound = ThroughputBound::at_least_leaf(
+    &ts, "svc", "grant", Some("pending"), 1, 2)?;
+let report = prove_throughput(&ts, &bound)?;
+assert!(report.proven(), "{}", report.summary());
+let bounded = check_throughput_bmc(&ts, &bound, 8)?;
+```
+
+Boundaries, named: the event fires at most once
+per cycle (a multi-beat transfer is separate events
+or a wider window), `window` caps at 128, trivial
+bounds refuse by name instead of proving vacuously,
+spec-application / quantified / datatype event or
+demand expressions refuse, and long-run
+average-rate (liminf) statements are not this route
+-- a window bound at the scale of interest is the
+checkable form, fairness-shaped averages belong to
+ranking/Buchi. Signoff adapters are
+`add_throughput` / `add_throughput_bmc` (bounded
+folds `Bounded`, vacuous folds `Unknown`).
 
 ## Information flow / noninterference (`crate::info_flow`)
 
@@ -2999,7 +3083,7 @@ assumption / axiom / fairness / declassification /
 exclusion ledger with owners and the obligations each
 entry conditions; and the Unknown / failed / refused
 census. Adapters fold existing reports in
-(`add_ic3`/`add_cegar`/`add_parametric`/`add_structural`/`add_info_flow`/
+(`add_ic3`/`add_cegar`/`add_parametric`/`add_structural`/`add_throughput`/`add_info_flow`/
 `add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
 `add_fault`/`add_coverage`/`add_contract`/`add_certificate`/
 `add_impact_selection`), ledgering the

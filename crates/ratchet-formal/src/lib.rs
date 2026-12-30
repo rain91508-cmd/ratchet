@@ -47,6 +47,7 @@ pub mod structural;
 pub mod spec;
 pub mod sv;
 pub mod syn_parse;
+pub mod throughput;
 pub mod ts;
 pub mod ucis;
 pub mod vacuity;
@@ -187,6 +188,13 @@ pub use vacuity::{
     VacuityStatus,
 };
 pub use protocol::{
-    apb, axi_channel, credit, eventually_progress, latency_bound, ready_valid, req_ack, Apb,
-    AxiChannel, Credit, ProtocolPack, ReadyValid, ReqAck,
+    apb, axi_channel, credit, eventually_progress, latency_bound, ready_valid, req_ack,
+    throughput_at_least, throughput_at_most, Apb, AxiChannel, Credit, ProtocolPack, ReadyValid,
+    ReqAck,
+};
+pub use throughput::{
+    check_throughput_bmc, check_throughput_bmc_with, prove_throughput, prove_throughput_with,
+    throughput_leaf, ThroughputBmcReport, ThroughputBmcVerdict, ThroughputBound,
+    ThroughputCounterexample, ThroughputKind, ThroughputOptions, ThroughputReport,
+    ThroughputVerdict, ThroughputWindow, THROUGHPUT_WINDOW_CAP,
 };

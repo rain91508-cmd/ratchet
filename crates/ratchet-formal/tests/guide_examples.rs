@@ -1631,6 +1631,47 @@ fn guide_protocol_example() {
 }
 
 #[test]
+fn guide_throughput_example() {
+    // docs/FORMAL_GUIDE.md throughput bounds paragraph:
+    // grant toggles every cycle, so at least 1 grant
+    // in every 2-cycle window with pending held
+    // throughout, proven all lengths + bounded.
+    use ratchet_formal::throughput::{
+        check_throughput_bmc, prove_throughput, ThroughputBmcVerdict, ThroughputBound,
+    };
+    if !solver_gate("guide_throughput_example") {
+        return;
+    }
+    let ts = TransitionSystem {
+        name: "guide-throughput".into(),
+        state: vec![Var { name: "grant_q".into(), sort: Sort::Bool }],
+        inputs: vec![Var { name: "pending".into(), sort: Sort::Bool }],
+        init: vec![("grant_q".into(), Expr::Bool(false))],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![("grant_q".into(), Expr::bool_var("grant_q").not())],
+        post_commit: vec![],
+        outputs: vec![],
+        leaves: BTreeMap::from([("grant".into(), Expr::bool_var("grant_q"))]),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let bound = ThroughputBound::at_least_leaf(
+        &ts, "svc", "grant", Some("pending"), 1, 2).unwrap();
+    let report = prove_throughput(&ts, &bound).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert_eq!(report.vacuous, Some(false));
+    let bounded = check_throughput_bmc(&ts, &bound, 8).unwrap();
+    assert!(matches!(
+        bounded.verdict,
+        ThroughputBmcVerdict::NoViolationWithinBound
+    ));
+}
+
+#[test]
 fn guide_code_coverage_example() {
     // docs/FORMAL_GUIDE.md code coverage paragraph.
     use ratchet_formal::code_coverage::{CodeCoverage, CodeCoverageKind};

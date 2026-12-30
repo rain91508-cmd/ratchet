@@ -1,6 +1,6 @@
 //! Protocol property packs (2026-12-28): ready/valid,
-//! credit, APB, AXI channel, req/ack, deadlock/latency
-//! templates as named `NamedProp` bundles over census
+//! credit, APB, AXI channel, req/ack, deadlock/latency/
+//! throughput templates as named `NamedProp` bundles over census
 //! leaves. Packs are data, not a new discharge route:
 //! asserts/assumptions/covers feed evaluator, SMT BMC,
 //! monitor/native SVA, vacuity, and mutation exactly
@@ -701,4 +701,130 @@ pub fn latency_bound(
             named(prefix, "cover_response", PropKind::Cover, leaf(response)),
         ],
     })
+}
+
+/// Throughput templates: the rate dual of
+/// `latency_bound`. `throughput_at_least` asserts at
+/// least `count` event cycles in every `window`-cycle
+/// span where demand holds throughout (sustained
+/// service; demand `None` = every span);
+/// `throughput_at_most` asserts at most `count`
+/// (bandwidth cap). The pack form is data for the
+/// evaluator / SMT BMC / monitor / native SVA routes:
+/// demand at every offset implies a cycle-bounded goto
+/// repetition of the event (`event[->count within
+/// window - 1]`: the goto bound is the last offset,
+/// so the span is exactly `window` cycles), resp.
+/// forbids the `count + 1`-th event
+/// inside the span. The unbounded proof route over a
+/// transition system is `crate::throughput`
+/// (`prove_throughput`, IC3 over a history monitor);
+/// both spell the same window predicate and the
+/// differential tests pin them against one hand
+/// predicate. Trivial bounds refuse by name, matching
+/// `ThroughputBound::validate`.
+fn throughput_pack(
+    prefix: &str,
+    event: &str,
+    demand: Option<&str>,
+    count: u32,
+    window: u32,
+    at_least: bool,
+) -> Result<ProtocolPack, String> {
+    let pack = if at_least {
+        "throughput_at_least"
+    } else {
+        "throughput_at_most"
+    };
+    let mut roles = vec![("event", event)];
+    if let Some(d) = demand {
+        roles.push(("demand", d));
+    }
+    check_names(pack, &roles)?;
+    if prefix.trim().is_empty() {
+        return Err(format!("protocol pack {pack}: prefix is empty"));
+    }
+    if window == 0 || window > 128 {
+        return Err(format!(
+            "protocol pack {pack}: window {window} outside 1..=128 (refused by name)"
+        ));
+    }
+    if at_least && count == 0 {
+        return Err(format!(
+            "protocol pack {pack}: at-least count 0 is trivially true (refused by name)"
+        ));
+    }
+    if at_least && count > window {
+        return Err(format!(
+            "protocol pack {pack}: at-least count {count} exceeds window {window} for a Bool event (refused by name)"
+        ));
+    }
+    if !at_least && count >= window {
+        return Err(format!(
+            "protocol pack {pack}: at-most count {count} in a {window}-cycle window is trivially true for a Bool event (refused by name)"
+        ));
+    }
+    let consequent = if at_least {
+        Prop::Goto(Box::new(leaf(event)), count, window - 1)
+    } else {
+        not(Prop::Goto(Box::new(leaf(event)), count + 1, window - 1))
+    };
+    // Property implication, not sequence overlap: the
+    // demand conjunction spans the whole window, and
+    // the goto consequent is attempted at the same
+    // cycle (overlap would start it at the demand
+    // sequence's match end, a window too late).
+    let assertion = match demand {
+        None => consequent,
+        Some(d) => Prop::Implies(
+            Box::new(and(
+                (0..window)
+                    .map(|i| {
+                        if i == 0 {
+                            leaf(d)
+                        } else {
+                            Prop::Delay(i, Box::new(leaf(d)))
+                        }
+                    })
+                    .collect(),
+            )),
+            Box::new(consequent),
+        ),
+    };
+    Ok(ProtocolPack {
+        name: prefix.into(),
+        props: vec![
+            named(
+                prefix,
+                if at_least {
+                    "throughput_at_least"
+                } else {
+                    "throughput_at_most"
+                },
+                PropKind::Assert,
+                assertion,
+            ),
+            named(prefix, "cover_event", PropKind::Cover, leaf(event)),
+        ],
+    })
+}
+
+pub fn throughput_at_least(
+    prefix: &str,
+    event: &str,
+    demand: Option<&str>,
+    count: u32,
+    window: u32,
+) -> Result<ProtocolPack, String> {
+    throughput_pack(prefix, event, demand, count, window, true)
+}
+
+pub fn throughput_at_most(
+    prefix: &str,
+    event: &str,
+    demand: Option<&str>,
+    count: u32,
+    window: u32,
+) -> Result<ProtocolPack, String> {
+    throughput_pack(prefix, event, demand, count, window, false)
 }

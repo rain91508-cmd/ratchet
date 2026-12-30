@@ -51,6 +51,9 @@ use crate::smt::SolverResult;
 use crate::structural::{
     StructuralBmcReport, StructuralBmcVerdict, StructuralReport, StructuralVerdict,
 };
+use crate::throughput::{
+    ThroughputBmcReport, ThroughputBmcVerdict, ThroughputReport, ThroughputVerdict,
+};
 use crate::vacuity::{VacuityReport, VacuityStatus};
 
 /// Verdict of one signoff obligation. `Bounded` is a
@@ -521,6 +524,44 @@ impl SignoffBundle {
         self.add_obligation(
             SignoffObligation::new(name, "structural-bmc", status, &report.summary())
                 .with_legs(&legs),
+        );
+        self.add_report_assumptions(name, name, &report.assumptions);
+        self
+    }
+
+    pub fn add_throughput(&mut self, name: &str, report: &ThroughputReport) -> &mut Self {
+        let status = match &report.verdict {
+            ThroughputVerdict::Proven => SignoffObligationStatus::Proven,
+            // A vacuous bound certifies no service:
+            // Unknown for signoff, never a vacuous Proven.
+            ThroughputVerdict::Vacuous => SignoffObligationStatus::Unknown,
+            ThroughputVerdict::Counterexample(_) => SignoffObligationStatus::Failed,
+            ThroughputVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
+        };
+        self.add_obligation(
+            SignoffObligation::new(name, "throughput", status, &report.summary())
+                .with_legs(&report.results),
+        );
+        self.add_report_assumptions(name, name, &report.assumptions);
+        self
+    }
+
+    pub fn add_throughput_bmc(
+        &mut self,
+        name: &str,
+        report: &ThroughputBmcReport,
+    ) -> &mut Self {
+        let status = match &report.verdict {
+            ThroughputBmcVerdict::NoViolationWithinBound => {
+                SignoffObligationStatus::Bounded
+            }
+            ThroughputBmcVerdict::VacuousWithinBound => SignoffObligationStatus::Unknown,
+            ThroughputBmcVerdict::Counterexample(_) => SignoffObligationStatus::Failed,
+            ThroughputBmcVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
+        };
+        self.add_obligation(
+            SignoffObligation::new(name, "throughput-bmc", status, &report.summary())
+                .with_legs(&report.results),
         );
         self.add_report_assumptions(name, name, &report.assumptions);
         self
