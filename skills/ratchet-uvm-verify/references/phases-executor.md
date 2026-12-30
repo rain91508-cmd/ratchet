@@ -43,6 +43,18 @@ Source of truth: `crates/ratchet-verify/src/executor.rs`,
 
 No phase domains/sync: one global schedule (audit: partial).
 
+## Env composition
+
+`Env::new().add("dtlb", sub).add_indexed("lane", agents)` is a
+`Component` owning named sub-envs, registered as children in
+`build` — every sub-env gets the full phase walk, a dotted
+`ctx.path()`, `knob_*_scoped` overrides (`<path>.<knob>`), and
+path-scoped RNG. `Env` nests. Duplicate, empty, or dotted child
+names (via `Env` or plain `children.add`) are named errors at
+build and the child is skipped — never silent path aliasing.
+Do not leave sub-envs as plain structs driven ad hoc: they miss
+phases/knobs/RNG/report attribution.
+
 ## Objections and phase ending
 
 - `ctx.raise_objection("why") -> ObjectionGuard` (RAII; drop = drop).
@@ -114,3 +126,10 @@ an objection" at a glance. Label long waits with `ctx.labeled`.
   caller-owned (`Coverpoint::merge`).
 - `run_test_traced(...)` enables FST, returns report + trace
   path/bytes/signal count. Same seed+knobs reproduce both.
+- Seed override/replay: `RunConfig::seed_from_env()` reads
+  `RATCHET_VERIFY_SEED`, `seed_from_cli(&args)` parses
+  `--seed N`/`--seed=N` (decimal or `0x` hex; malformed/repeated
+  = named error, no silent fallback). `TestResult.seed` carries
+  the master seed; the report header prints a `replay:` line.
+  A hard-coded seed constant with no override is a discipline
+  bug: wire one of these so a regression failure replays.

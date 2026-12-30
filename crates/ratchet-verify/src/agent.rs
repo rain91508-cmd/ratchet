@@ -261,7 +261,7 @@ impl ResponderStats {
 /// (increment where requests are issued, decrement where responses
 /// are observed) or a sequence objection if the phase must wait
 /// for responses to drain. Random delays draw from
-/// `ctx.rng(name)`, so the master seed replays them.
+/// `ctx.rng_scoped(name)`, so the master seed replays them.
 pub fn spawn_reactive_responder<Req, Rsp, Ret>(
     ctx: &Ctx,
     name: &str,
@@ -279,7 +279,7 @@ where
     let stats = ResponderStats::default();
     let task_stats = stats.clone();
     let task_ctx = ctx.clone();
-    let mut rng = ctx.rng(name);
+    let mut rng = ctx.rng_scoped(name);
     ctx.spawn_interface(name, ext, async move {
         loop {
             // Wait for a request to be present; the ready delay
@@ -358,7 +358,7 @@ impl SinkStats {
 /// delays `on_accept`. Runs as a free task and, like a monitor,
 /// holds **no** objection; pair it with a producer/sequence
 /// objection or a [`QuiescenceTracker`] if the phase must wait
-/// for the sink to drain. Random stalls draw from `ctx.rng(name)`.
+/// for the sink to drain. Random stalls draw from `ctx.rng_scoped(name)`.
 pub fn spawn_backpressure_sink<T>(
     ctx: &Ctx,
     name: &str,
@@ -372,7 +372,7 @@ where
     let stats = SinkStats::default();
     let task_stats = stats.clone();
     let task_ctx = ctx.clone();
-    let mut rng = ctx.rng(name);
+    let mut rng = ctx.rng_scoped(name);
     ctx.clone().spawn(name, async move {
         loop {
             while input.is_empty() {
@@ -694,3 +694,254 @@ impl fmt::Display for QuiescenceTimeout {
 }
 
 impl std::error::Error for QuiescenceTimeout {}
+
+// ---------- capped sink (truncation monitor) ----------
+
+/// What a [`CappedSink`] does when an item arrives at capacity.
+/// Every policy counts the overflow; none truncates silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverflowPolicy {
+    /// Drop the new item and report a named error at first
+    /// overflow (default): a capped collection in a checker is
+    /// almost always a bound the test author expected to hold.
+    Error,
+    /// Drop the new item, count it, warn in `check`.
+    DropNewest,
+    /// Evict the oldest item, count it, warn in `check`
+    /// (ring-buffer semantics, still never silent).
+    DropOldest,
+}
+
+struct CappedInner<T> {
+    items: std::collections::VecDeque<T>,
+    seen: u64,
+    dropped: u64,
+    reported: bool,
+    ctx: Option<Ctx>,
+}
+
+/// A capacity-capped collection sink with a truncation monitor:
+/// the `if vec.len() < cap { vec.push(x) }` checker pattern,
+/// except overflow is named and counted instead of silently
+/// dropping the tail of the evidence. Cheap to clone; clones
+/// share the collection, so a monitor closure can push while
+/// the env checks.
+///
+/// Bind a [`Ctx`] (`bind_ctx`, or [`spawn_capped_sink`]) to get
+/// the named error at the moment of first overflow under
+/// [`OverflowPolicy::Error`]; without one, `check(ctx)` reports
+/// it at end of test. Either way the report names the sink, the
+/// cap, and how many items were dropped.
+pub struct CappedSink<T> {
+    name: String,
+    cap: usize,
+    policy: OverflowPolicy,
+    inner: Rc<RefCell<CappedInner<T>>>,
+}
+
+impl<T> Clone for CappedSink<T> {
+    fn clone(&self) -> Self {
+        CappedSink {
+            name: self.name.clone(),
+            cap: self.cap,
+            policy: self.policy,
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T> CappedSink<T> {
+    /// Cap must be > 0; policy defaults to
+    /// [`OverflowPolicy::Error`].
+    pub fn new(name: &str, cap: usize) -> CappedSink<T> {
+        assert!(cap > 0, "CappedSink({name}): cap must be > 0");
+        CappedSink {
+            name: name.to_string(),
+            cap,
+            policy: OverflowPolicy::Error,
+            inner: Rc::new(RefCell::new(CappedInner {
+                items: std::collections::VecDeque::new(),
+                seen: 0,
+                dropped: 0,
+                reported: false,
+                ctx: None,
+            })),
+        }
+    }
+
+    pub fn with_policy(mut self, policy: OverflowPolicy) -> CappedSink<T> {
+        self.policy = policy;
+        self
+    }
+
+    /// Bind the reporting context (usually the owning env's
+    /// `ctx` in `build`/`run`): first overflow under
+    /// `OverflowPolicy::Error` errors immediately, named with
+    /// the component path. Overflow that already happened
+    /// before binding is reported on bind.
+    pub fn bind_ctx(&self, ctx: &Ctx) {
+        let mut inner = self.inner.borrow_mut();
+        inner.ctx = Some(ctx.clone());
+        if inner.dropped > 0 && !inner.reported && self.policy == OverflowPolicy::Error {
+            inner.reported = true;
+            let (seen, dropped) = (inner.seen, inner.dropped);
+            drop(inner);
+            ctx.error(format!(
+                "capped sink {} overflow: cap {} exceeded ({} seen, {} dropped)",
+                self.name, self.cap, seen, dropped
+            ));
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.borrow().items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len() >= self.cap
+    }
+
+    /// Items offered, accepted or not.
+    pub fn seen(&self) -> u64 {
+        self.inner.borrow().seen
+    }
+
+    /// Items lost to the cap (dropped new or evicted old).
+    pub fn dropped(&self) -> u64 {
+        self.inner.borrow().dropped
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.dropped() > 0
+    }
+
+    /// Push one item. Returns `false` iff the item itself was
+    /// dropped (`Error`/`DropNewest` at capacity); `DropOldest`
+    /// accepts and evicts. Overflow is always counted and,
+    /// under `Error` with a bound ctx, named at first overflow.
+    pub fn push(&self, item: T) -> bool {
+        let (accepted, first_overflow, seen, dropped, ctx) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.seen += 1;
+            if inner.items.len() < self.cap {
+                inner.items.push_back(item);
+                return true;
+            }
+            inner.dropped += 1;
+            let accepted = match self.policy {
+                OverflowPolicy::DropOldest => {
+                    inner.items.pop_front();
+                    inner.items.push_back(item);
+                    true
+                }
+                OverflowPolicy::Error | OverflowPolicy::DropNewest => false,
+            };
+            let first = !inner.reported;
+            if first && self.policy == OverflowPolicy::Error && inner.ctx.is_some() {
+                inner.reported = true;
+            }
+            (accepted, first, inner.seen, inner.dropped, inner.ctx.clone())
+        };
+        if first_overflow && self.policy == OverflowPolicy::Error {
+            if let Some(ctx) = ctx {
+                ctx.error(format!(
+                    "capped sink {} overflow: cap {} exceeded at item #{seen} ({dropped} dropped)",
+                    self.name, self.cap
+                ));
+            }
+        }
+        accepted
+    }
+
+    /// Subscribe to an analysis port: every written item is
+    /// pushed (overflow monitored as above).
+    pub fn attach(&self, port: &AnalysisPort<T>)
+    where
+        T: Clone + 'static,
+    {
+        let sink = self.clone();
+        port.subscribe(move |item| {
+            sink.push(item.clone());
+        });
+    }
+
+    /// Snapshot of retained items, oldest first.
+    pub fn items(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.inner.borrow().items.iter().cloned().collect()
+    }
+
+    /// Take retained items out (counters keep running).
+    pub fn drain(&self) -> Vec<T> {
+        self.inner.borrow_mut().items.drain(..).collect()
+    }
+
+    /// End-of-test truncation check, for env `check`: named
+    /// error under `Error` if not already reported, named
+    /// warning under drop policies. Silent only if nothing was
+    /// ever dropped.
+    pub fn check(&self, ctx: &Ctx) {
+        let (seen, dropped, reported) = {
+            let inner = self.inner.borrow();
+            (inner.seen, inner.dropped, inner.reported)
+        };
+        if dropped == 0 {
+            ctx.info(format!(
+                "capped sink {}: {seen} seen, cap {} not reached",
+                self.name, self.cap
+            ));
+            return;
+        }
+        let msg = format!(
+            "capped sink {} truncated: cap {}, {seen} seen, {dropped} dropped",
+            self.name, self.cap
+        );
+        match self.policy {
+            OverflowPolicy::Error => {
+                if reported {
+                    ctx.info(msg);
+                } else {
+                    ctx.error(msg);
+                }
+            }
+            OverflowPolicy::DropNewest | OverflowPolicy::DropOldest => ctx.warning(msg),
+        }
+    }
+}
+
+/// Backpressure sink into a [`CappedSink`]: stall before accept
+/// per `stall`, retain up to `cap`, overflow named/counted —
+/// the capped variant of [`spawn_backpressure_sink`] for
+/// collectors whose bound is part of the check.
+pub fn spawn_capped_sink<T>(
+    ctx: &Ctx,
+    name: &str,
+    input: TlmFifo<T>,
+    stall: StallPattern,
+    cap: usize,
+) -> (SinkStats, CappedSink<T>)
+where
+    T: Clone + 'static,
+{
+    let sink = CappedSink::new(name, cap);
+    sink.bind_ctx(ctx);
+    let push_sink = sink.clone();
+    let stats = spawn_backpressure_sink(ctx, name, input, stall, move |item| {
+        push_sink.push(item.clone());
+    });
+    (stats, sink)
+}

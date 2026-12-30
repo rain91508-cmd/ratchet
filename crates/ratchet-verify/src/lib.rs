@@ -27,6 +27,7 @@ pub mod callbacks;
 pub mod coverage;
 #[cfg(feature = "crg")]
 pub mod crg;
+pub mod env;
 pub mod event;
 pub mod executor;
 pub mod predictor;
@@ -44,9 +45,10 @@ pub mod trlog;
 pub mod example;
 
 pub use agent::{
-    spawn_backpressure_sink, spawn_reactive_responder, spawn_ready_valid_driver, spawn_tap_monitor,
-    AgentMode, DelayPattern, OutstandingCounter, QuiescenceTimeout, QuiescenceTracker,
-    ResponderStats, SinkStats, StallPattern,
+    spawn_backpressure_sink, spawn_capped_sink, spawn_reactive_responder,
+    spawn_ready_valid_driver, spawn_tap_monitor, AgentMode, CappedSink, DelayPattern,
+    OutstandingCounter, OverflowPolicy, QuiescenceTimeout, QuiescenceTracker, ResponderStats,
+    SinkStats, StallPattern,
 };
 pub use callbacks::{shared_callbacks, CallbackList, SharedCallbacks};
 pub use coverage::{
@@ -56,9 +58,10 @@ pub use coverage::{
 #[cfg(feature = "crg")]
 pub use crg::CrgGenerator;
 pub use event::{Barrier, BarrierWait, Event, EventWait};
+pub use env::Env;
 pub use executor::{
-    run_test, CatchAction, Children, Component, Ctx, NextCycle, ObjectionGuard, RunConfig,
-    RuntimePhase, TestResult,
+    parse_seed_cli, run_test, seed_override_from_env, CatchAction, Children, Component, Ctx,
+    NextCycle, ObjectionGuard, RunConfig, RuntimePhase, TestResult,
 };
 pub use predictor::Predictor;
 pub use ral::{
@@ -90,8 +93,9 @@ pub use trlog::TrLog;
 /// Everything a testbench file usually wants in scope.
 pub mod prelude {
     pub use crate::agent::{
-        spawn_backpressure_sink, spawn_reactive_responder, spawn_ready_valid_driver,
-        spawn_tap_monitor, AgentMode, DelayPattern, QuiescenceTracker,
+        spawn_backpressure_sink, spawn_capped_sink, spawn_reactive_responder,
+        spawn_ready_valid_driver, spawn_tap_monitor, AgentMode, CappedSink, DelayPattern,
+        OverflowPolicy, QuiescenceTracker,
     };
     pub use crate::callbacks::{shared_callbacks, CallbackList};
     pub use crate::coverage::{
@@ -100,9 +104,10 @@ pub mod prelude {
     #[cfg(feature = "crg")]
     pub use crate::crg::CrgGenerator;
     pub use crate::event::{Barrier, Event};
+    pub use crate::env::Env;
     pub use crate::executor::{
-        run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, RuntimePhase,
-        TestResult,
+        parse_seed_cli, run_test, seed_override_from_env, CatchAction, Children, Component, Ctx,
+        ObjectionGuard, RunConfig, RuntimePhase, TestResult,
     };
     pub use crate::predictor::Predictor;
     pub use crate::ral::{
