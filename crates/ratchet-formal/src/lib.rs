@@ -63,7 +63,8 @@ pub use cegar::{
 };
 pub use code_coverage::{
     merge_code_coverage_reports, CodeCoverage, CodeCoverageKind, CodeCoverageOptions,
-    CodeCoveragePoint, CodeCoverageReport, McDcDecisionPatterns, McDcWitness,
+    CodeCoveragePoint, CodeCoverageReport, McDcDecisionPatterns,
+    McDcMaskingDecisionPatterns, McDcMaskingWitness, McDcWitness,
     SourceLineCoverage,
 };
 pub use data_induction::{

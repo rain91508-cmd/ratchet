@@ -1355,6 +1355,56 @@ fn guide_code_coverage_example() {
 }
 
 #[test]
+fn guide_mcdc_masking_example() {
+    // docs/FORMAL_GUIDE.md code coverage paragraph,
+    // mcdc-masking: coupled conditions x / y (y = !x in
+    // every sampled row) show masking independence that
+    // unique-cause over the same conditions cannot.
+    use ratchet_formal::code_coverage::{CodeCoverage, CodeCoverageKind};
+    let ts = TransitionSystem {
+        name: "guide-mcdc-masking".into(),
+        state: vec![],
+        inputs: ["x", "b", "y", "e"]
+            .iter()
+            .map(|n| Var { name: (*n).into(), sort: Sort::Bool })
+            .collect(),
+        init: vec![],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![],
+        post_commit: vec![],
+        outputs: vec![(
+            "out".into(),
+            Expr::or(vec![
+                Expr::and(vec![Expr::bool_var("x"), Expr::bool_var("b")]),
+                Expr::and(vec![Expr::bool_var("y"), Expr::bool_var("e")]),
+            ]),
+        )],
+        leaves: BTreeMap::new(),
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let row = |x: u128, b: u128, e: u128| {
+        BTreeMap::from([
+            ("x".to_string(), x),
+            ("b".to_string(), b),
+            ("y".to_string(), 1 - x),
+            ("e".to_string(), e),
+        ])
+    };
+    let mut cc = CodeCoverage::new(ts).unwrap();
+    cc.sample_trace(&[row(1, 1, 0), row(0, 1, 0), row(1, 0, 1), row(0, 0, 1)])
+        .unwrap();
+    let report = cc.report();
+    assert_eq!(report.category(CodeCoverageKind::McDcMasking), (4, 4));
+    assert_eq!(cc.mcdc_masking_witnesses().len(), 4);
+    assert!(report.to_json().contains("mcdcMaskingPatterns"));
+}
+
+#[test]
 fn guide_source_span_example() {
     // docs/FORMAL_GUIDE.md source-span attribution paragraph.
     use ratchet_formal::code_coverage::CodeCoverage;
