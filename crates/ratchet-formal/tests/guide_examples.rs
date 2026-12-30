@@ -2639,3 +2639,76 @@ fn guide_nonlinear_example() {
     let synth = synthesize_parametric_invariant(&sys, &bad, &nonlinear).unwrap();
     assert!(synth.proven(), "{}", synth.summary());
 }
+
+#[test]
+fn guide_connectivity_example() {
+    use ratchet_formal::connectivity::{
+        check_connectivity, connectivity_census, ConnectivityCheck,
+    };
+    if !solver_gate("guide_connectivity_example") {
+        return;
+    }
+    let din = Expr::bv_var("din", 4);
+    let mode = Expr::bv_var("mode", 2);
+    let ts = TransitionSystem {
+        name: "guide-conn".into(),
+        state: vec![
+            Var { name: "stage".into(), sort: Sort::Bv(4) },
+            Var { name: "mode".into(), sort: Sort::Bv(2) },
+        ],
+        inputs: vec![Var { name: "din".into(), sort: Sort::Bv(4) }],
+        init: vec![
+            ("stage".into(), Expr::bv(0, 4)),
+            ("mode".into(), Expr::bv(0, 2)),
+        ],
+        step: Vec::new(),
+        constraints: Vec::new(),
+        next_state: vec![
+            ("stage".into(), din),
+            (
+                "mode".into(),
+                Expr::ite(
+                    Expr::eq(mode.clone(), Expr::bv(2, 2)),
+                    Expr::bv(0, 2),
+                    Expr::add(mode.clone(), Expr::bv(1, 2)),
+                ),
+            ),
+        ],
+        post_commit: Vec::new(),
+        outputs: vec![
+            ("dout".into(), Expr::bv_var("stage", 4)),
+            ("grant0".into(), Expr::eq(mode.clone(), Expr::bv(0, 2))),
+            ("grant1".into(), Expr::eq(mode, Expr::bv(0, 2)).not()),
+        ],
+        leaves: BTreeMap::new(),
+        obligations: Vec::new(),
+        auto_invariant: None,
+        schedule: Vec::new(),
+        assumptions: Vec::new(),
+        shapes: Vec::new(),
+    };
+    let checks = vec![
+        ConnectivityCheck::Connected {
+            name: "pipe".into(),
+            sink: "dout".into(),
+            source: "din".into(),
+            delay: 1,
+            invert: false,
+            when: None,
+        },
+        ConnectivityCheck::OneHot {
+            name: "grants".into(),
+            signals: vec!["grant0".into(), "grant1".into()],
+            exactly: true,
+        },
+        ConnectivityCheck::DeadState {
+            name: "mode3-dead".into(),
+            state: "mode".into(),
+            value: 3,
+        },
+    ];
+    let report = check_connectivity(&ts, &checks).expect("guide connectivity");
+    assert!(report.proven(), "{}", report.summary());
+    let census = connectivity_census(&ts);
+    assert!(census.clean(), "{}", census.summary());
+}

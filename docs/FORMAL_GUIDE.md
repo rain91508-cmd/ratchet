@@ -3214,6 +3214,90 @@ let current = extract_rust_file_impact(
 let selection = manifest.select(&current.inputs)?;
 ```
 
+## Connectivity / structural checks (`crate::connectivity`)
+
+The formal-connectivity application pack over a
+transition system and its census leaves:
+`check_connectivity(ts, checks)` discharges, per
+named check,
+
+- **port connection** — `sink(t) == source(t-delay)`
+  (delay 0 = same cycle; a pipeline register is
+  delay 1), optionally inverted, optionally only
+  while a named boolean condition holds (mux select
+  / enable). Ticks before the source history exists
+  are exempt by construction.
+- **tie-off** — `sink == constant`, optionally
+  conditional.
+- **one-hot group** — exactly-one or at-most-one of
+  a boolean signal set every tick (grants, decoder
+  outputs, FSM state bits).
+- **dead state** — a state variable never takes a
+  named value on a reachable tick (unreachable FSM
+  encoding); **reachable state** is the complement:
+  a concretely replayed witness within a stated
+  depth, where no witness within the bound is a
+  bounded verdict, never a dead-state proof.
+
+Connection / tie-off / one-hot / dead-state are
+unbounded safety: the one-tick violation (over
+state, inputs, and step internals — where a
+mis-wired port shows) is latched into an augmented
+system and proven unreachable by IC3 under the
+agreement policy. A counterexample replays
+concretely on the original system and names the
+first violating cycle with endpoint values; a
+latch counterexample that does not replay reports
+`Unknown`, never `Failed`. Conditional checks
+carry a vacuity guard: a condition proven
+unreachable makes the check vacuous (`Unknown`,
+named), never a silent proof.
+
+Endpoints resolve by name against leaves, outputs,
+state, and inputs; a name in several census
+classes refuses unless qualified
+(`leaf:`/`output:`/`state:`/`input:`). Width
+mismatch, non-boolean condition/one-hot member,
+identical sink/source, unknown names, datatype or
+spec/quantifier endpoints, and delay over the cap
+refuse by name. Multi-driver resolution, tri-state
+/ wired logic, and sub-cycle connectivity are
+outside the cycle model and not claimed.
+
+`connectivity_census(ts)` is the no-solver
+structural half: unconnected inputs, dead state
+(read by nothing but its own next-state), undriven
+state (no init/next), constant outputs, duplicate
+drivers, unknown reads — findings named for
+disposition, never dropped. Signoff:
+`add_connectivity` (witnessed reachable-state is
+definite `Proven`; no-witness is `Bounded`) and
+`add_connectivity_census` (findings as ledger
+exclusions).
+
+```rust
+let checks = vec![
+    ConnectivityCheck::Connected {
+        name: "pipe".into(), sink: "dout".into(),
+        source: "din".into(), delay: 1,
+        invert: false, when: None,
+    },
+    ConnectivityCheck::OneHot {
+        name: "grants".into(),
+        signals: vec!["grant0".into(), "grant1".into()],
+        exactly: true,
+    },
+    ConnectivityCheck::DeadState {
+        name: "mode3-dead".into(),
+        state: "mode".into(), value: 3,
+    },
+];
+let report = check_connectivity(&ts, &checks)?;
+assert!(report.proven());
+let census = connectivity_census(&ts);
+assert!(census.clean());
+```
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently

@@ -35,6 +35,7 @@
 use crate::cegar::{CegarReport, CegarVerdict};
 use crate::cert::{CertCheckReport, CertCheckStatus, ProofCertificate};
 use crate::closure::{ClosureReport, ClosureStatus};
+use crate::connectivity::{ConnectivityCensus, ConnectivityReport, ConnectivityVerdict};
 use crate::contract::ContractProof;
 use crate::coverage::CoverReport;
 use crate::fault::{FaultReport, FaultStatus, UnboundedFaultReport, UnboundedFaultStatus};
@@ -438,6 +439,52 @@ impl SignoffBundle {
             SignoffObligation::new(name, "ic3", status, &report.summary()).with_legs(&legs),
         );
         self.add_report_assumptions(name, name, &report.assumptions);
+        self
+    }
+
+    /// Connectivity legs: unbounded Proven / witnessed
+    /// reachable-state (concretely replayed, definite)
+    /// sign off Proven; no-witness-within-bound is
+    /// Bounded, never folded into Proven; Failed /
+    /// Unknown (incl. vacuous conditional) block.
+    pub fn add_connectivity(&mut self, report: &ConnectivityReport) -> &mut Self {
+        for leg in &report.legs {
+            let status = match &leg.verdict {
+                ConnectivityVerdict::Proven | ConnectivityVerdict::Witness(_) => {
+                    SignoffObligationStatus::Proven
+                }
+                ConnectivityVerdict::NoWitnessWithinBound { .. } => {
+                    SignoffObligationStatus::Bounded
+                }
+                ConnectivityVerdict::Failed(_) => SignoffObligationStatus::Failed,
+                ConnectivityVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
+            };
+            let name = format!("connectivity:{}", leg.name);
+            self.add_obligation(
+                SignoffObligation::new(&name, "connectivity", status, &leg.summary())
+                    .with_legs(&leg.results),
+            );
+            self.add_report_assumptions(&report.name, &name, &report.assumptions);
+        }
+        self
+    }
+
+    /// Structural census findings enter the ledger as
+    /// exclusions (scope to disposition, reason named),
+    /// never silently dropped; a clean census adds
+    /// nothing.
+    pub fn add_connectivity_census(
+        &mut self,
+        owner: &str,
+        census: &ConnectivityCensus,
+    ) -> &mut Self {
+        for finding in census.findings() {
+            self.add_exclusion(
+                &format!("connectivity-census:{finding}"),
+                owner,
+                "structural census finding; disposition (spare / deliberate / fix) belongs to the owner",
+            );
+        }
         self
     }
 
