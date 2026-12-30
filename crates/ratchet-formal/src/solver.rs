@@ -361,6 +361,9 @@ impl QueryNeeds {
                 "floating-point (QF_FP)".into()
             };
         }
+        if self.arrays && self.quantified {
+            return "quantified array theory (ALL)".into();
+        }
         if self.arrays && !self.quantified {
             return format!("array theory ({})", self.logic_name());
         }
@@ -404,6 +407,12 @@ impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
         if needs.fp {
             return self.fp;
+        }
+        if needs.arrays && needs.quantified {
+            // Quantified array theory (structural family
+            // proofs): both capabilities, neither alone
+            // suffices.
+            return self.arrays && self.quantified;
         }
         if needs.arrays && !needs.quantified {
             return self.arrays;

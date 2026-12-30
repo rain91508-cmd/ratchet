@@ -1645,11 +1645,11 @@ and every existing per-instance route.
 
 Boundaries, named: parameters are values in
 expressions. A parameter that changes the shape of the
-system -- a bit width (a sort), a family length (the
-state census), a batch capacity that unrolls slots --
-is structural, not a parametric proof here; the encoder
-still specializes those from config and each such
-instantiation is proved as before. Quantifiers, spec
+system is structural, not a parametric proof here: a
+family length (the state census, a batch capacity that
+unrolls slots) is the structural proof of the next
+section, and a bit width (a sort) remains encoder
+specialization, proved per instantiation. Quantifiers, spec
 applications, and datatype applications in the
 template, domain, invariant, or bad refuse by name.
 The invariant is over boundary state and parameters;
@@ -1662,6 +1662,87 @@ let sys = ParametricSystem::new(ts, vec![Var {
 let report = prove_safety_parametric(&sys, &invariant, &bad)?;
 assert!(report.proven(), "{}", report.summary());
 let inst = sys.instantiate(&BTreeMap::from([("N".to_string(), 4)]))?;
+```
+
+## Structural proofs, all family lengths (`crate::structural`)
+
+Parametric proofs keep a scalar *value* symbolic. A
+family *length* -- lanes, slots, entries unrolled
+into the state census -- changes the shape of the
+system, and proving 4, then 8, then 16 lanes is not a
+theorem about the family. A `StructuralSystem` is a
+replicated-cell family: a structural size parameter
+`N` (an `Int` length, `N >= 0` by definition, further
+restricted by a domain predicate), optional scalar
+value parameters beside it, shared scalar state and
+inputs (control), per-cell family inputs, and
+per-cell state fields. Cell templates (`init`,
+`next`, legality constraints, invariant, bad) are
+expressions over the cell index `i`, `N`, the
+parameters, the shared scalar state/inputs, and the
+cell's own field and family-input values.
+`prove_safety_structural(sys, &prop)` discharges,
+pair-required, one induction for every length in the
+domain at once: `domain` (satisfiable -- empty
+reports `VacuousDomain`), `base` (scalar init and
+every cell's init imply the invariant), `safety`
+(invariant and a legal tick imply no scalar bad and
+no cell bad), and `step` (invariant, legal tick, and
+no bad imply the invariant at the next boundary).
+Negations are stated at a distinguished witness
+cell, so a SAT leg names the length, the parameters,
+and the witness cell's values, replayed concretely
+against the templates before `NotProven` is reported;
+it is an induction witness, not a reachable
+counterexample. `check_structural_bmc(sys, depth,
+&prop)` is the bounded companion.
+`sys.instantiate(&values)` expands a concrete length
+into an ordinary transition system (`field[i]` state,
+`input[i]` inputs, length capped at 1024 for the
+expansion only), and `sys.instantiated_property`
+expands the invariant/bad pair with it, so the
+structural theorem differential-checks against its
+instances. Signoff adapters are `add_structural` /
+`add_structural_bmc` (the latter `Bounded`, never
+folded into `Proven`).
+
+The encoding is exact in both forms.
+Index-independent cells (no template reads `i`, the
+replicated-lane common case) discharge
+quantifier-free at the witness cell: a family
+violation restricts to that cell, and a witness-cell
+violation extends to a constant family, so the
+ground encoding is equisatisfiable with the
+quantified one. Index-dependent templates encode the
+family as SMT-LIB arrays indexed by `Int` with
+per-cell statements quantified over `0 <= i < N`
+(quantified array theory, capability-gated by name);
+proof legs discharge pair-required, and a witness
+leg may report `Unknown` under an engine incomplete
+on quantified arrays -- named, never a false verdict.
+
+Boundaries, named: a cell reads its own
+fields/inputs, the shared scalar state/inputs, its
+index, `N`, and the parameters. Neighbour reads
+(`field[i-1]`, shift/pipeline coupling), aggregate
+reductions over the family (a scalar next-state or
+invariant reading a sum/count over cells), and a
+second structural dimension are outside the fragment
+and refuse by name at validation. A bit *width* that
+changes a sort remains encoder specialization,
+proved per instantiation -- family *length* is
+structural here, width is not. Quantifiers, spec
+applications, and datatype applications in templates
+refuse by name.
+
+```rust
+let report = prove_safety_structural(&sys, &prop)?;
+assert!(report.proven(), "{}", report.summary());
+let inst = sys.instantiate(&BTreeMap::from([
+    ("N".to_string(), 8),
+    ("LIMIT".to_string(), 3),
+]))?;
+assert_eq!(inst.name, "slots[N=8, LIMIT=3]");
 ```
 
 ## Protocol property packs (`crate::protocol`)
@@ -2776,7 +2857,7 @@ assumption / axiom / fairness / declassification /
 exclusion ledger with owners and the obligations each
 entry conditions; and the Unknown / failed / refused
 census. Adapters fold existing reports in
-(`add_ic3`/`add_cegar`/`add_parametric`/`add_info_flow`/
+(`add_ic3`/`add_cegar`/`add_parametric`/`add_structural`/`add_info_flow`/
 `add_fp`/`add_closure`/`add_vacuity`/`add_mutation`/
 `add_fault`/`add_coverage`/`add_contract`/`add_certificate`/
 `add_impact_selection`), ledgering the

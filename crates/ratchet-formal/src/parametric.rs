@@ -55,12 +55,12 @@
 //!
 //! Boundaries, named rather than silent: parameters are
 //! *values* in expressions. A parameter that changes the
-//! shape of the system -- a bit width (a sort), a family
-//! length (the state census), a batch capacity that
-//! unrolls slots -- is structural and is not a
-//! parametric proof here; the encoder still specializes
-//! those from config, and each such instantiation is
-//! proved as before. Quantifiers, spec applications,
+//! shape of the system is structural and is not a
+//! parametric proof here: a family length (the state
+//! census, a batch capacity that unrolls slots) is the
+//! proof in [`crate::structural`], and a bit width (a
+//! sort) remains encoder specialization, proved per
+//! instantiation. Quantifiers, spec applications,
 //! and datatype applications in the template, domain,
 //! invariant, or bad refuse by name (no definition
 //! environment rides on these queries). The invariant
