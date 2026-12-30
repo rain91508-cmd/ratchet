@@ -379,6 +379,43 @@ fn env_latency_and_parse() {
             dt, _ = run(["cargo", "test", "-q"], env_out, env)
             print(f"verify env-latency: objects+cargo test ok ({dt:.3f}s)")
 
+            # Struct-update fixture: `Entry { head, ..BASE }`
+            # unlisted fields must come from BASE (const and
+            # variable), not temp-slot residue (Nova LSQ
+            # CoreSqEntry { ..CORE_SQ_EMPTY } tail leak).
+            struct_rest_out = tmp / "struct-rest"
+            struct_rest_fixture = (
+                root / "frontend/ratchet-frontend/fixtures/struct_rest.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(struct_rest_fixture), str(struct_rest_out)],
+                root,
+                env,
+            )
+            if not (struct_rest_out / "model_method_Builder_build.o").is_file():
+                raise SystemExit(
+                    "verify FAIL: struct-rest object "
+                    "model_method_Builder_build.o missing "
+                    "(struct-update literal fell back to rustc body)"
+                )
+            (struct_rest_out / "tests").mkdir(exist_ok=True)
+            (struct_rest_out / "tests" / "struct_rest.rs").write_text(
+                """
+use retire_m0::{Builder, Config};
+#[test]
+fn struct_update_rest_fields() {
+    assert_eq!(Builder::build(7), 0x20ab60);
+    let c = Config::from_env();
+    assert_eq!(
+        (c.ic_latency, c.pl2_latency, c.max_cycles, c.seed),
+        (7, 20, 1000000, 42)
+    );
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q"], struct_rest_out, env)
+            print(f"verify struct-rest: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over

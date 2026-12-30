@@ -9061,6 +9061,20 @@ fn lower_struct_lit(
         .ok_or_else(|| format!("unknown struct {name}"))?
         .clone();
     let addr = alloc_local(builder, state, &ty, shared.model)?;
+    // Struct-update syntax (`S { a: 1, ..BASE }`): unlisted
+    // fields take BASE's values. Copy the whole base first;
+    // listed fields overwrite below. Without this the
+    // unlisted fields keep whatever the temp slot held
+    // (Nova LSQ adapter `CoreSqEntry { ..CORE_SQ_EMPTY }`
+    // inherited a neighbouring CoreLqEntry temp's tail,
+    // including a spurious v2_std_pending).
+    if let Some(rest) = &s.rest {
+        let base = lower_expr(builder, module, shared, state, rest, Some(&ty))?;
+        let base = coerce_val_state(builder, module, shared, state, &base, &ty)?;
+        let src = val_ptr(builder, module, shared, state, &base)?;
+        let len = size_of_ty(builder, shared, state, &ty)?;
+        emit_copy(builder, state, addr, src, len)?;
+    }
     for fv in &s.fields {
         let fname = match &fv.member {
             syn::Member::Named(id) => id.to_string(),
@@ -12198,6 +12212,53 @@ fn lower_call(
     }
     if let Some(v) = lower_probe_ctor(builder, module, shared, state, c, expected) {
         return v;
+    }
+    // `Default::default()` with an expected type: a struct
+    // expected type resolves to its `Type::default()` plain
+    // method (Nova `CacheHierConfig { ..Default::default() }`
+    // struct-update base); zero-default types zero-fill.
+    if let syn::Expr::Path(p) = &*c.func {
+        let segs = &p.path.segments;
+        if c.args.is_empty()
+            && segs.len() == 2
+            && segs[0].ident == "Default"
+            && segs[1].ident == "default"
+        {
+            if let Some(exp) = expected {
+                match exp {
+                    Ty::Struct(name) | Ty::StructInst(name, _, _) => {
+                        let mut call = c.clone();
+                        let mut path = syn::Path {
+                            leading_colon: None,
+                            segments: syn::punctuated::Punctuated::new(),
+                        };
+                        for seg in name.split("::") {
+                            path.segments.push(syn::PathSegment {
+                                ident: syn::Ident::new(seg, proc_macro2::Span::call_site()),
+                                arguments: syn::PathArguments::None,
+                            });
+                        }
+                        path.segments.push(syn::PathSegment {
+                            ident: syn::Ident::new("default", proc_macro2::Span::call_site()),
+                            arguments: syn::PathArguments::None,
+                        });
+                        call.func = Box::new(syn::Expr::Path(syn::ExprPath {
+                            attrs: Vec::new(),
+                            qself: None,
+                            path,
+                        }));
+                        return lower_call(builder, module, shared, state, &call, expected);
+                    }
+                    _ if ty_default_is_zero(exp) => {
+                        let addr = alloc_local(builder, state, exp, shared.model)?;
+                        let len = size_of_ty(builder, shared, state, exp)?;
+                        emit_zero(builder, state, addr, len)?;
+                        return load_from_addr(builder, exp, addr);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 2 && p.path.segments[0].ident == "Bits" {
