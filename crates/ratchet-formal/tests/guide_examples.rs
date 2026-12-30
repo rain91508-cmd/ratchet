@@ -545,6 +545,100 @@ fn guide_data_induction_example() {
 }
 
 #[test]
+fn guide_data_induction_nested_example() {
+    // docs/FORMAL_GUIDE.md "Datatype induction (SMT)",
+    // nested recursion: Rose = Leaf | Node(ListRose) with
+    // only a Rose motive; the ListRose lifted motive is
+    // synthesized and joins the induction.
+    if !solver_gate("guide_data_induction_nested_example") {
+        return;
+    }
+    use ratchet_formal::data_induction::{prove_by_induction, InductionMotive};
+    use ratchet_formal::smt::DataTypeDef;
+    use ratchet_formal::spec::SpecPredicate;
+    use ratchet_formal::{Expr, Sort};
+    let rose = DataTypeDef::new(
+        "GRose",
+        vec![
+            ("GRose_Leaf".into(), Vec::new()),
+            (
+                "GRose_Node".into(),
+                vec![("GRose_Node_0".into(), Sort::Data("GList"))],
+            ),
+        ],
+    )
+    .unwrap();
+    let list = DataTypeDef::new(
+        "GList",
+        vec![
+            ("GList_Nil".into(), Vec::new()),
+            (
+                "GList_Cons".into(),
+                vec![
+                    ("GList_Cons_0".into(), Sort::Data("GRose")),
+                    ("GList_Cons_1".into(), Sort::Data("GList")),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let dts = vec![rose.clone(), list.clone()];
+    let r = Expr::var("r", rose.sort());
+    let xs = Expr::var("xs", list.sort());
+    let ph = |name: &'static str, var: &str, sort: Sort| {
+        SpecPredicate::new_recursive(name, vec![(var.into(), sort, false)], Expr::int(0))
+            .unwrap()
+            .with_datatypes(dts.clone())
+    };
+    let nr_ph = ph("gnodes_rose", "r", rose.sort());
+    let nl_ph = ph("gnodes_list", "xs", list.sort());
+    let nr = SpecPredicate::new_recursive(
+        "gnodes_rose",
+        vec![("r".into(), rose.sort(), false)],
+        Expr::ite(
+            rose.is_ctor("GRose_Leaf", r.clone()).unwrap(),
+            Expr::int(1),
+            Expr::add(
+                Expr::int(1),
+                nl_ph
+                    .self_call(vec![rose.select("GRose_Node", 0, r.clone()).unwrap()])
+                    .unwrap(),
+            ),
+        ),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let nl = SpecPredicate::new_recursive(
+        "gnodes_list",
+        vec![("xs".into(), list.sort(), false)],
+        Expr::ite(
+            list.is_ctor("GList_Nil", xs.clone()).unwrap(),
+            Expr::int(0),
+            Expr::add(
+                nr_ph
+                    .self_call(vec![list.select("GList_Cons", 0, xs.clone()).unwrap()])
+                    .unwrap(),
+                nl_ph
+                    .self_call(vec![list.select("GList_Cons", 1, xs.clone()).unwrap()])
+                    .unwrap(),
+            ),
+        ),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let group = vec![nr.clone(), nl.clone()];
+    let defs = SpecPredicate::fun_defs_group(&group).unwrap();
+    let motive = InductionMotive::new(
+        "r",
+        "GRose",
+        Expr::sle(Expr::int(1), nr.group_call(&group, vec![r]).unwrap()),
+    );
+    let report = prove_by_induction(&dts, &defs, motive).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert_eq!(report.nested, vec!["GList"]);
+}
+
+#[test]
 fn guide_reg_equiv_example() {
     // docs/FORMAL_GUIDE.md "Register-mapped two-design
     // equivalence (SV<->SV)".

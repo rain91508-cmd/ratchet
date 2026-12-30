@@ -32,16 +32,38 @@
 //! Mutual datatypes take one motive per sort
 //! ([`prove_by_mutual_induction`]); a field whose sort
 //! carries a motive contributes that motive at the field
-//! as its induction hypothesis. A field of a datatype sort
-//! with no motive contributes no hypothesis -- the
-//! obligation is still sound, just stronger; supply a
-//! motive for that sort (mutual form) when the step needs
-//! it. Nested recursion through another datatype
-//! (`Rose = Node(List<Rose>)`) gets no hypothesis for the
-//! elements inside the container field: the motive for
-//! `List` would speak about the whole list, not about
-//! `Rose` elements. That boundary is named, not papered
-//! over; strengthen the motive or use the Lean route.
+//! as its induction hypothesis.
+//!
+//! Nested recursion through another datatype
+//! (`Rose = Node(List<Rose>)`, here the monomorphic
+//! `ListRose = Nil | Cons(Rose, ListRose)`) is handled by
+//! synthesizing a lifted motive for every container sort
+//! that is reachable from a motive sort and can reach one
+//! back through constructor fields. The lifted motive
+//! `Q_D(x)` for a container sort `D` is a recursive
+//! definition: in each constructor case it conjoins the
+//! motive (or lifted motive) of every field, and, for
+//! every embedding context that places `x` inside a
+//! motive-sort value (a simple path of constructor fields
+//! from `D` up to a motive sort, other fields universally
+//! quantified), the motive at that embedded value. For
+//! `ListRose` that is `Q(Nil) = P(Node(Nil))` and
+//! `Q(Cons(r, xs)) = P(r) /\ Q(xs) /\ P(Node(Cons(r, xs)))`:
+//! every element satisfies `P`, and so does the rose
+//! built from the whole list. The synthesized motives
+//! join the mutual induction, so the `Node` case assumes
+//! `Q(xs)` and the `Cons` case proves `Q(Cons(r, xs))`
+//! from `P(r)` and `Q(xs)` -- each obligation still
+//! unfolds definitions one constructor step. The report
+//! names the synthesized sorts (`nested`); the recursive
+//! definitions ride on the discharge query and are also
+//! available from [`nested_induction_definitions`] for
+//! callers discharging [`induction_obligations`]
+//! themselves. A container sort with a user motive uses
+//! that motive instead (supply one when the lifted form
+//! is not the summary the step needs); an uninhabited
+//! container sort, a motive-parameter sort conflict, and
+//! an embedding-context explosion refuse by name.
 //!
 //! Parameters other than the induction variable are fixed
 //! across the step (the hypothesis is the motive at the
@@ -145,6 +167,10 @@ pub struct InductionReport {
     pub legs: Vec<InductionLeg>,
     /// Named assumptions the proof is modulo.
     pub assumptions: Vec<String>,
+    /// Container datatype sorts whose lifted motive was
+    /// synthesized for nested recursion (empty when every
+    /// recursive field already carried a user motive).
+    pub nested: Vec<&'static str>,
     pub solver: String,
 }
 
@@ -159,14 +185,49 @@ impl InductionReport {
             .map(|l| format!("{}:{}", l.name, l.status))
             .collect::<Vec<_>>()
             .join(", ");
+        let nested = if self.nested.is_empty() {
+            String::new()
+        } else {
+            format!(" nested-lifted [{}]", self.nested.join(", "))
+        };
         format!(
-            "datatype induction {:?} [{}] modulo assumptions [{}] ({})",
+            "datatype induction {:?} [{}] modulo assumptions [{}]{} ({})",
             self.verdict,
             legs,
             self.assumptions.join("; "),
+            nested,
             self.solver
         )
     }
+}
+
+/// Inhabited datatype sorts (least fixed point): a datatype
+/// with no base constructor (`Loop(Loop)`) has no values to
+/// induct over.
+fn inhabited_sorts(datatypes: &[DataTypeDef]) -> Vec<&'static str> {
+    let mut inhabited: Vec<&'static str> = Vec::new();
+    loop {
+        let mut grew = false;
+        for dt in datatypes {
+            if inhabited.contains(&dt.name) {
+                continue;
+            }
+            let ok = dt.ctors.iter().any(|(_, fields)| {
+                fields.iter().all(|(_, s)| match s {
+                    Sort::Data(f) => inhabited.contains(f),
+                    _ => true,
+                })
+            });
+            if ok {
+                inhabited.push(dt.name);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    inhabited
 }
 
 fn validate(
@@ -203,32 +264,7 @@ fn validate(
             }
         }
     }
-    // Inhabitedness (least fixed point): a datatype with no
-    // base constructor (`Loop(Loop)`) has no values to
-    // induct over; refuse by name instead of letting the
-    // step obligation vacuously "prove" the motive.
-    let mut inhabited: Vec<&str> = Vec::new();
-    loop {
-        let mut grew = false;
-        for dt in datatypes {
-            if inhabited.contains(&dt.name) {
-                continue;
-            }
-            let ok = dt.ctors.iter().any(|(_, fields)| {
-                fields.iter().all(|(_, s)| match s {
-                    Sort::Data(f) => inhabited.contains(f),
-                    _ => true,
-                })
-            });
-            if ok {
-                inhabited.push(dt.name);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    let inhabited = inhabited_sorts(datatypes);
     let mut motive_sorts: Vec<&str> = Vec::new();
     for m in motives {
         let dt = datatypes
@@ -307,16 +343,408 @@ fn validate(
     Ok(())
 }
 
+/// One embedding-context step: constructor `ctor` of sort
+/// `dt` has the current sort at field `field`.
+#[derive(Clone)]
+struct ContextStep {
+    dt: &'static str,
+    ctor: String,
+    field: usize,
+}
+
+/// The full induction plan: user motives plus synthesized
+/// lifted motives for nested container sorts, and the
+/// recursive definitions those lifted motives apply.
+struct InductionPlan {
+    motives: Vec<InductionMotive>,
+    defs: Vec<FunDef>,
+    nested: Vec<&'static str>,
+    /// Motive parameters riding on every lifted definition
+    /// (before the container value parameter).
+    parameters: Vec<(String, Sort)>,
+    info: Vec<NestedInfo>,
+}
+
+/// Per-container-sort synthesis record, for discharge:
+/// the lifted definition's constructor branches (goal
+/// unfolding) and embedding contexts (context lemmas).
+struct NestedInfo {
+    def_name: String,
+    /// Definition parameters: motive parameters, then the
+    /// container value.
+    params: Vec<(String, Sort)>,
+    /// (constructor, branch body over `params`).
+    branches: Vec<(String, Expr)>,
+    contexts: Vec<Vec<ContextStep>>,
+}
+
+/// Embedding contexts for a nested container sort: every
+/// simple path of constructor fields from `start` up to a
+/// motive sort (intermediate sorts are nested containers).
+/// Each path, read in order, embeds a `start` value into a
+/// motive-sort value; the other fields of each constructor
+/// on the path become universally quantified in the lifted
+/// motive. Capped: a context explosion refuses by name
+/// rather than silently dropping the nested hypotheses.
+fn embedding_contexts(
+    datatypes: &[DataTypeDef],
+    motive_sorts: &[&'static str],
+    nested: &[&'static str],
+    start: &'static str,
+) -> Result<Vec<Vec<ContextStep>>, String> {
+    const CAP: usize = 64;
+    fn dfs(
+        datatypes: &[DataTypeDef],
+        motive_sorts: &[&'static str],
+        nested: &[&'static str],
+        cur: &'static str,
+        visited: &mut Vec<&'static str>,
+        path: &mut Vec<ContextStep>,
+        out: &mut Vec<Vec<ContextStep>>,
+    ) -> Result<(), String> {
+        for dt in datatypes {
+            for (ctor, fields) in &dt.ctors {
+                for (i, (_, sort)) in fields.iter().enumerate() {
+                    if *sort != Sort::Data(cur) {
+                        continue;
+                    }
+                    path.push(ContextStep {
+                        dt: dt.name,
+                        ctor: ctor.clone(),
+                        field: i,
+                    });
+                    if motive_sorts.contains(&dt.name) {
+                        out.push(
+                            path.iter()
+                                .map(|st| ContextStep {
+                                    dt: st.dt,
+                                    ctor: st.ctor.clone(),
+                                    field: st.field,
+                                })
+                                .collect(),
+                        );
+                        if out.len() > CAP {
+                            return Err(format!(
+                                "datatype induction: nested container sort has more than {CAP} embedding contexts into motive sorts (named refusal; supply a motive for the container sort instead)"
+                            ));
+                        }
+                    } else if nested.contains(&dt.name) && !visited.contains(&dt.name) {
+                        visited.push(dt.name);
+                        dfs(datatypes, motive_sorts, nested, dt.name, visited, path, out)?;
+                        visited.pop();
+                    }
+                    path.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut visited = vec![start];
+    let mut path = Vec::new();
+    dfs(
+        datatypes,
+        motive_sorts,
+        nested,
+        start,
+        &mut visited,
+        &mut path,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Build the induction plan, synthesizing lifted motives
+/// for nested container sorts: datatype sorts without a
+/// user motive that are reachable from a motive sort
+/// through constructor fields and can reach a motive sort
+/// back (they contain motive-sort elements, as `ListRose`
+/// contains `Rose`). An uninhabited container sort is
+/// skipped (its constructor cases are vacuous; it
+/// contributes no hypothesis, as before nested synthesis).
+fn induction_plan(
+    datatypes: &[DataTypeDef],
+    motives: &[InductionMotive],
+    assumptions: &[(String, Expr)],
+) -> Result<InductionPlan, String> {
+    validate(datatypes, motives, assumptions)?;
+    let motive_sorts: Vec<&'static str> = motives.iter().map(|m| m.datatype).collect();
+    // Sorts reachable from a motive sort through fields
+    // (subterm sorts), and sorts that can reach a motive
+    // sort through fields (they contain motive elements).
+    let mut reachable: Vec<&'static str> = motive_sorts.clone();
+    loop {
+        let mut grew = false;
+        for dt in datatypes {
+            if !reachable.contains(&dt.name) {
+                continue;
+            }
+            for (_, fields) in &dt.ctors {
+                for (_, sort) in fields {
+                    if let Sort::Data(f) = sort {
+                        if !reachable.contains(f) {
+                            reachable.push(f);
+                            grew = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut can_reach: Vec<&'static str> = motive_sorts.clone();
+    loop {
+        let mut grew = false;
+        for dt in datatypes {
+            if can_reach.contains(&dt.name) {
+                continue;
+            }
+            let ok = dt.ctors.iter().any(|(_, fields)| {
+                fields.iter().any(|(_, s)| match s {
+                    Sort::Data(f) => can_reach.contains(f),
+                    _ => false,
+                })
+            });
+            if ok {
+                can_reach.push(dt.name);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let inhabited = inhabited_sorts(datatypes);
+    let nested: Vec<&'static str> = datatypes
+        .iter()
+        .map(|d| d.name)
+        .filter(|name| {
+            !motive_sorts.contains(name)
+                && reachable.contains(name)
+                && can_reach.contains(name)
+                && inhabited.contains(name)
+        })
+        .collect();
+    if nested.is_empty() {
+        return Ok(InductionPlan {
+            motives: motives.to_vec(),
+            defs: Vec::new(),
+            nested,
+            parameters: Vec::new(),
+            info: Vec::new(),
+        });
+    }
+    // Motive parameters (free variables other than each
+    // motive's induction variable) ride as parameters of
+    // every lifted definition, so the lifted motive speaks
+    // about elements at the same parameter values.
+    let mut parameters: BTreeMap<String, Sort> = BTreeMap::new();
+    for m in motives {
+        let mut free = BTreeMap::new();
+        m.motive.free_vars(&mut free);
+        for (name, sort) in free {
+            if name == m.var {
+                continue;
+            }
+            match parameters.get(&name) {
+                Some(s) if *s != sort => {
+                    return Err(format!(
+                        "datatype induction: motive parameter `{name}` has conflicting sorts {s:?} and {sort:?} across motives; nested lifted motives cannot share it (named refusal)"
+                    ));
+                }
+                _ => {
+                    parameters.insert(name, sort);
+                }
+            }
+        }
+    }
+    // Deterministic definition names: a hash of the datatype
+    // group and motives, so different theorems never share
+    // a lifted definition name in one query.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |text: &str| {
+        for b in text.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&format!("{datatypes:?}"));
+    for m in motives {
+        mix(&format!("{}|{}|{:?}", m.var, m.datatype, m.motive));
+    }
+    let def_name = |sort: &'static str| format!("__ind_all_{sort}__{hash:016x}");
+    let param_vars: Vec<Expr> = parameters
+        .iter()
+        .map(|(name, sort)| Expr::var(name.clone(), *sort))
+        .collect();
+    let mut reserved: Vec<String> = parameters.keys().cloned().collect();
+    reserved.extend(motives.iter().map(|m| m.var.clone()));
+    let fresh = |base: String, reserved: &mut Vec<String>| -> String {
+        let mut cand = base.clone();
+        let mut k = 0usize;
+        while reserved.contains(&cand) {
+            k += 1;
+            cand = format!("{base}_{k}");
+        }
+        reserved.push(cand.clone());
+        cand
+    };
+    let mut defs: Vec<FunDef> = Vec::new();
+    let mut synthesized: Vec<InductionMotive> = Vec::new();
+    let mut info: Vec<NestedInfo> = Vec::new();
+    for sort in &nested {
+        let dt = datatypes.iter().find(|d| d.name == *sort).unwrap();
+        let contexts = embedding_contexts(datatypes, &motive_sorts, &nested, sort)?;
+        let mut local_reserved = reserved.clone();
+        let x = fresh("__ind_nested_x".to_string(), &mut local_reserved);
+        let x_expr = Expr::var(x.clone(), dt.sort());
+        let mut branches: Vec<Expr> = Vec::new();
+        for (ctor, fields) in &dt.ctors {
+            let mut conjuncts: Vec<Expr> = Vec::new();
+            for (i, (_, field_sort)) in fields.iter().enumerate() {
+                if let Sort::Data(f) = field_sort {
+                    let term = dt.select(ctor, i, x_expr.clone())?;
+                    if let Some(fm) = motives.iter().find(|m| m.datatype == *f) {
+                        conjuncts.push(
+                            fm.motive
+                                .subst(&[(fm.var.clone(), term)].into_iter().collect()),
+                        );
+                    } else if nested.contains(f) {
+                        let mut args = param_vars.clone();
+                        args.push(term);
+                        conjuncts.push(Expr::App(def_name(f), args, Sort::Bool));
+                    }
+                }
+            }
+            for (ci, context) in contexts.iter().enumerate() {
+                // Embed `x` along the context path; other
+                // constructor fields are universally
+                // quantified binders.
+                let mut hole = x_expr.clone();
+                let mut binders: Vec<(String, Sort)> = Vec::new();
+                for (si, step) in context.iter().enumerate() {
+                    let sdt = datatypes.iter().find(|d| d.name == step.dt).unwrap();
+                    let sfields = &sdt.ctors.iter().find(|(c, _)| c == &step.ctor).unwrap().1;
+                    let mut args: Vec<Expr> = Vec::new();
+                    for (j, (_, fsort)) in sfields.iter().enumerate() {
+                        if j == step.field {
+                            args.push(hole.clone());
+                        } else {
+                            let name =
+                                fresh(format!("__ind_ctx_{ci}_{si}_{j}"), &mut local_reserved);
+                            binders.push((name.clone(), *fsort));
+                            args.push(Expr::var(name, *fsort));
+                        }
+                    }
+                    hole = sdt.construct(&step.ctor, args)?;
+                }
+                let top = context.last().unwrap().dt;
+                let tm = motives.iter().find(|m| m.datatype == top).unwrap();
+                let conjunct = tm
+                    .motive
+                    .subst(&[(tm.var.clone(), hole)].into_iter().collect());
+                conjuncts.push(if binders.is_empty() {
+                    conjunct
+                } else {
+                    Expr::forall(binders, conjunct)
+                });
+            }
+            branches.push(Expr::and(conjuncts));
+        }
+        let branches_by_ctor: Vec<(String, Expr)> = dt
+            .ctors
+            .iter()
+            .map(|(ctor, _)| ctor.clone())
+            .zip(branches.iter().cloned())
+            .collect();
+        // Constructor case split, last branch as the else
+        // (datatype values are one of the constructors).
+        let mut body = branches.pop().unwrap();
+        for ((ctor, _), branch) in dt.ctors.iter().zip(branches).rev() {
+            body = Expr::ite(dt.is_ctor(ctor, x_expr.clone())?, branch, body);
+        }
+        let mut params: Vec<(String, Sort)> =
+            parameters.iter().map(|(n, s)| (n.clone(), *s)).collect();
+        params.push((x, dt.sort()));
+        // Recursive only when the body applies a lifted
+        // definition (self or mutual container); an acyclic
+        // lifted definition emits as a plain define-fun.
+        let mut apps = Vec::new();
+        body.app_names(&mut apps);
+        let recursive = apps
+            .iter()
+            .any(|name| nested.iter().any(|s| def_name(s) == *name));
+        info.push(NestedInfo {
+            def_name: def_name(sort),
+            params: params.clone(),
+            branches: branches_by_ctor,
+            contexts,
+        });
+        defs.push(FunDef {
+            name: def_name(sort),
+            params,
+            body,
+            recursive,
+            datatypes: datatypes.to_vec(),
+        });
+        let var = fresh(format!("__ind_nested_{sort}"), &mut reserved.clone());
+        let mut args = param_vars.clone();
+        args.push(Expr::var(var.clone(), dt.sort()));
+        synthesized.push(InductionMotive::new(
+            var,
+            sort,
+            Expr::App(def_name(sort), args, Sort::Bool),
+        ));
+    }
+    let mut all_motives = motives.to_vec();
+    all_motives.extend(synthesized);
+    Ok(InductionPlan {
+        motives: all_motives,
+        defs,
+        nested,
+        parameters: parameters.into_iter().collect(),
+        info,
+    })
+}
+
+/// The recursive lifted-motive definitions synthesized for
+/// nested container sorts (empty when no container sort
+/// needs one). The `prove_*` entry points add these to the
+/// discharge query themselves; callers discharging
+/// [`induction_obligations`] manually must add them to
+/// their query (the obligations apply them).
+pub fn nested_induction_definitions(
+    datatypes: &[DataTypeDef],
+    motives: &[InductionMotive],
+    assumptions: &[(String, Expr)],
+) -> Result<Vec<FunDef>, String> {
+    Ok(induction_plan(datatypes, motives, assumptions)?.defs)
+}
+
 /// Generate the structural-induction obligations for the
-/// motives over the datatype group. Pure: no discharge.
-/// Field variables are fresh against every free variable
-/// of the motives and assumptions.
+/// motives over the datatype group, including the cases
+/// of any synthesized nested lifted motives. Pure: no
+/// discharge. Field variables are fresh against every
+/// free variable of the motives and assumptions. The
+/// obligations apply the lifted definitions from
+/// [`nested_induction_definitions`]; a manual discharge
+/// must add those to its query.
 pub fn induction_obligations(
     datatypes: &[DataTypeDef],
     motives: &[InductionMotive],
     assumptions: &[(String, Expr)],
 ) -> Result<Vec<InductionObligation>, String> {
-    validate(datatypes, motives, assumptions)?;
+    let plan = induction_plan(datatypes, motives, assumptions)?;
+    obligations_for(datatypes, &plan.motives, assumptions)
+}
+
+fn obligations_for(
+    datatypes: &[DataTypeDef],
+    motives: &[InductionMotive],
+    assumptions: &[(String, Expr)],
+) -> Result<Vec<InductionObligation>, String> {
     let mut taken: Vec<String> = Vec::new();
     for m in motives {
         let mut free = BTreeMap::new();
@@ -384,12 +812,35 @@ fn discharge(
     motives: &[InductionMotive],
     assumptions: &[(String, Expr)],
 ) -> Result<InductionReport, String> {
-    let obligations = induction_obligations(datatypes, motives, assumptions)?;
+    let plan = induction_plan(datatypes, motives, assumptions)?;
+    // A caller definition or application carrying a lifted
+    // definition's name would silently change what the
+    // synthesized motive means; refuse by name.
+    for lifted in &plan.defs {
+        let mut caller_apps: Vec<String> = Vec::new();
+        for m in motives {
+            m.motive.app_names(&mut caller_apps);
+        }
+        for (_, a) in assumptions {
+            a.app_names(&mut caller_apps);
+        }
+        for d in defs {
+            d.body.app_names(&mut caller_apps);
+        }
+        if defs.iter().any(|d| d.name == lifted.name) || caller_apps.contains(&lifted.name) {
+            return Err(format!(
+                "datatype induction: nested lifted definition `{}` collides with a caller definition or application (named refusal; the prove_* entry points add the lifted definitions themselves)",
+                lifted.name
+            ));
+        }
+    }
+    let obligations = obligations_for(datatypes, &plan.motives, assumptions)?;
     let assumption_names: Vec<String> = assumptions.iter().map(|(n, _)| n.clone()).collect();
     let base_query = |extra: &[Expr]| -> Query {
         let mut q = Query::new();
         q.define_datatypes(datatypes);
         q.define_all(defs);
+        q.define_all(&plan.defs);
         for (_, a) in assumptions {
             q.assert(a.clone());
         }
@@ -409,6 +860,7 @@ fn discharge(
                     verdict: InductionVerdict::VacuousAssumptions,
                     legs: Vec::new(),
                     assumptions: assumption_names,
+                    nested: plan.nested.clone(),
                     solver: cfg.describe(),
                 })
             }
@@ -419,6 +871,7 @@ fn discharge(
                     ),
                     legs: Vec::new(),
                     assumptions: assumption_names,
+                    nested: plan.nested.clone(),
                     solver: cfg.describe(),
                 })
             }
@@ -463,6 +916,59 @@ fn discharge(
                 map.insert(name.clone(), Expr::var(cand, *sort));
             }
             goal = body.subst(&map);
+        }
+        // Unfold a lifted-motive goal at a constructor
+        // value one step (the branch body), and skolemize
+        // universally quantified embedding-context
+        // conjuncts: `A /\ forall label, B(label)` is
+        // discharged as `A /\ B(fresh)`, the same UNSAT
+        // question, without asking the solver to instantiate
+        // the context quantifier inside a recursive
+        // definition (measured: the Rose Cons case is
+        // Unknown on one engine without this).
+        if let Expr::App(name, args, _) = &goal {
+            if let Some(info) = plan.info.iter().find(|i| i.def_name == *name) {
+                if let Some(Expr::DataApp(ctor, _, _)) = args.last() {
+                    if let Some((_, branch)) = info.branches.iter().find(|(c, _)| c == ctor) {
+                        let map: BTreeMap<String, Expr> = info
+                            .params
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .zip(args.iter().cloned())
+                            .collect();
+                        goal = branch.subst(&map);
+                    }
+                }
+            }
+        }
+        {
+            let skolemize = |e: Expr, taken: &mut Vec<String>| -> Expr {
+                if let Expr::Forall(binders, body) = e {
+                    let mut map: BTreeMap<String, Expr> = BTreeMap::new();
+                    for (name, sort) in &binders {
+                        let mut cand = format!("__ind_ctx_goal_{name}");
+                        let mut k = 0usize;
+                        while taken.contains(&cand) {
+                            k += 1;
+                            cand = format!("__ind_ctx_goal_{name}_{k}");
+                        }
+                        taken.push(cand.clone());
+                        map.insert(name.clone(), Expr::var(cand, *sort));
+                    }
+                    body.subst(&map)
+                } else {
+                    e
+                }
+            };
+            goal = match goal {
+                Expr::And(conjuncts) => Expr::and(
+                    conjuncts
+                        .into_iter()
+                        .map(|c| skolemize(c, &mut taken))
+                        .collect(),
+                ),
+                other => skolemize(other, &mut taken),
+            };
         }
         // Instantiate quantified hypotheses at the terms
         // the goal mentions (skolem variables, fields,
@@ -537,6 +1043,109 @@ fn discharge(
             }
             extra.extend(instances);
         }
+        // Context lemmas for lifted-motive hypotheses:
+        // `Q_D(t)` definitionally implies the motive at
+        // every embedding of `t` into a motive-sort value
+        // (each constructor branch of the lifted definition
+        // carries that conjunct, universally quantified
+        // over the other embedding fields). Assert the
+        // instances at the goal's terms so the solver does
+        // not have to case-split `t` and instantiate the
+        // context quantifier itself. Instances are logical
+        // consequences of the definition, so this only
+        // strengthens the solver's view.
+        if !plan.info.is_empty() {
+            let mut candidates: Vec<(String, Sort)> = Vec::new();
+            let mut free = BTreeMap::new();
+            goal.free_vars(&mut free);
+            candidates.extend(free.into_iter());
+            for f in &ob.fields {
+                if !candidates.contains(f) {
+                    candidates.push(f.clone());
+                }
+            }
+            for hyp in &ob.hypotheses {
+                let Expr::App(name, args, _) = hyp else {
+                    continue;
+                };
+                let Some(info) = plan.info.iter().find(|i| i.def_name == *name) else {
+                    continue;
+                };
+                let Some(term) = args.last() else {
+                    continue;
+                };
+                for context in &info.contexts {
+                    // Other-field sorts along the embedding
+                    // path, in order.
+                    let mut other_sorts: Vec<Sort> = Vec::new();
+                    for step in context {
+                        let sdt = datatypes.iter().find(|d| d.name == step.dt).unwrap();
+                        let sfields = &sdt.ctors.iter().find(|(c, _)| c == &step.ctor).unwrap().1;
+                        for (j, (_, fsort)) in sfields.iter().enumerate() {
+                            if j != step.field {
+                                other_sorts.push(*fsort);
+                            }
+                        }
+                    }
+                    let mut combos: Vec<Vec<Expr>> = vec![Vec::new()];
+                    for sort in &other_sorts {
+                        let terms: Vec<Expr> = candidates
+                            .iter()
+                            .filter(|(_, s)| s == sort)
+                            .map(|(n, s)| Expr::var(n.clone(), *s))
+                            .collect();
+                        if terms.is_empty() {
+                            combos.clear();
+                            break;
+                        }
+                        let mut next = Vec::new();
+                        for base in &combos {
+                            for t in &terms {
+                                let mut combo = base.clone();
+                                combo.push(t.clone());
+                                next.push(combo);
+                                if next.len() >= 64 {
+                                    break;
+                                }
+                            }
+                            if next.len() >= 64 {
+                                break;
+                            }
+                        }
+                        combos = next;
+                    }
+                    let top = context.last().unwrap().dt;
+                    let tm = motives.iter().find(|m| m.datatype == top).unwrap();
+                    for combo in combos {
+                        let mut hole = term.clone();
+                        let mut combo_iter = combo.into_iter();
+                        for step in context {
+                            let sdt = datatypes.iter().find(|d| d.name == step.dt).unwrap();
+                            let sfields =
+                                &sdt.ctors.iter().find(|(c, _)| c == &step.ctor).unwrap().1;
+                            let mut cargs: Vec<Expr> = Vec::new();
+                            for j in 0..sfields.len() {
+                                if j == step.field {
+                                    cargs.push(hole.clone());
+                                } else {
+                                    cargs.push(combo_iter.next().unwrap());
+                                }
+                            }
+                            hole = sdt.construct(&step.ctor, cargs)?;
+                        }
+                        let mut map: BTreeMap<String, Expr> = BTreeMap::new();
+                        for ((pname, _), arg) in plan.parameters.iter().zip(args.iter()) {
+                            map.insert(pname.clone(), arg.clone());
+                        }
+                        map.insert(tm.var.clone(), hole);
+                        let instance = tm.motive.subst(&map);
+                        if instance != Expr::Bool(true) {
+                            extra.push(Expr::implies(hyp.clone(), instance));
+                        }
+                    }
+                }
+            }
+        }
         extra.push(goal.not());
         let legs = cfg.check(&base_query(&extra))?;
         let (status, model) = match SolverConfig::agreed_verdict(&legs) {
@@ -572,6 +1181,7 @@ fn discharge(
         verdict,
         legs: legs_out,
         assumptions: assumption_names,
+        nested: plan.nested.clone(),
         solver: cfg.describe(),
     })
 }

@@ -1865,12 +1865,33 @@ needs the hypothesis at other parameter values);
 of a mutual group. Named parameter assumptions are
 satisfiability-checked first (contradictory assumptions
 report vacuous, never proven); a refuted case names the
-constructor. Boundaries: structural induction only —
-nested recursion through another datatype
-(`Rose = Node(List<Rose>)`) gets no hypothesis for the
-elements inside the container field, and an uninhabited
-datatype (no base constructor) refuses by name; the
-Lean route remains for proof-term theorems.
+constructor. Nested recursion through another datatype
+(`Rose = Node(List<Rose>)`, monomorphic
+`ListRose = Nil | Cons(Rose, ListRose)`) synthesizes a
+lifted motive for each container sort reachable from a
+motive sort that contains motive-sort elements: a
+recursive definition conjoining, per constructor case,
+the motive of every element field and the motive at
+every embedding of the container value into a
+motive-sort value (other embedding fields universally
+quantified) — for `ListRose`, `Q(Nil) = P(Node(Nil))`
+and `Q(Cons(r, xs)) = P(r) && Q(xs) && P(Node(Cons(r,
+xs)))`. The lifted motives join the mutual induction
+(the report names them in `nested`), so the `Node` case
+assumes `Q(xs)` and the `Cons` case proves
+`Q(Cons(r, xs))` from `P(r)` and `Q(xs)`
+(compile-verified guide example).
+`nested_induction_definitions` exposes the lifted
+definitions for manual discharge of
+`induction_obligations`. Boundaries: a container sort
+with a user motive uses that motive instead (supply one
+when a summary property, not the lifted form, is what
+the step needs); a container sort containing no
+motive-sort elements and an uninhabited container sort
+contribute no lifted motive; an uninhabited motive
+datatype (no base constructor), a motive-parameter sort
+conflict, and an embedding-context explosion refuse by
+name; the Lean route remains for proof-term theorems.
 
 Dependent (refinement) types: `#[spec(invariant = "..")]`
 on a one-field tuple struct declares a type whose values

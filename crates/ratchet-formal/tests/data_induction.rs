@@ -6,6 +6,11 @@
 //!   (one-step unfolding only) -- proved here by cases.
 //! - Generalized motive (parameter quantifier inside the
 //!   motive) and mutual Tree/Forest induction.
+//! - Nested recursion (`Rose = Node(label, ListRose)`):
+//!   the lifted container motive is synthesized, a deeper
+//!   two-container chain, a mutated list spec refuting the
+//!   container step, definition-name collision refusal,
+//!   and an uninhabited container contributing nothing.
 //! - Differential: obligation shape (base no hypothesis,
 //!   step one hypothesis at the tail field) and concrete
 //!   append/length enumeration.
@@ -19,8 +24,9 @@
 
 use ratchet_formal::contract::{lower_contract_expr, ContractCensus};
 use ratchet_formal::data_induction::{
-    induction_obligations, prove_by_induction, prove_by_mutual_induction,
-    prove_forall_by_induction, prove_forall_by_induction_with, InductionMotive, InductionVerdict,
+    induction_obligations, nested_induction_definitions, prove_by_induction,
+    prove_by_mutual_induction, prove_forall_by_induction, prove_forall_by_induction_with,
+    InductionMotive, InductionVerdict,
 };
 use ratchet_formal::smt::DataTypeDef;
 use ratchet_formal::spec::{parse_specs, SpecPredicate, SpecRegistry};
@@ -364,4 +370,397 @@ fn induction_refusals_by_name() {
     let (theorem, defs, dts) = lower("forall(n, u32, n == n)", SRC);
     let err = prove_forall_by_induction(&dts, &defs, &theorem, "n").unwrap_err();
     assert!(err.contains("not a datatype"), "{err}");
+}
+
+/// Rose = Leaf | Node(label, ListRose);
+/// ListRose = Nil | Cons(Rose, ListRose), with mutually
+/// recursive node-count specs. `mutated` makes the list
+/// count decrement per element instead of adding the
+/// element count (the nested step must then refute).
+fn rose_fixture(
+    mutated: bool,
+) -> (
+    Vec<DataTypeDef>,
+    Vec<ratchet_formal::FunDef>,
+    InductionMotive,
+) {
+    let rose = DataTypeDef::new(
+        "NRose",
+        vec![
+            ("NRose_Leaf".into(), Vec::new()),
+            (
+                "NRose_Node".into(),
+                vec![
+                    ("NRose_Node_0".into(), Sort::Int),
+                    ("NRose_Node_1".into(), Sort::Data("NList")),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let list = DataTypeDef::new(
+        "NList",
+        vec![
+            ("NList_Nil".into(), Vec::new()),
+            (
+                "NList_Cons".into(),
+                vec![
+                    ("NList_Cons_0".into(), Sort::Data("NRose")),
+                    ("NList_Cons_1".into(), Sort::Data("NList")),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let dts = vec![rose.clone(), list.clone()];
+    let r = Expr::var("r", rose.sort());
+    let xs = Expr::var("xs", list.sort());
+    let nr_ph = SpecPredicate::new_recursive(
+        "nnodes_rose",
+        vec![("r".into(), rose.sort(), false)],
+        Expr::int(0),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let nl_ph = SpecPredicate::new_recursive(
+        "nnodes_list",
+        vec![("xs".into(), list.sort(), false)],
+        Expr::int(0),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let nr_body = Expr::ite(
+        rose.is_ctor("NRose_Leaf", r.clone()).unwrap(),
+        Expr::int(1),
+        Expr::add(
+            Expr::int(1),
+            nl_ph
+                .self_call(vec![rose.select("NRose_Node", 1, r.clone()).unwrap()])
+                .unwrap(),
+        ),
+    );
+    let cons_body = if mutated {
+        Expr::sub(
+            nl_ph
+                .self_call(vec![list.select("NList_Cons", 1, xs.clone()).unwrap()])
+                .unwrap(),
+            Expr::int(1),
+        )
+    } else {
+        Expr::add(
+            nr_ph
+                .self_call(vec![list.select("NList_Cons", 0, xs.clone()).unwrap()])
+                .unwrap(),
+            nl_ph
+                .self_call(vec![list.select("NList_Cons", 1, xs.clone()).unwrap()])
+                .unwrap(),
+        )
+    };
+    let nl_body = Expr::ite(
+        list.is_ctor("NList_Nil", xs.clone()).unwrap(),
+        Expr::int(0),
+        cons_body,
+    );
+    let nr = SpecPredicate::new_recursive(
+        "nnodes_rose",
+        vec![("r".into(), rose.sort(), false)],
+        nr_body,
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let nl = SpecPredicate::new_recursive(
+        "nnodes_list",
+        vec![("xs".into(), list.sort(), false)],
+        nl_body,
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let group = vec![nr.clone(), nl.clone()];
+    let defs = SpecPredicate::fun_defs_group(&group).unwrap();
+    let motive = InductionMotive::new(
+        "r",
+        "NRose",
+        Expr::sle(Expr::int(1), nr.group_call(&group, vec![r]).unwrap()),
+    );
+    (dts, defs, motive)
+}
+
+#[test]
+fn nested_rose_induction() {
+    if !solver_gate("nested_rose_induction") {
+        return;
+    }
+    let (dts, defs, motive) = rose_fixture(false);
+    // Obligation census: the container sort's cases join
+    // the induction; Node assumes the lifted motive at the
+    // child list, Cons assumes the element motive and the
+    // lifted motive at the tail.
+    let obs = induction_obligations(&dts, &[motive.clone()], &[]).unwrap();
+    let census: Vec<(&str, usize)> = obs
+        .iter()
+        .map(|o| (o.name.as_str(), o.hypotheses.len()))
+        .collect();
+    assert_eq!(
+        census,
+        vec![
+            ("NRose.NRose_Leaf", 0),
+            ("NRose.NRose_Node", 1),
+            ("NList.NList_Nil", 0),
+            ("NList.NList_Cons", 2),
+        ]
+    );
+    // One lifted definition, recursive, over the list sort.
+    let lifted = nested_induction_definitions(&dts, &[motive.clone()], &[]).unwrap();
+    assert_eq!(lifted.len(), 1);
+    assert!(
+        lifted[0].name.starts_with("__ind_all_NList__"),
+        "{}",
+        lifted[0].name
+    );
+    assert!(lifted[0].recursive);
+    assert_eq!(lifted[0].params.len(), 1);
+    assert_eq!(lifted[0].params[0].1, Sort::Data("NList"));
+
+    let report = prove_by_induction(&dts, &defs, motive).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert_eq!(report.nested, vec!["NList"]);
+    assert_eq!(report.legs.len(), 4);
+    assert!(report.legs.iter().all(|l| l.status == "Proven"));
+
+    // Differential: concrete roses to depth 3; every rose
+    // has at least one node, and the lifted motive's
+    // reading (every element satisfies the motive, and so
+    // does Node(label, xs) for sampled labels) holds for
+    // every generated child list.
+    #[derive(Clone)]
+    enum Rose {
+        Leaf,
+        Node(i64, Vec<Rose>),
+    }
+    fn nodes(r: &Rose) -> i64 {
+        match r {
+            Rose::Leaf => 1,
+            Rose::Node(label, xs) => {
+                let _ = label;
+                1 + xs.iter().map(nodes).sum::<i64>()
+            }
+        }
+    }
+    fn q_list(xs: &[Rose]) -> bool {
+        xs.iter().all(|r| nodes(r) >= 1)
+            && [-2, 0, 3]
+                .iter()
+                .all(|label| nodes(&Rose::Node(*label, xs.to_vec())) >= 1)
+    }
+    fn lists(trees: &[Rose], max_len: usize) -> Vec<Vec<Rose>> {
+        let mut out = vec![Vec::new()];
+        if max_len > 0 {
+            for rest in lists(trees, max_len - 1) {
+                for t in trees {
+                    let mut v = vec![t.clone()];
+                    v.extend(rest.iter().cloned());
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+    fn trees(depth: usize) -> Vec<Rose> {
+        let mut out = vec![Rose::Leaf];
+        if depth > 0 {
+            for xs in lists(&trees(depth - 1), 2) {
+                for label in [-1, 2] {
+                    out.push(Rose::Node(label, xs.clone()));
+                }
+            }
+        }
+        out
+    }
+    for r in trees(3) {
+        assert!(nodes(&r) >= 1);
+        if let Rose::Node(_, xs) = &r {
+            assert!(q_list(xs));
+        }
+    }
+    for xs in lists(&trees(2), 2) {
+        assert!(q_list(&xs));
+    }
+}
+
+#[test]
+fn nested_chain_mutation_and_refusals() {
+    if !solver_gate("nested_chain_mutation_and_refusals") {
+        return;
+    }
+    // Deeper chain: A = Mk(B), B = Mk(C),
+    // C = Nil | Cons(A, C). Two container sorts lift.
+    let a = DataTypeDef::new(
+        "NA",
+        vec![("NA_Mk".into(), vec![("NA_Mk_0".into(), Sort::Data("NB"))])],
+    )
+    .unwrap();
+    let b = DataTypeDef::new(
+        "NB",
+        vec![("NB_Mk".into(), vec![("NB_Mk_0".into(), Sort::Data("NC"))])],
+    )
+    .unwrap();
+    let c = DataTypeDef::new(
+        "NC",
+        vec![
+            ("NC_Nil".into(), Vec::new()),
+            (
+                "NC_Cons".into(),
+                vec![
+                    ("NC_Cons_0".into(), Sort::Data("NA")),
+                    ("NC_Cons_1".into(), Sort::Data("NC")),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let dts = vec![a.clone(), b.clone(), c.clone()];
+    let va = Expr::var("a", a.sort());
+    let vb = Expr::var("b", b.sort());
+    let vc = Expr::var("c", c.sort());
+    let ph = |name: &'static str, var: &str, sort: Sort| {
+        SpecPredicate::new_recursive(name, vec![(var.into(), sort, false)], Expr::int(0))
+            .unwrap()
+            .with_datatypes(dts.clone())
+    };
+    let sa_ph = ph("nsize_a", "a", a.sort());
+    let sb_ph = ph("nsize_b", "b", b.sort());
+    let sc_ph = ph("nsize_c", "c", c.sort());
+    let sa = SpecPredicate::new_recursive(
+        "nsize_a",
+        vec![("a".into(), a.sort(), false)],
+        Expr::add(
+            Expr::int(1),
+            sb_ph
+                .self_call(vec![a.select("NA_Mk", 0, va.clone()).unwrap()])
+                .unwrap(),
+        ),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let sb = SpecPredicate::new_recursive(
+        "nsize_b",
+        vec![("b".into(), b.sort(), false)],
+        sc_ph
+            .self_call(vec![b.select("NB_Mk", 0, vb.clone()).unwrap()])
+            .unwrap(),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let sc = SpecPredicate::new_recursive(
+        "nsize_c",
+        vec![("c".into(), c.sort(), false)],
+        Expr::ite(
+            c.is_ctor("NC_Nil", vc.clone()).unwrap(),
+            Expr::int(0),
+            Expr::add(
+                sa_ph
+                    .self_call(vec![c.select("NC_Cons", 0, vc.clone()).unwrap()])
+                    .unwrap(),
+                sc_ph
+                    .self_call(vec![c.select("NC_Cons", 1, vc.clone()).unwrap()])
+                    .unwrap(),
+            ),
+        ),
+    )
+    .unwrap()
+    .with_datatypes(dts.clone());
+    let group = vec![sa.clone(), sb.clone(), sc.clone()];
+    let defs = SpecPredicate::fun_defs_group(&group).unwrap();
+    let motive = InductionMotive::new(
+        "a",
+        "NA",
+        Expr::sle(Expr::int(1), sa.group_call(&group, vec![va]).unwrap()),
+    );
+    let obs = induction_obligations(&dts, &[motive.clone()], &[]).unwrap();
+    let census: Vec<(&str, usize)> = obs
+        .iter()
+        .map(|o| (o.name.as_str(), o.hypotheses.len()))
+        .collect();
+    assert_eq!(
+        census,
+        vec![
+            ("NA.NA_Mk", 1),
+            ("NB.NB_Mk", 1),
+            ("NC.NC_Nil", 0),
+            ("NC.NC_Cons", 2)
+        ]
+    );
+    let report = prove_by_induction(&dts, &defs, motive).unwrap();
+    assert!(report.proven(), "{}", report.summary());
+    assert_eq!(report.nested, vec!["NB", "NC"]);
+
+    // Mutation: the list count decrements per element; the
+    // container Cons step refutes (SAT leg present), the
+    // rose cases still discharge through the lifted motive.
+    let (dts, defs, motive) = rose_fixture(true);
+    let report = prove_by_induction(&dts, &defs, motive.clone()).unwrap();
+    assert!(!report.proven(), "{}", report.summary());
+    let cons = report
+        .legs
+        .iter()
+        .find(|l| l.name == "NList.NList_Cons")
+        .unwrap();
+    assert_ne!(cons.status, "Proven");
+    assert!(
+        cons.legs.iter().any(|l| l.is_sat()),
+        "Cons case must carry a SAT leg: {:?}",
+        cons.legs
+    );
+
+    // Caller definitions carrying the lifted name refuse:
+    // prove_* adds the lifted definitions itself.
+    let lifted = nested_induction_definitions(&dts, &[motive.clone()], &[]).unwrap();
+    let mut defs2 = defs.clone();
+    defs2.extend(lifted);
+    let err = prove_by_induction(&dts, &defs2, motive).unwrap_err();
+    assert!(err.contains("collides"), "{err}");
+
+    // Uninhabited container: M = Leaf | Node(D),
+    // D = Mk(M, U), U = Mk(U). D contains M elements but
+    // has no values; it contributes no lifted motive and
+    // no hypothesis (the Node case is vacuous).
+    let m = DataTypeDef::new(
+        "NM",
+        vec![
+            ("NM_Leaf".into(), Vec::new()),
+            (
+                "NM_Node".into(),
+                vec![("NM_Node_0".into(), Sort::Data("ND"))],
+            ),
+        ],
+    )
+    .unwrap();
+    let d = DataTypeDef::new(
+        "ND",
+        vec![(
+            "ND_Mk".into(),
+            vec![
+                ("ND_Mk_0".into(), Sort::Data("NM")),
+                ("ND_Mk_1".into(), Sort::Data("NU")),
+            ],
+        )],
+    )
+    .unwrap();
+    let u = DataTypeDef::new(
+        "NU",
+        vec![("NU_Mk".into(), vec![("NU_Mk_0".into(), Sort::Data("NU"))])],
+    )
+    .unwrap();
+    let dts = vec![m.clone(), d, u];
+    let vm = Expr::var("m", m.sort());
+    let motive = InductionMotive::new("m", "NM", Expr::eq(vm.clone(), vm));
+    let obs = induction_obligations(&dts, &[motive.clone()], &[]).unwrap();
+    let census: Vec<(&str, usize)> = obs
+        .iter()
+        .map(|o| (o.name.as_str(), o.hypotheses.len()))
+        .collect();
+    assert_eq!(census, vec![("NM.NM_Leaf", 0), ("NM.NM_Node", 0)]);
+    assert!(nested_induction_definitions(&dts, &[motive], &[])
+        .unwrap()
+        .is_empty());
 }

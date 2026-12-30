@@ -69,10 +69,10 @@ pub use code_coverage::{
     SourceLineCoverage,
 };
 pub use data_induction::{
-    induction_obligations, prove_by_induction, prove_by_induction_with,
-    prove_by_mutual_induction, prove_by_mutual_induction_with, prove_forall_by_induction,
-    prove_forall_by_induction_with, InductionLeg, InductionMotive, InductionObligation,
-    InductionReport, InductionVerdict,
+    induction_obligations, nested_induction_definitions, prove_by_induction,
+    prove_by_induction_with, prove_by_mutual_induction, prove_by_mutual_induction_with,
+    prove_forall_by_induction, prove_forall_by_induction_with, InductionLeg, InductionMotive,
+    InductionObligation, InductionReport, InductionVerdict,
 };
 pub use ucis::{validate_ucis_xml, UCIS_XSD};
 pub use cex::{CexFstQuery, CexMinimizeOptions, CexSignal, CexTrace, MinimizedCex};
