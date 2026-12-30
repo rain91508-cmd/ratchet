@@ -56,6 +56,15 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
   with sink stalls (seeded via `ctx.rng(name)`).
 - Backpressure sink: `spawn_backpressure_sink(ctx,name,fifo,stall,on_accept)`
   stall before consume; stats accepted/stalled/stall_cycles.
+- Capped sink: `CappedSink::new(name,cap)` is the monitored
+  `if len<cap {push}` collector — overflow counted
+  (`seen/dropped/overflowed`), named error at first overflow
+  under default `OverflowPolicy::Error` when `bind_ctx(ctx)`,
+  else named at `check(ctx)`; `DropNewest`/`DropOldest` warn in
+  `check`. `attach(&analysis_port)`, `items/drain`;
+  `spawn_capped_sink(ctx,name,fifo,stall,cap)` = backpressure
+  sink into a capped collector. Never hand-roll a capped `Vec`
+  in a checker: silent truncation hides the tail evidence.
 - Quiescence: `QuiescenceTracker::with_objection(ctx,name)`, named
   `counter(name)` inc at issue / dec at observation; objection held
   while total>0, releases at zero. `wait_quiescent(ctx,timeout)` /
@@ -102,8 +111,12 @@ Sources: `src/tlm.rs`, `src/stimulus.rs`, `src/coverage.rs`,
 
 ## Constructive stimulus
 
-- `Rng`: spec-fixed SplitMix64→xoshiro256**; `ctx.rng("stream")` and
-  sequence RNGs are named forks of the master seed — same seed, same
+- `Rng`: spec-fixed SplitMix64→xoshiro256**; `ctx.rng_scoped("stream")`
+  forks by `<component.path>/stream` — same-named agents in
+  different sub-envs draw independent stimulus, adding a sibling
+  reshuffles nothing. Sequence/agent helpers use scoped streams.
+  Plain `ctx.rng("stream")` is the legacy unscoped fork (identical
+  stream for every component asking that name). Same seed, same
   stimulus, independent of draw order in other streams.
 - `range_u64/range_i64/bool_pct/pick/dist(&[(weight, value)])/
   dist_range/shuffle`; `Randc<T>` permutation cycles (`Randc::range`);

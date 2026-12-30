@@ -914,7 +914,9 @@ fn guide_rank_synthesis_example() {
     use ratchet_formal::buchi::{buchi_automaton, BUCHI_STATE_VAR};
     use ratchet_formal::prop::Prop;
     use ratchet_formal::rank::{
-        synthesize_buchi_rank, synthesize_eventually_rank, RankOptions,
+        synthesize_buchi_rank, synthesize_buchi_rank_lexicographic,
+        synthesize_eventually_rank, synthesize_eventually_rank_lexicographic,
+        RankOptions,
     };
     if !solver_gate("guide_rank_synthesis_example") {
         return;
@@ -998,6 +1000,37 @@ fn guide_rank_synthesis_example() {
         synthesize_buchi_rank(&ts, &prop, &fairness, &inv, &RankOptions::default())
             .unwrap();
     assert!(synth.proven(), "{}", synth.summary());
+    // Lexicographic tuple route over the same fixture
+    // (the unbounded-reload shape it exists for is
+    // gated in tests/rank_lexicographic.rs).
+    let goal = Expr::eq(Expr::int_var("count"), Expr::int(0));
+    let inv_scalar = Expr::and(vec![
+        Expr::uge(Expr::int_var("count"), Expr::int(0)),
+        Expr::ule(Expr::int_var("count"), Expr::int(3)),
+    ]);
+    let synth = synthesize_eventually_rank_lexicographic(
+        &ts,
+        &inv_scalar,
+        &goal,
+        &fair,
+        Some("fair: en"),
+        2,
+        &RankOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+    assert_eq!(synth.ranks.len(), 2);
+    let synth = synthesize_buchi_rank_lexicographic(
+        &ts,
+        &prop,
+        &fairness,
+        &inv,
+        2,
+        &RankOptions::default(),
+    )
+    .unwrap();
+    assert!(synth.proven(), "{}", synth.summary());
+    assert_eq!(synth.ranks.len(), 2);
 }
 
 #[test]
@@ -1536,6 +1569,51 @@ fn guide_fault_unbounded_example() {
     .unwrap();
     assert!(report.masked() > 0, "{}", report.render());
     assert!(report.summary().contains("unbounded fault campaign"));
+}
+
+#[test]
+fn guide_multi_bit_higher_order_example() {
+    // docs/FORMAL_GUIDE.md multi-bit / higher-order
+    // paragraph: generation widenings, capped.
+    use ratchet_formal::fault::{generate_faults, FaultOptions};
+    use ratchet_formal::mutation::{generate_mutants, MutationOptions};
+    let mut leaves = BTreeMap::new();
+    leaves.insert("grant".to_string(), Expr::bool_var("grant_q"));
+    let ts = TransitionSystem {
+        name: "guide-multi-bit-higher-order".into(),
+        state: vec![
+            Var { name: "count".into(), sort: Sort::Bv(3) },
+            Var { name: "grant_q".into(), sort: Sort::Bool },
+        ],
+        inputs: vec![Var { name: "req".into(), sort: Sort::Bool }],
+        init: vec![
+            ("count".into(), Expr::bv(0, 3)),
+            ("grant_q".into(), Expr::Bool(false)),
+        ],
+        step: vec![],
+        constraints: vec![],
+        next_state: vec![
+            ("count".into(), Expr::add(Expr::bv_var("count", 3), Expr::bv(1, 3))),
+            ("grant_q".into(), Expr::bool_var("req")),
+        ],
+        post_commit: vec![],
+        outputs: vec![("count_out".into(), Expr::bv_var("count", 3))],
+        leaves,
+        obligations: vec![],
+        auto_invariant: None,
+        schedule: vec![],
+        assumptions: vec![],
+        shapes: vec![],
+    };
+    let faults = generate_faults(&ts, &FaultOptions {
+        max_bits: 2, max_faults: Some(64), ..Default::default()
+    });
+    assert!(faults.iter().any(|f| f.bit_sites.len() == 2));
+    let mutants = generate_mutants(&ts, &MutationOptions {
+        order: 2, max_mutants: Some(64), ..Default::default()
+    });
+    assert!(!mutants.is_empty());
+    assert!(mutants.iter().all(|m| m.order == 2));
 }
 
 #[test]

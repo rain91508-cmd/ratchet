@@ -1,5 +1,13 @@
 //! Formal mutation score (2026-12-28): property-quality
 //! signoff by single-point design mutation.
+//! `MutationOptions::order` (default 1) widens generation
+//! to higher-order mutants: combinations of that many
+//! first-order mutations at distinct design sites,
+//! discharged and classified exactly like first-order
+//! mutants (a higher-order mutant that survives where
+//! its constituents are killed is interaction the
+//! properties miss; one killed only in combination is
+//! the dual).
 //!
 //! The design (a transition system) is mutated one point at
 //! a time -- operator replacement, operand swap, constant
@@ -126,6 +134,18 @@ pub struct MutationOptions {
     /// (equivalent-within-bound leaves the adjusted-score
     /// denominator). Default on.
     pub classify_survivors: bool,
+    /// Mutant order: 1 (default) is the classic
+    /// single-point mutant; 2 or 3 generates combinations
+    /// of that many first-order mutations at distinct
+    /// sites (same-site combinations are excluded -- two
+    /// rewrites of one expression do not compose
+    /// unambiguously). Kind/site filters apply to the
+    /// constituents. Campaigns refuse values outside
+    /// 1..=3 by name (the combination census grows
+    /// combinatorially); generation clamps to that range.
+    /// Pair with `max_mutants`: generation counts the
+    /// full census but only constructs up to the cap.
+    pub order: usize,
 }
 
 impl Default for MutationOptions {
@@ -136,6 +156,7 @@ impl Default for MutationOptions {
             sites: Vec::new(),
             include_obligations: false,
             classify_survivors: true,
+            order: 1,
         }
     }
 }
@@ -147,10 +168,17 @@ impl Default for MutationOptions {
 #[derive(Clone, Debug)]
 pub struct Mutant {
     pub id: String,
+    /// First constituent's kind (the only one at order 1).
     pub kind: MutationKind,
+    /// First constituent's site.
     pub site: MutationSiteKind,
     pub site_name: String,
     pub description: String,
+    /// Number of combined first-order mutations.
+    pub order: usize,
+    /// Constituent first-order mutant ids, in generation
+    /// order (the mutant's own id at order 1).
+    pub constituents: Vec<String>,
     pub ts: TransitionSystem,
 }
 
@@ -526,6 +554,7 @@ fn node_mutations(e: &Expr) -> Vec<(MutationKind, String, Expr)> {
     out
 }
 
+#[derive(Clone)]
 struct Site {
     kind: MutationSiteKind,
     name: String,
@@ -579,8 +608,7 @@ fn sites_of(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Site> {
     out
 }
 
-fn apply_site(ts: &TransitionSystem, site: &Site, mutated: Expr) -> TransitionSystem {
-    let mut out = ts.clone();
+fn apply_site_in_place(out: &mut TransitionSystem, site: &Site, mutated: Expr) {
     match site.kind {
         MutationSiteKind::Init => {
             for (name, expr) in out.init.iter_mut() {
@@ -611,12 +639,25 @@ fn apply_site(ts: &TransitionSystem, site: &Site, mutated: Expr) -> TransitionSy
             }
         }
     }
+}
+
+fn apply_site(ts: &TransitionSystem, site: &Site, mutated: Expr) -> TransitionSystem {
+    let mut out = ts.clone();
+    apply_site_in_place(&mut out, site, mutated);
     out
 }
 
-fn generate_all(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Mutant> {
+struct Candidate {
+    id: String,
+    kind: MutationKind,
+    site: Site,
+    description: String,
+    mutated: Expr,
+}
+
+fn generate_candidates(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Candidate> {
     let want_kind = |k: MutationKind| options.kinds.is_empty() || options.kinds.contains(&k);
-    let mut out: Vec<Mutant> = Vec::new();
+    let mut out: Vec<Candidate> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for site in sites_of(ts, options) {
         // (path, kind, detail, mutated site expression)
@@ -693,7 +734,7 @@ fn generate_all(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Mutant>
                     }
                 })
                 .collect();
-            out.push(Mutant {
+            out.push(Candidate {
                 id: format!(
                     "{}:{}:{}:{}:{}",
                     site.kind.name(),
@@ -703,25 +744,136 @@ fn generate_all(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Mutant>
                     slug.trim_matches('-')
                 ),
                 kind,
-                site: site.kind,
-                site_name: site.name.clone(),
                 description: format!("{} {}: {detail} (at {path_s})", site.kind.name(), site.name),
-                ts: apply_site(ts, &site, mutated),
+                site: site.clone(),
+                mutated,
             });
         }
     }
     out
 }
 
+/// Generate mutants of the configured order, counting
+/// the full census but constructing at most `limit`
+/// transition systems (the combination census of a
+/// higher-order campaign is counted, not built, past the
+/// cap). Returns (mutants, generated total).
+fn generate_all_capped(
+    ts: &TransitionSystem,
+    options: &MutationOptions,
+    limit: Option<usize>,
+) -> (Vec<Mutant>, usize) {
+    let candidates = generate_candidates(ts, options);
+    let order = options.order.clamp(1, 3);
+    let mut out: Vec<Mutant> = Vec::new();
+    let mut total = 0usize;
+    if order == 1 {
+        total = candidates.len();
+        for c in candidates {
+            if limit.is_some_and(|cap| out.len() >= cap) {
+                break;
+            }
+            out.push(Mutant {
+                constituents: vec![c.id.clone()],
+                id: c.id,
+                kind: c.kind,
+                site: c.site.kind,
+                site_name: c.site.name.clone(),
+                description: c.description,
+                order: 1,
+                ts: apply_site(ts, &c.site, c.mutated),
+            });
+        }
+        return (out, total);
+    }
+    // Higher order: combinations of `order` candidates at
+    // distinct sites, lexicographic in generation order.
+    fn combine(
+        candidates: &[Candidate],
+        order: usize,
+        start: usize,
+        cur: &mut Vec<usize>,
+        visit: &mut dyn FnMut(&[usize]),
+    ) {
+        if cur.len() == order {
+            visit(cur);
+            return;
+        }
+        for i in start..candidates.len() {
+            if candidates.len() - i < order - cur.len() {
+                break;
+            }
+            let key = (candidates[i].site.kind, &candidates[i].site.name);
+            if cur
+                .iter()
+                .any(|&j| (candidates[j].site.kind, &candidates[j].site.name) == key)
+            {
+                continue;
+            }
+            cur.push(i);
+            combine(candidates, order, i + 1, cur, visit);
+            cur.pop();
+        }
+    }
+    let mut combos: Vec<Vec<usize>> = Vec::new();
+    combine(&candidates, order, 0, &mut Vec::new(), &mut |idx| {
+        total += 1;
+        if limit.is_none_or(|cap| combos.len() < cap) {
+            combos.push(idx.to_vec());
+        }
+    });
+    for idx in combos {
+        let parts: Vec<&Candidate> = idx.iter().map(|&i| &candidates[i]).collect();
+        let mut mutated_ts = ts.clone();
+        for c in &parts {
+            apply_site_in_place(&mut mutated_ts, &c.site, c.mutated.clone());
+        }
+        mutated_ts.name = format!("{}+mutant", ts.name);
+        out.push(Mutant {
+            id: format!(
+                "order{}:{}",
+                order,
+                parts
+                    .iter()
+                    .map(|c| c.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            ),
+            kind: parts[0].kind,
+            site: parts[0].site.kind,
+            site_name: parts[0].site.name.clone(),
+            description: format!(
+                "order-{order} mutant: {}",
+                parts
+                    .iter()
+                    .map(|c| c.description.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            ),
+            order,
+            constituents: parts.iter().map(|c| c.id.clone()).collect(),
+            ts: mutated_ts,
+        });
+    }
+    (out, total)
+}
+
 /// Generate the mutants of a design under `options`
 /// (deterministic order, syntactically deduplicated per
-/// site, capped by `options.max_mutants`).
+/// site, capped by `options.max_mutants`; at order > 1
+/// the cap bounds construction, not just discharge).
 pub fn generate_mutants(ts: &TransitionSystem, options: &MutationOptions) -> Vec<Mutant> {
-    let mut all = generate_all(ts, options);
-    if let Some(cap) = options.max_mutants {
-        all.truncate(cap);
+    generate_all_capped(ts, options, options.max_mutants).0
+}
+
+fn validate_mutation_options(options: &MutationOptions) -> Result<(), String> {
+    if !(1..=3).contains(&options.order) {
+        return Err(format!(
+            "mutation: order {} outside 1..=3 (refused by name; the higher-order combination census grows combinatorially -- cap the mutant count instead)",
+            options.order
+        ));
     }
-    all
+    Ok(())
 }
 
 /// Discharge status of one mutant.
@@ -774,6 +926,10 @@ pub struct MutationLeg {
     pub site: MutationSiteKind,
     pub site_name: String,
     pub description: String,
+    /// Mutant order (1 = single-point).
+    pub order: usize,
+    /// Constituent first-order mutant ids.
+    pub constituents: Vec<String>,
     pub status: MutationStatus,
     pub results: Vec<SolverResult>,
     /// Survivor-classification miter results, when run.
@@ -1231,6 +1387,7 @@ pub fn check_mutation_score_with(
     options: &MutationOptions,
     cfg: &SolverConfig,
 ) -> Result<MutationReport, String> {
+    validate_mutation_options(options)?;
     if depth == 0 {
         return Err("mutation: unroll depth 0 (refused by name; depth >= 1)".into());
     }
@@ -1272,13 +1429,8 @@ pub fn check_mutation_score_with(
         None => MutationBaseline::Unknown,
     };
 
-    let all = generate_all(ts, options);
-    let generated = all.len();
+    let (mutants, generated) = generate_all_capped(ts, options, options.max_mutants);
     let truncated = options.max_mutants.is_some_and(|cap| generated > cap);
-    let mutants: Vec<Mutant> = match options.max_mutants {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    };
 
     let mut legs = Vec::new();
     for mutant in &mutants {
@@ -1289,6 +1441,8 @@ pub fn check_mutation_score_with(
                 site: mutant.site,
                 site_name: mutant.site_name.clone(),
                 description: mutant.description.clone(),
+                order: mutant.order,
+                constituents: mutant.constituents.clone(),
                 status: MutationStatus::Refused(e),
                 results: Vec::new(),
                 equivalence_results: Vec::new(),
@@ -1340,6 +1494,8 @@ pub fn check_mutation_score_with(
                     site: mutant.site,
                     site_name: mutant.site_name.clone(),
                     description: mutant.description.clone(),
+                    order: mutant.order,
+                    constituents: mutant.constituents.clone(),
                     status,
                     results,
                     equivalence_results,
@@ -1457,6 +1613,10 @@ pub struct UnboundedMutationLeg {
     pub site: MutationSiteKind,
     pub site_name: String,
     pub description: String,
+    /// Mutant order (1 = single-point).
+    pub order: usize,
+    /// Constituent first-order mutant ids.
+    pub constituents: Vec<String>,
     pub status: UnboundedMutationStatus,
     /// Final-verification solver legs of the IC3 proofs
     /// behind the verdict (empty for a pure
@@ -1696,6 +1856,7 @@ pub fn check_mutation_score_unbounded_with(
     options: &MutationOptions,
     ic3: &Ic3Options,
 ) -> Result<UnboundedMutationReport, String> {
+    validate_mutation_options(options)?;
     let criteria = split_block(props)?;
     let mut criteria_names: Vec<String> =
         criteria.asserts.iter().map(|(n, _, _)| n.clone()).collect();
@@ -1731,13 +1892,8 @@ pub fn check_mutation_score_unbounded_with(
         Ic3Verdict::Unknown(_) => UnboundedMutationBaseline::Unknown,
     };
 
-    let all = generate_all(ts, options);
-    let generated = all.len();
+    let (mutants, generated) = generate_all_capped(ts, options, options.max_mutants);
     let truncated = options.max_mutants.is_some_and(|cap| generated > cap);
-    let mutants: Vec<Mutant> = match options.max_mutants {
-        Some(cap) => all.into_iter().take(cap).collect(),
-        None => all,
-    };
 
     // Assumptions compiled on the original, for the
     // divergence product (bounded route: same side).
@@ -1757,6 +1913,8 @@ pub fn check_mutation_score_unbounded_with(
             site: mutant.site,
             site_name: mutant.site_name.clone(),
             description: mutant.description.clone(),
+            order: mutant.order,
+            constituents: mutant.constituents.clone(),
             status: UnboundedMutationStatus::Unknown("not discharged".into()),
             results: Vec::new(),
             notes: Vec::new(),

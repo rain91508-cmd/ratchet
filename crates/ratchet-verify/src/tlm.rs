@@ -1110,7 +1110,8 @@ impl<Req, Rsp> Future for KillableBody<Req, Rsp> {
 impl Ctx {
     /// Start a sequence on a sequencer as a free task holding an
     /// objection until it completes. The sequence's RNG stream is
-    /// forked from the master seed by task name.
+    /// path-scoped (`<ctx.path>/<name>`), so same-named sequences
+    /// in different sub-envs draw independent stimulus.
     pub fn start_sequence<Req: 'static, Rsp: 'static>(
         &self,
         name: &str,
@@ -1118,7 +1119,7 @@ impl Ctx {
         sequencer: Sequencer<Req, Rsp>,
     ) {
         let ctx = self.clone();
-        let rng = self.rng(name);
+        let rng = self.rng_scoped(name);
         let owner = sequencer.next_owner();
         let seq_ctx = SeqCtx {
             ctx: ctx.clone(),
@@ -1145,7 +1146,7 @@ impl Ctx {
         seq: impl Sequence<Req, Rsp> + 'static,
         sequencer: Sequencer<Req, Rsp>,
     ) {
-        let rng = self.rng(name);
+        let rng = self.rng_scoped(name);
         let owner = sequencer.next_owner();
         let seq_ctx = SeqCtx {
             ctx: self.clone(),
@@ -1175,7 +1176,7 @@ impl Ctx {
         sequencer: Sequencer<Req, Rsp>,
         options: SeqOptions,
     ) -> SeqHandle<Req, Rsp> {
-        let rng = self.rng(name);
+        let rng = self.rng_scoped(name);
         let owner = sequencer.next_owner();
         sequencer.set_owner_weight(owner, options.weight);
         let state = SeqState::new();

@@ -87,6 +87,20 @@ sequences need them; drivers spawned in `run()` exist from Main on.
   (bypass paths); use `Scoreboard` (in-order) or `TaggedScoreboard`
   (out-of-order by key), feed expected from a tap/predictor, call
   `check(ctx)` in env `check`.
+- **Compose with `Env`, seed with discipline, cap with a monitor.**
+  `Env::new().add(name, sub).add_indexed("lane", agents)` registers
+  sub-envs as real children (phases, dotted paths, scoped knobs);
+  duplicate/dotted child names are named errors, child skipped.
+  `ctx.rng_scoped(stream)` forks by component path — same-named
+  agents in different sub-envs draw independent stimulus; sequence
+  and agent helpers use it (plain `ctx.rng` is the legacy unscoped
+  stream). Seed replay: `RunConfig::seed_from_env()` /
+  `seed_from_cli(&args)` (`RATCHET_VERIFY_SEED`, `--seed N|0x..`,
+  malformed = named error), `result.seed`, report `replay:` line.
+  Capped collectors: `CappedSink::new(name, cap)` (+ `bind_ctx`,
+  `attach(port)`, `check(ctx)`, `spawn_capped_sink`) — overflow is
+  counted and named, never silent truncation;
+  `OverflowPolicy::{Error,DropNewest,DropOldest}`.
 - **Knobs, not config_db.** `ctx.knob_u64("items", 25)`,
   `knob_*_scoped` prefers `<component.path>.<name>`. CLI `--knob name=value`;
   unread CLI knobs are errors (typo protection). Seed + knob dump in the

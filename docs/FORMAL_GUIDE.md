@@ -1212,7 +1212,14 @@ meaningless -- as do a block with no kill criterion and
 liveness or over-wide criteria. Options cap the mutant
 count (the report names the generated total and
 truncation), filter kinds/sites, and can disable survivor
-classification. Every verdict is bounded: survival and
+classification. `MutationOptions::order` (default 1)
+generates higher-order mutants instead: combinations of
+2 or 3 first-order mutations at distinct sites
+(same-site combinations excluded, named; kind/site
+filters apply to constituents; legs carry `order` and
+constituent ids). Generation counts the full
+combination census but constructs only up to
+`max_mutants`. Every verdict is bounded: survival and
 equivalence are within-depth statements, never unbounded
 mutation adequacy.
 
@@ -1281,7 +1288,15 @@ over-wide criteria. Options cap the fault count (the
 report names the generated total and truncation), filter
 kinds/sites, choose injection cycles (default every
 cycle of the depth), and can disable masked
-classification. Every verdict is bounded: masked and
+classification. `FaultOptions::max_bits` (default 1)
+widens generation to multi-bit faults: every subset of
+up to that many bit sites of one kind, within or across
+signals, injected simultaneously under one shared
+injection cycle (legs carry every `bit_sites` entry;
+ids join sites with `+`). Generation counts the full
+subset census but constructs only up to `max_faults`;
+widths outside 1..=4 refuse by name, as do mutant
+orders outside 1..=3. Every verdict is bounded: masked and
 tolerated are within-depth statements, never unbounded
 fault tolerance.
 
@@ -1317,6 +1332,24 @@ Failed.
 let report = check_fault_campaign_unbounded(&ts, &correctness, &detection)?;
 assert!(report.masked() > 0);
 println!("{}", report.summary());
+```
+
+Both widenings compose with the bounded and unbounded
+campaigns unchanged -- a multi-bit fault or higher-order
+mutant is discharged and classified by the same legs,
+so a pair fault that is silent where each single is
+detected (or a pair mutant that survives where its
+constituents are killed) is named in the same report:
+
+```rust
+let faults = generate_faults(&ts, &FaultOptions {
+    max_bits: 2, max_faults: Some(64), ..Default::default()
+});
+assert!(faults.iter().any(|f| f.bit_sites.len() == 2));
+let mutants = generate_mutants(&ts, &MutationOptions {
+    order: 2, max_mutants: Some(64), ..Default::default()
+});
+assert!(mutants.iter().all(|m| m.order == 2));
 ```
 
 ## Full LTL (liveness)
@@ -1394,6 +1427,30 @@ solver legs can report Unknown where linear ones
 discharge, and the wider basis changes which simple
 rank is found first. Büchi synthesis gates the
 monomials per automaton state like every feature.
+Lexicographic synthesis
+(`synthesize_eventually_rank_lexicographic` /
+`synthesize_buchi_rank_lexicographic`, tuple length
+1..=8, longer refused by name) searches a tuple of
+linear components over the same basis by the same
+counterexample-guided loop: a decrease sample
+constrains the coefficient matrix by the
+lexicographic condition itself (earlier components
+equal up to the first that strictly decreases, later
+components free to reset upward). That covers nested
+countdowns whose inner reload is unbounded -- `x`
+decrements, at `x == 0 < y` the outer `y` decrements
+and `x` reloads to the new `y` -- where no scalar
+linear rank exists at any weight (the reload defeats
+every fixed weight ratio; only a quadratic form or
+the tuple `(y, x)` works). Discharge is pair-required
+through `prove_eventually_ranked_lexicographic`
+(every component bounded below off-goal, tuple
+strictly decreasing lexicographically on non-goal
+ticks; an empty tuple is a named not-proven leg) or
+`prove_ltl_buchi`'s tuple legs (strict lex decrease
+on wrapping transitions, lex nonincrease otherwise).
+`NoRankWithinTemplate` is the same bounded-template
+statement, now over tuples of the requested length.
 Coefficients are bounded and the bound escalates, so
 simple ranks are found before weighted
 (lexicographic-by-weight) ones. Search is
@@ -1444,6 +1501,15 @@ let nonlinear = RankOptions {
 };
 let synth = synthesize_eventually_rank(
     &ts, &inv, &goal, &fair, Some("fair: en"), &nonlinear,
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_eventually_rank_lexicographic(
+    &ts, &inv, &goal, &fair, Some("fair: en"), 2,
+    &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_buchi_rank_lexicographic(
+    &ts, &prop, &fairness, &inv, 2, &RankOptions::default(),
 )?;
 assert!(synth.proven(), "{}", synth.summary());
 ```
