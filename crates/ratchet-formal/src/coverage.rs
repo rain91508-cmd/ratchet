@@ -1209,6 +1209,9 @@ pub struct TemporalCoverTarget {
     pub label: String,
     pub description: String,
     pub prop: Prop,
+    /// Temporal cross only: (value coverpoint, value bin)
+    /// classified at the attempt-start cycle.
+    pub value: Option<(String, String)>,
 }
 
 /// One in-flight sequence attempt.
@@ -2063,10 +2066,9 @@ impl Covergroup {
     /// Uncovered temporal bins/combinations as directed
     /// targets, in declaration order (temporal crosses
     /// after temporal points). Cover-directed campaigns
-    /// sample temporal bins every cycle but do not yet
-    /// plan multi-cycle stimulus toward them (named
-    /// boundary); these targets feed transaction-mode
-    /// generation / closure discharge.
+    /// plan multi-cycle stimulus toward these targets
+    /// (bounded-unroll planning from the current state);
+    /// they also feed closure discharge.
     pub fn uncovered_temporal_targets(&self) -> Vec<TemporalCoverTarget> {
         let mut out = Vec::new();
         for p in &self.temporal_points {
@@ -2076,6 +2078,7 @@ impl Covergroup {
                         label: format!("{}.{}", p.name, bin.name),
                         description: bin.description.clone(),
                         prop: bin.prop.clone(),
+                        value: None,
                     });
                 }
             }
@@ -2103,6 +2106,7 @@ impl Covergroup {
                             sb.description, c.point, vb.name
                         ),
                         prop: sb.prop.clone(),
+                        value: Some((c.point.clone(), vb.name.clone())),
                     });
                 }
             }
@@ -2115,6 +2119,37 @@ impl Covergroup {
     /// plain cycles toward them instead of stopping).
     pub fn has_uncovered_temporal(&self) -> bool {
         !self.uncovered_temporal_targets().is_empty()
+    }
+
+    /// One-tick classification expression for a temporal
+    /// target's cross value bin (attempt-start context),
+    /// or None for a plain temporal bin. Unknown
+    /// point/bin names refuse by name.
+    pub fn temporal_target_value_expr(
+        &self,
+        ts: &TransitionSystem,
+        target: &TemporalCoverTarget,
+    ) -> Res<Option<Expr>> {
+        let Some((point_name, bin_name)) = &target.value else {
+            return Ok(None);
+        };
+        let point = self
+            .points
+            .iter()
+            .find(|p| &p.name == point_name)
+            .ok_or_else(|| {
+                CrgError::Refused(format!(
+                    "temporal target `{}` value coverpoint `{point_name}` not in covergroup `{}` (refused by name)",
+                    target.label, self.name
+                ))
+            })?;
+        let bin = point.bins.iter().find(|b| &b.name == bin_name).ok_or_else(|| {
+            CrgError::Refused(format!(
+                "temporal target `{}` value bin `{point_name}.{bin_name}` not declared (refused by name)",
+                target.label
+            ))
+        })?;
+        Ok(Some(self.bin_expr(ts, point, bin)))
     }
 }
 
