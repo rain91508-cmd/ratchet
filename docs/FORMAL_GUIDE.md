@@ -1410,6 +1410,30 @@ solver legs can report Unknown where linear ones
 discharge, and the wider basis changes which simple
 rank is found first. Büchi synthesis gates the
 monomials per automaton state like every feature.
+Lexicographic synthesis
+(`synthesize_eventually_rank_lexicographic` /
+`synthesize_buchi_rank_lexicographic`, tuple length
+1..=8, longer refused by name) searches a tuple of
+linear components over the same basis by the same
+counterexample-guided loop: a decrease sample
+constrains the coefficient matrix by the
+lexicographic condition itself (earlier components
+equal up to the first that strictly decreases, later
+components free to reset upward). That covers nested
+countdowns whose inner reload is unbounded -- `x`
+decrements, at `x == 0 < y` the outer `y` decrements
+and `x` reloads to the new `y` -- where no scalar
+linear rank exists at any weight (the reload defeats
+every fixed weight ratio; only a quadratic form or
+the tuple `(y, x)` works). Discharge is pair-required
+through `prove_eventually_ranked_lexicographic`
+(every component bounded below off-goal, tuple
+strictly decreasing lexicographically on non-goal
+ticks; an empty tuple is a named not-proven leg) or
+`prove_ltl_buchi`'s tuple legs (strict lex decrease
+on wrapping transitions, lex nonincrease otherwise).
+`NoRankWithinTemplate` is the same bounded-template
+statement, now over tuples of the requested length.
 Coefficients are bounded and the bound escalates, so
 simple ranks are found before weighted
 (lexicographic-by-weight) ones. Search is
@@ -1460,6 +1484,15 @@ let nonlinear = RankOptions {
 };
 let synth = synthesize_eventually_rank(
     &ts, &inv, &goal, &fair, Some("fair: en"), &nonlinear,
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_eventually_rank_lexicographic(
+    &ts, &inv, &goal, &fair, Some("fair: en"), 2,
+    &RankOptions::default(),
+)?;
+assert!(synth.proven(), "{}", synth.summary());
+let synth = synthesize_buchi_rank_lexicographic(
+    &ts, &prop, &fairness, &inv, 2, &RankOptions::default(),
 )?;
 assert!(synth.proven(), "{}", synth.summary());
 ```

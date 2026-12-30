@@ -68,6 +68,12 @@
 //! discharge here (it can decide false early, and
 //! its match-end existence is the bounded `p[*m]`
 //! question) -- native SVA emission is its route.
+//!
+//! Lexicographic ranking tuples
+//! (`prove_eventually_ranked_lexicographic`) cover
+//! the nested-countdown shape whose inner reload is
+//! unbounded, where no scalar linear rank exists;
+//! synthesis is `crate::rank`'s lexicographic route.
 
 use crate::smt::{check_both, Expr, Query, SolverResult};
 use crate::ts::TransitionSystem;
@@ -209,6 +215,86 @@ pub fn prove_eventually_ranked(
             ts.state_at(rank, 1),
             ts.state_at(rank, 0),
         ));
+    }));
+    LivenessProof {
+        obligations,
+        assumptions: fair_name.map(|n| vec![n.to_string()]).unwrap_or_default(),
+    }
+}
+
+/// Lexicographic tuple comparison at cycles 1 vs 0:
+/// `strict` is tuple(1) < tuple(0) lexicographically
+/// (first differing component decreases), otherwise
+/// tuple(1) > tuple(0). Components are state-only
+/// integer expressions, read through `state_at`.
+fn lex_cmp_state(ts: &TransitionSystem, ranks: &[Expr], strict: bool) -> Expr {
+    let mut terms = Vec::new();
+    for i in 0..ranks.len() {
+        let mut parts: Vec<Expr> = (0..i)
+            .map(|j| Expr::eq(ts.state_at(&ranks[j], 1), ts.state_at(&ranks[j], 0)))
+            .collect();
+        parts.push(if strict {
+            Expr::ult(ts.state_at(&ranks[i], 1), ts.state_at(&ranks[i], 0))
+        } else {
+            Expr::ugt(ts.state_at(&ranks[i], 1), ts.state_at(&ranks[i], 0))
+        });
+        terms.push(Expr::and(parts));
+    }
+    Expr::or(terms)
+}
+
+/// Discharge `s_eventually(goal)` from every `inv`
+/// state by a lexicographic ranking tuple: every
+/// component is bounded below while `goal` has not
+/// occurred, and every legal fair tick without `goal`
+/// either reaches `goal` on the next tick or strictly
+/// decreases the tuple lexicographically (the first
+/// component that changes decreases; later components
+/// may reset upward without bound -- the nested
+/// countdown shape no scalar linear rank spells when
+/// the reload is unbounded). Soundness is the
+/// well-foundedness of lexicographic order on tuples
+/// of naturals, componentwise bounded below. An empty
+/// tuple is a named not-proven leg, never a vacuous
+/// proof. Every obligation is pair-required.
+pub fn prove_eventually_ranked_lexicographic(
+    ts: &TransitionSystem,
+    inv: &Expr,
+    goal: &Expr,
+    ranks: &[Expr],
+    fair: &Expr,
+    fair_name: Option<&str>,
+) -> LivenessProof {
+    let mut obligations = Vec::new();
+    invariant_legs(ts, inv, fair, &mut obligations);
+    if ranks.is_empty() {
+        obligations.push(obligation("lexicographic-rank-nonempty", |q| {
+            q.assert(Expr::Bool(true));
+        }));
+        return LivenessProof {
+            obligations,
+            assumptions: fair_name.map(|n| vec![n.to_string()]).unwrap_or_default(),
+        };
+    }
+    let bounded: Vec<Expr> = ranks
+        .iter()
+        .map(|rank| Expr::ult(ts.state_at(rank, 0), Expr::int(0)))
+        .collect();
+    obligations.push(obligation("rank-bounded", |q| {
+        ts.unroll_tick(q, 0);
+        q.assert(ts.state_at(inv, 0));
+        q.assert(ts.at_cycle(goal, 0).not());
+        q.assert(Expr::or(bounded.clone()));
+    }));
+    let lex_decreases = lex_cmp_state(ts, ranks, true);
+    obligations.push(obligation("rank-decreases", |q| {
+        ts.unroll_tick(q, 0);
+        ts.unroll_tick(q, 1);
+        q.assert(ts.state_at(inv, 0));
+        q.assert(ts.at_cycle(fair, 0));
+        q.assert(ts.at_cycle(goal, 0).not());
+        q.assert(ts.at_cycle(goal, 1).not());
+        q.assert(lex_decreases.clone().not());
     }));
     LivenessProof {
         obligations,
