@@ -6,7 +6,9 @@
 //! bounded SVA sequences, with temporal crosses against a
 //! value coverpoint classified at the attempt-start cycle),
 //! collection over campaign traces (runtime on/off, default
-//! on), reporting with per-bin counts, JSON export and UCIS
+//! on), per-instance covergroups (one definition, many
+//! design instances, SV `per_instance`/`merge_instances`
+//! options), reporting with per-bin counts, JSON export and UCIS
 //! 1.0 XML interchange export, and cover-directed generation
 //! targets. See docs/FORMAL_CRG.md for the feature ledger.
 //!
@@ -546,7 +548,7 @@ pub struct CrossReport {
     pub illegal_combos: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CoverReport {
     /// Stable id of the covergroup (percent-encoded name).
     pub id: String,
@@ -554,6 +556,24 @@ pub struct CoverReport {
     pub path: Vec<String>,
     /// Covergroup name.
     pub name: String,
+    /// Design instance path (e.g. `top.u_fifo0`) when this
+    /// report is one instance of a per-instance covergroup;
+    /// `None` for a type (merged / single) report. Instance
+    /// reports carry the instance as the first path
+    /// component, so ids never alias across instances or
+    /// with the type report.
+    pub instance: Option<String>,
+    /// SV `option.per_instance`: instance data reported
+    /// separately (true on every instance report).
+    pub per_instance: bool,
+    /// SV `type_option.merge_instances`: instance counts
+    /// merge into the type report (false = type coverage
+    /// is the instance-weighted average, no merged counts).
+    pub merge_instances: bool,
+    /// SV instance `option.weight` (type-average weight).
+    pub instance_weight: u64,
+    /// SV `option.goal` percent (1..=100).
+    pub goal: u64,
     /// Whether collection was enabled when the report was
     /// taken (disabled = no samples were counted while off).
     pub enabled: bool,
@@ -575,6 +595,40 @@ pub struct CoverReport {
     /// Weight-averaged coverage percent (SV covergroup
     /// `get_coverage` shape).
     pub weighted_pct: f64,
+}
+
+impl Default for CoverReport {
+    fn default() -> CoverReport {
+        CoverReport {
+            id: String::new(),
+            path: Vec::new(),
+            name: String::new(),
+            instance: None,
+            per_instance: false,
+            merge_instances: true,
+            instance_weight: 1,
+            goal: 100,
+            enabled: false,
+            samples: 0,
+            illegal_hits: 0,
+            points: Vec::new(),
+            crosses: Vec::new(),
+            point_details: Vec::new(),
+            cross_details: Vec::new(),
+            temporal_points: Vec::new(),
+            temporal_crosses: Vec::new(),
+            temporal_point_details: Vec::new(),
+            temporal_cross_details: Vec::new(),
+            hit: 0,
+            total: 0,
+            weighted_pct: 0.0,
+        }
+    }
+}
+
+/// Stable id of a hierarchical path (see `stable_id`).
+fn id_of(path: &[String]) -> String {
+    stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>())
 }
 
 /// Stable hierarchical id: each path component
@@ -682,6 +736,13 @@ impl CoverReport {
             self.weighted_pct,
             self.samples
         );
+        if let Some(instance) = &self.instance {
+            s.push_str(&format!(
+                "  instance {instance} of {} (per_instance={}, merge_instances={}, weight={}, goal={})\n",
+                self.name, self.per_instance, self.merge_instances, self.instance_weight,
+                self.goal
+            ));
+        }
         for (name, hit, total) in &self.points {
             s.push_str(&format!("  coverpoint {name}: {hit}/{total}\n"));
         }
@@ -714,6 +775,26 @@ impl CoverReport {
         json_str_list(&self.path, &mut out);
         out.push_str(",\"name\":");
         json_escape(&self.name, &mut out);
+        // Instance identity/options are additive in schema
+        // /1: a default type report keeps its historical
+        // byte shape; an instance (or non-default options)
+        // spells them so run merge can refuse aliasing.
+        if self.instance.is_some()
+            || self.per_instance
+            || !self.merge_instances
+            || self.instance_weight != 1
+            || self.goal != 100
+        {
+            out.push_str(",\"instance\":");
+            match &self.instance {
+                Some(instance) => json_escape(instance, &mut out),
+                None => out.push_str("null"),
+            }
+            out.push_str(&format!(
+                ",\"per_instance\":{},\"merge_instances\":{},\"instance_weight\":{},\"goal\":{}",
+                self.per_instance, self.merge_instances, self.instance_weight, self.goal
+            ));
+        }
         out.push_str(&format!(
             ",\"enabled\":{},\"samples\":{},\"illegal_hits\":{},\"hit\":{},\"total\":{},\"pct\":{:.4},\"weighted_pct\":{:.4},\"coverpoints\":[",
             self.enabled,
@@ -907,11 +988,15 @@ impl CoverReport {
     /// coverage subset: namespace-qualified root with
     /// `writtenTime`, one `instanceCoverages` (with its
     /// required `id`) holding one `covergroupCoverage`
-    /// with a single `cgInstance` (type data,
-    /// `per_instance="false"` — Ratchet has no design
-    /// hierarchy or per-instance covergroups; a group
-    /// with no coverpoints emits no `cgInstance`, whose
-    /// schema type requires at least one coverpoint).
+    /// with a single `cgInstance`. A type report is type
+    /// data (`per_instance="false"`,
+    /// `merge_instances="true"` by default); an instance
+    /// report names its design instance in
+    /// `instanceCoverages name` (covergroup type in
+    /// `moduleName`) with `per_instance="true"` and its
+    /// own weight/goal/merge option. A group with no
+    /// coverpoints emits no `cgInstance`, whose schema
+    /// type requires at least one coverpoint.
     /// Coverpoints (regular, then temporal — the schema
     /// orders every coverpoint before every cross) carry
     /// every bin (`alias` is the bin name, the schema
@@ -934,23 +1019,40 @@ impl CoverReport {
     pub fn to_ucis_xml(&self) -> String {
         let written = crate::ucis::ucis_now();
         let mut out = crate::ucis::ucis_prolog(&[(1, "ratchet-formal")], &written);
+        self.write_instance_coverages(&mut out, 0);
+        out.push_str("</UCIS>\n");
+        debug_assert!(
+            crate::ucis::validate_ucis_xml(&out).is_ok(),
+            "functional UCIS export must validate against the vendored schema: {:?}",
+            crate::ucis::validate_ucis_xml(&out)
+        );
+        out
+    }
+
+    /// One `instanceCoverages` element for this report
+    /// (shared by the single-report export and the
+    /// per-instance export, which emits one per design
+    /// instance under a single prolog).
+    fn write_instance_coverages(&self, out: &mut String, key: usize) {
+        let instance_name = self.instance.as_deref().unwrap_or(&self.name);
         out.push_str(&format!(
-            "  <instanceCoverages name=\"{0}\" moduleName=\"{0}\" key=\"0\">\n",
+            "  <instanceCoverages name=\"{}\" moduleName=\"{}\" key=\"{key}\">\n",
+            xml_attr(instance_name),
             xml_attr(&self.name)
         ));
         out.push_str("    <id file=\"1\" line=\"1\" inlineCount=\"1\"/>\n");
         out.push_str("    <covergroupCoverage weight=\"1\">\n");
-        let has_points =
-            !self.point_details.is_empty() || !self.temporal_point_details.is_empty();
+        let has_points = !self.point_details.is_empty() || !self.temporal_point_details.is_empty();
         if has_points {
             out.push_str(&format!(
-                "      <cgInstance name=\"{}\" key=\"0\">\n",
+                "      <cgInstance name=\"{}\" key=\"{key}\">\n",
                 xml_attr(&self.name)
             ));
-            out.push_str(
-                "        <options weight=\"1\" goal=\"100\" at_least=\"1\" \
-                 per_instance=\"false\" merge_instances=\"true\" auto_bin_max=\"0\"/>\n",
-            );
+            out.push_str(&format!(
+                "        <options weight=\"{}\" goal=\"{}\" at_least=\"1\" \
+                 per_instance=\"{}\" merge_instances=\"{}\" auto_bin_max=\"0\"/>\n",
+                self.instance_weight, self.goal, self.per_instance, self.merge_instances
+            ));
             out.push_str(&format!(
                 "        <cgId cgName=\"{0}\" moduleName=\"{0}\">\n",
                 xml_attr(&self.name)
@@ -989,7 +1091,7 @@ impl CoverReport {
                             bin.count
                         ));
                         out.push_str("            </range>\n");
-                        xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
+                        xml_user_attr(out, "            ", "ratchet_id", &bin.id);
                         out.push_str("          </coverpointBin>\n");
                     }
                 }
@@ -1027,16 +1129,11 @@ impl CoverReport {
                             bin.count
                         ));
                         out.push_str("            </range>\n");
-                        xml_user_attr(&mut out, "            ", "ratchet_id", &bin.id);
-                        xml_user_attr(&mut out, "            ", "ratchet_temporal", "true");
+                        xml_user_attr(out, "            ", "ratchet_id", &bin.id);
+                        xml_user_attr(out, "            ", "ratchet_temporal", "true");
+                        xml_user_attr(out, "            ", "ratchet_sequence", &bin.description);
                         xml_user_attr(
-                            &mut out,
-                            "            ",
-                            "ratchet_sequence",
-                            &bin.description,
-                        );
-                        xml_user_attr(
-                            &mut out,
+                            out,
                             "            ",
                             "ratchet_window",
                             &bin.window.to_string(),
@@ -1089,13 +1186,13 @@ impl CoverReport {
                         out.push_str("          </crossBin>\n");
                     };
                 for combo in &cross.combos {
-                    cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+                    cross_bin(out, &combo.bins, "bins", combo.count, true);
                 }
                 for combo in &cross.ignore_combos {
-                    cross_bin(&mut out, combo, "ignore", 0, false);
+                    cross_bin(out, combo, "ignore", 0, false);
                 }
                 for combo in &cross.illegal_combos {
-                    cross_bin(&mut out, combo, "illegal", 0, false);
+                    cross_bin(out, combo, "illegal", 0, false);
                 }
                 out.push_str("        </cross>\n");
             }
@@ -1149,48 +1246,38 @@ impl CoverReport {
                         out.push_str("          </crossBin>\n");
                     };
                 for combo in &cross.combos {
-                    cross_bin(&mut out, &combo.bins, "bins", combo.count, true);
+                    cross_bin(out, &combo.bins, "bins", combo.count, true);
                 }
                 for combo in &cross.ignore_combos {
-                    cross_bin(&mut out, combo, "ignore", 0, false);
+                    cross_bin(out, combo, "ignore", 0, false);
                 }
                 for combo in &cross.illegal_combos {
-                    cross_bin(&mut out, combo, "illegal", 0, false);
+                    cross_bin(out, combo, "illegal", 0, false);
                 }
                 out.push_str("        </cross>\n");
             }
             out.push_str("      </cgInstance>\n");
         }
-        xml_user_attr(&mut out, "      ", "ratchet_id", &self.id);
+        xml_user_attr(out, "      ", "ratchet_id", &self.id);
+        if let Some(instance) = &self.instance {
+            xml_user_attr(out, "      ", "ratchet_instance", instance);
+        }
         xml_user_attr(
-            &mut out,
+            out,
             "      ",
             "ratchet_enabled",
             if self.enabled { "true" } else { "false" },
         );
+        xml_user_attr(out, "      ", "ratchet_samples", &self.samples.to_string());
         xml_user_attr(
-            &mut out,
-            "      ",
-            "ratchet_samples",
-            &self.samples.to_string(),
-        );
-        xml_user_attr(
-            &mut out,
+            out,
             "      ",
             "ratchet_illegal_hits",
             &self.illegal_hits.to_string(),
         );
         out.push_str("    </covergroupCoverage>\n");
         out.push_str("  </instanceCoverages>\n");
-        out.push_str("</UCIS>\n");
-        debug_assert!(
-            crate::ucis::validate_ucis_xml(&out).is_ok(),
-            "functional UCIS export must validate against the vendored schema: {:?}",
-            crate::ucis::validate_ucis_xml(&out)
-        );
-        out
     }
-
 }
 
 /// One uncovered bin/combination as a directed-generation
@@ -1216,6 +1303,7 @@ pub struct TemporalCoverTarget {
 }
 
 /// One in-flight sequence attempt.
+#[derive(Clone)]
 struct PendingAttempt {
     attempt: usize,
     point: String,
@@ -1227,8 +1315,22 @@ struct PendingAttempt {
     value_bins: BTreeMap<String, Option<String>>,
 }
 
+#[derive(Clone)]
 pub struct Covergroup {
     pub name: String,
+    /// Design instance path when this collector is one
+    /// instance of a per-instance covergroup (see
+    /// `PerInstanceCovergroups`); `None` for the type
+    /// definition / single collector.
+    instance: Option<String>,
+    /// SV `option.per_instance` (default false).
+    per_instance: bool,
+    /// SV `type_option.merge_instances` (default true).
+    merge_instances: bool,
+    /// SV instance `option.weight` (default 1).
+    instance_weight: u64,
+    /// SV `option.goal` percent (default 100).
+    goal: u64,
     points: Vec<Coverpoint>,
     crosses: Vec<Cross>,
     temporal_points: Vec<TemporalCoverpoint>,
@@ -1257,6 +1359,11 @@ impl Covergroup {
     pub fn new(name: &str) -> Covergroup {
         Covergroup {
             name: name.into(),
+            instance: None,
+            per_instance: false,
+            merge_instances: true,
+            instance_weight: 1,
+            goal: 100,
             points: Vec::new(),
             crosses: Vec::new(),
             temporal_points: Vec::new(),
@@ -1308,6 +1415,132 @@ impl Covergroup {
     pub fn with_enabled(mut self, enabled: bool) -> Covergroup {
         self.enabled = enabled;
         self
+    }
+
+    /// SV `option.per_instance`: keep and report each
+    /// design instance's coverage separately.
+    pub fn with_per_instance(mut self, per_instance: bool) -> Covergroup {
+        self.per_instance = per_instance;
+        self
+    }
+    /// SV `type_option.merge_instances`: merge instance
+    /// counts into the type report. When false, type
+    /// coverage is the instance-weighted average of the
+    /// instance coverages and no merged counts exist.
+    pub fn with_merge_instances(mut self, merge_instances: bool) -> Covergroup {
+        self.merge_instances = merge_instances;
+        self
+    }
+    /// SV instance `option.weight` (type-average weight;
+    /// validated > 0 at instantiation).
+    pub fn with_instance_weight(mut self, weight: u64) -> Covergroup {
+        self.instance_weight = weight;
+        self
+    }
+    /// SV `option.goal` percent (validated 1..=100 at
+    /// instantiation).
+    pub fn with_goal(mut self, goal: u64) -> Covergroup {
+        self.goal = goal;
+        self
+    }
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+    pub fn per_instance(&self) -> bool {
+        self.per_instance
+    }
+    pub fn merge_instances(&self) -> bool {
+        self.merge_instances
+    }
+    pub fn instance_weight(&self) -> u64 {
+        self.instance_weight
+    }
+    pub fn goal(&self) -> u64 {
+        self.goal
+    }
+
+    fn validate_options(&self) -> Res<()> {
+        if self.instance_weight == 0 {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` has zero instance weight (refused by name)",
+                self.name
+            )));
+        }
+        if self.goal == 0 || self.goal > 100 {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` goal {} is outside 1..=100 percent (refused by name)",
+                self.name, self.goal
+            )));
+        }
+        if !self.per_instance && !self.merge_instances {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` sets per_instance=false and merge_instances=false (refused by name: no instance data and no merged type data would be reported)",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Clear every collected count/history (definition and
+    /// options preserved).
+    pub fn reset_counts(&mut self) {
+        for hits in self.point_hits.values_mut() {
+            hits.clear();
+        }
+        for hits in self.cross_hits.values_mut() {
+            hits.clear();
+        }
+        for hits in self.temporal_hits.values_mut() {
+            hits.clear();
+        }
+        for hits in self.temporal_cross_hits.values_mut() {
+            hits.clear();
+        }
+        self.samples = 0;
+        self.illegal_hits = 0;
+        self.begin_run();
+    }
+
+    /// One design instance of this covergroup definition:
+    /// same points/crosses/temporal bins, fresh counts,
+    /// `per_instance` on, report paths prefixed by the
+    /// instance path. Sampling takes local leaf rows (the
+    /// instance's own leaves); `PerInstanceCovergroups`
+    /// samples many instances from one prefixed row.
+    pub fn instantiate(&self, instance: &str) -> Res<Covergroup> {
+        if instance.is_empty() {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` instance path is empty (refused by name)",
+                self.name
+            )));
+        }
+        if let Some(existing) = &self.instance {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` is already instance `{existing}`; instantiate from the type definition, not from an instance (refused by name)",
+                self.name
+            )));
+        }
+        self.validate_options()?;
+        let mut group = self.clone();
+        group.instance = Some(instance.to_string());
+        group.per_instance = true;
+        group.reset_counts();
+        Ok(group)
+    }
+
+    /// Hierarchical report path prefix: `[instance, group]`
+    /// for an instance, `[group]` for the type.
+    fn path_prefix(&self) -> Vec<String> {
+        match &self.instance {
+            Some(instance) => vec![instance.clone(), self.name.clone()],
+            None => vec![self.name.clone()],
+        }
+    }
+    fn label_prefix(&self) -> String {
+        match &self.instance {
+            Some(instance) => format!("{instance}:"),
+            None => String::new(),
+        }
     }
     /// Declared coverpoints, in declaration order.
     /// Read-only access for formal closure discharge
@@ -1507,9 +1740,68 @@ impl Covergroup {
         Ok(())
     }
 
+    /// Census validation for an instance against a
+    /// hierarchy transition system whose leaves are
+    /// prefixed by the instance path (`top.u0.count`).
+    /// A type collector validates its local leaves as-is.
+    pub fn validate_prefixed(&self, ts: &TransitionSystem) -> Res<()> {
+        let prefix = match &self.instance {
+            Some(instance) => format!("{instance}."),
+            None => String::new(),
+        };
+        let check = |leaf: &str, what: String| -> Res<()> {
+            let prefixed = format!("{prefix}{leaf}");
+            if ts.leaves.contains_key(&prefixed) {
+                Ok(())
+            } else {
+                Err(CrgError::Refused(format!(
+                    "{what} leaf `{prefixed}` is not in the census of {} (leaves: {})",
+                    ts.name,
+                    ts.leaves.keys().cloned().collect::<Vec<_>>().join(", ")
+                )))
+            }
+        };
+        for p in &self.points {
+            check(&p.leaf, format!("coverpoint `{}`", p.name))?;
+        }
+        for p in &self.temporal_points {
+            for b in p
+                .bins
+                .iter()
+                .chain(p.ignore_bins.iter())
+                .chain(p.illegal_bins.iter())
+            {
+                let mut leaves = BTreeSet::new();
+                b.prop.leaves(&mut leaves);
+                for leaf in leaves {
+                    check(
+                        &leaf,
+                        format!("temporal coverpoint `{}` bin `{}`", p.name, b.name),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sample one cycle's leaf row. Illegal bin/combination
     /// hits are named errors (and counted in `illegal_hits`).
     pub fn sample(&mut self, row: &BTreeMap<String, u128>) -> Res<()> {
+        match self.sample_inner(row) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(match (&self.instance, e) {
+                (Some(instance), CrgError::Illegal(m)) => {
+                    CrgError::Illegal(format!("instance `{instance}`: {m}"))
+                }
+                (Some(instance), CrgError::Refused(m)) => {
+                    CrgError::Refused(format!("instance `{instance}`: {m}"))
+                }
+                (_, e) => e,
+            }),
+        }
+    }
+
+    fn sample_inner(&mut self, row: &BTreeMap<String, u128>) -> Res<()> {
         if !self.enabled {
             // Collection off: no sampling overhead or counts
             // (row is not even inspected).
@@ -1740,10 +2032,16 @@ impl Covergroup {
     }
 
     pub fn report(&self) -> CoverReport {
+        let prefix = self.path_prefix();
         let mut report = CoverReport {
-            id: stable_id(&[&self.name]),
-            path: vec![self.name.clone()],
+            id: id_of(&prefix),
+            path: prefix.clone(),
             name: self.name.clone(),
+            instance: self.instance.clone(),
+            per_instance: self.per_instance,
+            merge_instances: self.merge_instances,
+            instance_weight: self.instance_weight,
+            goal: self.goal,
             enabled: self.enabled,
             samples: self.samples,
             illegal_hits: self.illegal_hits,
@@ -1759,8 +2057,8 @@ impl Covergroup {
             let detail = |bins: &[Bin]| -> Vec<BinCount> {
                 bins.iter()
                     .map(|b| BinCount {
-                        id: stable_id(&[&self.name, &p.name, &b.name]),
-                        path: vec![self.name.clone(), p.name.clone(), b.name.clone()],
+                        id: id_of(&[prefix.clone(), vec![p.name.clone(), b.name.clone()]].concat()),
+                        path: [prefix.clone(), vec![p.name.clone(), b.name.clone()]].concat(),
                         name: b.name.clone(),
                         lo: b.lo,
                         hi: b.hi,
@@ -1769,8 +2067,8 @@ impl Covergroup {
                     .collect()
             };
             report.point_details.push(CoverpointReport {
-                id: stable_id(&[&self.name, &p.name]),
-                path: vec![self.name.clone(), p.name.clone()],
+                id: id_of(&[prefix.clone(), vec![p.name.clone()]].concat()),
+                path: [prefix.clone(), vec![p.name.clone()]].concat(),
                 name: p.name.clone(),
                 leaf: p.leaf.clone(),
                 weight: p.weight,
@@ -1822,7 +2120,8 @@ impl Covergroup {
                     !c.ignore_combos.contains(names) && !c.illegal_combos.contains(names)
                 })
                 .map(|names| {
-                    let mut path = vec![self.name.clone(), c.name.clone()];
+                    let mut path = prefix.clone();
+                    path.push(c.name.clone());
                     path.extend(names.iter().cloned());
                     CrossComboCount {
                         id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
@@ -1833,8 +2132,8 @@ impl Covergroup {
                 })
                 .collect();
             report.cross_details.push(CrossReport {
-                id: stable_id(&[&self.name, &c.name]),
-                path: vec![self.name.clone(), c.name.clone()],
+                id: id_of(&[prefix.clone(), vec![c.name.clone()]].concat()),
+                path: [prefix.clone(), vec![c.name.clone()]].concat(),
                 name: c.name.clone(),
                 points: c.points.clone(),
                 weight: c.weight,
@@ -1859,8 +2158,8 @@ impl Covergroup {
             let detail = |bins: &[SequenceBin]| -> Vec<SequenceBinCount> {
                 bins.iter()
                     .map(|b| SequenceBinCount {
-                        id: stable_id(&[&self.name, &p.name, &b.name]),
-                        path: vec![self.name.clone(), p.name.clone(), b.name.clone()],
+                        id: id_of(&[prefix.clone(), vec![p.name.clone(), b.name.clone()]].concat()),
+                        path: [prefix.clone(), vec![p.name.clone(), b.name.clone()]].concat(),
                         name: b.name.clone(),
                         description: b.description.clone(),
                         window: b.window().expect("validated window"),
@@ -1871,8 +2170,8 @@ impl Covergroup {
             report
                 .temporal_point_details
                 .push(TemporalCoverpointReport {
-                    id: stable_id(&[&self.name, &p.name]),
-                    path: vec![self.name.clone(), p.name.clone()],
+                    id: id_of(&[prefix.clone(), vec![p.name.clone()]].concat()),
+                    path: [prefix.clone(), vec![p.name.clone()]].concat(),
                     name: p.name.clone(),
                     weight: p.weight,
                     hit,
@@ -1905,7 +2204,8 @@ impl Covergroup {
                     !c.ignore_combos.contains(names) && !c.illegal_combos.contains(names)
                 })
                 .map(|names| {
-                    let mut path = vec![self.name.clone(), c.name.clone()];
+                    let mut path = prefix.clone();
+                    path.push(c.name.clone());
                     path.extend(names.iter().cloned());
                     CrossComboCount {
                         id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
@@ -1922,8 +2222,8 @@ impl Covergroup {
             let total = combo_counts.len();
             report.temporal_crosses.push((c.name.clone(), hit, total));
             report.temporal_cross_details.push(TemporalCrossReport {
-                id: stable_id(&[&self.name, &c.name]),
-                path: vec![self.name.clone(), c.name.clone()],
+                id: id_of(&[prefix.clone(), vec![c.name.clone()]].concat()),
+                path: [prefix.clone(), vec![c.name.clone()]].concat(),
                 name: c.name.clone(),
                 temporal_point: c.temporal_point.clone(),
                 point: c.point.clone(),
@@ -1973,7 +2273,10 @@ impl Covergroup {
     }
 
     fn bin_expr(&self, ts: &TransitionSystem, point: &Coverpoint, bin: &Bin) -> Expr {
-        let leaf = ts.leaves[&point.leaf].clone();
+        self.bin_expr_with_leaf(ts.leaves[&point.leaf].clone(), bin)
+    }
+
+    fn bin_expr_with_leaf(&self, leaf: Expr, bin: &Bin) -> Expr {
         // Compare in the leaf's sort; Bool leaves are 0/1.
         let sort = leaf.sort();
         let lit = |v: u128| match sort {
@@ -1999,14 +2302,45 @@ impl Covergroup {
     /// tries targets until one is SAT from the current state;
     /// UNSAT targets are unreachable this cycle, not failures.
     pub fn uncovered_targets(&self, ts: &TransitionSystem) -> Res<Vec<CoverTarget>> {
-        self.validate(ts)?;
+        self.uncovered_targets_inner(ts, false)
+    }
+
+    /// `uncovered_targets` against a hierarchy transition
+    /// system whose leaves are prefixed by the instance
+    /// path (`top.u0.count`); target expressions spell the
+    /// prefixed leaves and labels name the instance.
+    pub fn uncovered_targets_prefixed(&self, ts: &TransitionSystem) -> Res<Vec<CoverTarget>> {
+        self.uncovered_targets_inner(ts, true)
+    }
+
+    fn uncovered_targets_inner(
+        &self,
+        ts: &TransitionSystem,
+        prefixed: bool,
+    ) -> Res<Vec<CoverTarget>> {
+        if prefixed {
+            self.validate_prefixed(ts)?;
+        } else {
+            self.validate(ts)?;
+        }
+        let leaf_of = |point: &Coverpoint| -> Expr {
+            if prefixed {
+                let key = match &self.instance {
+                    Some(instance) => format!("{instance}.{}", point.leaf),
+                    None => point.leaf.clone(),
+                };
+                ts.leaves[&key].clone()
+            } else {
+                ts.leaves[&point.leaf].clone()
+            }
+        };
         let mut out = Vec::new();
         for p in &self.points {
             for bin in &p.bins {
                 if !self.point_hits[&p.name].contains_key(&bin.name) {
                     out.push(CoverTarget {
-                        label: format!("{}.{}", p.name, bin.name),
-                        expr: self.bin_expr(ts, p, bin),
+                        label: format!("{}{}.{}", self.label_prefix(), p.name, bin.name),
+                        expr: self.bin_expr_with_leaf(leaf_of(p), bin),
                     });
                 }
             }
@@ -2052,11 +2386,11 @@ impl Covergroup {
                     .zip(combo.iter())
                     .map(|(point_name, bin)| {
                         let point = self.points.iter().find(|p| &p.name == point_name).unwrap();
-                        self.bin_expr(ts, point, bin)
+                        self.bin_expr_with_leaf(leaf_of(point), bin)
                     })
                     .collect();
                 out.push(CoverTarget {
-                    label: format!("{}[{}]", c.name, names.join(",")),
+                    label: format!("{}{}[{}]", self.label_prefix(), c.name, names.join(",")),
                     expr: Expr::and(exprs),
                 });
             }
@@ -2076,7 +2410,7 @@ impl Covergroup {
             for bin in &p.bins {
                 if !self.temporal_hits[&p.name].contains_key(&bin.name) {
                     out.push(TemporalCoverTarget {
-                        label: format!("{}.{}", p.name, bin.name),
+                        label: format!("{}{}.{}", self.label_prefix(), p.name, bin.name),
                         description: bin.description.clone(),
                         prop: bin.prop.clone(),
                         value: None,
@@ -2101,7 +2435,7 @@ impl Covergroup {
                         continue;
                     }
                     out.push(TemporalCoverTarget {
-                        label: format!("{}[{}]", c.name, names.join(",")),
+                        label: format!("{}{}[{}]", self.label_prefix(), c.name, names.join(",")),
                         description: format!(
                             "{} with {}.{} at attempt start",
                             sb.description, c.point, vb.name
@@ -2151,6 +2485,445 @@ impl Covergroup {
             ))
         })?;
         Ok(Some(self.bin_expr(ts, point, bin)))
+    }
+}
+
+/// Maximum design instances in one per-instance
+/// covergroup collection (refused by name beyond).
+pub const PER_INSTANCE_CAP: usize = 1024;
+
+/// Per-instance covergroup collection: one covergroup
+/// definition instantiated per design instance (SV
+/// covergroup instances), each with its own counts,
+/// temporal history, runtime enable, weight, and goal.
+///
+/// Options (from the template, SV names): `per_instance`
+/// keeps/reports instance data separately;
+/// `merge_instances` merges instance counts into the type
+/// report. Both false refuses by name (nothing would be
+/// reported). With `merge_instances=false` there is no
+/// merged-count type report: type coverage is the
+/// instance-weighted average of instance coverages.
+/// With `per_instance=false` only the merged type report
+/// is exposed (instance counts still collect separately
+/// internally and merge exactly).
+pub struct PerInstanceCovergroups {
+    template: Covergroup,
+    instances: Vec<Covergroup>,
+}
+
+impl PerInstanceCovergroups {
+    pub fn new(template: Covergroup) -> Res<PerInstanceCovergroups> {
+        if let Some(instance) = template.instance() {
+            return Err(CrgError::Refused(format!(
+                "per-instance covergroup `{}` template is already instance `{instance}` (refused by name; pass the type definition)",
+                template.name
+            )));
+        }
+        template.validate_options()?;
+        Ok(PerInstanceCovergroups {
+            template,
+            instances: Vec::new(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.template.name
+    }
+    pub fn per_instance(&self) -> bool {
+        self.template.per_instance()
+    }
+    pub fn merge_instances(&self) -> bool {
+        self.template.merge_instances()
+    }
+    pub fn template(&self) -> &Covergroup {
+        &self.template
+    }
+    pub fn instances(&self) -> &[Covergroup] {
+        &self.instances
+    }
+    pub fn instance_paths(&self) -> Vec<String> {
+        self.instances
+            .iter()
+            .map(|g| g.instance().expect("instance").to_string())
+            .collect()
+    }
+    pub fn instance(&self, path: &str) -> Option<&Covergroup> {
+        self.instances.iter().find(|g| g.instance() == Some(path))
+    }
+    pub fn instance_mut(&mut self, path: &str) -> Option<&mut Covergroup> {
+        self.instances
+            .iter_mut()
+            .find(|g| g.instance() == Some(path))
+    }
+    fn instance_mut_named(&mut self, path: &str) -> Res<&mut Covergroup> {
+        let name = self.template.name.clone();
+        self.instance_mut(path).ok_or_else(|| {
+            CrgError::Refused(format!(
+                "covergroup `{name}` has no instance `{path}` (refused by name; add_instance first)"
+            ))
+        })
+    }
+
+    /// Add a design instance with the template weight/goal.
+    pub fn add_instance(&mut self, path: &str) -> Res<()> {
+        self.add_instance_with(path, self.template.instance_weight(), self.template.goal())
+    }
+
+    /// Add a design instance with its own SV
+    /// `option.weight` / `option.goal`.
+    pub fn add_instance_with(&mut self, path: &str, weight: u64, goal: u64) -> Res<()> {
+        if self.instances.len() >= PER_INSTANCE_CAP {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` instance cap {PER_INSTANCE_CAP} exceeded (refused by name)",
+                self.template.name
+            )));
+        }
+        if self.instance(path).is_some() {
+            return Err(CrgError::Refused(format!(
+                "covergroup `{}` instance `{path}` declared more than once (refused by name; counts would alias)",
+                self.template.name
+            )));
+        }
+        let mut group = self.template.clone();
+        group.instance_weight = weight;
+        group.goal = goal;
+        let group = group.instantiate(path)?;
+        self.instances.push(group);
+        Ok(())
+    }
+
+    /// Sample one cycle for one instance from its local
+    /// leaf row.
+    pub fn sample(&mut self, path: &str, row: &BTreeMap<String, u128>) -> Res<()> {
+        self.instance_mut_named(path)?.sample(row)
+    }
+    pub fn sample_trace(&mut self, path: &str, rows: &[BTreeMap<String, u128>]) -> Res<()> {
+        self.instance_mut_named(path)?.sample_trace(rows)
+    }
+
+    /// Sample one cycle for every instance from one
+    /// hierarchy row whose leaves are prefixed by instance
+    /// path (`top.u0.count`, `top.u1.count`, ...). Each
+    /// instance sees only its own leaves, so temporal
+    /// attempts never span instances. Instances sample in
+    /// declaration order; an illegal hit names its
+    /// instance and stops the cycle (earlier instances
+    /// already counted it).
+    pub fn sample_prefixed(&mut self, row: &BTreeMap<String, u128>) -> Res<()> {
+        for group in &mut self.instances {
+            let prefix = format!("{}.", group.instance().expect("instance"));
+            let local: BTreeMap<String, u128> = row
+                .iter()
+                .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|leaf| (leaf.to_string(), *v)))
+                .collect();
+            group.sample(&local)?;
+        }
+        Ok(())
+    }
+    pub fn sample_prefixed_trace(&mut self, rows: &[BTreeMap<String, u128>]) -> Res<()> {
+        for row in rows {
+            self.sample_prefixed(row)?;
+        }
+        Ok(())
+    }
+
+    pub fn begin_run(&mut self, path: &str) -> Res<()> {
+        self.instance_mut_named(path)?.begin_run();
+        Ok(())
+    }
+    pub fn begin_all_runs(&mut self) {
+        for group in &mut self.instances {
+            group.begin_run();
+        }
+    }
+    pub fn set_enabled(&mut self, path: &str, enabled: bool) -> Res<()> {
+        self.instance_mut_named(path)?.set_enabled(enabled);
+        Ok(())
+    }
+    pub fn set_all_enabled(&mut self, enabled: bool) {
+        for group in &mut self.instances {
+            group.set_enabled(enabled);
+        }
+    }
+
+    /// Census-validate every instance against a hierarchy
+    /// transition system with instance-prefixed leaves.
+    pub fn validate_prefixed(&self, ts: &TransitionSystem) -> Res<()> {
+        for group in &self.instances {
+            group.validate_prefixed(ts)?;
+        }
+        Ok(())
+    }
+
+    pub fn report(&self) -> PerInstanceCoverReport {
+        let all: Vec<CoverReport> = self.instances.iter().map(|g| g.report()).collect();
+        let merged = if self.merge_instances() {
+            Some(if all.is_empty() {
+                // No instances yet: the type report is the
+                // template definition at zero counts.
+                let mut zero = self.template.report();
+                zero.per_instance = false;
+                zero.merge_instances = true;
+                zero
+            } else {
+                let mut merged =
+                    merge_instance_reports(&all).expect("instances share one definition");
+                merged.goal = self.template.goal();
+                merged
+            })
+        } else {
+            None
+        };
+        PerInstanceCoverReport::assemble(
+            self.template.name.clone(),
+            self.per_instance(),
+            self.merge_instances(),
+            self.template.goal(),
+            if self.per_instance() {
+                all.clone()
+            } else {
+                Vec::new()
+            },
+            merged,
+            &all,
+        )
+    }
+
+    pub fn export_json(&self) -> String {
+        self.report().to_json()
+    }
+    pub fn export_json_to(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.export_json())
+    }
+    pub fn export_ucis_xml(&self) -> String {
+        self.report().to_ucis_xml()
+    }
+    pub fn export_ucis_xml_to(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.export_ucis_xml())
+    }
+}
+
+/// Whole per-instance covergroup report: per-instance
+/// reports (empty when `per_instance=false`), the merged
+/// type report (`None` when `merge_instances=false`), and
+/// aggregate samples/illegal/enabled over every instance.
+/// `hit`/`total` are the merged type bins when merging,
+/// else the sum of instance bins (instance-bin goal).
+#[derive(Clone, Debug)]
+pub struct PerInstanceCoverReport {
+    pub id: String,
+    pub path: Vec<String>,
+    pub name: String,
+    pub per_instance: bool,
+    pub merge_instances: bool,
+    pub goal: u64,
+    pub instances: Vec<CoverReport>,
+    pub merged: Option<CoverReport>,
+    pub samples: u64,
+    pub illegal_hits: u64,
+    pub enabled: bool,
+    pub hit: usize,
+    pub total: usize,
+}
+
+impl PerInstanceCoverReport {
+    fn assemble(
+        name: String,
+        per_instance: bool,
+        merge_instances: bool,
+        goal: u64,
+        instances: Vec<CoverReport>,
+        merged: Option<CoverReport>,
+        aggregate_source: &[CoverReport],
+    ) -> PerInstanceCoverReport {
+        let (samples, illegal_hits, enabled) = if aggregate_source.is_empty() {
+            match &merged {
+                Some(m) => (m.samples, m.illegal_hits, m.enabled),
+                None => (0, 0, false),
+            }
+        } else {
+            (
+                aggregate_source.iter().map(|r| r.samples).sum(),
+                aggregate_source.iter().map(|r| r.illegal_hits).sum(),
+                aggregate_source.iter().any(|r| r.enabled),
+            )
+        };
+        let (hit, total) = match &merged {
+            Some(m) => (m.hit, m.total),
+            None => (
+                instances.iter().map(|r| r.hit).sum(),
+                instances.iter().map(|r| r.total).sum(),
+            ),
+        };
+        PerInstanceCoverReport {
+            id: stable_id(&[&name]),
+            path: vec![name.clone()],
+            name,
+            per_instance,
+            merge_instances,
+            goal,
+            instances,
+            merged,
+            samples,
+            illegal_hits,
+            enabled,
+            hit,
+            total,
+        }
+    }
+
+    /// Type coverage percent (SV `get_coverage` shape):
+    /// merged weighted percent when merging instances,
+    /// else the instance-weighted average of instance
+    /// weighted percents.
+    pub fn pct(&self) -> f64 {
+        if let Some(merged) = &self.merged {
+            return merged.weighted_pct;
+        }
+        let weight: u64 = self.instances.iter().map(|r| r.instance_weight).sum();
+        if weight == 0 {
+            return 100.0;
+        }
+        self.instances
+            .iter()
+            .map(|r| r.instance_weight as f64 * r.weighted_pct)
+            .sum::<f64>()
+            / weight as f64
+    }
+    pub fn get_coverage(&self) -> f64 {
+        self.pct()
+    }
+    /// Instance coverage percent (SV `get_inst_coverage`
+    /// shape): the named instance's weighted percent when
+    /// `per_instance`, else the merged type percent (no
+    /// instance data is kept separately). `None` for an
+    /// unknown instance when `per_instance`.
+    pub fn get_inst_coverage(&self, instance: &str) -> Option<f64> {
+        if self.per_instance {
+            self.instances
+                .iter()
+                .find(|r| r.instance.as_deref() == Some(instance))
+                .map(|r| r.weighted_pct)
+        } else {
+            self.merged.as_ref().map(|m| m.weighted_pct)
+        }
+    }
+    pub fn instance_report(&self, instance: &str) -> Option<&CoverReport> {
+        self.instances
+            .iter()
+            .find(|r| r.instance.as_deref() == Some(instance))
+    }
+
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "per-instance coverage {}: {:.1}% type (goal {}, per_instance={}, merge_instances={}) over {} instance-samples, {} illegal hits\n",
+            self.name,
+            self.pct(),
+            self.goal,
+            self.per_instance,
+            self.merge_instances,
+            self.samples,
+            self.illegal_hits
+        );
+        for report in &self.instances {
+            s.push_str(&format!(
+                "  instance {}: {}/{} bins ({:.1}% weighted, goal {})\n",
+                report.instance.as_deref().unwrap_or("?"),
+                report.hit,
+                report.total,
+                report.weighted_pct,
+                report.goal
+            ));
+        }
+        if let Some(merged) = &self.merged {
+            s.push_str(&format!(
+                "  merged type: {}/{} bins ({:.1}% weighted)\n",
+                merged.hit, merged.total, merged.weighted_pct
+            ));
+        }
+        if !self.enabled {
+            s.push_str("  (collection disabled)\n");
+        }
+        s
+    }
+
+    /// Machine-readable export, schema
+    /// `ratchet.coverage-instances/1`: type name/options/
+    /// goal, aggregates, per-instance `ratchet.coverage/1`
+    /// reports, and the merged type report or null.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"schema\":\"ratchet.coverage-instances/1\",\"id\":");
+        json_escape(&self.id, &mut out);
+        out.push_str(",\"path\":");
+        json_str_list(&self.path, &mut out);
+        out.push_str(",\"name\":");
+        json_escape(&self.name, &mut out);
+        out.push_str(&format!(
+            ",\"per_instance\":{},\"merge_instances\":{},\"goal\":{},\"enabled\":{},\"samples\":{},\"illegal_hits\":{},\"hit\":{},\"total\":{},\"pct\":{:.4},\"instances\":[",
+            self.per_instance,
+            self.merge_instances,
+            self.goal,
+            self.enabled,
+            self.samples,
+            self.illegal_hits,
+            self.hit,
+            self.total,
+            self.pct()
+        ));
+        for (i, report) in self.instances.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&report.to_json());
+        }
+        out.push_str("],\"merged\":");
+        match &self.merged {
+            Some(merged) => out.push_str(&merged.to_json()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    }
+
+    /// UCIS 1.0 XML: one `instanceCoverages` per design
+    /// instance (each holding its `cgInstance` with
+    /// `per_instance="true"` and its weight/goal/merge
+    /// option; consumers merge instances into type data
+    /// when `merge_instances="true"`), or the single merged
+    /// type element when `per_instance=false`. Validates
+    /// against the vendored schema (debug-asserted).
+    pub fn to_ucis_xml(&self) -> String {
+        let written = crate::ucis::ucis_now();
+        let mut out = crate::ucis::ucis_prolog(&[(1, "ratchet-formal")], &written);
+        if self.per_instance && !self.instances.is_empty() {
+            for (key, report) in self.instances.iter().enumerate() {
+                report.write_instance_coverages(&mut out, key);
+            }
+        } else if let Some(merged) = &self.merged {
+            merged.write_instance_coverages(&mut out, 0);
+        } else {
+            // No instances and no merged report: one empty
+            // type element (schema-valid, no cgInstance).
+            let empty = CoverReport {
+                name: self.name.clone(),
+                id: self.id.clone(),
+                path: self.path.clone(),
+                per_instance: self.per_instance,
+                merge_instances: self.merge_instances,
+                goal: self.goal,
+                ..Default::default()
+            };
+            empty.write_instance_coverages(&mut out, 0);
+        }
+        out.push_str("</UCIS>\n");
+        debug_assert!(
+            crate::ucis::validate_ucis_xml(&out).is_ok(),
+            "per-instance UCIS export must validate against the vendored schema: {:?}",
+            crate::ucis::validate_ucis_xml(&out)
+        );
+        out
     }
 }
 
@@ -2449,22 +3222,80 @@ fn jbins(obj: &Json, key: &str) -> Res<Vec<BinCount>> {
 
 fn report_from_json(text: &str) -> Res<CoverReport> {
     let root = parse_json(text)?;
-    let schema = jstr(&root, "schema")?;
+    report_from_json_obj(&root)
+}
+
+fn report_from_json_obj(root: &Json) -> Res<CoverReport> {
+    let schema = jstr(root, "schema")?;
     if schema != "ratchet.coverage/1" {
         return Err(merge_refused(format!(
             "schema `{schema}` is not `ratchet.coverage/1`"
         )));
     }
+    let has_field0 = |obj: &Json, key: &str| match obj {
+        Json::Obj(fields) => fields.iter().any(|(k, _)| k == key),
+        _ => false,
+    };
+    // Instance identity/options are additive: older
+    // exports omit them and parse as a default type report.
+    let instance = if has_field0(root, "instance") {
+        match jfield(root, "instance")? {
+            Json::Null => None,
+            Json::Str(v) if !v.is_empty() => Some(v.clone()),
+            _ => {
+                return Err(merge_refused(
+                    "field `instance` is not a non-empty string or null".into(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let per_instance = if has_field0(root, "per_instance") {
+        jbool(root, "per_instance")?
+    } else {
+        instance.is_some()
+    };
+    let merge_instances = if has_field0(root, "merge_instances") {
+        jbool(root, "merge_instances")?
+    } else {
+        true
+    };
+    let instance_weight = if has_field0(root, "instance_weight") {
+        ju64(root, "instance_weight")?
+    } else {
+        1
+    };
+    let goal = if has_field0(root, "goal") {
+        ju64(root, "goal")?
+    } else {
+        100
+    };
+    if instance_weight == 0 || goal == 0 || goal > 100 {
+        return Err(merge_refused(format!(
+            "instance_weight {instance_weight} / goal {goal} outside weight > 0, goal 1..=100"
+        )));
+    }
+    if instance.is_some() && !per_instance {
+        return Err(merge_refused(
+            "instance report with per_instance=false (instance data would alias type data)".into(),
+        ));
+    }
     let mut report = CoverReport {
-        id: jstr(&root, "id")?,
-        path: jstr_list(&root, "path")?,
-        name: jstr(&root, "name")?,
-        enabled: jbool(&root, "enabled")?,
-        samples: ju64(&root, "samples")?,
-        illegal_hits: ju64(&root, "illegal_hits")?,
+        id: jstr(root, "id")?,
+        path: jstr_list(root, "path")?,
+        name: jstr(root, "name")?,
+        instance,
+        per_instance,
+        merge_instances,
+        instance_weight,
+        goal,
+        enabled: jbool(root, "enabled")?,
+        samples: ju64(root, "samples")?,
+        illegal_hits: ju64(root, "illegal_hits")?,
         ..Default::default()
     };
-    for p in jarr(&root, "coverpoints")? {
+    for p in jarr(root, "coverpoints")? {
         report.point_details.push(CoverpointReport {
             id: jstr(p, "id")?,
             path: jstr_list(p, "path")?,
@@ -2478,7 +3309,7 @@ fn report_from_json(text: &str) -> Res<CoverReport> {
             illegal_bins: jbins(p, "illegal_bins")?,
         });
     }
-    for c in jarr(&root, "crosses")? {
+    for c in jarr(root, "crosses")? {
         let mut combos = Vec::new();
         for combo in jarr(c, "combos")? {
             combos.push(CrossComboCount {
@@ -2539,8 +3370,8 @@ fn report_from_json(text: &str) -> Res<CoverReport> {
         Json::Obj(fields) => fields.iter().any(|(k, _)| k == key),
         _ => false,
     };
-    if has_field(&root, "temporal_coverpoints") {
-        for p in jarr(&root, "temporal_coverpoints")? {
+    if has_field(root, "temporal_coverpoints") {
+        for p in jarr(root, "temporal_coverpoints")? {
             report
                 .temporal_point_details
                 .push(TemporalCoverpointReport {
@@ -2556,8 +3387,8 @@ fn report_from_json(text: &str) -> Res<CoverReport> {
                 });
         }
     }
-    if has_field(&root, "temporal_crosses") {
-        for c in jarr(&root, "temporal_crosses")? {
+    if has_field(root, "temporal_crosses") {
+        for c in jarr(root, "temporal_crosses")? {
             let mut combos = Vec::new();
             for combo in jarr(c, "combos")? {
                 combos.push(CrossComboCount {
@@ -2704,6 +3535,27 @@ pub fn merge_reports(reports: &[CoverReport]) -> Res<CoverReport> {
                 other.id, merged.id
             )));
         }
+        if other.instance != merged.instance
+            || other.per_instance != merged.per_instance
+            || other.merge_instances != merged.merge_instances
+            || other.instance_weight != merged.instance_weight
+            || other.goal != merged.goal
+        {
+            return Err(merge_refused(format!(
+                "covergroup `{}` instance/options differ between runs (instance {:?} vs {:?}, per_instance {}/{}, merge_instances {}/{}, weight {}/{}, goal {}/{})",
+                merged.id,
+                other.instance,
+                merged.instance,
+                other.per_instance,
+                merged.per_instance,
+                other.merge_instances,
+                merged.merge_instances,
+                other.instance_weight,
+                merged.instance_weight,
+                other.goal,
+                merged.goal
+            )));
+        }
         merged.samples += other.samples;
         merged.illegal_hits += other.illegal_hits;
         merged.enabled |= other.enabled;
@@ -2843,4 +3695,350 @@ pub fn merge_coverage_ucis_xml(inputs: &[&str]) -> Res<String> {
         .map(|text| report_from_json(text))
         .collect::<Res<Vec<_>>>()?;
     Ok(merge_reports(&reports)?.to_ucis_xml())
+}
+
+/// Strip instance identity from a report, yielding the
+/// type-shaped report (paths/ids lose the instance
+/// component) whose counts merge across instances.
+fn type_shaped(report: &CoverReport) -> CoverReport {
+    let mut out = report.clone();
+    if report.instance.is_none() {
+        return out;
+    }
+    fn strip(path: &mut Vec<String>) -> String {
+        if path.len() > 1 {
+            path.remove(0);
+        }
+        id_of(path)
+    }
+    out.id = strip(&mut out.path);
+    for point in &mut out.point_details {
+        point.id = strip(&mut point.path);
+        for bin in point
+            .bins
+            .iter_mut()
+            .chain(point.ignore_bins.iter_mut())
+            .chain(point.illegal_bins.iter_mut())
+        {
+            bin.id = strip(&mut bin.path);
+        }
+    }
+    for cross in &mut out.cross_details {
+        cross.id = strip(&mut cross.path);
+        for combo in &mut cross.combos {
+            combo.id = strip(&mut combo.path);
+        }
+    }
+    for point in &mut out.temporal_point_details {
+        point.id = strip(&mut point.path);
+        for bin in point
+            .bins
+            .iter_mut()
+            .chain(point.ignore_bins.iter_mut())
+            .chain(point.illegal_bins.iter_mut())
+        {
+            bin.id = strip(&mut bin.path);
+        }
+    }
+    for cross in &mut out.temporal_cross_details {
+        cross.id = strip(&mut cross.path);
+        for combo in &mut cross.combos {
+            combo.id = strip(&mut combo.path);
+        }
+    }
+    out.instance = None;
+    out.per_instance = false;
+    out.merge_instances = true;
+    out.instance_weight = 1;
+    // Instance goals differ per instance; the type goal
+    // is set by the collection layer over the merge.
+    out.goal = 100;
+    out
+}
+
+/// Merge instance reports of one covergroup definition
+/// into the type report: counts/samples/illegal hits sum
+/// across instances, hit/total/percents recompute.
+/// Refuses by name: no reports, a type report in the set,
+/// the same instance twice (that is run consolidation —
+/// `merge_reports`), differing covergroup name/goal/
+/// merge option, or any definition mismatch.
+pub fn merge_instance_reports(reports: &[CoverReport]) -> Res<CoverReport> {
+    let Some(first) = reports.first() else {
+        return Err(merge_refused("no instance reports".into()));
+    };
+    let mut seen = BTreeSet::new();
+    for report in reports {
+        let Some(instance) = &report.instance else {
+            return Err(merge_refused(format!(
+                "covergroup `{}` report has no instance (type data cannot merge as an instance)",
+                report.id
+            )));
+        };
+        if !seen.insert(instance.clone()) {
+            return Err(merge_refused(format!(
+                "covergroup `{}` instance `{instance}` appears more than once (run consolidation is merge_reports, instance merge is merge_instance_reports)",
+                report.name
+            )));
+        }
+        // Instance goals may differ (each instance has its
+        // own option.goal); the merged type goal is the
+        // template goal, set by the collection/report
+        // layer over this merge.
+        if report.name != first.name
+            || report.merge_instances != first.merge_instances
+        {
+            return Err(merge_refused(format!(
+                "covergroup instance `{instance}` name/merge_instances differs from instance `{}`",
+                first.instance.as_deref().unwrap_or("?")
+            )));
+        }
+    }
+    let shaped: Vec<CoverReport> = reports.iter().map(type_shaped).collect();
+    merge_reports(&shaped)
+}
+
+fn per_instance_report_from_json(text: &str) -> Res<PerInstanceCoverReport> {
+    let root = parse_json(text)?;
+    let schema = jstr(&root, "schema")?;
+    if schema != "ratchet.coverage-instances/1" {
+        return Err(merge_refused(format!(
+            "schema `{schema}` is not `ratchet.coverage-instances/1`"
+        )));
+    }
+    let name = jstr(&root, "name")?;
+    let per_instance = jbool(&root, "per_instance")?;
+    let merge_instances = jbool(&root, "merge_instances")?;
+    let goal = ju64(&root, "goal")?;
+    if goal == 0 || goal > 100 {
+        return Err(merge_refused(format!("goal {goal} outside 1..=100")));
+    }
+    if !per_instance && !merge_instances {
+        return Err(merge_refused(
+            "per_instance=false and merge_instances=false (no coverage data)".into(),
+        ));
+    }
+    let mut instances = Vec::new();
+    for item in jarr(&root, "instances")? {
+        instances.push(report_from_json_obj(item)?);
+    }
+    if !per_instance && !instances.is_empty() {
+        return Err(merge_refused(
+            "per_instance=false export carries instance reports".into(),
+        ));
+    }
+    let merged = match jfield(&root, "merged")? {
+        Json::Null => None,
+        other => Some(report_from_json_obj(other)?),
+    };
+    if merge_instances != merged.is_some() {
+        return Err(merge_refused(format!(
+            "merge_instances={merge_instances} but merged report is {}",
+            if merged.is_some() { "present" } else { "null" }
+        )));
+    }
+    // Consistency: one definition, distinct instances,
+    // merged counts exactly the instance merge when both
+    // sides are present (a tampered merged section must
+    // not silently replace instance data).
+    let mut seen = BTreeSet::new();
+    for report in &instances {
+        let Some(instance) = &report.instance else {
+            return Err(merge_refused(format!(
+                "instances entry `{}` has no instance",
+                report.id
+            )));
+        };
+        if report.name != name {
+            return Err(merge_refused(format!(
+                "instance `{instance}` name differs from the type report"
+            )));
+        }
+        if !seen.insert(instance.clone()) {
+            return Err(merge_refused(format!(
+                "instance `{instance}` appears more than once"
+            )));
+        }
+    }
+    if let Some(merged) = &merged {
+        if merged.instance.is_some() || merged.name != name || merged.goal != goal {
+            return Err(merge_refused(
+                "merged report is not the type report of this covergroup".into(),
+            ));
+        }
+        if per_instance && !instances.is_empty() {
+            let expect = merge_instance_reports(&instances)?;
+            if expect.samples != merged.samples
+                || expect.illegal_hits != merged.illegal_hits
+                || expect.hit != merged.hit
+                || expect.total != merged.total
+                || expect
+                    .point_details
+                    .iter()
+                    .zip(merged.point_details.iter())
+                    .any(|(a, b)| {
+                        a.bins
+                            .iter()
+                            .zip(b.bins.iter())
+                            .any(|(x, y)| x.count != y.count)
+                    })
+                || expect
+                    .cross_details
+                    .iter()
+                    .zip(merged.cross_details.iter())
+                    .any(|(a, b)| {
+                        a.combos
+                            .iter()
+                            .zip(b.combos.iter())
+                            .any(|(x, y)| x.count != y.count)
+                    })
+                || expect
+                    .temporal_point_details
+                    .iter()
+                    .zip(merged.temporal_point_details.iter())
+                    .any(|(a, b)| {
+                        a.bins
+                            .iter()
+                            .zip(b.bins.iter())
+                            .any(|(x, y)| x.count != y.count)
+                    })
+                || expect
+                    .temporal_cross_details
+                    .iter()
+                    .zip(merged.temporal_cross_details.iter())
+                    .any(|(a, b)| {
+                        a.combos
+                            .iter()
+                            .zip(b.combos.iter())
+                            .any(|(x, y)| x.count != y.count)
+                    })
+            {
+                return Err(merge_refused(
+                    "merged report counts do not equal the merge of the instance reports".into(),
+                ));
+            }
+        }
+    }
+    let aggregate: Vec<CoverReport> = if instances.is_empty() {
+        Vec::new()
+    } else {
+        instances.clone()
+    };
+    Ok(PerInstanceCoverReport::assemble(
+        name,
+        per_instance,
+        merge_instances,
+        goal,
+        instances,
+        merged,
+        &aggregate,
+    ))
+}
+
+/// Consolidate per-instance reports from multiple runs:
+/// instances union by path (an instance present in
+/// several runs consolidates by `merge_reports`; a new
+/// instance joins), the merged type report recomputes
+/// from the union when merging. Name/options/goal or
+/// definition mismatch refuses by name.
+pub fn merge_per_instance_reports(
+    reports: &[PerInstanceCoverReport],
+) -> Res<PerInstanceCoverReport> {
+    let Some(first) = reports.first() else {
+        return Err(merge_refused("no input per-instance reports".into()));
+    };
+    for other in &reports[1..] {
+        if other.name != first.name
+            || other.per_instance != first.per_instance
+            || other.merge_instances != first.merge_instances
+            || other.goal != first.goal
+        {
+            return Err(merge_refused(format!(
+                "per-instance covergroup `{}` name/options/goal differs between runs",
+                first.name
+            )));
+        }
+    }
+    if first.per_instance {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_instance: BTreeMap<String, Vec<CoverReport>> = BTreeMap::new();
+        for report in reports {
+            for instance in &report.instances {
+                let path = instance.instance.clone().expect("instance report");
+                if !by_instance.contains_key(&path) {
+                    order.push(path.clone());
+                }
+                by_instance.entry(path).or_default().push(instance.clone());
+            }
+        }
+        let mut instances = Vec::new();
+        for path in &order {
+            instances.push(merge_reports(&by_instance[path])?);
+        }
+        let merged = if first.merge_instances {
+            Some(if instances.is_empty() {
+                let merged: Vec<CoverReport> =
+                    reports.iter().filter_map(|r| r.merged.clone()).collect();
+                merge_reports(&merged)?
+            } else {
+                let mut merged = merge_instance_reports(&instances)?;
+                merged.goal = first.goal;
+                merged
+            })
+        } else {
+            None
+        };
+        Ok(PerInstanceCoverReport::assemble(
+            first.name.clone(),
+            true,
+            first.merge_instances,
+            first.goal,
+            instances.clone(),
+            merged,
+            &instances,
+        ))
+    } else {
+        let merged: Vec<CoverReport> = reports.iter().filter_map(|r| r.merged.clone()).collect();
+        if merged.len() != reports.len() {
+            return Err(merge_refused(
+                "per_instance=false run without a merged type report".into(),
+            ));
+        }
+        Ok(PerInstanceCoverReport::assemble(
+            first.name.clone(),
+            false,
+            first.merge_instances,
+            first.goal,
+            Vec::new(),
+            Some(merge_reports(&merged)?),
+            &[],
+        ))
+    }
+}
+
+/// Consolidate `ratchet.coverage-instances/1` run exports
+/// into one per-instance JSON (see
+/// `merge_per_instance_reports` for the refusal rules).
+pub fn merge_per_instance_coverage_json(inputs: &[&str]) -> Res<String> {
+    if inputs.is_empty() {
+        return Err(merge_refused("no input JSON documents".into()));
+    }
+    let reports: Vec<PerInstanceCoverReport> = inputs
+        .iter()
+        .map(|text| per_instance_report_from_json(text))
+        .collect::<Res<Vec<_>>>()?;
+    Ok(merge_per_instance_reports(&reports)?.to_json())
+}
+
+/// Consolidate `ratchet.coverage-instances/1` run exports
+/// into one per-instance UCIS 1.0 XML document.
+pub fn merge_per_instance_coverage_ucis_xml(inputs: &[&str]) -> Res<String> {
+    if inputs.is_empty() {
+        return Err(merge_refused("no input JSON documents".into()));
+    }
+    let reports: Vec<PerInstanceCoverReport> = inputs
+        .iter()
+        .map(|text| per_instance_report_from_json(text))
+        .collect::<Res<Vec<_>>>()?;
+    Ok(merge_per_instance_reports(&reports)?.to_ucis_xml())
 }

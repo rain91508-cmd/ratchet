@@ -2535,9 +2535,11 @@ per source file and one `historyNodes` element (the schema
 types are the singular records, repeated — no wrappers),
 one `instanceCoverages` (with its required `id`) /
 `covergroupCoverage` with a single `cgInstance` (type data,
-`per_instance="false"` — no design hierarchy or
-per-instance covergroups; a group with no coverpoints
-emits no `cgInstance`, whose schema type requires one),
+`per_instance="false"` for a type report; an instance
+report names its design instance in `instanceCoverages`
+with `per_instance="true"`, below; a group with no
+coverpoints emits no `cgInstance`, whose schema type
+requires one),
 coverpoints (regular, then temporal — the schema orders
 every coverpoint before every cross) with every bin
 (`alias` is the bin name — the schema allows no `name`/`key`
@@ -2589,9 +2591,63 @@ ratchet-coverage-merge --format ucis -o merged.xml run-a.json run-b.json
 (`cargo run -p ratchet-formal --bin ratchet-coverage-merge
 -- ...` from a checkout; `-` reads stdin, no `-o` writes
 stdout, `--format json|ucis` selects the consolidated
-output format (default JSON; inputs stay
-`ratchet.coverage/1` JSON), refusals exit 2 with the
+output format (default JSON; inputs stay JSON of the one
+schema they carry), refusals exit 2 with the
 named reason on stderr.)
+
+Per-instance covergroups instantiate one definition per
+design instance, each with its own counts, temporal
+history, runtime enable, weight, and goal (SV
+`option.per_instance` / `type_option.merge_instances` /
+instance `option.weight` / `option.goal`):
+
+```rust
+let mut c = PerInstanceCovergroups::new(
+    template.with_per_instance(true).with_merge_instances(true))?;
+c.add_instance("top.u0")?;
+c.add_instance_with("top.u1", 2, 90)?; // weight 2, goal 90
+c.sample_prefixed(&hierarchy_row)?; // top.u0.count, top.u1.count, ...
+let report = c.report();
+report.get_coverage();              // merged type percent
+report.get_inst_coverage("top.u0"); // instance percent
+let json = c.export_json();         // ratchet.coverage-instances/1
+let ucis = c.export_ucis_xml();     // one instanceCoverages per instance
+```
+
+`sample(instance, local_row)` / `sample_trace` sample one
+instance from its local leaves; `sample_prefixed` samples
+every instance from one hierarchy row whose leaves are
+prefixed by instance path, so temporal attempts never
+span instances and an illegal hit names its instance.
+Instance report paths/ids carry the instance first
+(`["top.u0","fifo_cg","count_cp","lo"]`,
+`top.u0/fifo_cg/count_cp/lo`), never aliasing type ids.
+`per_instance=false` exposes only the merged type report
+(instance coverage reads as the type); `merge_instances=
+false` keeps no merged counts and type coverage is the
+instance-weighted average of instance coverages; both
+false, duplicate/empty instances, zero weight, and goal
+outside 1..=100 refuse by name. The merged type report is
+exactly the counts of one type collector over all
+instance rows. JSON schema `ratchet.coverage-instances/1`
+carries the per-instance `ratchet.coverage/1` reports plus
+the merged report (or null); run consolidation
+(`merge_per_instance_coverage_json` /
+`merge_per_instance_reports`, and the merge tool above,
+which dispatches on the input schema) unions instances by
+path — an instance in several runs sums, a new instance
+joins — and refuses a tampered merged section whose
+counts do not equal the instance merge. UCIS emits one
+`instanceCoverages` per design instance with its
+`cgInstance` options spelled. Signoff
+`add_per_instance_coverage` is Proven only when every
+reported instance meets its own goal and the merged type
+meets the type goal: merged-full with a partial instance
+is Failed, never hidden by the merge. Closure and
+directed targets run per instance (`c.instance(path)`,
+leg ids/labels instance-prefixed;
+`uncovered_targets_prefixed` / `validate_prefixed` spell
+hierarchy leaves).
 
 ```rust
 g.set_enabled(false);          // collection off

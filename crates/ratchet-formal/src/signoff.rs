@@ -37,7 +37,7 @@ use crate::cert::{CertCheckReport, CertCheckStatus, ProofCertificate};
 use crate::closure::{ClosureReport, ClosureStatus};
 use crate::connectivity::{ConnectivityCensus, ConnectivityReport, ConnectivityVerdict};
 use crate::contract::ContractProof;
-use crate::coverage::CoverReport;
+use crate::coverage::{CoverReport, PerInstanceCoverReport};
 use crate::fault::{FaultReport, FaultStatus, UnboundedFaultReport, UnboundedFaultStatus};
 use crate::float::{FpReport, FpVerdict};
 use crate::ic3::{Ic3Report, Ic3Verdict};
@@ -545,18 +545,13 @@ impl SignoffBundle {
             .flat_map(|o| o.results.iter().cloned())
             .collect();
         self.add_obligation(
-            SignoffObligation::new(name, "structural", status, &report.summary())
-                .with_legs(&legs),
+            SignoffObligation::new(name, "structural", status, &report.summary()).with_legs(&legs),
         );
         self.add_report_assumptions(name, name, &report.assumptions);
         self
     }
 
-    pub fn add_structural_bmc(
-        &mut self,
-        name: &str,
-        report: &StructuralBmcReport,
-    ) -> &mut Self {
+    pub fn add_structural_bmc(&mut self, name: &str, report: &StructuralBmcReport) -> &mut Self {
         let status = match &report.verdict {
             StructuralBmcVerdict::NoBadWithinBound => SignoffObligationStatus::Bounded,
             StructuralBmcVerdict::Counterexample(_) => SignoffObligationStatus::Failed,
@@ -593,15 +588,9 @@ impl SignoffBundle {
         self
     }
 
-    pub fn add_throughput_bmc(
-        &mut self,
-        name: &str,
-        report: &ThroughputBmcReport,
-    ) -> &mut Self {
+    pub fn add_throughput_bmc(&mut self, name: &str, report: &ThroughputBmcReport) -> &mut Self {
         let status = match &report.verdict {
-            ThroughputBmcVerdict::NoViolationWithinBound => {
-                SignoffObligationStatus::Bounded
-            }
+            ThroughputBmcVerdict::NoViolationWithinBound => SignoffObligationStatus::Bounded,
             ThroughputBmcVerdict::VacuousWithinBound => SignoffObligationStatus::Unknown,
             ThroughputBmcVerdict::Counterexample(_) => SignoffObligationStatus::Failed,
             ThroughputBmcVerdict::Unknown(_) => SignoffObligationStatus::Unknown,
@@ -971,32 +960,123 @@ impl SignoffBundle {
         self
     }
 
-    /// Functional coverage as one obligation: full hit
-    /// with no illegal hits is Proven; partial is Failed;
+    /// Functional coverage as one obligation: goal met
+    /// (weighted percent >= `goal`, 100 by default) with
+    /// no illegal hits is Proven; below goal is Failed;
     /// a disabled collector or an empty group is Unknown —
-    /// no samples counted is not coverage.
+    /// no samples counted is not coverage. An instance
+    /// report's obligation names its instance, so several
+    /// instances of one covergroup never alias.
     pub fn add_coverage(&mut self, report: &CoverReport) -> &mut Self {
         let status = if report.illegal_hits > 0 {
             SignoffObligationStatus::Failed
         } else if !report.enabled || report.total == 0 {
             SignoffObligationStatus::Unknown
-        } else if report.hit == report.total {
+        } else if report.weighted_pct >= report.goal as f64 {
             SignoffObligationStatus::Proven
         } else {
             SignoffObligationStatus::Failed
         };
+        let name = match &report.instance {
+            Some(instance) => format!("{instance}:{}", report.name),
+            None => report.name.clone(),
+        };
+        self.add_obligation(SignoffObligation::new(
+            &name,
+            "functional-coverage",
+            status,
+            &format!(
+                "{}/{} bins hit ({:.1}% weighted, goal {}), {} samples, {} illegal hits, enabled={}",
+                report.hit,
+                report.total,
+                report.weighted_pct,
+                report.goal,
+                report.samples,
+                report.illegal_hits,
+                report.enabled
+            ),
+        ));
+        self
+    }
+
+    /// Per-instance functional coverage as one obligation:
+    /// Proven only when every reported instance meets its
+    /// own goal (when `per_instance`) and the merged type
+    /// meets the type goal (when `merge_instances`) — a
+    /// merged-full type with a partial instance is Failed,
+    /// never hidden by the merge. Illegal hits anywhere
+    /// are Failed; no instances, a disabled instance, or
+    /// an empty group is Unknown.
+    pub fn add_per_instance_coverage(&mut self, report: &PerInstanceCoverReport) -> &mut Self {
+        let instance_status = |r: &CoverReport| {
+            if r.illegal_hits > 0 {
+                SignoffObligationStatus::Failed
+            } else if !r.enabled || r.total == 0 {
+                SignoffObligationStatus::Unknown
+            } else if r.weighted_pct >= r.goal as f64 {
+                SignoffObligationStatus::Proven
+            } else {
+                SignoffObligationStatus::Failed
+            }
+        };
+        let mut statuses: Vec<SignoffObligationStatus> = Vec::new();
+        if report.per_instance {
+            if report.instances.is_empty() {
+                statuses.push(SignoffObligationStatus::Unknown);
+            }
+            statuses.extend(report.instances.iter().map(instance_status));
+        }
+        if report.merge_instances {
+            match &report.merged {
+                Some(merged) => statuses.push(instance_status(merged)),
+                None => statuses.push(SignoffObligationStatus::Unknown),
+            }
+        }
+        if report.illegal_hits > 0 {
+            statuses.push(SignoffObligationStatus::Failed);
+        }
+        let status = if statuses
+            .iter()
+            .any(|s| *s == SignoffObligationStatus::Failed)
+        {
+            SignoffObligationStatus::Failed
+        } else if statuses.is_empty()
+            || statuses
+                .iter()
+                .any(|s| *s == SignoffObligationStatus::Unknown)
+        {
+            SignoffObligationStatus::Unknown
+        } else {
+            SignoffObligationStatus::Proven
+        };
+        let instances = report
+            .instances
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}/{} ({:.1}%/goal {})",
+                    r.instance.as_deref().unwrap_or("?"),
+                    r.hit,
+                    r.total,
+                    r.weighted_pct,
+                    r.goal
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         self.add_obligation(SignoffObligation::new(
             &report.name,
             "functional-coverage",
             status,
             &format!(
-                "{}/{} bins hit ({:.1}% weighted), {} samples, {} illegal hits, enabled={}",
-                report.hit,
-                report.total,
-                report.weighted_pct,
+                "per_instance={} merge_instances={} type {:.1}%/goal {}, instances [{}], {} instance-samples, {} illegal hits",
+                report.per_instance,
+                report.merge_instances,
+                report.pct(),
+                report.goal,
+                instances,
                 report.samples,
-                report.illegal_hits,
-                report.enabled
+                report.illegal_hits
             ),
         ));
         self

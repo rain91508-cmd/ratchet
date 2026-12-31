@@ -253,6 +253,10 @@ impl Default for ClosureOptions {
 #[derive(Clone, Debug)]
 pub struct ClosureReport {
     pub group: String,
+    /// Design instance when closure ran on one instance
+    /// of a per-instance covergroup (leg ids/paths/labels
+    /// carry it as first component).
+    pub instance: Option<String>,
     pub depth: usize,
     /// Named assumptions the verdict is modulo:
     /// `ts.assumptions` plus the closure assumptions.
@@ -618,6 +622,11 @@ fn enumerate_targets(
     }
 
     let report = group.report();
+    let prefix = report.path.clone();
+    let label_prefix = match &report.instance {
+        Some(instance) => format!("{instance}:"),
+        None => String::new(),
+    };
     let mut targets = Vec::new();
     let mut excluded_ignore = 0usize;
     for point in group.points() {
@@ -635,9 +644,15 @@ fn enumerate_targets(
                 .map(|b| b.count)
                 .unwrap_or(0);
             targets.push(Target {
-                id: stable_id(&[&group.name, &point.name, &bin.name]),
-                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
-                label: format!("{}.{}", point.name, bin.name),
+                id: stable_id(
+                    &[prefix.clone(), vec![point.name.clone(), bin.name.clone()]]
+                        .concat()
+                        .iter()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                path: [prefix.clone(), vec![point.name.clone(), bin.name.clone()]].concat(),
+                label: format!("{}{}.{}", label_prefix, point.name, bin.name),
                 kind: ClosureKind::Bin,
                 count,
                 expr: classified_expr(ts, point, bin),
@@ -646,9 +661,15 @@ fn enumerate_targets(
         }
         for bin in &point.illegal_bins {
             targets.push(Target {
-                id: stable_id(&[&group.name, &point.name, &bin.name]),
-                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
-                label: format!("{}.{}", point.name, bin.name),
+                id: stable_id(
+                    &[prefix.clone(), vec![point.name.clone(), bin.name.clone()]]
+                        .concat()
+                        .iter()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                path: [prefix.clone(), vec![point.name.clone(), bin.name.clone()]].concat(),
+                label: format!("{}{}.{}", label_prefix, point.name, bin.name),
                 kind: ClosureKind::IllegalBin,
                 count: 0,
                 expr: range_expr(ts, point, bin),
@@ -710,12 +731,13 @@ fn enumerate_targets(
                     .map(|c| c.count)
                     .unwrap_or(0)
             };
-            let mut path = vec![group.name.clone(), cross.name.clone()];
+            let mut path = prefix.clone();
+            path.push(cross.name.clone());
             path.extend(bin_names.iter().cloned());
             targets.push(Target {
                 id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
                 path,
-                label: format!("{}[{}]", cross.name, bin_names.join(",")),
+                label: format!("{}{}[{}]", label_prefix, cross.name, bin_names.join(",")),
                 kind: if illegal {
                     ClosureKind::IllegalCross
                 } else {
@@ -742,9 +764,15 @@ fn enumerate_targets(
                 .map(|b| b.count)
                 .unwrap_or(0);
             targets.push(Target {
-                id: stable_id(&[&group.name, &point.name, &bin.name]),
-                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
-                label: format!("{}.{}", point.name, bin.name),
+                id: stable_id(
+                    &[prefix.clone(), vec![point.name.clone(), bin.name.clone()]]
+                        .concat()
+                        .iter()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                path: [prefix.clone(), vec![point.name.clone(), bin.name.clone()]].concat(),
+                label: format!("{}{}.{}", label_prefix, point.name, bin.name),
                 kind: ClosureKind::TemporalBin,
                 count,
                 expr: Ok(Expr::Bool(true)),
@@ -757,9 +785,15 @@ fn enumerate_targets(
         }
         for bin in &point.illegal_bins {
             targets.push(Target {
-                id: stable_id(&[&group.name, &point.name, &bin.name]),
-                path: vec![group.name.clone(), point.name.clone(), bin.name.clone()],
-                label: format!("{}.{}", point.name, bin.name),
+                id: stable_id(
+                    &[prefix.clone(), vec![point.name.clone(), bin.name.clone()]]
+                        .concat()
+                        .iter()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                path: [prefix.clone(), vec![point.name.clone(), bin.name.clone()]].concat(),
+                label: format!("{}{}.{}", label_prefix, point.name, bin.name),
                 kind: ClosureKind::IllegalTemporalBin,
                 count: 0,
                 expr: Ok(Expr::Bool(true)),
@@ -805,12 +839,13 @@ fn enumerate_targets(
                         .map(|c| c.count)
                         .unwrap_or(0)
                 };
-                let mut path = vec![group.name.clone(), cross.name.clone()];
+                let mut path = prefix.clone();
+                path.push(cross.name.clone());
                 path.extend(bin_names.iter().cloned());
                 targets.push(Target {
                     id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
                     path,
-                    label: format!("{}[{}]", cross.name, bin_names.join(",")),
+                    label: format!("{}{}[{}]", label_prefix, cross.name, bin_names.join(",")),
                     kind: if illegal {
                         ClosureKind::IllegalTemporalCross
                     } else {
@@ -1027,7 +1062,6 @@ fn obligations_proven(cfg: &SolverConfig, obligations: &[ClosureObligation]) -> 
         .all(|o| counted(cfg, &o.results) == Counted::Unsat)
 }
 
-
 /// Discharge `invariant` itself: init => inv and
 /// inv /\ tick /\ assumptions => inv'. Never assumed.
 fn invariant_discharge(
@@ -1194,14 +1228,8 @@ fn synthesize_temporal_invariant(
                     if *c < 0 || (*c as u128) >= (1u128 << w.min(127)) {
                         continue;
                     }
-                    comparisons.push(Expr::ule(
-                        Expr::bv_var(&v.name, w),
-                        Expr::bv(*c as u128, w),
-                    ));
-                    comparisons.push(Expr::uge(
-                        Expr::bv_var(&v.name, w),
-                        Expr::bv(*c as u128, w),
-                    ));
+                    comparisons.push(Expr::ule(Expr::bv_var(&v.name, w), Expr::bv(*c as u128, w)));
+                    comparisons.push(Expr::uge(Expr::bv_var(&v.name, w), Expr::bv(*c as u128, w)));
                 }
             }
             Sort::Data(_) => {}
@@ -1252,9 +1280,7 @@ fn synthesize_temporal_invariant(
         if round == 0 {
             assert_init(ts, &mut q);
             q.assert(Expr::or(
-                conj.iter()
-                    .map(|e| ts.state_at(e, 0).not())
-                    .collect(),
+                conj.iter().map(|e| ts.state_at(e, 0).not()).collect(),
             ));
         } else {
             ts.unroll_tick(&mut q, 0);
@@ -1265,9 +1291,7 @@ fn synthesize_temporal_invariant(
                 q.assert(ts.at_cycle(a, 0));
             }
             q.assert(Expr::or(
-                conj.iter()
-                    .map(|e| ts.state_at(e, 1).not())
-                    .collect(),
+                conj.iter().map(|e| ts.state_at(e, 1).not()).collect(),
             ));
         }
         let results = cfg.check(&q)?;
@@ -1637,9 +1661,7 @@ pub fn check_coverage_closure_with(
                         }
                     }
                 }
-                if leg.status != ClosureStatus::ProvenUnreachable
-                    && bounded == Counted::Unsat
-                {
+                if leg.status != ClosureStatus::ProvenUnreachable && bounded == Counted::Unsat {
                     leg.notes.push(
                         "bounded UNSAT with no discharging invariant candidate; bounded verdict is not closure"
                             .into(),
@@ -1884,6 +1906,7 @@ pub fn check_coverage_closure_with(
     }
     Ok(ClosureReport {
         group: group.name.clone(),
+        instance: group.instance().map(|i| i.to_string()),
         depth: options.depth,
         assumptions,
         legs,

@@ -1,16 +1,18 @@
 //! `ratchet-coverage-merge` — consolidate coverage run
-//! exports (`ratchet.coverage/1` JSON, see
-//! `ratchet_formal::coverage::export_json`) from multiple
-//! runs of the same covergroup into one full test-run
-//! coverage report.
+//! exports (`ratchet.coverage/1` JSON, or per-instance
+//! `ratchet.coverage-instances/1` JSON; see
+//! `ratchet_formal::coverage`) from multiple runs of the
+//! same covergroup into one full test-run coverage
+//! report. Inputs must all carry one schema; mixing
+//! schemas refuses by name.
 //!
 //! Usage:
 //!   ratchet-coverage-merge [--format json|ucis]
 //!       [-o OUT] IN1.json [IN2.json ...]
 //!
 //! `-` as an input reads stdin. Without `-o`, the
-//! consolidated report goes to stdout: `ratchet.coverage/1`
-//! JSON by default, UCIS 1.0 XML with `--format ucis`.
+//! consolidated report goes to stdout: JSON of the input
+//! schema by default, UCIS 1.0 XML with `--format ucis`.
 //! Counts/samples sum,
 //! hit/total/percents recompute; definition mismatch,
 //! wrong schema, or malformed input is a named refusal on
@@ -72,10 +74,13 @@ fn run() -> Result<(), String> {
         texts.push(text);
     }
     let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
-    let merged = match format.as_str() {
-        "json" => ratchet_formal::coverage::merge_coverage_json(&refs),
-        "ucis" => ratchet_formal::coverage::merge_coverage_ucis_xml(&refs),
-        other => {
+    let per_instance = texts[0].contains("\"ratchet.coverage-instances/1\"");
+    let merged = match (format.as_str(), per_instance) {
+        ("json", false) => ratchet_formal::coverage::merge_coverage_json(&refs),
+        ("ucis", false) => ratchet_formal::coverage::merge_coverage_ucis_xml(&refs),
+        ("json", true) => ratchet_formal::coverage::merge_per_instance_coverage_json(&refs),
+        ("ucis", true) => ratchet_formal::coverage::merge_per_instance_coverage_ucis_xml(&refs),
+        (other, _) => {
             return Err(format!(
                 "unknown format `{other}` (want json|ucis)\n{USAGE}"
             ));

@@ -113,6 +113,7 @@ fn adapters_map_reports_and_ledger_assumptions() {
     // failed, within-bound unknown, ignore exclusion.
     bundle.add_closure(&ClosureReport {
         group: "cg".into(),
+        instance: None,
         depth: 8,
         assumptions: vec![],
         legs: vec![

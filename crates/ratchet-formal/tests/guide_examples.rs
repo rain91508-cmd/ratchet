@@ -3,7 +3,8 @@
 //! corpus contract cited by file) so guide drift fails CI.
 
 use ratchet_formal::coverage::{
-    Bin, Covergroup, Coverpoint, Cross, SequenceBin, TemporalCoverpoint, TemporalCross,
+    Bin, Covergroup, Coverpoint, Cross, PerInstanceCovergroups, SequenceBin,
+    TemporalCoverpoint, TemporalCross,
 };
 use ratchet_formal::crg::{RandVar, Randomizer};
 use ratchet_formal::smt::{Expr, Query, Sort};
@@ -307,6 +308,43 @@ fn guide_crg_and_coverage_examples() {
         ratchet_formal::coverage::merge_coverage_json(&[&json, &json]).expect("merge runs");
     assert!(merged.contains("\"samples\":2"));
     assert!(merged.contains("\"id\":\"bypass_cg/count_cp/cnt_2\""));
+}
+
+#[test]
+fn guide_per_instance_coverage_example() {
+    // docs/FORMAL_GUIDE.md per-instance covergroups.
+    let mut template = Covergroup::new("fifo_cg");
+    template
+        .add_point(
+            Coverpoint::new("count_cp", "count")
+                .bin(Bin::range("lo", 0, 1))
+                .bin(Bin::range("hi", 2, 3)),
+        )
+        .expect("count_cp");
+    let mut c = PerInstanceCovergroups::new(
+        template.with_per_instance(true).with_merge_instances(true),
+    )
+    .expect("collection");
+    c.add_instance("top.u0").expect("u0");
+    c.add_instance_with("top.u1", 2, 90).expect("u1");
+    let mut hierarchy_row = BTreeMap::new();
+    hierarchy_row.insert("top.u0.count".to_string(), 0u128);
+    hierarchy_row.insert("top.u1.count".to_string(), 3u128);
+    c.sample_prefixed(&hierarchy_row).expect("sample");
+    let report = c.report();
+    assert_eq!(report.get_coverage(), 100.0, "merged lo+hi");
+    assert_eq!(report.get_inst_coverage("top.u0"), Some(50.0));
+    assert_eq!(report.get_inst_coverage("top.u1"), Some(50.0));
+    let json = c.export_json();
+    assert!(json.contains("\"schema\":\"ratchet.coverage-instances/1\""));
+    assert!(json.contains("\"id\":\"top.u0/fifo_cg/count_cp/lo\""));
+    let ucis = c.export_ucis_xml();
+    ratchet_formal::validate_ucis_xml(&ucis).expect("ucis validates");
+    assert_eq!(ucis.matches("<instanceCoverages").count(), 2);
+    assert!(ucis.contains("per_instance=\"true\" merge_instances=\"true\""));
+    let merged = ratchet_formal::coverage::merge_per_instance_coverage_json(&[&json, &json])
+        .expect("merge runs");
+    assert!(merged.contains("\"samples\":4"), "{merged}");
 }
 
 #[test]
