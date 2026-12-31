@@ -3398,6 +3398,70 @@ let current = extract_rust_file_impact(
 let selection = manifest.select(&current.inputs)?;
 ```
 
+### Dogfood: signoff in CI (`crate::dogfood`)
+
+The three machineries above sign off this crate's own
+design in CI, not only fixtures: the `formal-solvers`
+job runs `ratchet-formal-signoff` after the formal
+suite and uploads the artifacts (`formal-signoff`).
+Each run discharges two obligations over the encoded
+`PipeValidCL` corpus specialization fresh — IC3 safety
+(output slot never consumed while invalid,
+pair-required, auto-invariant seed off so IC3
+discovers the lifecycle clause itself) and a
+connectivity reachable-state witness (output slot
+becomes valid within 8 cycles, so the safety property
+is not vacuous over a dead design) — folds them into a
+signoff bundle (corpus scope beyond this design is a
+ledgered exclusion and the encoder assumptions are
+ledgered by the adapters, so the bundle is
+`Conditional` and the trace is `Conditional` modulo
+those named assumptions — proven evidence, honestly
+not `Verified`), traces the committed
+`formal-signoff/requirements.json`
+against it, and diffs auto-extracted impact inputs
+(encoder sources, encoded-artifact digest, requirement
+texts wired to their obligations) against the committed
+baseline `formal-signoff/manifest.json`.
+
+The gate is all three: bundle signoff-ready, trace
+signoff-ready, and every obligation carry-forward
+against the baseline. A source, encoder, or
+requirement-text change that stales a verdict fails CI
+naming the affected obligations and reasons until the
+baseline is regenerated in the same change:
+
+```bash
+cargo run --release -p ratchet-formal \
+  --bin ratchet-formal-signoff -- --update-baseline
+cargo run --release -p ratchet-formal \
+  --bin ratchet-formal-signoff -- --print-requirements \
+  > formal-signoff/requirements.json
+```
+
+Discharge is never skipped on a carry-forward —
+selection is the regression report and baseline gate,
+not a proof cache — and a blocked bundle or trace
+never re-baselines. Artifacts (`signoff.json`/`.txt`,
+`requirement-trace.json`/`.txt`,
+`impact-selection.txt`, advanced `manifest.json`) are
+written on every completed run, ready or not, so a red
+run still uploads what it discharged. Exit code: 0
+ready, 1 not ready with failures named, 2 named
+refusal (malformed requirements/baseline, dangling
+evidence link, foreign baseline name).
+
+Boundaries named: solver identity is not an impact
+input in this bundle (program paths and binary bytes
+differ between CI and a developer machine; CI pins the
+solver suite and the bundle records the discharging
+engine legs), and scope is the one design — the rest
+of the corpus signs off through the formal suite,
+ledgered as an exclusion rather than implied. The
+canonical requirement set lives in
+`dogfood_requirement_set()`; the committed JSON must
+equal it exactly, gated by test.
+
 ## Connectivity / structural checks (`crate::connectivity`)
 
 The formal-connectivity application pack over a
