@@ -252,18 +252,26 @@ definitions alone:
   on wasm32). Stored references do not occur in component
   state; fat pairs occur in locals/args only.
 - Heap containers (`Vec<T>`, `VecDeque<T>`, `HashMap<K,V>`,
-  `Box<T>`, `String`): 24/8 header
-  `{ptr: u64, len: u64, cap: u64}` for Vec/String
-  (String = Vec<u8> with UTF-8 invariant), Box is a single
-  u64 pointer, VecDeque/HashMap are a single u64 arena id
-  (their internals are runtime-owned; model code only
-  reaches them through the alloc family). Transition
-  (batch 4): VecDeque/HashMap are blobs at their typed
-  std sizes (32/8, 48/8) until the alloc batch; the
-  descriptor canonical values use those sizes. This
-  deliberately
-  does **not** match std's layout; it matches only the
-  frontend runtime allocator.
+  `Box<T>`, `String`): canonical headers, all u64 words,
+  machine-readable in the sidecar at
+  `runtime.abi.containers` (and restated in the NO_STUB
+  `descriptors.c` header comment) — hosts must read the
+  order from there or use the host helpers (Host ABI
+  below), never guess. Vec/String: 24/8
+  `{cap@0, ptr@8, len@16}` — std header order, cap/len in
+  elements (bytes for String = Vec<u8> with UTF-8
+  invariant); empty Vec is `{0, elem_align, 0}` (ZST cap
+  `u64::MAX`), empty String ptr 1. Box: single u64 pointer
+  8/8. VecDeque (`ClVecDeque`): 32/8
+  `{cap@0, ptr@8, len@16, head@24}`, ring cap a power of
+  two or 0. HashMap (`ClHashMap`): 32/8
+  `{cap@0, ptr@8, len@16, tomb@24}`, open addressing,
+  slot `{hash: u64, key, value}` repr(C). (An earlier
+  draft of this bullet stated `{ptr, len, cap}` and arena
+  ids; that was never implemented — batch 8a/8b landed
+  the std-order headers above, and the stale text tripped
+  an external host writer into silently depositing
+  nothing.)
 
 ### Frame / shadow stack
 
@@ -341,6 +349,65 @@ definitions alone:
 - `ratchet_*` facade symbols are runtime-crate internals;
   they are replaced by the same arena/Sim runtime emit,
   not re-exported.
+
+## Host ABI (supported entry)
+
+There is no compiled `main`. The supported hosts are
+`frontend/host/ratchet-host.mjs` (`RatchetHost`, wasm)
+and `frontend/host/ratchet-host.h` + `*.c` (native
+NO_STUB: objects + `descriptors.c`, link with cc/ld).
+External drivers (e.g. WHAT) should build on these, not
+reimplement header writing. Machine-readable contract:
+wasm sidecar `runtime.abi` (`containers`, `host_entry`,
+`fat_pair`, frame sizes); NO_STUB `descriptors.c`
+restates container order in its header comment and
+carries the `cl_plain_methods` table.
+
+Entry sequence (picorv32-shaped TB):
+
+1. Emit: `ratchet-frontend emit-tree-tb-wasm model.rs
+   out.wasm` (sidecar `out.wasm.json`), or
+   `RATCHET_FRONTEND_NO_STUB=1 ratchet-frontend
+   emit-tree-tb model.rs out-dir` for native.
+2. Instantiate with the `env` imports listed in sidecar
+   `imports[]` (`RatchetHost` provides them:
+   `__cl_alloc/__cl_realloc/__cl_free`,
+   `__cl_host_add_named/__cl_host_bind[/_latency]/
+   __cl_host_declare_external/__cl_host_elaborate/
+   __cl_host_tick/__cl_host_trace_finish/
+   __cl_host_env_var`, `__cl_format_*`,
+   `ratchet_caller_unbound_into`, `ratchet_sim_new_into`,
+   …; exact set is per-model, read it from the sidecar).
+3. Find the construct entry in
+   `runtime.plain_methods[]` by `comp`+`name`
+   (`host.plainMethod('SocCL', 'construct')`); the row
+   gives `symbol`, `self_kind`, `args[{name, ty_key}]`,
+   `ret_key`. Fallback plain methods are not listed.
+4. A `Sim` argument is passed **by reference**: allocate
+   a sim cell, `host.simNew(cell)`, pass a second cell
+   containing the first cell's address
+   (`host.makeSimRef()` → `{sim, simRef}`).
+5. Container arguments are pointers to canonical
+   headers (above): build them with
+   `host.makeVecU32(words)` / `makeVecU8` / `makeVec` /
+   `makeString(str)` / `makeSlice(ptr, len)`, which write
+   `{cap, ptr, len}` for you. Hand-writing a guessed
+   order fails silently — construct reads the wrong word
+   as `ptr`/`len` and deposits nothing.
+6. Call: `host.callMethod(row.symbol, 0, [simRef, vec],
+   outSize)` → top handle. Then
+   `host.elaborateSim(host.simAt(sim))`, then
+   `host.tickSim(simObj, null)` per cycle; poll model
+   state through descriptor field offsets
+   (`host.typeLayout('s_SocTbCL').field_offsets`).
+   FST via `host.startTrace(simObj, path)` / trace
+   tables; KDB is
+   not emitted (host builds it from sidecar tables or
+   skips it).
+
+`RatchetHost` validates `runtime.abi.containers` on
+construction and throws on a Vec/String order it does
+not implement, rather than misreading headers.
 
 ## Batch 1 slice (implemented)
 

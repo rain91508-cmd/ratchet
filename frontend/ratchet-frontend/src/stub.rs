@@ -8973,6 +8973,84 @@ fn runtime_abi_sidecar(
             },
             "fault_return": "i32",
             "import_module": "env",
+            // Canonical container headers, machine-readable
+            // so external hosts never guess field order
+            // (a WHAT host wrote Vec {ptr,len,cap} and
+            // silently deposited nothing; the order is
+            // std {cap,ptr,len}). All words u64 LE.
+            // Mirrors layouts.rs canonical layouts +
+            // crates/ratchet/src/canon.rs. Docs:
+            // docs/FRONTEND_RUNTIME_EMIT.md "Host ABI".
+            "containers": [
+                {"name": "Vec", "rust_type": "Vec<T>", "size": 24, "align": 8,
+                 "fields": [
+                     {"name": "cap", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "capacity in elements"},
+                     {"name": "ptr", "offset": 8, "size": 8, "type": "u64",
+                      "meaning": "element buffer address (dangling = elem align when cap 0)"},
+                     {"name": "len", "offset": 16, "size": 8, "type": "u64",
+                      "meaning": "length in elements"}],
+                 "notes": "cap/len in elements, not bytes; empty = {0, elem_align, 0} (ZST cap = u64::MAX)"},
+                {"name": "String", "rust_type": "String", "size": 24, "align": 8,
+                 "fields": [
+                     {"name": "cap", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "capacity in bytes"},
+                     {"name": "ptr", "offset": 8, "size": 8, "type": "u64",
+                      "meaning": "UTF-8 byte buffer address (1 when empty)"},
+                     {"name": "len", "offset": 16, "size": 8, "type": "u64",
+                      "meaning": "length in bytes"}],
+                 "notes": "Vec<u8> header order {cap,ptr,len}; UTF-8 invariant"},
+                {"name": "Box", "rust_type": "Box<T>", "size": 8, "align": 8,
+                 "fields": [
+                     {"name": "ptr", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "pointee address"}],
+                 "notes": "single word"},
+                {"name": "slice", "rust_type": "&[T] / &mut [T] / &str", "size": 16, "align": 8,
+                 "fields": [
+                     {"name": "ptr", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "first element address"},
+                     {"name": "len", "offset": 8, "size": 8, "type": "u64",
+                      "meaning": "length in elements (bytes for &str)"}],
+                 "notes": "fat pair; thin references are one u64 address word"},
+                {"name": "VecDeque", "rust_type": "VecDeque<T> (ClVecDeque)", "size": 32, "align": 8,
+                 "fields": [
+                     {"name": "cap", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "ring capacity in elements, power of two or 0"},
+                     {"name": "ptr", "offset": 8, "size": 8, "type": "u64",
+                      "meaning": "ring buffer address"},
+                     {"name": "len", "offset": 16, "size": 8, "type": "u64",
+                      "meaning": "length in elements"},
+                     {"name": "head", "offset": 24, "size": 8, "type": "u64",
+                      "meaning": "ring head index"}],
+                 "notes": "canonical ClVecDeque repr(C); hosts should not construct directly"},
+                {"name": "HashMap", "rust_type": "HashMap<K,V> (ClHashMap)", "size": 32, "align": 8,
+                 "fields": [
+                     {"name": "cap", "offset": 0, "size": 8, "type": "u64",
+                      "meaning": "slot capacity, power of two or 0"},
+                     {"name": "ptr", "offset": 8, "size": 8, "type": "u64",
+                      "meaning": "slot array address; slot = {hash u64, key, value} repr(C)"},
+                     {"name": "len", "offset": 16, "size": 8, "type": "u64",
+                      "meaning": "live entries"},
+                     {"name": "tomb", "offset": 24, "size": 8, "type": "u64",
+                      "meaning": "tombstone count"}],
+                 "notes": "canonical ClHashMap repr(C), open addressing; hosts should not construct directly"},
+            ],
+            // Supported host entry protocol (JS:
+            // frontend/host/ratchet-host.mjs RatchetHost;
+            // C: frontend/host/ratchet-host.h). There is
+            // no compiled main: the host calls the TB
+            // construct plain method, then elaborate/tick.
+            "host_entry": {
+                "plain_methods": "runtime.plain_methods[] {comp,name,self_kind,args[{name,ty_key}],ret_key,symbol}; find entry by comp+name (e.g. SocCL::construct), call symbol via host callMethod",
+                "sim_arg": "a Sim argument is passed by reference: allocate a cell, host simNew(cell), pass a second cell containing the first cell's address (simRef -> sim cell)",
+                "container_args": "Vec/String/Box/slice arguments are pointers to headers laid out per abi.containers; use host makeVecU32/makeString/makeSlice helpers, never hand-guess order",
+                "sequence": ["instantiate module with env imports (wasm) or link objects+descriptors.c with C host (NO_STUB)",
+                             "simNew(sim cell)",
+                             "call construct plain method (simRef, container args...) -> top handle",
+                             "elaborateSim(sim)",
+                             "tickSim(sim) per cycle; poll model state via descriptor field offsets"],
+                "imports": "wasm: top-level sidecar imports[] (env module); native NO_STUB: undefined __cl_host_*/__cl_alloc symbols declared in frontend/host/ratchet-host.h",
+            },
         },
         "layout_summary": layout_summary,
         "layout_fields": layout_fields,
