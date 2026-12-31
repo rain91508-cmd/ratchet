@@ -401,13 +401,32 @@ Entry sequence (picorv32-shaped TB):
    state through descriptor field offsets
    (`host.typeLayout('s_SocTbCL').field_offsets`).
    FST via `host.startTrace(simObj, path)` / trace
-   tables; KDB is
-   not emitted (host builds it from sidecar tables or
-   skips it).
+   tables; KDB via `host.emitKdb(simObj, project)`
+   after elaboration (bytes for `build/design.kdb`;
+   native twin `cl_sim_write_kdb` in
+   `ratchet-host.h`). KDB is generated from elaborated
+   host state, not at emit time — the instance
+   hierarchy is runtime state (docs/KDB.md).
 
 `RatchetHost` validates `runtime.abi.containers` on
 construction and throws on a Vec/String order it does
 not implement, rather than misreading headers.
+
+One-invoke form: `ratchet-frontend build <model>
+<out_dir> [--both] [--driver
+picorv32|nova|generic|<path.c>] [--entry Comp::method]
+[--project P] [--run -- args...]` emits native NO_STUB
+and/or wasm, writes the host sources to
+`<out_dir>/host/`, cc-links `<out_dir>/<name>` (and/or
+writes `<name>.wasm` + `<name>-run.mjs`), and
+generates `<out_dir>/design.kdb` by running the built
+model once in KDB-only mode under the driver env
+contract (`RATCHET_KDB`, `RATCHET_KDB_PROJECT`,
+`RATCHET_KDB_ONLY=1`, `RATCHET_FST`); `--run` folds
+KDB generation into the execution run. Builtin drivers
+live in `frontend/host/{picorv32,nova}-run.{c,mjs}`;
+the generic driver is generated from the entry
+signature. Native-host only (spawns cc/node).
 
 ## Batch 1 slice (implemented)
 

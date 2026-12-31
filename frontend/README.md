@@ -100,6 +100,28 @@ in [PERF.md](PERF.md).
   divider, and a synthetic i128/float arithmetic probe — driven
   with identical stimulus and shim semantics on both sides,
   comparing fault codes, out bytes, and the full memory image).
+- `build <model.rs|lib.rs> <out_dir> [options] [-- run-args...]` is the
+  one-invoke generate+compile command: it emits the model (native NO_STUB
+  objects by default, `--wasm` for wasm+sidecar, `--both` for both;
+  `--tree` for module trees, TB tier by default, `--no-tb` to drop it),
+  writes the host runtime sources to `<out_dir>/host/`, compiles/links a
+  native executable `<out_dir>/<name>` with `cc` (and/or a ready-to-run
+  `<name>.wasm` + `node <name>-run.mjs` runner), and generates
+  `<out_dir>/design.kdb` in the same invocation. Drivers: `--driver
+  picorv32|nova` (builtin), `--driver generic` (default; generated driver
+  calling `--entry Comp::method`, or auto-detecting a unique
+  `construct(&mut Sim[, Vec<u32>])`, ticking `--cycles N`), or `--driver
+  <path.c>` (custom native driver). `--name`, `--project` (KDB project
+  name), `--kdb path|--no-kdb`, `--fst path`, `--cc`, `--node`, `--extra`
+  as named. `--run` (or `-- args...`) also executes the built model once;
+  that single run produces the KDB too. KDB generation is a run of the
+  built model in KDB-only mode (driver env contract `RATCHET_KDB` /
+  `RATCHET_KDB_PROJECT` / `RATCHET_KDB_ONLY` / `RATCHET_FST`), because the
+  instance hierarchy is runtime state — see `docs/KDB.md`. Native-host
+  only: it spawns `cc`/`node`, so the wasm-hosted frontend reports that
+  instead. Examples:
+  `ratchet-frontend build model.rs out --both --driver picorv32 --name picorv32 --project soc_tb --run -- firmware.hex dump.fst`;
+  `ratchet-frontend build nova/src/lib.rs out --tree --driver nova --name nova --run -- --elf test.elf`.
 - `serve <emit-cmd> <model.rs> <out_dir> [extra.rs]` is a resident
   session: it emits once, prints `ready ok <ms>` (or `ready error <msg>`),
   then serves line commands on stdin, one reply line each on stdout:
@@ -131,9 +153,9 @@ in [PERF.md](PERF.md).
   makes `ready` faster instead). On Nova TB a warm body-edit emit is
   ~0.42–0.60s in session (2,458 objects, main `c649dcf`), and a no-op
   emit ~0.01–0.03s; full timing table in PERF.md.
-- `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
-  subcommand wrapper around the same CLI (`test` aliases `run`, `build`
-  aliases `emit`).
+- `cargo ratchet <emit|run|emit-tree|run-tree|check|build> ...` is a Cargo
+  subcommand wrapper around the same CLI (`test` aliases `run`; `build`
+  is the one-invoke command above, no longer an `emit` alias).
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
 for foreign pure helpers); its `build.rs` links all `model_*.o` objects into the

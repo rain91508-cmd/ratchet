@@ -1,9 +1,9 @@
 use std::process::Command;
 
 fn usage() -> ! {
-    eprintln!("usage: cargo ratchet <emit|run|emit-tree|run-tree|check> <model.rs> <out_dir> [extra.rs]");
+    eprintln!("usage: cargo ratchet <emit|run|emit-tree|run-tree|check|build> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       cargo ratchet test <model.rs> <out_dir> [extra.rs]   (alias for run)");
-    eprintln!("       cargo ratchet build <model.rs> <out_dir> [extra.rs]  (alias for emit)");
+    eprintln!("       cargo ratchet build <model.rs> <out_dir> [options]    (one-invoke emit+link+KDB)");
     std::process::exit(2);
 }
 
@@ -34,7 +34,6 @@ fn main() {
     }
     match args[0].as_str() {
         "test" => args[0] = "run".to_string(),
-        "build" => args[0] = "emit".to_string(),
         _ => {}
     }
     let frontend = frontend_path();

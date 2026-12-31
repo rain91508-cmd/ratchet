@@ -1,3 +1,4 @@
+mod build_cmd;
 mod check;
 mod chost;
 mod codegen;
@@ -45,6 +46,13 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend summary-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend registration-differential[-tree|-tree-tb] <model.rs> [extra.rs]");
     eprintln!("       ratchet-frontend schedule[-tree|-tb] <model.rs> <graph.json>");
+    eprintln!("       ratchet-frontend build <model.rs|lib.rs> <out_dir> [--tree] [--tb|--no-tb]");
+    eprintln!("                              [--native|--wasm|--both] [--name N]");
+    eprintln!("                              [--driver picorv32|nova|generic|<path.c>]");
+    eprintln!("                              [--entry Comp::method] [--project P]");
+    eprintln!("                              [--kdb path|--no-kdb] [--fst path] [--cycles N]");
+    eprintln!("                              [--cc CC] [--node NODE] [--extra extra.rs]");
+    eprintln!("                              [--run] [-- run-args...]  (one-invoke emit+link+KDB)");
     eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend --version");
@@ -289,6 +297,13 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("/tmp/retire_m0"));
     let extra = args.get(4).map(PathBuf::from);
 
+    if cmd == "build" {
+        if let Err(e) = build_cmd::build(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cmd == "serve" || cmd == "watch" {
         let emit = args.get(2).map(String::as_str).unwrap_or("");
         let model = args.get(3).map(PathBuf::from).unwrap_or_else(|| usage());

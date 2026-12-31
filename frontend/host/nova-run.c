@@ -14,13 +14,43 @@
  *   /tmp/nova-run --elf <elf> [--max-cycles N]
  *     [--exit-addr A] [--mem-latency N] [--tlb-latency N]
  *     [--ic-rand] [--ic-rand-seed N] [--fst path] [--regs]
- */
+ *     [--kdb path] [--project name]
+ *
+ * KDB/FST env contract (used by `ratchet-frontend
+ * build`): RATCHET_KDB=<path> writes the design
+ * database after construction/elaboration (project
+ * from RATCHET_KDB_PROJECT, default "nova");
+ * RATCHET_KDB_ONLY=1 exits right after writing it
+ * (--elf then optional); RATCHET_FST=<path> starts the
+ * FST trace. Explicit flags win over env. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "ratchet-host.h"
+
+/* Weak tap stubs: the C host references the tap hooks
+ * unconditionally; the frontend only emits them when
+ * the model uses Sim::tap. */
+__attribute__((weak)) uint64_t __cl_tap_pre(uint64_t ctx, uint64_t entry,
+                                            uint64_t args) {
+  (void)ctx;
+  (void)entry;
+  (void)args;
+  return 0;
+}
+__attribute__((weak)) void __cl_tap_post(uint64_t ctx, uint64_t entry,
+                                         uint64_t state, uint64_t out) {
+  (void)ctx;
+  (void)entry;
+  (void)state;
+  (void)out;
+}
+static int env_flag(const char *name) {
+  const char *v = getenv(name);
+  return v && v[0] && strcmp(v, "0") != 0;
+}
 
 static uint64_t rd64(const void *p) {
   uint64_t v;
@@ -112,7 +142,10 @@ static char *read_string(const uint8_t *addr) {
 
 int main(int argc, char **argv) {
   const char *elf_path = NULL;
-  const char *fst_path = NULL;
+  const char *fst_path = getenv("RATCHET_FST");
+  const char *kdb_path = getenv("RATCHET_KDB");
+  const char *project = getenv("RATCHET_KDB_PROJECT");
+  int kdb_only = env_flag("RATCHET_KDB_ONLY");
   int has_exit_addr = 0, has_max_cycles = 0, has_mem_latency = 0,
       has_tlb_latency = 0, ic_rand = 0, has_ic_seed = 0, regs = 0;
   uint64_t exit_addr = 0, max_cycles = 0, mem_latency = 0,
@@ -121,6 +154,9 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     if (strcmp(a, "--elf") == 0) elf_path = argv[++i];
     else if (strcmp(a, "--fst") == 0) fst_path = argv[++i];
+    else if (strcmp(a, "--kdb") == 0) kdb_path = argv[++i];
+    else if (strcmp(a, "--project") == 0) project = argv[++i];
+    else if (strcmp(a, "--kdb-only") == 0) kdb_only = 1;
     else if (strcmp(a, "--exit-addr") == 0) {
       exit_addr = strtoull(argv[++i], NULL, 0);
       has_exit_addr = 1;
@@ -143,7 +179,8 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  if (!elf_path) {
+  if (!project || !project[0]) project = "nova";
+  if (!elf_path && !kdb_only) {
     fprintf(stderr, "usage: nova-run --elf <elf> [--fst path] [--regs]\n");
     return 2;
   }
@@ -151,22 +188,26 @@ int main(int argc, char **argv) {
   const ClTypeLayout *cfg_layout = layout_or_die("s_BareMetalConfig");
   uint8_t *cfg = call_method("BareMetalConfig", "default", NULL, NULL,
                              cfg_layout->size);
-  FILE *fp = fopen(elf_path, "rb");
-  if (!fp) {
-    fprintf(stderr, "cannot open %s\n", elf_path);
-    return 2;
+  uint8_t *elf = NULL;
+  long elf_len = 0;
+  if (elf_path) {
+    FILE *fp = fopen(elf_path, "rb");
+    if (!fp) {
+      fprintf(stderr, "cannot open %s\n", elf_path);
+      return 2;
+    }
+    fseek(fp, 0, SEEK_END);
+    elf_len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    elf = malloc(elf_len ? elf_len : 1);
+    if (elf_len && fread(elf, 1, elf_len, fp) != (size_t)elf_len) return 2;
+    fclose(fp);
   }
-  fseek(fp, 0, SEEK_END);
-  long elf_len = ftell(fp);
-  fseek(fp, 0, SEEK_SET);
-  uint8_t *elf = malloc(elf_len);
-  if (fread(elf, 1, elf_len, fp) != (size_t)elf_len) return 2;
-  fclose(fp);
 #define SET_CFG(field, value)                                          \
   wr64(cfg + cl_type_field_offset(cfg_layout, field), (value))
   if (has_exit_addr)
     SET_CFG("exit_addr", exit_addr);
-  else {
+  else if (elf) {
     uint64_t tohost;
     if (find_elf_symbol(elf, elf_len, "tohost", &tohost))
       SET_CFG("exit_addr", tohost);
@@ -184,12 +225,13 @@ int main(int argc, char **argv) {
                             tb_layout->size);
   double t_build = now_ms();
 
+  const ClTypeLayout *res_layout = layout_or_die("res_u64_string");
+  if (elf) {
   uint8_t *elf_ptr = cl_host_alloc(elf_len, 1);
   memcpy(elf_ptr, elf, elf_len);
   uint8_t *slice = cl_host_alloc(16, 8);
   wr64(slice, (uint64_t)(uintptr_t)elf_ptr);
   wr64(slice + 8, (uint64_t)elf_len);
-  const ClTypeLayout *res_layout = layout_or_die("res_u64_string");
   void *load_args[] = {slice};
   uint8_t *load_res = call_method("O3CoreBareMetalTb", "load_elf_bytes",
                                   tb, load_args, res_layout->size);
@@ -200,6 +242,18 @@ int main(int argc, char **argv) {
             read_string(load_res + 8));
     return 1;
   }
+  }
+  if (kdb_path) {
+    uint8_t *sim_addr = tb + cl_type_field_offset(tb_layout, "sim");
+    char err[1024];
+    if (cl_sim_write_kdb(cl_sim_at(sim_addr), project, kdb_path, err,
+                         sizeof(err)) != 0) {
+      fprintf(stderr, "kdb: %s\n", err);
+      return 1;
+    }
+    printf("kdb: %s (project %s)\n", kdb_path, project);
+  }
+  if (kdb_only) return 0;
   if (fst_path) {
     uint8_t *sim_addr = tb + cl_type_field_offset(tb_layout, "sim");
     ClSim *sim = cl_sim_at(sim_addr);

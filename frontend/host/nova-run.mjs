@@ -8,7 +8,15 @@
 //   node frontend/host/nova-run.mjs /tmp/nova.wasm --elf <elf>
 //     [--max-cycles N] [--exit-addr A] [--mem-latency N]
 //     [--tlb-latency N] [--ic-rand] [--ic-rand-seed N]
-//     [--fst path] [--regs]
+//     [--fst path] [--regs] [--kdb path] [--project name]
+//
+// KDB/FST env contract (used by `ratchet-frontend
+// build`): RATCHET_KDB=<path> writes the design
+// database after construction/elaboration (project
+// from RATCHET_KDB_PROJECT, default "nova");
+// RATCHET_KDB_ONLY=1 exits right after writing it
+// (--elf then optional); RATCHET_FST=<path> starts the
+// FST trace. Explicit options win over env.
 
 import fs from 'node:fs';
 import { RatchetHost } from './ratchet-host.mjs';
@@ -53,7 +61,14 @@ function findElfSymbol(data, symName) {
   return null;
 }
 
-export async function runNova(wasmPath, opts) {
+export async function runNova(wasmPath, opts = {}) {
+  const kdbPath = opts.kdb ?? process.env.RATCHET_KDB ?? null;
+  const project = opts.project ??
+    process.env.RATCHET_KDB_PROJECT ?? 'nova';
+  const kdbOnly = opts.kdbOnly ??
+    (!!process.env.RATCHET_KDB_ONLY &&
+     process.env.RATCHET_KDB_ONLY !== '0');
+  const fstPath = opts.fst ?? process.env.RATCHET_FST ?? null;
   const sidecar = JSON.parse(fs.readFileSync(`${wasmPath}.json`, 'utf8'));
   const host = new RatchetHost(sidecar);
   const bytes = fs.readFileSync(wasmPath);
@@ -78,9 +93,9 @@ export async function runNova(wasmPath, opts) {
   const setCfg = (field, value) => {
     host.writeU64(cfg + cfgLayout.field_offsets.get(field), value);
   };
-  const elf = fs.readFileSync(opts.elf);
+  const elf = opts.elf ? fs.readFileSync(opts.elf) : null;
   if (opts.exitAddr !== undefined) setCfg('exit_addr', opts.exitAddr);
-  else {
+  else if (elf) {
     const tohost = findElfSymbol(elf, 'tohost');
     if (tohost !== null) setCfg('exit_addr', tohost);
   }
@@ -98,6 +113,7 @@ export async function runNova(wasmPath, opts) {
   const tBuild = performance.now();
 
   // load_elf_bytes(&[u8]) -> Result<u64, String>
+  if (elf) {
   const elfPtr = host.alloc(elf.length, 1);
   host.writeBytes(elfPtr, elf);
   const slice = host.alloc(16, 8);
@@ -109,17 +125,34 @@ export async function runNova(wasmPath, opts) {
   if (host.dv().getUint32(loadRes, true) !== 0) {
     throw new Error(`failed to load ELF: ${host.readString(loadRes + 8)}`);
   }
+  }
 
   const simAddr = tb + tbLayout.field_offsets.get('sim');
   const sim = host.simAt(simAddr);
+  let kdbBytes = null;
+  if (kdbPath) {
+    const kdb = host.emitKdb(sim, project);
+    fs.writeFileSync(kdbPath, kdb);
+    kdbBytes = kdb.length;
+    console.log(`kdb: ${kdbPath} (${kdbBytes} bytes, project ${project})`);
+  }
+  if (kdbOnly) {
+    return {
+      ok: true, exitCode: 0, error: null, cycles: 0, insts: 0, pc: 0,
+      regs: [], schedule: sim.nodeNames, traceSignals: null, kdbBytes,
+      timingMs: { instantiate: tInst - t0, build: tBuild - tInst, run: 0 },
+      allocStats: host.allocStats,
+      memoryBytes: host.memory.buffer.byteLength,
+    };
+  }
   let traceLayout = null;
-  if (opts.fst) {
-    traceLayout = host.startTrace(sim, opts.fst);
+  if (fstPath) {
+    traceLayout = host.startTrace(sim, fstPath);
   }
   const runRes = host.callMethod(
     tbMethod('run_until_halt'), tb, [], resLayout.size);
   const tRun = performance.now();
-  if (opts.fst) {
+  if (fstPath) {
     host.callMethod(tbMethod('trace_finish'), tb, [],
       host.typeLayout('res_unit_string').size);
   }
@@ -148,6 +181,7 @@ export async function runNova(wasmPath, opts) {
     cycles, insts, pc, regs,
     schedule: sim.nodeNames,
     traceSignals: traceLayout ? traceLayout.defs.length : null,
+    kdbBytes,
     timingMs: {
       instantiate: tInst - t0,
       build: tBuild - tInst,
@@ -174,6 +208,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else if (a === '--ic-rand') opts.icRand = true;
     else if (a === '--ic-rand-seed') opts.icRandSeed = Number(next());
     else if (a === '--fst') opts.fst = next();
+    else if (a === '--kdb') opts.kdb = next();
+    else if (a === '--project') opts.project = next();
+    else if (a === '--kdb-only') opts.kdbOnly = true;
     else if (a === '--regs') opts.regs = true;
     else throw new Error(`unknown argument: ${a}`);
   }
