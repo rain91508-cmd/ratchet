@@ -17,6 +17,63 @@ sim.trace_fst("my_design.fst")?;
 forms. Example: `cargo run -p ratchet-kdb --example pipeline_kdb`
 emits the stdlib pipeline's KDB + FST pair.
 
+## Frontend (host) generation
+
+The Variant B frontend path generates the identical
+container from elaborated host state, restoring
+hierarchy browsing + driver tracing where the frontend
+compile previously emitted no KDB (hierarchy from FST
+only):
+
+- JS/wasm host: `host.emitKdb(sim, project)` after
+  `host.elaborateSim(sim)` returns the `.kdb` bytes
+  (`frontend/host/kdb.mjs`, wired into
+  `ratchet-host.mjs`; `host.designSnapshot(sim)` is the
+  owned snapshot it consumes). WHAT's ratchet-run
+  writes the bytes to `build/design.kdb` next to
+  `dump.fst` — vendor `kdb.mjs` alongside the other
+  host files and keep the stale-KDB protection (a
+  frontend recompile must not leave a previous model's
+  KDB paired with a new FST).
+- Native C host: `cl_sim_write_kdb(sim, project, path,
+  err, err_len)` (`frontend/host/ratchet-host.h`),
+  called after elaboration, before ticking.
+- One-invoke: `ratchet-frontend build <model> <out>
+  [--both] [--driver picorv32|nova|generic|<path.c>]
+  [--run -- args...]` emits, links, and generates
+  `<out>/design.kdb` in a single invocation (see
+  `frontend/README.md`).
+
+Why host-side, not compile-time emit: the KDB
+hierarchy is the *instance* hierarchy — component
+instances, names, caller bindings, externals, and
+frozen vec lengths are created by construct/build code
+at run time and may be config/env-dependent, so a
+static frontend emit could silently produce a KDB
+that does not match the FST. The frontend
+sidecar/descriptor tables carry everything else
+(fields, trace leaf sections, action/method summaries,
+caller fields, probes); the host generators join them
+with elaborated registration state — the same join
+`Sim::design_snapshot` performs — and mirror this
+crate's encoding and driver rules rule for rule. Keep
+`crates/ratchet-kdb`, `frontend/host/kdb.mjs`, and the
+C emitter in `frontend/host/ratchet-host.c` in sync.
+Verified on the WHAT picorv32 demo: JS and C host KDB
+are byte-identical to the rustc-harness KDB except the
+header creation timestamp (812 trace signals).
+
+Scale limit: driver derivation is field-level
+cartesian (this crate included), so very large designs
+explode — Nova `5b703ea` (341,976 signals) reaches
+10.55 billion driver pairs, a multi-gigabyte KDB. The
+host generators count pairs first and fail honestly
+above a cap (default 48M pairs,
+`RATCHET_KDB_MAX_DRIVER_PAIRS` overrides) instead of
+OOM-killing the host; use `--no-kdb` / skip KDB at
+that scale until driver derivation gets element-level
+refinement.
+
 ## Answers to the TODO 4 questions
 
 - **Format contract.** Container: `CWDK` magic + u32 LE

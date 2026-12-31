@@ -191,6 +191,8 @@ typedef struct {
   const char *layer;
   int32_t rw;
   int32_t apply_at_end;
+  const char *target; /* rw storage target as written, NULL if none */
+  int32_t state;      /* stateful accumulator probe */
   ClTrampFn sample_fn;
   ClTrampFn apply_fn;
   ClTrampFn clear_force_fn;
@@ -316,6 +318,13 @@ int32_t cl_sim_trace_set_ranges(ClSim *sim, const uint64_t *ranges,
                                 size_t err_len);
 void cl_sim_set_layer(const char *layer, int on);
 uint64_t cl_sim_cycle(const ClSim *sim);
+/* Write the KDB design database (hierarchy + driver
+ * tracing, docs/KDB.md) for an elaborated Sim; call
+ * after elaboration, before ticking. `project` names
+ * the design (e.g. "soc_tb"). 0 on success. */
+int32_t cl_sim_write_kdb(ClSim *sim, const char *project,
+                         const char *path, char *err,
+                         size_t err_len);
 /* Format-shim entry called by generated descriptors.c
  * shim definitions: args are canonical value pointers,
  * out receives a canonical String header. */

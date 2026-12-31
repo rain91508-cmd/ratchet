@@ -739,21 +739,20 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                 let apply_fn = g.fn_ptr(&p["apply_symbol"], "ClTrampFn");
                 let clear_fn = g.fn_ptr(&p["clear_force_symbol"], "ClTrampFn");
                 rows.push(format!(
-                    "{{{}, {}, {}, {}, {sample_fn}, {apply_fn}, {clear_fn}}}",
+                    "{{{}, {}, {}, {}, {}, {}, {sample_fn}, {apply_fn}, {clear_fn}}}",
                     cstr(s(&p["name"])),
                     cstr(s(&p["layer"])),
                     i32::from(b(&p["rw"])),
                     i32::from(b(&p["apply_at_end"])),
+                    cstr_opt(&p["target"]),
+                    i32::from(b(&p["state"])),
                 ));
             }
             let n = g.fresh("probes");
-            // ClProbeDesc has no stateful flag (host
-            // header): stateful probes are identified in
-            // the JSON descriptor ("state": true); here
-            // their sample/clear_force symbols are the
-            // compiled no-op trampolines and apply is
-            // NULL, so calling them is safe. Name them in
-            // a comment so the identity is not lost.
+            // Stateful probes: sample/clear_force symbols
+            // are the compiled no-op trampolines and apply
+            // is NULL, so calling them is safe. Name them
+            // in a comment as well as the state flag.
             let stateful: Vec<&str> = probes
                 .iter()
                 .filter(|p| b(&p["state"]))

@@ -47,6 +47,7 @@
 
 import { elaborate, decodeSummaryRefs, ElabError } from './elab.mjs';
 import { FstWriter, leafValue, leafX, leafBool } from './fst.mjs';
+import { emitKdb, designSnapshot } from './kdb.mjs';
 
 const SIM_SIZE = 64;
 const SIM_ALIGN = 8;
@@ -1213,6 +1214,25 @@ export class RatchetHost {
     const argPtrs = args.slice(0, -1);
     const text = formatRust(this, shim.format, shim.arg_ty_keys, argPtrs);
     this.writeString(out, text);
+  }
+
+  // ---- KDB ----
+  /// KDB design-database bytes for an elaborated Sim
+  /// (hierarchy + signal/driver tracing for WHAT, the
+  /// companion to the FST trace; see kdb.mjs for why
+  /// this is generated from elaborated host state, not
+  /// at frontend emit time). Call after elaborateSim,
+  /// typically before ticking; write the bytes to
+  /// build/design.kdb next to dump.fst.
+  emitKdb(sim, project) {
+    return emitKdb(this, sim, project);
+  }
+
+  /// Owned design snapshot of an elaborated Sim (the
+  /// input emitKdb consumes; JS form of
+  /// ratchet::design::DesignSnapshot).
+  designSnapshot(sim) {
+    return designSnapshot(this, sim);
   }
 
   // ---- trace ----

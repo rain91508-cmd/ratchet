@@ -2660,3 +2660,2160 @@ static void finish_trace(ClSim *sim, char *err, size_t err_len) {
   free(t->error);
   free(t);
 }
+
+/* ---- KDB design database (native twin of kdb.mjs) ----
+ * Emits the WHAT KDB container (CWDK + u32 LE size +
+ * raw-block zstd frame of the proto3 KnowledgeBase
+ * payload, docs/KDB.md) from an elaborated Sim: the
+ * instance hierarchy, bindings, and frozen vec lengths
+ * are runtime state, so generation is host-side at
+ * elaborate time, joining descriptor tables (fields,
+ * trace sections, summaries) with registration state —
+ * the same join Sim::design_snapshot performs, and the
+ * same encoding/driver rules as crates/ratchet-kdb and
+ * frontend/host/kdb.mjs. Keep the three in sync. */
+
+#include <time.h>
+
+typedef struct KArenaBlock {
+  struct KArenaBlock *next;
+  size_t used, cap;
+  uint8_t data[];
+} KArenaBlock;
+typedef struct {
+  KArenaBlock *head;
+} KArena;
+static void *kalloc(KArena *a, size_t n) {
+  n = (n + 7) & ~(size_t)7;
+  if (!a->head || a->head->used + n > a->head->cap) {
+    size_t cap = n > (1u << 20) ? n : (1u << 20);
+    KArenaBlock *b = xmalloc(sizeof(KArenaBlock) + cap);
+    b->next = a->head;
+    b->used = 0;
+    b->cap = cap;
+    a->head = b;
+  }
+  void *p = a->head->data + a->head->used;
+  a->head->used += n;
+  memset(p, 0, n);
+  return p;
+}
+static void karana_free(KArena *a) {
+  while (a->head) {
+    KArenaBlock *next = a->head->next;
+    free(a->head);
+    a->head = next;
+  }
+}
+static char *kstrdup(KArena *a, const char *s) {
+  size_t n = strlen(s) + 1;
+  char *p = kalloc(a, n);
+  memcpy(p, s, n);
+  return p;
+}
+
+/* string -> int64 hash map (open addressing) */
+typedef struct {
+  char **keys;
+  int64_t *vals;
+  size_t cap, n;
+  KArena *arena;
+} KMap;
+static uint64_t khash_str(const char *s) {
+  uint64_t h = 1469598103934665603ULL;
+  for (; *s; s++) {
+    h ^= (uint8_t)*s;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+static void kmap_init(KMap *m, KArena *a) {
+  m->arena = a;
+  m->cap = 64;
+  m->n = 0;
+  m->keys = kalloc(a, m->cap * sizeof(char *));
+  m->vals = kalloc(a, m->cap * sizeof(int64_t));
+}
+static int kmap_get(KMap *m, const char *key, int64_t *out) {
+  size_t h = (size_t)khash_str(key) & (m->cap - 1);
+  while (m->keys[h]) {
+    if (strcmp(m->keys[h], key) == 0) {
+      *out = m->vals[h];
+      return 1;
+    }
+    h = (h + 1) & (m->cap - 1);
+  }
+  return 0;
+}
+static void kmap_put(KMap *m, const char *key, int64_t val) {
+  if ((m->n + 1) * 2 >= m->cap) {
+    size_t ncap = m->cap * 2;
+    char **nkeys = kalloc(m->arena, ncap * sizeof(char *));
+    int64_t *nvals = kalloc(m->arena, ncap * sizeof(int64_t));
+    for (size_t i = 0; i < m->cap; i++) {
+      if (!m->keys[i]) continue;
+      size_t h = (size_t)khash_str(m->keys[i]) & (ncap - 1);
+      while (nkeys[h]) h = (h + 1) & (ncap - 1);
+      nkeys[h] = m->keys[i];
+      nvals[h] = m->vals[i];
+    }
+    m->keys = nkeys;
+    m->vals = nvals;
+    m->cap = ncap;
+  }
+  size_t h = (size_t)khash_str(key) & (m->cap - 1);
+  while (m->keys[h]) {
+    if (strcmp(m->keys[h], key) == 0) {
+      m->vals[h] = val;
+      return;
+    }
+    h = (h + 1) & (m->cap - 1);
+  }
+  m->keys[h] = kstrdup(m->arena, key);
+  m->vals[h] = val;
+  m->n++;
+}
+
+/* byte buffer */
+typedef struct {
+  uint8_t *v;
+  size_t n, cap;
+  FILE *sink; /* when set, stream to file instead of RAM */
+  int sink_err;
+} KBuf;
+static void kbuf_push(KBuf *b, const void *data, size_t n) {
+  if (b->sink) {
+    if (n && fwrite(data, 1, n, b->sink) != n) b->sink_err = 1;
+    b->n += n;
+    return;
+  }
+  if (b->n + n > b->cap) {
+    size_t cap = b->cap ? b->cap : 4096;
+    while (cap < b->n + n) cap *= 2;
+    b->v = xrealloc(b->v, cap);
+    b->cap = cap;
+  }
+  memcpy(b->v + b->n, data, n);
+  b->n += n;
+}
+static void kbuf_byte(KBuf *b, uint8_t x) { kbuf_push(b, &x, 1); }
+static void kbuf_varint(KBuf *b, uint64_t v) {
+  for (;;) {
+    uint8_t x = (uint8_t)(v & 0x7f);
+    v >>= 7;
+    if (!v) {
+      kbuf_byte(b, x);
+      return;
+    }
+    kbuf_byte(b, x | 0x80);
+  }
+}
+static void kbuf_tag(KBuf *b, uint32_t field, uint32_t wire) {
+  kbuf_varint(b, ((uint64_t)field << 3) | wire);
+}
+static void kbuf_u64(KBuf *b, uint32_t field, uint64_t v) {
+  if (v) {
+    kbuf_tag(b, field, 0);
+    kbuf_varint(b, v);
+  }
+}
+static void kbuf_enum(KBuf *b, uint32_t field, int32_t v) {
+  if (v) {
+    kbuf_tag(b, field, 0);
+    kbuf_varint(b, (uint64_t)(int64_t)v);
+  }
+}
+static void kbuf_bool(KBuf *b, uint32_t field, int v) {
+  if (v) {
+    kbuf_tag(b, field, 0);
+    kbuf_varint(b, 1);
+  }
+}
+static void kbuf_bytes_raw(KBuf *b, uint32_t field, const void *data,
+                           size_t n) {
+  kbuf_tag(b, field, 2);
+  kbuf_varint(b, n);
+  kbuf_push(b, data, n);
+}
+static void kbuf_str(KBuf *b, uint32_t field, const char *s) {
+  if (s && s[0]) kbuf_bytes_raw(b, field, s, strlen(s));
+}
+static void kbuf_msg(KBuf *b, uint32_t field, KBuf *m) {
+  kbuf_bytes_raw(b, field, m->v, m->n);
+}
+static void kbuf_packed(KBuf *b, uint32_t field, const uint32_t *vs,
+                        uint32_t n) {
+  if (!n) return;
+  KBuf inner = {0};
+  for (uint32_t i = 0; i < n; i++) kbuf_varint(&inner, vs[i]);
+  kbuf_bytes_raw(b, field, inner.v, inner.n);
+  free(inner.v);
+}
+static size_t k_varint_len(uint64_t v) {
+  size_t n = 1;
+  while (v >= 128) {
+    v >>= 7;
+    n++;
+  }
+  return n;
+}
+static size_t k_field_len(uint64_t v) {
+  return v ? 1 + k_varint_len(v) : 0;
+}
+
+/* ---- snapshot / scope tree ---- */
+typedef struct {
+  char **path;
+  uint32_t n_path;
+  uint32_t width;
+  int32_t kind; /* 0 logic 1 bit 2 signed 3 enum */
+  const char *const *enum_names;
+  uint32_t n_enum_names;
+  uint32_t direction; /* 0 none 1 input 2 output */
+  int origin_iface;   /* 0 field, 1 interface */
+  int comp;           /* field origin component */
+  const char *field;  /* field origin name */
+  int iface;          /* interface origin index */
+  int part;           /* 0 rdy 1 call 2 arg 3 ret 4 resp_valid 5 resp */
+  uint32_t gid;
+} KLeaf;
+typedef struct {
+  KLeaf **v;
+  uint32_t n, cap;
+} KLeafVec;
+typedef struct {
+  char **path;
+  uint32_t n_path;
+  int parent;
+  int *children;
+  uint32_t n_children, cap_children;
+  int comp; /* -1 none */
+  KLeafVec signals;
+} KNode;
+typedef struct {
+  Target target;
+  const ClMethodDesc *md;
+  KLeaf **signals;
+  uint32_t n_signals, cap_signals;
+} KIface;
+
+typedef struct {
+  KArena arena;
+  ClSim *sim;
+  char ***comp_paths;
+  uint32_t *comp_path_lens;
+  KNode *nodes;
+  uint32_t n_nodes, cap_nodes;
+  KMap node_by_path;
+  KIface *ifaces;
+  uint32_t n_ifaces;
+  /* listing */
+  Str listing;
+  uint32_t listing_lines;
+  uint32_t *comp_line;
+  KMap field_line, action_line, method_line;
+} Kdb;
+
+static void kdb_leaf_push(Kdb *k, KLeafVec *vec, KLeaf *leaf) {
+  if (vec->n == vec->cap) {
+    uint32_t ncap = vec->cap ? vec->cap * 2 : 8;
+    KLeaf **nv = kalloc(&k->arena, ncap * sizeof(KLeaf *));
+    if (vec->v) memcpy(nv, vec->v, vec->n * sizeof(KLeaf *));
+    vec->v = nv;
+    vec->cap = ncap;
+  }
+  vec->v[vec->n++] = leaf;
+}
+static char *kdb_join_path(Kdb *k, char **path, uint32_t n, char sep) {
+  size_t len = 1;
+  for (uint32_t i = 0; i < n; i++) len += strlen(path[i]) + 1;
+  char *out = kalloc(&k->arena, len);
+  out[0] = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (i) {
+      size_t l = strlen(out);
+      out[l] = sep;
+      out[l + 1] = 0;
+    }
+    strcat(out, path[i]);
+  }
+  return out;
+}
+static char **kdb_split(Kdb *k, const char *path, uint32_t *n_out) {
+  uint32_t n = 1;
+  for (const char *p = path; *p; p++)
+    if (*p == '.') n++;
+  char **segs = kalloc(&k->arena, n * sizeof(char *));
+  char *copy = kstrdup(&k->arena, path);
+  uint32_t idx = 0;
+  segs[idx++] = copy;
+  for (char *p = copy; *p; p++) {
+    if (*p == '.') {
+      *p = 0;
+      segs[idx++] = p + 1;
+    }
+  }
+  *n_out = n;
+  return segs;
+}
+static int kdb_ensure_node(Kdb *k, char **path, uint32_t n_path) {
+  char *key = kdb_join_path(k, path, n_path, '\1');
+  int64_t found;
+  if (kmap_get(&k->node_by_path, key, &found)) return (int)found;
+  int parent = n_path > 1 ? kdb_ensure_node(k, path, n_path - 1) : -1;
+  if (k->n_nodes == k->cap_nodes) {
+    uint32_t ncap = k->cap_nodes ? k->cap_nodes * 2 : 256;
+    KNode *nv = kalloc(&k->arena, ncap * sizeof(KNode));
+    if (k->nodes) memcpy(nv, k->nodes, k->n_nodes * sizeof(KNode));
+    k->nodes = nv;
+    k->cap_nodes = ncap;
+  }
+  int idx = (int)k->n_nodes++;
+  KNode *node = &k->nodes[idx];
+  node->path = path;
+  node->n_path = n_path;
+  node->parent = parent;
+  node->comp = -1;
+  kmap_put(&k->node_by_path, key, idx);
+  if (parent >= 0) {
+    KNode *p = &k->nodes[parent];
+    if (p->n_children == p->cap_children) {
+      uint32_t ncap = p->cap_children ? p->cap_children * 2 : 8;
+      int *nv = kalloc(&k->arena, ncap * sizeof(int));
+      if (p->children) memcpy(nv, p->children, p->n_children * sizeof(int));
+      p->children = nv;
+      p->cap_children = ncap;
+    }
+    p->children[p->n_children++] = idx;
+  }
+  return idx;
+}
+static KLeaf *kdb_new_leaf(Kdb *k, char **path, uint32_t n_path,
+                           uint32_t width, int32_t kind,
+                           const char *const *enum_names,
+                           uint32_t n_enum_names) {
+  KLeaf *leaf = kalloc(&k->arena, sizeof(KLeaf));
+  leaf->path = path;
+  leaf->n_path = n_path;
+  leaf->width = width;
+  leaf->kind = kind;
+  leaf->enum_names = enum_names;
+  leaf->n_enum_names = n_enum_names;
+  return leaf;
+}
+static void kdb_expand_section(Kdb *k, const ClTraceSection *sec,
+                               uint64_t *counts, char **comp_path,
+                               uint32_t n_comp_path, int comp,
+                               const char *field, uint32_t dim,
+                               uint64_t *indices) {
+  if (dim == sec->n_repeats) {
+    for (uint32_t li = 0; li < sec->n_leaves; li++) {
+      const ClTraceLeaf *tl = &sec->leaves[li];
+      char *path_str = NULL;
+      if (tl->path) {
+        Str s = {0};
+        for (const char *p = tl->path; *p;) {
+          if (p[0] == '{' && p[1] >= '0' && p[1] <= '9' && p[2] == '}') {
+            char num[32];
+            snprintf(num, sizeof(num), "%llu",
+                     (unsigned long long)indices[p[1] - '0']);
+            str_puts(&s, num);
+            p += 3;
+          } else {
+            str_putc(&s, *p++);
+          }
+        }
+        path_str = kstrdup(&k->arena, s.v ? s.v : "");
+        free(s.v);
+      }
+      char **path;
+      uint32_t n_path;
+      if (!path_str || !path_str[0]) {
+        path = comp_path;
+        n_path = n_comp_path;
+      } else {
+        uint32_t n_leaf;
+        char **leaf_segs = kdb_split(k, path_str, &n_leaf);
+        n_path = n_comp_path + n_leaf;
+        path = kalloc(&k->arena, n_path * sizeof(char *));
+        memcpy(path, comp_path, n_comp_path * sizeof(char *));
+        memcpy(path + n_comp_path, leaf_segs, n_leaf * sizeof(char *));
+      }
+      KLeaf *leaf = kdb_new_leaf(k, path, n_path, tl->width, tl->kind,
+                                 tl->enum_names, tl->n_enum_names);
+      leaf->comp = comp;
+      leaf->field = field;
+      int parent = kdb_ensure_node(k, path, n_path - 1);
+      kdb_leaf_push(k, &k->nodes[parent].signals, leaf);
+    }
+    return;
+  }
+  for (uint64_t i = 0; i < counts[dim]; i++) {
+    indices[dim] = i;
+    kdb_expand_section(k, sec, counts, comp_path, n_comp_path, comp,
+                       field, dim + 1, indices);
+  }
+}
+static const char *kdb_class_name(const char *cls) {
+  if (strcmp(cls, "state") == 0) return "#[state]";
+  if (strcmp(cls, "pending") == 0) return "#[pending]";
+  if (strcmp(cls, "next") == 0) return "#[next]";
+  if (strcmp(cls, "caller") == 0) return "#[caller]";
+  if (strcmp(cls, "probe") == 0) return "#[probe]";
+  if (strcmp(cls, "ghost") == 0) return "#[ghost]";
+  if (strcmp(cls, "latency") == 0) return "#[latency]";
+  return cls;
+}
+static void kdb_listing_line(Kdb *k, const char *text) {
+  str_puts(&k->listing, text);
+  str_putc(&k->listing, '\n');
+  k->listing_lines++;
+}
+static void kdb_build_listing(Kdb *k, const char *project) {
+  ClSim *sim = k->sim;
+  char buf[4096];
+  snprintf(buf, sizeof(buf),
+           "// %s: generated design listing (placeholder source for KDB).",
+           project);
+  kdb_listing_line(k, buf);
+  kdb_listing_line(k, "// The live CL records carry no source locations; declaration and");
+  kdb_listing_line(k, "// driver lines in the KDB point into this listing instead.");
+  kdb_listing_line(k, "");
+  k->comp_line = kalloc(&k->arena,
+                        (sim->n_comps ? sim->n_comps : 1) * sizeof(uint32_t));
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    Comp *comp = &sim->comps[ci];
+    const ClCompDesc *desc = comp->desc;
+    k->comp_line[ci] = k->listing_lines + 1;
+    char *scope = kdb_join_path(k, k->comp_paths[ci],
+                                k->comp_path_lens[ci], '.');
+    snprintf(buf, sizeof(buf), "component %s : %s (%s)", scope, desc->name,
+             desc->synth ? desc->synth : "none");
+    kdb_listing_line(k, buf);
+    for (uint32_t fi = 0; fi < desc->n_fields; fi++) {
+      const ClFieldDesc *f = &desc->fields[fi];
+      char key[1024];
+      snprintf(key, sizeof(key), "%u\1%s", ci, f->name);
+      kmap_put(&k->field_line, key, k->listing_lines + 1);
+      const ClProbeDesc *probe = NULL;
+      for (uint32_t pi = 0; pi < desc->n_probes; pi++)
+        if (strcmp(desc->probes[pi].name, f->name) == 0)
+          probe = &desc->probes[pi];
+      if (probe) {
+        if (probe->target)
+          snprintf(buf, sizeof(buf),
+                   "  field %s %s layer=%s rw target=%s.%s", f->name,
+                   kdb_class_name(f->cls), probe->layer, scope,
+                   probe->target);
+        else if (probe->state)
+          snprintf(buf, sizeof(buf), "  field %s %s layer=%s state",
+                   f->name, kdb_class_name(f->cls), probe->layer);
+        else
+          snprintf(buf, sizeof(buf), "  field %s %s layer=%s", f->name,
+                   kdb_class_name(f->cls), probe->layer);
+      } else {
+        snprintf(buf, sizeof(buf), "  field %s %s", f->name,
+                 kdb_class_name(f->cls));
+      }
+      kdb_listing_line(k, buf);
+    }
+    for (uint32_t ai = 0; ai < desc->n_actions; ai++) {
+      char key[1024];
+      snprintf(key, sizeof(key), "%u\1%s", ci, desc->actions[ai].name);
+      kmap_put(&k->action_line, key, k->listing_lines + 1);
+      snprintf(buf, sizeof(buf), "  action %s #[%s]",
+               desc->actions[ai].name, desc->actions[ai].kind);
+      kdb_listing_line(k, buf);
+    }
+    for (uint32_t mi = 0; mi < desc->n_methods; mi++) {
+      char key[1024];
+      snprintf(key, sizeof(key), "%u\1%s", ci, desc->methods[mi].name);
+      kmap_put(&k->method_line, key, k->listing_lines + 1);
+      snprintf(buf, sizeof(buf), "  callee %s", desc->methods[mi].name);
+      kdb_listing_line(k, buf);
+    }
+    kdb_listing_line(k, "");
+  }
+  /* probes */
+  uint32_t n_probes = 0;
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++)
+    n_probes += sim->comps[ci].desc->n_probes;
+  if (n_probes) {
+    /* sorted unique layers */
+    const char **layers = kalloc(&k->arena, n_probes * sizeof(char *));
+    uint32_t n_layers = 0;
+    for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+      const ClCompDesc *desc = sim->comps[ci].desc;
+      for (uint32_t pi = 0; pi < desc->n_probes; pi++) {
+        const char *layer = desc->probes[pi].layer;
+        int seen = 0;
+        for (uint32_t i = 0; i < n_layers; i++)
+          if (strcmp(layers[i], layer) == 0) seen = 1;
+        if (!seen) layers[n_layers++] = layer;
+      }
+    }
+    for (uint32_t i = 1; i < n_layers; i++) {
+      const char *key = layers[i];
+      int j = (int)i - 1;
+      while (j >= 0 && strcmp(layers[j], key) > 0) {
+        layers[j + 1] = layers[j];
+        j--;
+      }
+      layers[j + 1] = key;
+    }
+    Str line = {0};
+    str_puts(&line, "probe layers: [");
+    for (uint32_t i = 0; i < n_layers; i++) {
+      if (i) str_puts(&line, ", ");
+      str_puts(&line, layers[i]);
+    }
+    str_puts(&line, "]");
+    kdb_listing_line(k, line.v ? line.v : "");
+    free(line.v);
+    for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+      const ClCompDesc *desc = sim->comps[ci].desc;
+      char *scope = kdb_join_path(k, k->comp_paths[ci],
+                                  k->comp_path_lens[ci], '.');
+      for (uint32_t pi = 0; pi < desc->n_probes; pi++) {
+        const ClProbeDesc *pr = &desc->probes[pi];
+        if (pr->target)
+          snprintf(buf, sizeof(buf),
+                   "  probe %s.%s layer=%s rw target=%s.%s", scope,
+                   pr->name, pr->layer, scope, pr->target);
+        else if (pr->state)
+          snprintf(buf, sizeof(buf), "  probe %s.%s layer=%s state",
+                   scope, pr->name, pr->layer);
+        else
+          snprintf(buf, sizeof(buf), "  probe %s.%s layer=%s", scope,
+                   pr->name, pr->layer);
+        kdb_listing_line(k, buf);
+      }
+    }
+    kdb_listing_line(k, "");
+  }
+  if (sim->n_schedule) {
+    kdb_listing_line(k, "schedule:");
+    for (uint32_t i = 0; i < sim->n_schedule; i++) {
+      ElabNode *node = &sim->schedule[i];
+      if (!node->is_external) {
+        int ci = sim->actions[node->index].comp;
+        uint32_t ai = sim->actions[node->index].action;
+        char *scope = kdb_join_path(k, k->comp_paths[ci],
+                                    k->comp_path_lens[ci], '.');
+        snprintf(buf, sizeof(buf), "  %s.%s", scope,
+                 sim->comps[ci].desc->actions[ai].name);
+      } else {
+        Target *t = &sim->externals[node->index].target;
+        char *scope = kdb_join_path(k, k->comp_paths[t->comp],
+                                    k->comp_path_lens[t->comp], '.');
+        snprintf(buf, sizeof(buf), "  external %s.%s", scope, t->method);
+      }
+      kdb_listing_line(k, buf);
+    }
+  }
+}
+
+static KLeaf **kdb_gid_leaf;
+typedef struct {
+  uint32_t *v;
+  uint32_t n, cap;
+} KGidVec;
+static void kgid_push(Kdb *k, KGidVec *vec, uint32_t gid) {
+  (void)k;
+  if (vec->n == vec->cap) {
+    vec->cap = vec->cap ? vec->cap * 2 : 16;
+    vec->v = xrealloc(vec->v, vec->cap * sizeof(uint32_t));
+  }
+  vec->v[vec->n++] = gid;
+}
+typedef struct {
+  uint32_t gid, line;
+  uint8_t kind, edge;
+  uint16_t pad;
+} KDriver;
+typedef struct {
+  KDriver *v;
+  uint32_t n, cap;
+} KDriverVec;
+/* Driver dedup set: packed 64-bit keys (Nova-scale
+ * driver sets are tens of millions of records; a
+ * struct entry would double the footprint). Packing:
+ * d,s < 2^21, line < 2^18, kind < 8, edge 1 bit;
+ * anything larger falls back to a struct overflow set. */
+typedef struct {
+  uint32_t d, s, line;
+  uint8_t kind, edge, used;
+} KSeenEntry;
+typedef struct {
+  uint64_t *keys;
+  size_t cap, n;
+  KSeenEntry *overflow;
+  size_t overflow_cap, overflow_n;
+  KArena *arena;
+} KSeen;
+static uint64_t kseen_hash(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+static int kseen_insert(KSeen *set, uint32_t d, uint32_t s, uint32_t line,
+                        uint32_t kind, int edge) {
+  if (d >= (1u << 21) || s >= (1u << 21) || line >= (1u << 18) ||
+      kind >= 8) {
+    if (!set->overflow_cap ||
+        (set->overflow_n + 1) * 10 >= set->overflow_cap * 7) {
+      size_t ncap = set->overflow_cap ? set->overflow_cap * 2 : 256;
+      KSeenEntry *nv = xcalloc(ncap, sizeof(KSeenEntry));
+      for (size_t i = 0; i < set->overflow_cap; i++) {
+        if (!set->overflow[i].used) continue;
+        KSeenEntry e = set->overflow[i];
+        uint64_t h = kseen_hash(((uint64_t)e.d << 32) ^ e.s ^
+                                ((uint64_t)e.line << 8) ^ e.kind);
+        size_t pos = (size_t)h & (ncap - 1);
+        while (nv[pos].used) pos = (pos + 1) & (ncap - 1);
+        nv[pos] = e;
+      }
+      free(set->overflow);
+      set->overflow = nv;
+      set->overflow_cap = ncap;
+    }
+    uint64_t h = kseen_hash(((uint64_t)d << 32) ^ s ^
+                            ((uint64_t)line << 8) ^ kind ^ (edge << 4));
+    size_t pos = (size_t)h & (set->overflow_cap - 1);
+    while (set->overflow[pos].used) {
+      KSeenEntry *e = &set->overflow[pos];
+      if (e->d == d && e->s == s && e->line == line && e->kind == kind &&
+          e->edge == edge)
+        return 0;
+      pos = (pos + 1) & (set->overflow_cap - 1);
+    }
+    set->overflow[pos].d = d;
+    set->overflow[pos].s = s;
+    set->overflow[pos].line = line;
+    set->overflow[pos].kind = (uint8_t)kind;
+    set->overflow[pos].edge = (uint8_t)edge;
+    set->overflow[pos].used = 1;
+    set->overflow_n++;
+    set->n++;
+    return 1;
+  }
+  uint64_t key = (((((uint64_t)d << 21) | s) << 18 | line) << 4 |
+                  ((uint64_t)kind << 1) | (uint64_t)edge) + 1;
+  if (!set->cap || (set->n + 1) * 10 >= set->cap * 7) {
+    size_t ncap = set->cap ? set->cap * 2 : 4096;
+    uint64_t *nv = xcalloc(ncap, sizeof(uint64_t));
+    for (size_t i = 0; i < set->cap; i++) {
+      if (!set->keys[i]) continue;
+      size_t pos = (size_t)kseen_hash(set->keys[i]) & (ncap - 1);
+      while (nv[pos]) pos = (pos + 1) & (ncap - 1);
+      nv[pos] = set->keys[i];
+    }
+    free(set->keys);
+    set->keys = nv;
+    set->cap = ncap;
+  }
+  size_t pos = (size_t)kseen_hash(key) & (set->cap - 1);
+  while (set->keys[pos]) {
+    if (set->keys[pos] == key) return 0;
+    pos = (pos + 1) & (set->cap - 1);
+  }
+  set->keys[pos] = key;
+  set->n++;
+  return 1;
+}
+
+typedef struct {
+  Kdb *k;
+  KDriverVec *drivers;
+  uint32_t total;
+  KSeen seen;
+  KMap field_index; /* key -> index into index_vecs */
+  KMap iface_index;
+  KGidVec *index_vecs;
+  uint32_t n_index_vecs, cap_index_vecs;
+  uint32_t *mark;
+  uint32_t mark_gen;
+  KMap leaves_cache;
+  KGidVec *cache_vecs;
+  uint32_t n_cache_vecs, cap_cache_vecs;
+  int count_only;
+  uint64_t pairs;
+} KDrivers;
+
+static KGidVec *kdb_index_vec(KDrivers *d, KMap *map, const char *key,
+                              int create) {
+  int64_t idx;
+  if (kmap_get(map, key, &idx)) return &d->index_vecs[idx];
+  if (!create) return NULL;
+  if (d->n_index_vecs == d->cap_index_vecs) {
+    uint32_t ncap = d->cap_index_vecs ? d->cap_index_vecs * 2 : 256;
+    KGidVec *nv = kalloc(&d->k->arena, ncap * sizeof(KGidVec));
+    if (d->index_vecs)
+      memcpy(nv, d->index_vecs, d->n_index_vecs * sizeof(KGidVec));
+    d->index_vecs = nv;
+    d->cap_index_vecs = ncap;
+  }
+  idx = d->n_index_vecs++;
+  kmap_put(map, key, idx);
+  return &d->index_vecs[idx];
+}
+static const ClFieldDesc *kdb_field_desc(Kdb *k, int comp,
+                                         const char *field) {
+  const ClCompDesc *desc = k->sim->comps[comp].desc;
+  for (uint32_t i = 0; i < desc->n_fields; i++)
+    if (strcmp(desc->fields[i].name, field) == 0) return &desc->fields[i];
+  return NULL;
+}
+static uint32_t kdb_field_driver_kind(Kdb *k, int comp, const char *field) {
+  const ClFieldDesc *f = kdb_field_desc(k, comp, field);
+  if (!f) return 1;
+  if (strcmp(f->cls, "state") == 0) return 2;
+  if (strcmp(f->cls, "pending") == 0) {
+    const char *vis = f->vis;
+    if (!vis) {
+      const ClCompDesc *desc = k->sim->comps[comp].desc;
+      for (uint32_t mi = 0; mi < desc->n_methods && !vis; mi++) {
+        const ClMethodDesc *m = &desc->methods[mi];
+        for (uint32_t i = 0; i < m->n_summary; i++) {
+          const ClSummaryRef *r = &m->summary[i];
+          if ((r->kind == CL_SUM_SET_WRITES ||
+               r->kind == CL_SUM_BATCH_PUSHES) &&
+              strcmp(r->field, field) == 0) {
+            vis = m->vis;
+            break;
+          }
+        }
+      }
+    }
+    return vis && strcmp(vis, "pipe") == 0 ? 2 : 1;
+  }
+  return 1;
+}
+enum KOp {
+  KOP_SET, KOP_CONSUME, KOP_PAYLOAD, KOP_VALID, KOP_PEEK,
+  KOP_CONSUMED, KOP_CONTROL, KOP_TAKE, KOP_ALL
+};
+static const char *kdb_leaf_role(KLeaf *leaf, uint32_t scope_len,
+                                 char *buf, size_t buf_len) {
+  if (scope_len + 1 >= leaf->n_path) return "";
+  const char *seg = leaf->path[scope_len + 1];
+  const char *bracket = strchr(seg, '[');
+  size_t n = bracket ? (size_t)(bracket - seg) : strlen(seg);
+  if (n >= buf_len) n = buf_len - 1;
+  memcpy(buf, seg, n);
+  buf[n] = 0;
+  return buf;
+}
+static KGidVec kdb_leaves_of(KDrivers *d, int comp, const char *field,
+                             int elem_kind, int64_t elem, int op,
+                             int has_family, int64_t family) {
+  Kdb *k = d->k;
+  if (elem_kind == CL_ELEM_FAMILY && has_family) {
+    elem_kind = CL_ELEM_INDEX;
+    elem = family;
+  }
+  char cache_key[1024];
+  snprintf(cache_key, sizeof(cache_key), "%d\1%s\1%d\1%lld\1%d", comp,
+           field, elem_kind, (long long)elem, op);
+  int64_t cached;
+  if (kmap_get(&d->leaves_cache, cache_key, &cached))
+    return d->cache_vecs[cached];
+  char key[1024];
+  snprintf(key, sizeof(key), "%d\1%s", comp, field);
+  KGidVec *all_gids = kdb_index_vec(d, &d->field_index, key, 0);
+  KGidVec out = {0};
+  /* collect candidate leaves */
+  typedef struct { KLeaf *leaf; } Cand;
+  Cand *cands = NULL;
+  uint32_t n_cands = 0, cap_cands = 0;
+  if (all_gids) {
+    cap_cands = all_gids->n;
+    cands = xmalloc((cap_cands ? cap_cands : 1) * sizeof(Cand));
+    for (uint32_t i = 0; i < all_gids->n; i++)
+      cands[n_cands++].leaf = kdb_gid_leaf[all_gids->v[i]];
+  }
+  uint32_t scope_len = k->comp_path_lens[comp];
+  if (elem_kind == CL_ELEM_INDEX) {
+    char want[512];
+    snprintf(want, sizeof(want), "%s[%lld]", field, (long long)elem);
+    char want2[64];
+    snprintf(want2, sizeof(want2), "[%lld]", (long long)elem);
+    uint32_t n_filtered = 0;
+    for (uint32_t i = 0; i < n_cands; i++) {
+      KLeaf *leaf = cands[i].leaf;
+      if ((scope_len < leaf->n_path &&
+           strcmp(leaf->path[scope_len], want) == 0) ||
+          (scope_len + 1 < leaf->n_path &&
+           strcmp(leaf->path[scope_len + 1], want2) == 0))
+        cands[n_filtered++] = cands[i];
+    }
+    if (n_filtered) n_cands = n_filtered;
+  }
+  const ClFieldDesc *f = kdb_field_desc(k, comp, field);
+  const char *cls = f ? f->cls : "plain";
+  int batch = f ? f->batch : 0;
+  const char *roles[3] = {0};
+  uint32_t n_roles = 0;
+  if (strcmp(cls, "pending") == 0 && !batch) {
+    switch (op) {
+      case KOP_SET: roles[0]="valid"; roles[1]="consumed"; roles[2]="payload"; n_roles=3; break;
+      case KOP_CONSUME: roles[0]="consumed"; n_roles=1; break;
+      case KOP_PAYLOAD: roles[0]="payload"; n_roles=1; break;
+      case KOP_VALID: roles[0]="valid"; n_roles=1; break;
+      case KOP_PEEK: roles[0]="payload"; n_roles=1; break;
+      case KOP_CONSUMED: roles[0]="consumed"; n_roles=1; break;
+      default: break;
+    }
+  } else if (strcmp(cls, "pending") == 0 && batch) {
+    switch (op) {
+      case KOP_SET: case KOP_CONSUME:
+        roles[0]="len"; roles[1]="entries"; n_roles=2; break;
+      case KOP_PEEK: roles[0]="entries"; n_roles=1; break;
+      case KOP_CONTROL: roles[0]="len"; n_roles=1; break;
+      default: break;
+    }
+  } else if (strcmp(cls, "next") == 0) {
+    switch (op) {
+      case KOP_SET: roles[0]="valid"; roles[1]="value"; n_roles=2; break;
+      case KOP_VALID: roles[0]="valid"; n_roles=1; break;
+      case KOP_PEEK: roles[0]="value"; n_roles=1; break;
+      case KOP_TAKE: roles[0]="valid"; n_roles=1; break;
+      default: break;
+    }
+  }
+  KGidVec filtered = {0};
+  if (n_roles) {
+    for (uint32_t i = 0; i < n_cands; i++) {
+      char role_buf[256];
+      const char *role = kdb_leaf_role(cands[i].leaf, scope_len,
+                                       role_buf, sizeof(role_buf));
+      for (uint32_t r = 0; r < n_roles; r++)
+        if (strcmp(role, roles[r]) == 0) {
+          kgid_push(k, &filtered, cands[i].leaf->gid);
+          break;
+        }
+    }
+  }
+  if (filtered.n) {
+    out = filtered;
+  } else {
+    free(filtered.v);
+    for (uint32_t i = 0; i < n_cands; i++)
+      kgid_push(k, &out, cands[i].leaf->gid);
+  }
+  free(cands);
+  if (d->n_cache_vecs == d->cap_cache_vecs) {
+    uint32_t ncap = d->cap_cache_vecs ? d->cap_cache_vecs * 2 : 256;
+    KGidVec *nv = kalloc(&k->arena, ncap * sizeof(KGidVec));
+    if (d->cache_vecs)
+      memcpy(nv, d->cache_vecs, d->n_cache_vecs * sizeof(KGidVec));
+    d->cache_vecs = nv;
+    d->cap_cache_vecs = ncap;
+  }
+  int64_t idx = d->n_cache_vecs++;
+  d->cache_vecs[idx] = out;
+  kmap_put(&d->leaves_cache, cache_key, idx);
+  return out;
+}
+static KGidVec kdb_iface_leaves(KDrivers *d, int iface, int part) {
+  char key[64];
+  snprintf(key, sizeof(key), "%d\1%d", iface, part);
+  KGidVec *vec = kdb_index_vec(d, &d->iface_index, key, 0);
+  KGidVec empty = {0};
+  return vec ? *vec : empty;
+}
+static void kdb_add_drivers(KDrivers *d, KGidVec driven, KGidVec sources,
+                            uint32_t line, uint32_t kind, int edge) {
+  if (d->count_only) {
+    d->pairs += (uint64_t)driven.n * sources.n;
+    return;
+  }
+  for (uint32_t i = 0; i < driven.n; i++) {
+    uint32_t driven_gid = driven.v[i];
+    for (uint32_t j = 0; j < sources.n; j++) {
+      uint32_t s = sources.v[j];
+      if (s == driven_gid) continue;
+      if (!kseen_insert(&d->seen, driven_gid, s, line, kind, edge))
+        continue;
+      KDriverVec *vec = &d->drivers[driven_gid];
+      if (vec->n == vec->cap) {
+        vec->cap = vec->cap ? vec->cap + vec->cap / 2 + 8 : 8;
+        vec->v = xrealloc(vec->v, vec->cap * sizeof(KDriver));
+      }
+      vec->v[vec->n].gid = s;
+      vec->v[vec->n].line = line;
+      vec->v[vec->n].kind = (uint8_t)kind;
+      vec->v[vec->n].edge = (uint8_t)edge;
+      vec->n++;
+    }
+  }
+}
+static void kgid_push_unique(KDrivers *d, KGidVec *vec, KGidVec src) {
+  for (uint32_t i = 0; i < src.n; i++) {
+    if (d->mark[src.v[i]] == d->mark_gen) continue;
+    d->mark[src.v[i]] = d->mark_gen;
+    kgid_push(d->k, vec, src.v[i]);
+  }
+}
+static KGidVec kdb_read_gids(KDrivers *d, int comp,
+                             const ClSummaryRef *refs, uint32_t n_refs,
+                             int has_family, int64_t family) {
+  /* Category order mirrors the grouped summary lists
+   * (ratchet-kdb / kdb.mjs), so driver order matches. */
+  static const struct { int kind; int op; } order[] = {
+      {CL_SUM_VALID_TESTS, KOP_VALID},
+      {CL_SUM_PEEKS, KOP_PEEK},
+      {CL_SUM_CONSUMED_TESTS, KOP_CONSUMED},
+      {CL_SUM_CONTROL_TESTS, KOP_CONTROL},
+      {CL_SUM_CONSUME_WRITES, KOP_PEEK},
+      {CL_SUM_PAYLOAD_WRITES, KOP_PEEK},
+      {CL_SUM_TAKES, KOP_ALL},
+      {CL_SUM_GETS, KOP_ALL},
+  };
+  KGidVec out = {0};
+  d->mark_gen++;
+  for (size_t o = 0; o < sizeof(order) / sizeof(order[0]); o++) {
+    for (uint32_t i = 0; i < n_refs; i++) {
+      const ClSummaryRef *r = &refs[i];
+      if (r->kind != order[o].kind) continue;
+      kgid_push_unique(d, &out,
+                       kdb_leaves_of(d, comp, r->field, r->elem_kind,
+                                     r->elem, order[o].op, has_family,
+                                     family));
+    }
+  }
+  static const int field_kinds[] = {CL_SUM_FIELD_READS, CL_SUM_HELPER_REF,
+                                    CL_SUM_HELPER_MUT};
+  for (size_t o = 0; o < sizeof(field_kinds) / sizeof(field_kinds[0]); o++) {
+    for (uint32_t i = 0; i < n_refs; i++) {
+      const ClSummaryRef *r = &refs[i];
+      if (r->kind != field_kinds[o]) continue;
+      kgid_push_unique(d, &out,
+                       kdb_leaves_of(d, comp, r->field, CL_ELEM_WHOLE, 0,
+                                     KOP_ALL, has_family, family));
+    }
+  }
+  return out;
+}
+
+static int kdb_resolve_calls(Kdb *k, int comp, const char *caller_field,
+                             int elem_kind, int64_t elem, int *out,
+                             uint32_t cap) {
+  uint32_t n = 0;
+  ClSim *sim = k->sim;
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    if ((int)ci != comp) continue;
+    uint32_t n_cells;
+    CallerCell *cells = caller_field_cells(&sim->comps[ci], &n_cells);
+    for (uint32_t i = 0; i < n_cells; i++) {
+      if (strcmp(cells[i].name, caller_field) != 0) continue;
+      int matches = !cells[i].has_elem || elem_kind == CL_ELEM_WHOLE ||
+                    elem_kind == CL_ELEM_FAMILY ||
+                    (elem_kind == CL_ELEM_INDEX && cells[i].elem == elem);
+      if (!matches || !cells[i].cell) continue;
+      BindRecord *rec = find_bind_record(cells[i].cell);
+      if (!rec || rec->target.sim != sim->id) continue;
+      int ii = -1;
+      for (uint32_t j = 0; j < k->n_ifaces; j++) {
+        Target *t = &k->ifaces[j].target;
+        if (t->comp == rec->target.comp &&
+            strcmp(t->method, rec->target.method) == 0 &&
+            t->has_index == rec->target.has_index &&
+            (!t->has_index || t->index == rec->target.index))
+          ii = (int)j;
+      }
+      if (ii < 0) continue;
+      int seen = 0;
+      for (uint32_t j = 0; j < n; j++)
+        if (out[j] == ii) seen = 1;
+      if (!seen && n < cap) out[n++] = ii;
+    }
+    free(cells);
+  }
+  return (int)n;
+}
+static int kdb_slot_overlaps(const ClSummaryRef *a, const ClSummaryRef *b) {
+  if (strcmp(a->field, b->field) != 0) return 0;
+  return a->elem_kind == CL_ELEM_WHOLE || b->elem_kind == CL_ELEM_WHOLE ||
+         a->elem_kind == CL_ELEM_FAMILY || b->elem_kind == CL_ELEM_FAMILY ||
+         (a->elem_kind == CL_ELEM_INDEX && b->elem_kind == CL_ELEM_INDEX &&
+          a->elem == b->elem);
+}
+static void kdb_write_ops(KDrivers *d, int comp, const ClSummaryRef *refs,
+                          uint32_t n_refs, KGidVec sources, uint32_t line,
+                          int edge, int has_family, int64_t family) {
+  /* Category order mirrors the grouped summary lists
+   * (ratchet-kdb / kdb.mjs), so driver order matches. */
+  static const struct { int kind; int op; } order[] = {
+      {CL_SUM_SET_WRITES, KOP_SET},
+      {CL_SUM_CONSUME_WRITES, KOP_CONSUME},
+      {CL_SUM_PAYLOAD_WRITES, KOP_PAYLOAD},
+      {CL_SUM_TAKES, KOP_TAKE},
+      {CL_SUM_HELPER_WRITES, KOP_ALL},
+  };
+  for (size_t o = 0; o < sizeof(order) / sizeof(order[0]); o++) {
+    for (uint32_t i = 0; i < n_refs; i++) {
+      const ClSummaryRef *r = &refs[i];
+      if (r->kind != order[o].kind) continue;
+      kdb_add_drivers(d,
+                      kdb_leaves_of(d, comp, r->field, r->elem_kind,
+                                    r->elem, order[o].op, has_family,
+                                    family),
+                      sources, line,
+                      kdb_field_driver_kind(d->k, comp, r->field), edge);
+    }
+  }
+  static const int field_kinds[] = {CL_SUM_FIELD_WRITES, CL_SUM_HELPER_MUT};
+  for (size_t o = 0; o < sizeof(field_kinds) / sizeof(field_kinds[0]); o++) {
+    for (uint32_t i = 0; i < n_refs; i++) {
+      const ClSummaryRef *r = &refs[i];
+      if (r->kind != field_kinds[o]) continue;
+      kdb_add_drivers(d,
+                      kdb_leaves_of(d, comp, r->field, CL_ELEM_WHOLE, 0,
+                                    KOP_ALL, has_family, family),
+                      sources, line,
+                      kdb_field_driver_kind(d->k, comp, r->field), edge);
+    }
+  }
+}
+static uint32_t kdb_line_of(KMap *map, int comp, const char *name) {
+  char key[1024];
+  snprintf(key, sizeof(key), "%d\1%s", comp, name);
+  int64_t line;
+  return kmap_get(map, key, &line) ? (uint32_t)line : 1;
+}
+static void kdb_derive_drivers(KDrivers *d) {
+  Kdb *k = d->k;
+  ClSim *sim = k->sim;
+  /* actions */
+  for (uint32_t ai = 0; ai < sim->n_actions; ai++) {
+    int comp = sim->actions[ai].comp;
+    const ClActionDesc *action =
+        &sim->comps[comp].desc->actions[sim->actions[ai].action];
+    uint32_t line = kdb_line_of(&k->action_line, comp, action->name);
+    int edge = strcmp(action->kind, "commit") == 0;
+    KGidVec reads = kdb_read_gids(d, comp, action->summary,
+                                  action->n_summary, 0, 0);
+    d->mark_gen++;
+    for (uint32_t i = 0; i < reads.n; i++) d->mark[reads.v[i]] = d->mark_gen;
+    for (uint32_t i = 0; i < action->n_summary; i++) {
+      const ClSummaryRef *call = &action->summary[i];
+      if (call->kind != CL_SUM_CALL) continue;
+      int ifaces[4096];
+      int n_ifaces = kdb_resolve_calls(k, comp, call->field,
+                                       call->elem_kind, call->elem,
+                                       ifaces, 4096);
+      for (int j = 0; j < n_ifaces; j++) {
+        KGidVec parts[2];
+        uint32_t n_parts = 0;
+        if (call->form == CL_CALL_CALL || call->form == CL_CALL_TRY_CALL) {
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 3);
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 0);
+        } else if (call->form == CL_CALL_RDY) {
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 0);
+        } else if (call->form == CL_CALL_RESP_VALID) {
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 4);
+        } else if (call->form == CL_CALL_RESP) {
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 4);
+          parts[n_parts++] = kdb_iface_leaves(d, ifaces[j], 5);
+        }
+        for (uint32_t p = 0; p < n_parts; p++)
+          kgid_push_unique(d, &reads, parts[p]);
+      }
+    }
+    kdb_write_ops(d, comp, action->summary, action->n_summary, reads,
+                  line, edge, 0, 0);
+    for (uint32_t i = 0; i < action->n_summary; i++) {
+      const ClSummaryRef *call = &action->summary[i];
+      if (call->kind != CL_SUM_CALL) continue;
+      if (call->form != CL_CALL_CALL && call->form != CL_CALL_TRY_CALL)
+        continue;
+      int ifaces[4096];
+      int n_ifaces = kdb_resolve_calls(k, comp, call->field,
+                                       call->elem_kind, call->elem,
+                                       ifaces, 4096);
+      for (int j = 0; j < n_ifaces; j++) {
+        int ii = ifaces[j];
+        KGidVec own = {0};
+        kgid_push_unique(d, &own, kdb_iface_leaves(d, ii, 3));
+        /* mark own via a fresh generation trick: rebuild
+         * sources excluding own ret/rdy */
+        d->mark_gen++;
+        KGidVec ret = kdb_iface_leaves(d, ii, 3);
+        KGidVec rdy = kdb_iface_leaves(d, ii, 0);
+        for (uint32_t x = 0; x < ret.n; x++) d->mark[ret.v[x]] = d->mark_gen;
+        for (uint32_t x = 0; x < rdy.n; x++) d->mark[rdy.v[x]] = d->mark_gen;
+        KGidVec sources = {0};
+        for (uint32_t x = 0; x < reads.n; x++)
+          if (d->mark[reads.v[x]] != d->mark_gen)
+            kgid_push(k, &sources, reads.v[x]);
+        KGidVec driven = {0};
+        KGidVec arg = kdb_iface_leaves(d, ii, 2);
+        KGidVec callv = kdb_iface_leaves(d, ii, 1);
+        for (uint32_t x = 0; x < arg.n; x++) kgid_push(k, &driven, arg.v[x]);
+        for (uint32_t x = 0; x < callv.n; x++)
+          kgid_push(k, &driven, callv.v[x]);
+        kdb_add_drivers(d, driven, sources, line, 4, 0);
+        if (k->ifaces[ii].md->latency) {
+          d->mark_gen++;
+          KGidVec rv = kdb_iface_leaves(d, ii, 4);
+          KGidVec resp = kdb_iface_leaves(d, ii, 5);
+          for (uint32_t x = 0; x < rv.n; x++) d->mark[rv.v[x]] = d->mark_gen;
+          for (uint32_t x = 0; x < resp.n; x++)
+            d->mark[resp.v[x]] = d->mark_gen;
+          KGidVec resp_sources = {0};
+          for (uint32_t x = 0; x < sources.n; x++)
+            if (d->mark[sources.v[x]] != d->mark_gen)
+              kgid_push(k, &resp_sources, sources.v[x]);
+          KGidVec resp_driven = {0};
+          for (uint32_t x = 0; x < rv.n; x++)
+            kgid_push(k, &resp_driven, rv.v[x]);
+          for (uint32_t x = 0; x < resp.n; x++)
+            kgid_push(k, &resp_driven, resp.v[x]);
+          kdb_add_drivers(d, resp_driven, resp_sources, line, 4, 0);
+          free(resp_sources.v);
+          free(resp_driven.v);
+        }
+        free(own.v);
+        free(sources.v);
+        free(driven.v);
+      }
+    }
+    free(reads.v);
+    if (getenv("RATCHET_KDB_DEBUG") && (ai % 20 == 0 || ai + 1 == sim->n_actions))
+      fprintf(stderr, "kdb-debug: action %u/%u seen=%zu reads=%u\n",
+              ai, sim->n_actions, d->seen.n, reads.n);
+  }
+  /* methods */
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    const ClCompDesc *desc = sim->comps[ci].desc;
+    for (uint32_t mi = 0; mi < desc->n_methods; mi++) {
+      const ClMethodDesc *method = &desc->methods[mi];
+      uint32_t line = kdb_line_of(&k->method_line, (int)ci, method->name);
+      int any_iface = 0;
+      for (uint32_t ii = 0; ii < k->n_ifaces; ii++) {
+        Target *t = &k->ifaces[ii].target;
+        if (t->comp != (int64_t)ci || strcmp(t->method, method->name) != 0)
+          continue;
+        any_iface = 1;
+        int has_family = t->has_index;
+        int64_t family = t->index;
+        KGidVec reads = kdb_read_gids(d, (int)ci, method->summary,
+                                      method->n_summary, has_family,
+                                      family);
+        d->mark_gen++;
+        for (uint32_t x = 0; x < reads.n; x++)
+          d->mark[reads.v[x]] = d->mark_gen;
+        kgid_push_unique(d, &reads, kdb_iface_leaves(d, (int)ii, 2));
+        kdb_write_ops(d, (int)ci, method->summary, method->n_summary,
+                      reads, line, 0, has_family, family);
+        kdb_add_drivers(d, kdb_iface_leaves(d, (int)ii, 3), reads, line,
+                        4, 0);
+        KGidVec rdy_sources = kdb_read_gids(
+            d, (int)ci, method->guard_summary, method->n_guard_summary,
+            has_family, family);
+        d->mark_gen++;
+        for (uint32_t x = 0; x < rdy_sources.n; x++)
+          d->mark[rdy_sources.v[x]] = d->mark_gen;
+        for (uint32_t i = 0; i < method->n_summary; i++) {
+          const ClSummaryRef *r = &method->summary[i];
+          if (r->kind != CL_SUM_SET_WRITES) continue;
+          int freed = 0;
+          for (uint32_t j = 0; j < method->n_summary; j++) {
+            const ClSummaryRef *c = &method->summary[j];
+            if (c->kind == CL_SUM_CONSUME_BEFORE_SET &&
+                kdb_slot_overlaps(c, r))
+              freed = 1;
+          }
+          if (freed) continue;
+          const ClFieldDesc *f = kdb_field_desc(k, (int)ci, r->field);
+          if (!f || strcmp(f->cls, "pending") != 0) continue;
+          if (f->batch) {
+            kgid_push_unique(d, &rdy_sources,
+                             kdb_leaves_of(d, (int)ci, r->field,
+                                           r->elem_kind, r->elem,
+                                           KOP_CONTROL, has_family,
+                                           family));
+          } else {
+            kgid_push_unique(d, &rdy_sources,
+                             kdb_leaves_of(d, (int)ci, r->field,
+                                           r->elem_kind, r->elem, KOP_VALID,
+                                           has_family, family));
+            kgid_push_unique(d, &rdy_sources,
+                             kdb_leaves_of(d, (int)ci, r->field,
+                                           r->elem_kind, r->elem,
+                                           KOP_CONSUMED, has_family,
+                                           family));
+          }
+        }
+        kdb_add_drivers(d, kdb_iface_leaves(d, (int)ii, 0), rdy_sources,
+                        line, 4, 0);
+        free(reads.v);
+        free(rdy_sources.v);
+      }
+      if (!any_iface) {
+        KGidVec reads = kdb_read_gids(d, (int)ci, method->summary,
+                                      method->n_summary, 0, 0);
+        kdb_write_ops(d, (int)ci, method->summary, method->n_summary,
+                      reads, line, 0, 0, 0);
+        free(reads.v);
+      }
+    }
+  }
+  /* auto-commit + pending invalidation */
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    const ClCompDesc *desc = sim->comps[ci].desc;
+    for (uint32_t fi = 0; fi < desc->n_fields; fi++) {
+      const ClFieldDesc *f = &desc->fields[fi];
+      uint32_t line = kdb_line_of(&k->field_line, (int)ci, f->name);
+      if (strcmp(f->cls, "next") == 0 && f->paired_state) {
+        kdb_add_drivers(
+            d,
+            kdb_leaves_of(d, (int)ci, f->paired_state, CL_ELEM_WHOLE, 0,
+                          KOP_ALL, 0, 0),
+            kdb_leaves_of(d, (int)ci, f->name, CL_ELEM_WHOLE, 0, KOP_ALL,
+                          0, 0),
+            line, 2, 1);
+      }
+      if (strcmp(f->cls, "pending") == 0 && !f->batch) {
+        kdb_add_drivers(
+            d,
+            kdb_leaves_of(d, (int)ci, f->name, CL_ELEM_WHOLE, 0, KOP_VALID,
+                          0, 0),
+            kdb_leaves_of(d, (int)ci, f->name, CL_ELEM_WHOLE, 0,
+                          KOP_CONSUMED, 0, 0),
+            line, kdb_field_driver_kind(k, (int)ci, f->name), 1);
+      }
+    }
+  }
+  /* constant sentinel */
+  uint32_t first_instance_gid = UINT32_MAX;
+  for (uint32_t ni = 0; ni < k->n_nodes; ni++)
+    for (uint32_t pos = 0; pos < k->nodes[ni].signals.n; pos++) {
+      uint32_t gid = k->nodes[ni].signals.v[pos]->gid;
+      if (gid < first_instance_gid) first_instance_gid = gid;
+    }
+  if (first_instance_gid == UINT32_MAX) first_instance_gid = 0;
+  for (uint32_t ni = 0; ni < k->n_nodes; ni++) {
+    for (uint32_t pos = 0; pos < k->nodes[ni].signals.n; pos++) {
+      KLeaf *leaf = k->nodes[ni].signals.v[pos];
+      if (leaf->gid < first_instance_gid ||
+          d->drivers[leaf->gid].n != 0)
+        continue;
+      uint32_t line;
+      if (!leaf->origin_iface) {
+        line = kdb_line_of(&k->field_line, leaf->comp, leaf->field);
+      } else {
+        Target *t = &k->ifaces[leaf->iface].target;
+        line = kdb_line_of(&k->method_line, (int)t->comp, t->method);
+      }
+      KGidVec driven = {0}, sources = {0};
+      kgid_push(k, &driven, leaf->gid);
+      kgid_push(k, &sources, 0);
+      /* gid 0 is the sentinel itself; add directly
+       * (kdb_add_drivers would skip s==d only when the
+       * driven leaf is gid 0, which is a definition
+       * signal and never reaches here) */
+      kdb_add_drivers(d, driven, sources, line, 0, 0);
+      free(driven.v);
+      free(sources.v);
+    }
+  }
+}
+
+/* ---- modules / encode / API ---- */
+typedef struct {
+  char *name;
+  uint32_t parent;
+  uint32_t def_line;
+  KLeaf **signal_defs;
+  uint32_t n_signal_defs;
+  int is_instance;
+  uint32_t *children;
+  uint32_t n_children;
+  uint32_t def_module;
+  uint32_t *widths;
+  uint32_t n_widths;
+  uint32_t start_id;
+} KModule;
+typedef struct {
+  char *name;
+  uint32_t width;
+  const char *const *literals;
+  uint32_t n_literals;
+  uint32_t decl_line;
+} KEnumType;
+
+static void kdb_signal_type(int32_t kind, int32_t *ty, int *is_signed) {
+  switch (kind) {
+    case 1: *ty = 4; *is_signed = 0; break;
+    case 2: *ty = 3; *is_signed = 1; break;
+    case 3: *ty = 12; *is_signed = 0; break;
+    default: *ty = 3; *is_signed = 0; break;
+  }
+}
+static uint32_t kdb_decl_line(Kdb *k, KLeaf *leaf) {
+  if (!leaf->origin_iface)
+    return kdb_line_of(&k->field_line, leaf->comp, leaf->field);
+  Target *t = &k->ifaces[leaf->iface].target;
+  return kdb_line_of(&k->method_line, (int)t->comp, t->method);
+}
+static char *kdb_sanitize(Kdb *k, const char *label) {
+  char *out = kstrdup(&k->arena, label);
+  for (char *p = out; *p; p++) {
+    char c = *p;
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '_'))
+      *p = '_';
+  }
+  return out;
+}
+static int kdb_target_cmp(const void *a, const void *b) {
+  const Target *x = a, *y = b;
+  if (x->comp != y->comp) return x->comp < y->comp ? -1 : 1;
+  int c = strcmp(x->method, y->method);
+  if (c) return c;
+  int64_t xi = x->has_index ? x->index : -1;
+  int64_t yi = y->has_index ? y->index : -1;
+  return xi < yi ? -1 : xi > yi ? 1 : 0;
+}
+static void kdb_add_iface_leaf(Kdb *k, int iface, char **base,
+                               uint32_t n_base, const ClTraceLeaf *tl,
+                               int part, uint32_t direction) {
+  char **path;
+  uint32_t n_path;
+  if (!tl || !tl->path || !tl->path[0]) {
+    /* rdy/call/resp_valid, or a leaf with no sub-path:
+     * path is base (+ fixed part name for the former). */
+    if (tl) {
+      path = base;
+      n_path = n_base;
+    } else {
+      static const char *part_names[6] = {"rdy", "call", "arg", "ret",
+                                          "resp_valid", "resp"};
+      n_path = n_base + 1;
+      path = kalloc(&k->arena, n_path * sizeof(char *));
+      memcpy(path, base, n_base * sizeof(char *));
+      path[n_base] = (char *)part_names[part];
+    }
+  } else {
+    uint32_t n_leaf;
+    char **segs = kdb_split(k, tl->path, &n_leaf);
+    n_path = n_base + n_leaf;
+    path = kalloc(&k->arena, n_path * sizeof(char *));
+    memcpy(path, base, n_base * sizeof(char *));
+    memcpy(path + n_base, segs, n_leaf * sizeof(char *));
+  }
+  KLeaf *leaf = kdb_new_leaf(k, path, n_path, tl ? tl->width : 1,
+                             tl ? tl->kind : 1,
+                             tl ? tl->enum_names : NULL,
+                             tl ? tl->n_enum_names : 0);
+  leaf->direction = direction;
+  leaf->origin_iface = 1;
+  leaf->iface = iface;
+  leaf->part = part;
+  int parent = kdb_ensure_node(k, path, n_path - 1);
+  kdb_leaf_push(k, &k->nodes[parent].signals, leaf);
+}
+
+static void kdb_debug(const char *phase) {
+  if (!getenv("RATCHET_KDB_DEBUG")) return;
+  long rss_kb = 0;
+  FILE *f = fopen("/proc/self/status", "r");
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof line, f))
+      if (sscanf(line, "VmRSS: %ld kB", &rss_kb) == 1) break;
+    fclose(f);
+  }
+  fprintf(stderr, "kdb-debug: %s rss=%ldMB\n", phase, rss_kb / 1024);
+}
+static int32_t kdb_build_and_write(ClSim *sim, const char *project,
+                                   const char *path, char *err,
+                                   size_t err_len) {
+  if (!sim->elaborated) {
+    snprintf(err, err_len,
+             "write_kdb before elaborate(); elaborate first so bindings "
+             "are final");
+    return 1;
+  }
+  if (!project) project = "design";
+  Kdb k;
+  memset(&k, 0, sizeof(k));
+  k.sim = sim;
+  kmap_init(&k.node_by_path, &k.arena);
+  kmap_init(&k.field_line, &k.arena);
+  kmap_init(&k.action_line, &k.arena);
+  kmap_init(&k.method_line, &k.arena);
+
+  /* component scope paths + duplicate disambiguation */
+  k.comp_paths = kalloc(&k.arena,
+                        (sim->n_comps ? sim->n_comps : 1) * sizeof(char **));
+  k.comp_path_lens = kalloc(&k.arena, (sim->n_comps ? sim->n_comps : 1) *
+                                          sizeof(uint32_t));
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    Comp *comp = &sim->comps[ci];
+    const char *base = comp->name && comp->name[0] ? comp->name
+                                                   : comp->desc->name;
+    k.comp_paths[ci] = kdb_split(&k, base, &k.comp_path_lens[ci]);
+  }
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    uint32_t count = 0, seen = 0;
+    for (uint32_t j = 0; j < sim->n_comps; j++) {
+      if (k.comp_path_lens[j] != k.comp_path_lens[ci]) continue;
+      int same = 1;
+      for (uint32_t x = 0; x < k.comp_path_lens[ci]; x++)
+        if (strcmp(k.comp_paths[j][x], k.comp_paths[ci][x]) != 0) same = 0;
+      if (same) {
+        count++;
+        if (j < ci) seen++;
+      }
+    }
+    if (count > 1) {
+      char *last = k.comp_paths[ci][k.comp_path_lens[ci] - 1];
+      char *renamed = kalloc(&k.arena, strlen(last) + 16);
+      sprintf(renamed, "%s_%u", last, seen);
+      k.comp_paths[ci][k.comp_path_lens[ci] - 1] = renamed;
+    }
+  }
+  kdb_build_listing(&k, project);
+  kdb_debug("listing");
+
+  /* scope tree: components, field leaves, interface leaves */
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    int node = kdb_ensure_node(&k, k.comp_paths[ci], k.comp_path_lens[ci]);
+    k.nodes[node].comp = (int)ci;
+  }
+  for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+    Comp *comp = &sim->comps[ci];
+    for (uint32_t fi = 0; fi < comp->desc->n_fields; fi++) {
+      const char *field_name = comp->desc->fields[fi].name;
+      for (uint32_t si = 0; si < comp->desc->n_trace_fields; si++) {
+        const ClTraceSection *sec = &comp->desc->trace_fields[si];
+        if (strcmp(sec->name, field_name) != 0) continue;
+        uint64_t *counts = kalloc(
+            &k.arena, (sec->n_repeats ? sec->n_repeats : 1) * sizeof(uint64_t));
+        for (uint32_t r = 0; r < sec->n_repeats; r++)
+          counts[r] = sec->repeats[r].count >= 0
+                          ? (uint64_t)sec->repeats[r].count
+                          : rd64(comp->instance + sec->base_offset + 16);
+        uint64_t indices[8] = {0};
+        kdb_expand_section(&k, sec, counts, k.comp_paths[ci],
+                           k.comp_path_lens[ci], (int)ci, field_name, 0,
+                           indices);
+      }
+    }
+  }
+  /* interfaces: distinct bound targets, sorted */
+  {
+    uint8_t **cells = NULL;
+    uint32_t n_cells = 0, cap_cells = 0;
+#define KDB_ADD_CELL(cell)                                             \
+  do {                                                                 \
+    uint8_t *cell_ = (cell);                                           \
+    if (cell_) {                                                       \
+      int seen_ = 0;                                                   \
+      for (uint32_t i_ = 0; i_ < n_cells; i_++)                        \
+        if (cells[i_] == cell_) seen_ = 1;                             \
+      if (!seen_) {                                                    \
+        if (n_cells == cap_cells) {                                    \
+          cap_cells = cap_cells ? cap_cells * 2 : 64;                  \
+          cells = xrealloc(cells, cap_cells * sizeof(uint8_t *));      \
+        }                                                              \
+        cells[n_cells++] = cell_;                                      \
+      }                                                                \
+    }                                                                  \
+  } while (0)
+    for (uint32_t ci = 0; ci < sim->n_comps; ci++) {
+      uint32_t n;
+      CallerCell *cc = caller_field_cells(&sim->comps[ci], &n);
+      for (uint32_t i = 0; i < n; i++) KDB_ADD_CELL(cc[i].cell);
+      free(cc);
+    }
+    for (uint32_t i = 0; i < sim->n_externals; i++)
+      KDB_ADD_CELL(sim->externals[i].cell);
+#undef KDB_ADD_CELL
+    Target *targets = NULL;
+    uint32_t n_targets = 0, cap_targets = 0;
+    for (uint32_t i = 0; i < n_cells; i++) {
+      BindRecord *rec = find_bind_record(cells[i]);
+      if (!rec) continue;
+      int seen = 0;
+      for (uint32_t j = 0; j < n_targets; j++)
+        if (targets[j].comp == rec->target.comp &&
+            strcmp(targets[j].method, rec->target.method) == 0 &&
+            targets[j].has_index == rec->target.has_index &&
+            (!targets[j].has_index || targets[j].index == rec->target.index))
+          seen = 1;
+      if (!seen) {
+        if (n_targets == cap_targets) {
+          cap_targets = cap_targets ? cap_targets * 2 : 64;
+          targets = xrealloc(targets, cap_targets * sizeof(Target));
+        }
+        targets[n_targets++] = rec->target;
+      }
+    }
+    if (n_targets > 1)
+      qsort(targets, n_targets, sizeof(Target), kdb_target_cmp);
+    k.ifaces = kalloc(&k.arena, (n_targets ? n_targets : 1) * sizeof(KIface));
+    k.n_ifaces = n_targets;
+    for (uint32_t ti = 0; ti < n_targets; ti++) {
+      Target *target = &targets[ti];
+      Comp *target_comp = &sim->comps[target->comp];
+      const ClMethodDesc *md = NULL;
+      for (uint32_t i = 0; i < target_comp->desc->n_methods; i++)
+        if (strcmp(target_comp->desc->methods[i].name, target->method) == 0)
+          md = &target_comp->desc->methods[i];
+      k.ifaces[ti].target = *target;
+      k.ifaces[ti].md = md;
+      uint32_t n_base = k.comp_path_lens[target->comp] + 1;
+      char **base = kalloc(&k.arena, n_base * sizeof(char *));
+      memcpy(base, k.comp_paths[target->comp],
+             k.comp_path_lens[target->comp] * sizeof(char *));
+      if (target->has_index) {
+        char *seg = kalloc(&k.arena, strlen(target->method) + 32);
+        sprintf(seg, "%s[%lld]", target->method, (long long)target->index);
+        base[n_base - 1] = seg;
+      } else {
+        base[n_base - 1] = (char *)target->method;
+      }
+      kdb_add_iface_leaf(&k, (int)ti, base, n_base, NULL, 0, 2);
+      kdb_add_iface_leaf(&k, (int)ti, base, n_base, NULL, 1, 1);
+      for (uint32_t i = 0; i < md->n_arg_leaves; i++)
+        kdb_add_iface_leaf(&k, (int)ti, base, n_base, &md->arg_leaves[i], 2,
+                           1);
+      for (uint32_t i = 0; i < md->n_ret_leaves; i++)
+        kdb_add_iface_leaf(&k, (int)ti, base, n_base, &md->ret_leaves[i], 3,
+                           2);
+      if (md->latency) {
+        kdb_add_iface_leaf(&k, (int)ti, base, n_base, NULL, 4, 2);
+        for (uint32_t i = 0; i < md->n_resp_leaves; i++)
+          kdb_add_iface_leaf(&k, (int)ti, base, n_base, &md->resp_leaves[i],
+                             5, 2);
+      }
+    }
+    free(cells);
+    free(targets);
+  }
+
+  kdb_debug("tree+ifaces");
+  /* roots + preorder (entry -1 = synthetic TOP) */
+  uint32_t n_roots = 0;
+  for (uint32_t i = 0; i < k.n_nodes; i++)
+    if (k.nodes[i].parent < 0) n_roots++;
+  int synthetic_top = n_roots != 1;
+  int *preorder = kalloc(&k.arena, (k.n_nodes + 1) * sizeof(int));
+  uint32_t n_pre = 0;
+  int *node_pre_pos = kalloc(&k.arena,
+                             (k.n_nodes ? k.n_nodes : 1) * sizeof(int));
+  for (uint32_t i = 0; i < k.n_nodes; i++) node_pre_pos[i] = -1;
+  if (synthetic_top) preorder[n_pre++] = -1;
+  {
+    int *stack = kalloc(&k.arena, (k.n_nodes + 1) * sizeof(int));
+    uint32_t n_stack = 0;
+    for (uint32_t i = k.n_nodes; i-- > 0;)
+      if (k.nodes[i].parent < 0) stack[n_stack++] = (int)i;
+    while (n_stack) {
+      int idx = stack[--n_stack];
+      node_pre_pos[idx] = (int)n_pre;
+      preorder[n_pre++] = idx;
+      KNode *node = &k.nodes[idx];
+      for (uint32_t i = node->n_children; i-- > 0;)
+        stack[n_stack++] = node->children[i];
+    }
+  }
+
+  /* enum types, deduplicated by (width, literals) */
+  KMap enum_map;
+  kmap_init(&enum_map, &k.arena);
+  KEnumType *enum_types = NULL;
+  uint32_t n_enum_types = 0, cap_enum_types = 0;
+  for (uint32_t ni = 0; ni < k.n_nodes; ni++) {
+    for (uint32_t pos = 0; pos < k.nodes[ni].signals.n; pos++) {
+      KLeaf *leaf = k.nodes[ni].signals.v[pos];
+      if (leaf->kind != 3) continue;
+      Str key = {0};
+      char num[32];
+      snprintf(num, sizeof(num), "%u", leaf->width);
+      str_puts(&key, num);
+      for (uint32_t i = 0; i < leaf->n_enum_names; i++) {
+        str_putc(&key, '\1');
+        str_puts(&key, leaf->enum_names[i]);
+      }
+      int64_t found;
+      if (!kmap_get(&enum_map, key.v ? key.v : "", &found)) {
+        if (n_enum_types == cap_enum_types) {
+          cap_enum_types = cap_enum_types ? cap_enum_types * 2 : 16;
+          KEnumType *nv =
+              kalloc(&k.arena, cap_enum_types * sizeof(KEnumType));
+          if (enum_types)
+            memcpy(nv, enum_types, n_enum_types * sizeof(KEnumType));
+          enum_types = nv;
+        }
+        char *name = kalloc(&k.arena, 64);
+        snprintf(name, 64, "__ratchet_enum_%u", n_enum_types);
+        enum_types[n_enum_types].name = name;
+        enum_types[n_enum_types].width = leaf->width;
+        enum_types[n_enum_types].literals = leaf->enum_names;
+        enum_types[n_enum_types].n_literals = leaf->n_enum_names;
+        enum_types[n_enum_types].decl_line = kdb_decl_line(&k, leaf);
+        kmap_put(&enum_map, key.v ? key.v : "", n_enum_types);
+        n_enum_types++;
+      }
+      free(key.v);
+    }
+  }
+
+  /* iface labels by scope path */
+  KMap iface_label;
+  kmap_init(&iface_label, &k.arena);
+  char **iface_labels =
+      kalloc(&k.arena, (k.n_ifaces ? k.n_ifaces : 1) * sizeof(char *));
+  for (uint32_t ii = 0; ii < k.n_ifaces; ii++) {
+    Target *t = &k.ifaces[ii].target;
+    uint32_t n_scope = k.comp_path_lens[t->comp] + 1;
+    char **scope = kalloc(&k.arena, n_scope * sizeof(char *));
+    memcpy(scope, k.comp_paths[t->comp],
+           k.comp_path_lens[t->comp] * sizeof(char *));
+    if (t->has_index) {
+      char *seg = kalloc(&k.arena, strlen(t->method) + 32);
+      sprintf(seg, "%s[%lld]", t->method, (long long)t->index);
+      scope[n_scope - 1] = seg;
+    } else {
+      scope[n_scope - 1] = (char *)t->method;
+    }
+    char *key = kdb_join_path(&k, scope, n_scope, '\1');
+    const char *type_name = sim->comps[t->comp].desc->name;
+    char *label = kalloc(&k.arena, strlen(type_name) + strlen(t->method) + 2);
+    sprintf(label, "%s_%s", type_name, t->method);
+    iface_labels[ii] = label;
+    kmap_put(&iface_label, key, ii);
+  }
+
+  /* definition modules grouped by (label, shape) */
+  KModule *modules = NULL;
+  uint32_t n_modules = 0, cap_modules = 0;
+#define KDB_NEW_MODULE()                                               \
+  (n_modules == cap_modules                                            \
+       ? (cap_modules = cap_modules ? cap_modules * 2 : 256,           \
+          modules = ({                                                 \
+            KModule *nv_ =                                             \
+                kalloc(&k.arena, cap_modules * sizeof(KModule));       \
+            if (modules)                                               \
+              memcpy(nv_, modules, n_modules * sizeof(KModule));       \
+            nv_;                                                       \
+          }))                                                          \
+       : modules,                                                      \
+   &modules[n_modules++])
+  KMap def_index, def_name_used;
+  kmap_init(&def_index, &k.arena);
+  kmap_init(&def_name_used, &k.arena);
+  uint32_t *node_def = kalloc(&k.arena, (n_pre ? n_pre : 1) * sizeof(uint32_t));
+  for (uint32_t pi = 0; pi < n_pre; pi++) {
+    int entry = preorder[pi];
+    const char *label;
+    KLeaf **signals = NULL;
+    uint32_t n_signals = 0;
+    uint32_t def_line;
+    char label_buf[1024];
+    if (entry < 0) {
+      label = "TOP";
+      def_line = 1;
+    } else {
+      KNode *node = &k.nodes[entry];
+      if (node->comp >= 0) {
+        label = sim->comps[node->comp].desc->name;
+      } else {
+        char *key = kdb_join_path(&k, node->path, node->n_path, '\1');
+        int64_t ii;
+        if (kmap_get(&iface_label, key, &ii)) {
+          label = iface_labels[ii];
+        } else {
+          const char *seg = node->path[node->n_path - 1];
+          const char *bracket = strchr(seg, '[');
+          size_t n = bracket ? (size_t)(bracket - seg) : strlen(seg);
+          if (n >= sizeof(label_buf)) n = sizeof(label_buf) - 1;
+          memcpy(label_buf, seg, n);
+          label_buf[n] = 0;
+          label = label_buf;
+        }
+      }
+      def_line = node->comp >= 0
+                     ? k.comp_line[node->comp]
+                     : (node->signals.n ? kdb_decl_line(&k, node->signals.v[0])
+                                        : 1);
+      signals = node->signals.v;
+      n_signals = node->signals.n;
+    }
+    Str shape = {0};
+    str_puts(&shape, label);
+    for (uint32_t i = 0; i < n_signals; i++) {
+      KLeaf *leaf = signals[i];
+      int32_t ty;
+      int is_signed;
+      kdb_signal_type(leaf->kind, &ty, &is_signed);
+      char num[96];
+      str_putc(&shape, '\3');
+      str_puts(&shape, leaf->path[leaf->n_path - 1]);
+      snprintf(num, sizeof(num), "\1%u\1%d\1%d\1%u", leaf->width, ty,
+               is_signed, leaf->direction);
+      str_puts(&shape, num);
+      for (uint32_t e = 0; e < leaf->n_enum_names; e++) {
+        str_putc(&shape, '\2');
+        str_puts(&shape, leaf->enum_names[e]);
+      }
+    }
+    int64_t di;
+    if (!kmap_get(&def_index, shape.v ? shape.v : "", &di)) {
+      char *base = kalloc(&k.arena, strlen(label) + 16);
+      sprintf(base, "work@%s", kdb_sanitize(&k, label));
+      int64_t used = 0;
+      kmap_get(&def_name_used, base, &used);
+      kmap_put(&def_name_used, base, used + 1);
+      di = n_modules;
+      kmap_put(&def_index, shape.v ? shape.v : "", di);
+      KModule *m = KDB_NEW_MODULE();
+      if (used == 0) {
+        m->name = base;
+      } else {
+        m->name = kalloc(&k.arena, strlen(base) + 24);
+        sprintf(m->name, "%s_%lld", base, (long long)used);
+      }
+      m->def_line = def_line;
+      m->signal_defs = signals;
+      m->n_signal_defs = n_signals;
+      m->n_widths = n_signals;
+      m->widths = kalloc(&k.arena,
+                         (n_signals ? n_signals : 1) * sizeof(uint32_t));
+      for (uint32_t i = 0; i < n_signals; i++)
+        m->widths[i] = signals[i]->width;
+    }
+    free(shape.v);
+    node_def[pi] = (uint32_t)di;
+  }
+  uint32_t def_count = n_modules;
+
+  /* instance modules + leaf gids */
+  uint32_t gid_cursor = 0;
+  for (uint32_t i = 0; i < def_count; i++) gid_cursor += modules[i].n_widths;
+  uint32_t total_signals = gid_cursor;
+  for (uint32_t pi = 0; pi < n_pre; pi++)
+    if (preorder[pi] >= 0)
+      total_signals += k.nodes[preorder[pi]].signals.n;
+  kdb_gid_leaf = kalloc(&k.arena,
+                        (total_signals ? total_signals : 1) * sizeof(KLeaf *));
+  for (uint32_t pi = 0; pi < n_pre; pi++) {
+    int entry = preorder[pi];
+    KModule *m = KDB_NEW_MODULE();
+    m->is_instance = 1;
+    m->def_module = node_def[pi] + 1;
+    if (entry < 0) {
+      m->name = "TOP";
+      m->parent = 0;
+      m->def_line = 1;
+      m->n_children = n_roots;
+      m->children = kalloc(&k.arena,
+                           (n_roots ? n_roots : 1) * sizeof(uint32_t));
+      uint32_t ci = 0;
+      for (uint32_t i = 0; i < k.n_nodes; i++)
+        if (k.nodes[i].parent < 0)
+          m->children[ci++] = def_count + 1 + (uint32_t)node_pre_pos[i];
+    } else {
+      KNode *node = &k.nodes[entry];
+      m->name = node->path[node->n_path - 1];
+      m->parent = node->parent >= 0
+                      ? def_count + 1 + (uint32_t)node_pre_pos[node->parent]
+                      : (synthetic_top ? def_count + 1 : 0);
+      m->def_line = node->comp >= 0
+                        ? k.comp_line[node->comp]
+                        : (node->signals.n
+                               ? kdb_decl_line(&k, node->signals.v[0])
+                               : 1);
+      m->n_children = node->n_children;
+      m->children = kalloc(&k.arena, (node->n_children ? node->n_children : 1) *
+                                         sizeof(uint32_t));
+      for (uint32_t i = 0; i < node->n_children; i++)
+        m->children[i] =
+            def_count + 1 + (uint32_t)node_pre_pos[node->children[i]];
+      m->n_widths = node->signals.n;
+      m->widths = kalloc(&k.arena,
+                         (node->signals.n ? node->signals.n : 1) *
+                             sizeof(uint32_t));
+      for (uint32_t pos = 0; pos < node->signals.n; pos++) {
+        KLeaf *leaf = node->signals.v[pos];
+        m->widths[pos] = leaf->width;
+        leaf->gid = gid_cursor + pos;
+        kdb_gid_leaf[leaf->gid] = leaf;
+      }
+      gid_cursor += node->signals.n;
+    }
+  }
+#undef KDB_NEW_MODULE
+  uint32_t cursor = 0;
+  for (uint32_t i = 0; i < n_modules; i++) {
+    modules[i].start_id = cursor;
+    cursor += modules[i].n_widths;
+  }
+  uint32_t top_module_id = def_count + 1;
+
+  /* drivers */
+  KDrivers d;
+  memset(&d, 0, sizeof(d));
+  d.k = &k;
+  d.total = total_signals;
+  d.drivers = kalloc(&k.arena,
+                     (total_signals ? total_signals : 1) * sizeof(KDriverVec));
+  d.seen.arena = &k.arena;
+  d.mark = kalloc(&k.arena,
+                  (total_signals ? total_signals : 1) * sizeof(uint32_t));
+  kmap_init(&d.field_index, &k.arena);
+  kmap_init(&d.iface_index, &k.arena);
+  kmap_init(&d.leaves_cache, &k.arena);
+  for (uint32_t ni = 0; ni < k.n_nodes; ni++) {
+    for (uint32_t pos = 0; pos < k.nodes[ni].signals.n; pos++) {
+      KLeaf *leaf = k.nodes[ni].signals.v[pos];
+      char key[1024];
+      if (!leaf->origin_iface) {
+        snprintf(key, sizeof(key), "%d\1%s", leaf->comp, leaf->field);
+        KGidVec *vec = kdb_index_vec(&d, &d.field_index, key, 1);
+        kgid_push(&k, vec, leaf->gid);
+      } else {
+        snprintf(key, sizeof(key), "%d\1%d", leaf->iface, leaf->part);
+        KGidVec *vec = kdb_index_vec(&d, &d.iface_index, key, 1);
+        kgid_push(&k, vec, leaf->gid);
+      }
+    }
+  }
+  kdb_debug("modules");
+  /* Driver derivation is field-level cartesian (same
+   * as ratchet-kdb): Nova-scale designs reach billions
+   * of driver pairs and cannot materialize a KDB in
+   * memory. Count first (cheap; leaves are cached)
+   * and fail honestly instead of OOM-killing the host.
+   * RATCHET_KDB_MAX_DRIVER_PAIRS overrides the cap. */
+  d.count_only = 1;
+  kdb_derive_drivers(&d);
+  d.count_only = 0;
+  {
+    const char *cap_env = getenv("RATCHET_KDB_MAX_DRIVER_PAIRS");
+    uint64_t cap = cap_env ? strtoull(cap_env, NULL, 0) : 48000000ULL;
+    if (cap && d.pairs > cap) {
+      snprintf(err, err_len,
+               "write_kdb: %llu field-level driver pairs exceeds cap %llu "
+               "(KDB would be gigabytes; design too large for field-level "
+               "driver tracing — set RATCHET_KDB_MAX_DRIVER_PAIRS to "
+               "override, or skip KDB)",
+               (unsigned long long)d.pairs, (unsigned long long)cap);
+      for (uint32_t i = 0; i < d.n_index_vecs; i++) free(d.index_vecs[i].v);
+      for (uint32_t i = 0; i < d.n_cache_vecs; i++) free(d.cache_vecs[i].v);
+      free(k.listing.v);
+      kdb_gid_leaf = NULL;
+      karana_free(&k.arena);
+      return 1;
+    }
+  }
+  kdb_derive_drivers(&d);
+  if (getenv("RATCHET_KDB_DEBUG")) {
+    size_t total_drivers = 0;
+    for (uint32_t i = 0; i < total_signals; i++) total_drivers += d.drivers[i].n;
+    fprintf(stderr, "kdb-debug: drivers=%zu pairs=%llu seen=%zu/%zu signals=%u nodes=%u\n",
+            total_drivers, (unsigned long long)d.pairs,
+            d.seen.n, d.seen.cap, total_signals, k.n_nodes);
+  }
+  kdb_debug("drivers");
+
+  /* Dedup/index state is dead after derivation;
+   * release it before encoding (Nova-scale). */
+  free(d.seen.keys);
+  d.seen.keys = NULL;
+  free(d.seen.overflow);
+  d.seen.overflow = NULL;
+  for (uint32_t i = 0; i < d.n_index_vecs; i++) free(d.index_vecs[i].v);
+  for (uint32_t i = 0; i < d.n_cache_vecs; i++) free(d.cache_vecs[i].v);
+  d.n_index_vecs = 0;
+  d.n_cache_vecs = 0;
+
+  /* encode payload (streamed to a temp file beside
+   * the output; the container header needs the
+   * payload size before the frame) */
+  char *payload_tmp = kalloc(&k.arena, strlen(path) + 32);
+  sprintf(payload_tmp, "%s.payload-tmp", path);
+  FILE *payload_f = fopen(payload_tmp, "w+b");
+  if (!payload_f) {
+    snprintf(err, err_len, "write_kdb: cannot open temp %s", payload_tmp);
+    for (uint32_t i = 0; i < total_signals; i++) free(d.drivers[i].v);
+    free(k.listing.v);
+    kdb_gid_leaf = NULL;
+    karana_free(&k.arena);
+    return 1;
+  }
+  KBuf kb = {0};
+  kb.sink = payload_f;
+  {
+    char created[64];
+    snprintf(created, sizeof(created), "%llds since epoch",
+             (long long)time(NULL));
+    KBuf header = {0};
+    kbuf_str(&header, 1, "1.0");
+    kbuf_str(&header, 2, project);
+    kbuf_str(&header, 3, created);
+    kbuf_msg(&kb, 1, &header);
+    free(header.v);
+
+    char *file_path = kalloc(&k.arena, strlen(project) + 32);
+    sprintf(file_path, "%s.ratchet.txt", project);
+    for (char *p = file_path; *p; p++)
+      if (*p == '/') *p = '_';
+    /* line offsets every 256 lines */
+    uint32_t *offsets = NULL;
+    uint32_t n_offsets = 0, cap_offsets = 0;
+#define KDB_PUSH_OFFSET(v)                                             \
+  do {                                                                 \
+    if (n_offsets == cap_offsets) {                                    \
+      cap_offsets = cap_offsets ? cap_offsets * 2 : 16;                \
+      offsets = xrealloc(offsets, cap_offsets * sizeof(uint32_t));     \
+    }                                                                  \
+    offsets[n_offsets++] = (v);                                        \
+  } while (0)
+    KDB_PUSH_OFFSET(0);
+    uint32_t line_no = 1;
+    const char *text = k.listing.v ? k.listing.v : "";
+    for (size_t i = 0; text[i]; i++) {
+      if (text[i] == '\n') {
+        line_no++;
+        if ((line_no - 1) % 256 == 0 && line_no <= k.listing_lines)
+          KDB_PUSH_OFFSET((uint32_t)(i + 1));
+      }
+    }
+#undef KDB_PUSH_OFFSET
+    KBuf info = {0};
+    kbuf_str(&info, 1, file_path);
+    kbuf_u64(&info, 2, k.listing_lines);
+    kbuf_packed(&info, 3, offsets, n_offsets);
+    kbuf_msg(&kb, 2, &info);
+    free(info.v);
+    free(offsets);
+    KBuf content = {0};
+    if (k.listing.n) kbuf_bytes_raw(&content, 1, text, k.listing.n);
+    kbuf_msg(&kb, 3, &content);
+    free(content.v);
+  }
+  for (uint32_t mi = 0; mi < n_modules; mi++) {
+    KModule *m = &modules[mi];
+    KBuf mm = {0};
+    kbuf_str(&mm, 1, m->name);
+    kbuf_u64(&mm, 2, m->parent);
+    KBuf defloc = {0};
+    kbuf_u64(&defloc, 1, 1);
+    kbuf_u64(&defloc, 2, m->def_line);
+    kbuf_u64(&defloc, 3, m->def_line);
+    kbuf_msg(&mm, 3, &defloc);
+    free(defloc.v);
+    for (uint32_t si = 0; si < m->n_signal_defs; si++) {
+      KLeaf *leaf = m->signal_defs[si];
+      int32_t ty;
+      int is_signed;
+      kdb_signal_type(leaf->kind, &ty, &is_signed);
+      const char *type_name = "";
+      if (leaf->kind == 3) {
+        Str key = {0};
+        char num[32];
+        snprintf(num, sizeof(num), "%u", leaf->width);
+        str_puts(&key, num);
+        for (uint32_t e = 0; e < leaf->n_enum_names; e++) {
+          str_putc(&key, '\1');
+          str_puts(&key, leaf->enum_names[e]);
+        }
+        int64_t ei;
+        if (kmap_get(&enum_map, key.v ? key.v : "", &ei))
+          type_name = enum_types[ei].name;
+        free(key.v);
+      }
+      KBuf s = {0};
+      kbuf_str(&s, 2, leaf->path[leaf->n_path - 1]);
+      kbuf_enum(&s, 3, ty);
+      KBuf decl = {0};
+      kbuf_u64(&decl, 1, 1);
+      kbuf_u64(&decl, 2, kdb_decl_line(&k, leaf));
+      kbuf_msg(&s, 4, &decl);
+      free(decl.v);
+      kbuf_enum(&s, 5, (int32_t)leaf->direction);
+      kbuf_str(&s, 6, type_name);
+      kbuf_u64(&s, 10, leaf->width ? leaf->width - 1 : 0);
+      kbuf_bool(&s, 13, is_signed);
+      if (leaf->kind == 3) {
+        for (uint32_t e = 0; e < leaf->n_enum_names; e++) {
+          KBuf lit = {0};
+          kbuf_str(&lit, 1, leaf->enum_names[e]);
+          kbuf_u64(&lit, 2, e);
+          kbuf_msg(&s, 12, &lit);
+          free(lit.v);
+        }
+      }
+      kbuf_msg(&mm, 4, &s);
+      free(s.v);
+    }
+    kbuf_bool(&mm, 6, m->is_instance);
+    kbuf_packed(&mm, 7, m->children, m->n_children);
+    kbuf_u64(&mm, 8, m->def_module);
+    kbuf_u64(&mm, 9, m->start_id);
+    kbuf_msg(&kb, 4, &mm);
+    free(mm.v);
+  }
+  {
+    KBuf hier = {0};
+    kbuf_u64(&hier, 1, top_module_id);
+    uint32_t *ids = kalloc(&k.arena,
+                           (n_modules ? n_modules : 1) * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n_modules; i++) ids[i] = i + 1;
+    kbuf_packed(&hier, 2, ids, n_modules);
+    kbuf_msg(&kb, 5, &hier);
+    free(hier.v);
+  }
+  /* signal instances + driver pool (two passes, no
+   * pool copy: Nova-scale driver sets are the bulk) */
+  {
+    size_t n_pool = 0;
+    for (uint32_t mi = 0; mi < n_modules; mi++) {
+      KModule *m = &modules[mi];
+      for (uint32_t pos = 0; pos < m->n_widths; pos++) {
+        KDriverVec *drv = &d.drivers[m->start_id + pos];
+        uint32_t msb = m->widths[pos] ? m->widths[pos] - 1 : 0;
+        uint32_t count = drv->n < 0xffff ? drv->n : 0xffff;
+        kbuf_tag(&kb, 6, 2);
+        kbuf_varint(&kb, k_field_len(msb) + k_field_len(mi + 1) +
+                             k_field_len(n_pool) + k_field_len(count));
+        kbuf_u64(&kb, 3, msb);
+        kbuf_u64(&kb, 5, mi + 1);
+        kbuf_u64(&kb, 6, n_pool);
+        kbuf_u64(&kb, 7, count);
+        n_pool += count;
+      }
+    }
+    for (uint32_t mi = 0; mi < n_modules; mi++) {
+      KModule *m = &modules[mi];
+      for (uint32_t pos = 0; pos < m->n_widths; pos++) {
+        KDriverVec *drv = &d.drivers[m->start_id + pos];
+        uint32_t count = drv->n < 0xffff ? drv->n : 0xffff;
+        for (uint32_t i = 0; i < count; i++) {
+          KDriver *dr = &drv->v[i];
+          kbuf_tag(&kb, 7, 2);
+          kbuf_varint(&kb, k_field_len(dr->gid) + k_field_len(dr->line) +
+                               k_field_len(dr->kind) + (dr->edge ? 2 : 0));
+          kbuf_u64(&kb, 1, dr->gid);
+          kbuf_u64(&kb, 2, dr->line);
+          kbuf_enum(&kb, 3, (int32_t)dr->kind);
+          kbuf_bool(&kb, 4, dr->edge);
+        }
+      }
+    }
+  }
+  for (uint32_t i = 0; i < n_enum_types; i++) {
+    KEnumType *et = &enum_types[i];
+    KBuf td = {0};
+    kbuf_str(&td, 1, et->name);
+    kbuf_enum(&td, 2, 12);
+    kbuf_u64(&td, 3, 1);
+    kbuf_u64(&td, 4, et->decl_line);
+    kbuf_u64(&td, 5, et->decl_line);
+    for (uint32_t e = 0; e < et->n_literals; e++) {
+      KBuf lit = {0};
+      kbuf_str(&lit, 1, et->literals[e]);
+      kbuf_u64(&lit, 2, e);
+      kbuf_msg(&td, 7, &lit);
+      free(lit.v);
+    }
+    kbuf_msg(&kb, 8, &td);
+    free(td.v);
+  }
+
+  /* container: CWDK + u32 LE size + raw-block zstd
+   * frame, streamed (no second payload copy) */
+  int32_t rc = kb.sink_err ? 1 : 0;
+  if (rc) snprintf(err, err_len, "write_kdb: short write to temp %s",
+                   payload_tmp);
+  fflush(payload_f);
+  rewind(payload_f);
+  FILE *f = rc ? NULL : fopen(path, "wb");
+  if (!f) {
+    if (!rc) {
+      snprintf(err, err_len, "write_kdb: cannot open %s", path);
+      rc = 1;
+    }
+  } else {
+    uint32_t payload_size = (uint32_t)kb.n;
+    uint8_t head[21];
+    memcpy(head, "CWDK", 4);
+    head[4] = (uint8_t)payload_size;
+    head[5] = (uint8_t)(payload_size >> 8);
+    head[6] = (uint8_t)(payload_size >> 16);
+    head[7] = (uint8_t)(payload_size >> 24);
+    size_t size = kb.n;
+    int fcs_flag, fcs_len;
+    if (size < 256) { fcs_flag = 0; fcs_len = 1; }
+    else if (size <= 65791) { fcs_flag = 1; fcs_len = 2; }
+    else if (size <= 0xffffffffULL) { fcs_flag = 2; fcs_len = 4; }
+    else { fcs_flag = 3; fcs_len = 8; }
+    head[8] = 0x28; head[9] = 0xb5; head[10] = 0x2f; head[11] = 0xfd;
+    head[12] = (uint8_t)((fcs_flag << 6) | (1 << 5));
+    uint64_t fcs = fcs_flag == 1 ? size - 256 : size;
+    for (int i = 0; i < fcs_len; i++) {
+      head[13 + i] = (uint8_t)(fcs & 0xff);
+      fcs >>= 8;
+    }
+    if (fwrite(head, 1, 13 + fcs_len, f) != (size_t)(13 + fcs_len))
+      rc = 1;
+    if (size == 0) {
+      uint8_t empty_block[3] = {1, 0, 0};
+      if (fwrite(empty_block, 1, 3, f) != 3) rc = 1;
+    } else {
+      const size_t MAX_BLOCK = 128 * 1024;
+      uint8_t *block = xmalloc(MAX_BLOCK);
+      for (size_t off = 0; off < size && rc == 0; off += MAX_BLOCK) {
+        size_t n = size - off < MAX_BLOCK ? size - off : MAX_BLOCK;
+        uint32_t block_header =
+            (uint32_t)((off + n >= size ? 1 : 0) | (n << 3));
+        uint8_t bh[3] = {(uint8_t)block_header,
+                         (uint8_t)(block_header >> 8),
+                         (uint8_t)(block_header >> 16)};
+        if (fread(block, 1, n, payload_f) != n ||
+            fwrite(bh, 1, 3, f) != 3 || fwrite(block, 1, n, f) != n)
+          rc = 1;
+      }
+      free(block);
+    }
+    if (rc) snprintf(err, err_len, "write_kdb: short write to %s", path);
+    if (fclose(f) != 0 && rc == 0) {
+      snprintf(err, err_len, "write_kdb: cannot close %s", path);
+      rc = 1;
+    }
+  }
+  fclose(payload_f);
+  remove(payload_tmp);
+  free(kb.v);
+  /* driver vecs are realloc-backed (index/cache/seen
+   * were released before encoding) */
+  for (uint32_t i = 0; i < total_signals; i++) free(d.drivers[i].v);
+  for (uint32_t i = 0; i < d.n_index_vecs; i++) free(d.index_vecs[i].v);
+  for (uint32_t i = 0; i < d.n_cache_vecs; i++) free(d.cache_vecs[i].v);
+  free(d.seen.keys);
+  free(d.seen.overflow);
+  free(k.listing.v);
+  kdb_gid_leaf = NULL;
+  karana_free(&k.arena);
+  return rc;
+}
+
+/* Write the KDB design database for an elaborated Sim
+ * (hierarchy + signal/driver tracing for WHAT, the
+ * companion to the FST trace). Call after elaboration,
+ * typically before ticking; `project` names the design
+ * in the header/listing (e.g. "soc_tb"). Returns 0 on
+ * success, nonzero with `err` filled otherwise. */
+int32_t cl_sim_write_kdb(ClSim *sim, const char *project, const char *path,
+                         char *err, size_t err_len) {
+  return kdb_build_and_write(sim, project, path, err, err_len);
+}
