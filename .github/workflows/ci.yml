@@ -32,6 +32,17 @@ jobs:
       OSS_CAD_SHA256: "98f98909c2e6b21562424c59a1364c5ced2a3d97eaf6da258dd6d119dd100027"
       RATCHET_FORMAL_REQUIRE_SOLVERS: "1"
       RATCHET_FORMAL_REQUIRE_TOOLS: "1"
+      RATCHET_FORMAL_Z3: /tmp/oss-cad/oss-cad-suite/bin/z3
+      RATCHET_FORMAL_CVC5: /tmp/oss-cad/oss-cad-suite/bin/cvc5
+      RATCHET_FORMAL_BITWUZLA: /tmp/oss-cad/oss-cad-suite/bin/bitwuzla
+      RATCHET_FORMAL_YICES: /tmp/oss-cad/oss-cad-suite/bin/yices-smt2
+      RATCHET_FORMAL_SBY: /tmp/oss-cad/oss-cad-suite/bin/sby
+      RATCHET_FORMAL_YOSYS: /tmp/oss-cad/oss-cad-suite/bin/yosys
+      RATCHET_FORMAL_VERILATOR: /tmp/oss-cad/oss-cad-suite/bin/verilator
+      RATCHET_FORMAL_IVERILOG: /tmp/oss-cad/oss-cad-suite/bin/iverilog
+      RATCHET_FORMAL_VVP: /tmp/oss-cad/oss-cad-suite/bin/vvp
+      RATCHET_FORMAL_FST2VCD: /tmp/oss-cad/oss-cad-suite/bin/fst2vcd
+      RATCHET_FORMAL_PROOF_CACHE: /tmp/proof-cache
     steps:
       - uses: actions/checkout@v4
       - name: Cache proof cache
@@ -60,21 +71,28 @@ jobs:
       - name: Install pinned nightly (syn-parse differential)
         run: rustup toolchain install nightly-2026-12-22 --profile minimal
       - name: Formal suite (release, solvers required)
-        env:
-          RATCHET_FORMAL_Z3: /tmp/oss-cad/oss-cad-suite/bin/z3
-          RATCHET_FORMAL_CVC5: /tmp/oss-cad/oss-cad-suite/bin/cvc5
-          RATCHET_FORMAL_BITWUZLA: /tmp/oss-cad/oss-cad-suite/bin/bitwuzla
-          RATCHET_FORMAL_YICES: /tmp/oss-cad/oss-cad-suite/bin/yices-smt2
-          RATCHET_FORMAL_SBY: /tmp/oss-cad/oss-cad-suite/bin/sby
-          RATCHET_FORMAL_YOSYS: /tmp/oss-cad/oss-cad-suite/bin/yosys
-          RATCHET_FORMAL_VERILATOR: /tmp/oss-cad/oss-cad-suite/bin/verilator
-          RATCHET_FORMAL_IVERILOG: /tmp/oss-cad/oss-cad-suite/bin/iverilog
-          RATCHET_FORMAL_VVP: /tmp/oss-cad/oss-cad-suite/bin/vvp
-          RATCHET_FORMAL_FST2VCD: /tmp/oss-cad/oss-cad-suite/bin/fst2vcd
-          RATCHET_FORMAL_PROOF_CACHE: /tmp/proof-cache
         run: |
           export RATCHET_RUSTC_NIGHTLY="$(rustup which --toolchain nightly-2026-12-22 rustc)"
           cargo test --locked --release -p ratchet-formal -- --test-threads=2
+      # Dogfood: sign off PipeValidCL with the signoff /
+      # requirements / regression-impact machinery itself.
+      # Fresh pair-required discharge, trace against the
+      # committed formal-signoff/requirements.json, impact
+      # selection against the committed baseline manifest;
+      # a stale verdict fails here by name until the
+      # baseline is regenerated in the same change
+      # (ratchet-formal-signoff --update-baseline).
+      - name: Signoff dogfood (signoff/impact/requirements)
+        run: |
+          cargo run --locked --release -p ratchet-formal \
+            --bin ratchet-formal-signoff -- --out /tmp/formal-signoff
+      - name: Upload signoff dogfood artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: formal-signoff
+          path: /tmp/formal-signoff
+          if-no-files-found: warn
 
   frontend:
     # Correctness gate, not just build + bench timing: unit
