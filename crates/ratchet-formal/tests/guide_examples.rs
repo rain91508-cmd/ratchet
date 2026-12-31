@@ -1707,8 +1707,11 @@ fn guide_code_coverage_example() {
     cc.sample_trace(&input_rows).unwrap();
     let report = cc.report();
     assert_eq!(report.category(CodeCoverageKind::Branch), (2, 2));
+    assert_eq!(report.category(CodeCoverageKind::Path), (2, 2));
+    assert!(report.uncovered_paths().is_empty());
     assert!(report.to_json().contains("ratchet.code-coverage/1"));
     assert!(report.to_ucis_xml().contains("branchCoverage"));
+    assert!(report.to_ucis_xml().contains("statementType=\"path\""));
 }
 
 #[test]

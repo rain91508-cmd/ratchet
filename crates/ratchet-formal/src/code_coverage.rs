@@ -1,4 +1,4 @@
-//! Code coverage (2026-12-28): statement / branch /
+//! Code coverage (2026-12-28): statement / branch / path /
 //! condition / toggle / FSM / assertion coverage over an
 //! encoded transition system, complementing the functional
 //! covergroups in `coverage.rs`.
@@ -20,6 +20,34 @@
 //!     expression (step / next-state / output), counted
 //!     only when the `ite` is reached -- an `ite` nested in
 //!     an untaken arm is not reached that tick;
+//!   - path: one point per syntactic control-flow path
+//!     through each branching design expression site
+//!     (step / next-state / output assignment), where a
+//!     path is the ordered sequence of `ite` arm decisions
+//!     reached in one evaluation of that site, spelled
+//!     `root=then,root.2=else` over the same expression
+//!     node paths branch points use. Independent `ite`s in
+//!     one expression multiply (every combination is a
+//!     path, which is exactly what branch coverage cannot
+//!     distinguish); an `ite` in an untaken arm contributes
+//!     no decision that tick. The census is syntactic, so
+//!     a path whose decisions contradict each other (an
+//!     `ite` condition that re-derives the same decision
+//!     through a nested `ite`) is censused and stays
+//!     uncovered: uncovered means unobserved, never
+//!     proven unreachable. Straight-line sites have the single
+//!     path their statement point already counts and get
+//!     no path points. Path census is capped per site
+//!     (`path_max_per_site`, default 256) and in total
+//!     (`path_max_total`, default 32768): a site over
+//!     either cap is excluded by name with the cap, never
+//!     partially censused (a partial denominator would
+//!     misstate the percentage), and `path_coverage:
+//!     false` turns the category off. Whole-tick paths
+//!     (the product over every site) and multi-tick paths
+//!     are not this category: the former is the product
+//!     of the per-site censuses, the latter is FSM
+//!     transition / temporal coverage territory;
 //!   - condition: true/false outcome of every operand of a
 //!     boolean `and` / `or` / `implies` in a design
 //!     expression, under the same reachability rule;
@@ -95,6 +123,7 @@ fn refused<T>(msg: String) -> Res<T> {
 pub enum CodeCoverageKind {
     Statement,
     Branch,
+    Path,
     Condition,
     McDc,
     McDcMasking,
@@ -109,6 +138,7 @@ impl CodeCoverageKind {
         match self {
             CodeCoverageKind::Statement => "statement",
             CodeCoverageKind::Branch => "branch",
+            CodeCoverageKind::Path => "path",
             CodeCoverageKind::Condition => "condition",
             CodeCoverageKind::McDc => "mcdc",
             CodeCoverageKind::McDcMasking => "mcdc-masking",
@@ -122,6 +152,7 @@ impl CodeCoverageKind {
         vec![
             CodeCoverageKind::Statement,
             CodeCoverageKind::Branch,
+            CodeCoverageKind::Path,
             CodeCoverageKind::Condition,
             CodeCoverageKind::McDc,
             CodeCoverageKind::McDcMasking,
@@ -148,6 +179,18 @@ pub struct CodeCoverageOptions {
     pub toggle_state: bool,
     pub toggle_inputs: bool,
     pub toggle_outputs: bool,
+    /// Path census on/off. Default on.
+    pub path_coverage: bool,
+    /// Most syntactic paths censused for one design
+    /// expression site. Default 256; a branching site
+    /// over the cap is excluded by name, never partially
+    /// censused. Zero or above 1048576 refuses by name.
+    pub path_max_per_site: usize,
+    /// Most path points in the whole census. Default
+    /// 32768; branching sites past the total (in
+    /// execution order) are excluded by name. Zero or
+    /// above 4194304 refuses by name.
+    pub path_max_total: usize,
 }
 
 impl Default for CodeCoverageOptions {
@@ -158,6 +201,9 @@ impl Default for CodeCoverageOptions {
             toggle_state: true,
             toggle_inputs: true,
             toggle_outputs: true,
+            path_coverage: true,
+            path_max_per_site: 256,
+            path_max_total: 32768,
         }
     }
 }
@@ -278,6 +324,29 @@ impl CodeCoverageReport {
     /// Every point never hit, in census order.
     pub fn uncovered(&self) -> Vec<&CodeCoveragePoint> {
         self.points.iter().filter(|p| !p.hit()).collect()
+    }
+    /// Every path point never hit, in census order. An
+    /// uncovered path is unobserved, not proven
+    /// unreachable: the path census is syntactic and
+    /// includes decision combinations no evaluation can
+    /// take.
+    pub fn uncovered_paths(&self) -> Vec<&CodeCoveragePoint> {
+        self.points
+            .iter()
+            .filter(|p| p.kind == CodeCoverageKind::Path && !p.hit())
+            .collect()
+    }
+    /// Path points of one design expression site
+    /// (`step:<target>`, `next:<name>`, `output:<name>`),
+    /// in census order. Empty for a straight-line site, a
+    /// site excluded by a path cap (named in `excluded`),
+    /// or path coverage turned off.
+    pub fn path_points(&self, site: &str) -> Vec<&CodeCoveragePoint> {
+        let prefix = format!("path:{site}:");
+        self.points
+            .iter()
+            .filter(|p| p.kind == CodeCoverageKind::Path && p.id.starts_with(&prefix))
+            .collect()
     }
     pub fn point(&self, id: &str) -> Option<&CodeCoveragePoint> {
         self.points.iter().find(|p| p.id == id)
@@ -564,7 +633,13 @@ impl CodeCoverageReport {
     /// (`expr` per condition / MC/DC independence point,
     /// distinguished by `ratchet_id`), `branchCoverage`
     /// (one `statement` per `ite` site, `branch` per
-    /// arm), `fsmCoverage` (one `fsm` per variable,
+    /// arm; path points ride a second `branchCoverage`
+    /// section with `statementType="path"`, one
+    /// `statement` per site and one `branch` per path,
+    /// because the UCIS 1.0 schema has no path-coverage
+    /// section -- the `ratchet_id` userAttr keeps the
+    /// stable point id), `fsmCoverage` (one `fsm` per
+    /// variable,
     /// `state` / `stateTransition`), and
     /// `assertionCoverage` (one `assertion` per
     /// obligation class with `passBin`/`failBin`). Every
@@ -750,6 +825,37 @@ impl CodeCoverageReport {
             for (site_name, points) in group(branches, site) {
                 out.push_str(&format!(
                     "      <statement statementType=\"ite\" branchExpr=\"{}\">\n",
+                    xml_attr(&site_name)
+                ));
+                out.push_str(&id_xml("        ", points[0]));
+                for p in points {
+                    out.push_str("        <branch>\n");
+                    out.push_str(&id_xml("          ", p));
+                    bin_xml(&mut out, "          ", "branchBin", p);
+                    xml_user_attr(&mut out, "          ", "ratchet_name", &p.name);
+                    out.push_str("        </branch>\n");
+                }
+                out.push_str("      </statement>\n");
+            }
+            out.push_str("    </branchCoverage>\n");
+        }
+
+        // Path: UCIS 1.0 has no path section, so paths
+        // ride a second branchCoverage section (schema
+        // order allows repeats before fsmCoverage), one
+        // statement per site, one branch per path.
+        let paths = pts(CodeCoverageKind::Path);
+        if !paths.is_empty() {
+            out.push_str("    <branchCoverage>\n");
+            let site = |p: &CodeCoveragePoint| {
+                p.name
+                    .split_once(" path ")
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| p.name.clone())
+            };
+            for (site_name, points) in group(paths, site) {
+                out.push_str(&format!(
+                    "      <statement statementType=\"path\" branchExpr=\"{}\">\n",
                     xml_attr(&site_name)
                 ));
                 out.push_str(&id_xml("        ", points[0]));
@@ -1145,6 +1251,9 @@ pub struct CodeCoverage {
     excluded: Vec<String>,
     toggle_signals: Vec<ToggleSignal>,
     fsm_vars: Vec<String>,
+    /// Sites with a path census (branching and within
+    /// both path caps); sampling bumps exactly these.
+    path_sites: BTreeSet<String>,
     samples: u64,
     enabled: bool,
     /// Distinct sampled operand patterns per decision,
@@ -1198,6 +1307,18 @@ impl CodeCoverage {
         options: CodeCoverageOptions,
         source_map: Option<&SourceMap>,
     ) -> Res<CodeCoverage> {
+        if options.path_max_per_site == 0 || options.path_max_per_site > 1_048_576 {
+            return refused(format!(
+                "code coverage: path_max_per_site {} outside 1..=1048576",
+                options.path_max_per_site
+            ));
+        }
+        if options.path_max_total == 0 || options.path_max_total > 4_194_304 {
+            return refused(format!(
+                "code coverage: path_max_total {} outside 1..=4194304",
+                options.path_max_total
+            ));
+        }
         if options.fsm_max_width > 6 {
             return refused(format!(
                 "code coverage: fsm_max_width {} > 6 (transition census would exceed 4096 points per variable)",
@@ -1313,6 +1434,8 @@ impl CodeCoverage {
         }
 
         let mut spanned_statements = 0usize;
+        let mut path_sites: BTreeSet<String> = BTreeSet::new();
+        let mut path_total = 0usize;
         for (site, e, span) in &sites {
             if span.is_some() {
                 spanned_statements += 1;
@@ -1325,6 +1448,37 @@ impl CodeCoverage {
                 *span,
             )?;
             census_expr(site, e, "root", *span, false, &mut points, &mut add)?;
+            // Path census for this site: every syntactic
+            // combination of reached `ite` decisions, or a
+            // named exclusion when a cap would be exceeded
+            // (never a partial census).
+            if options.path_coverage && contains_ite(e) {
+                let count = path_count_capped(e, options.path_max_per_site);
+                if count > options.path_max_per_site {
+                    excluded.push(format!(
+                        "path {site}: more than {} syntactic paths (path_max_per_site {}); site excluded from the path census, raise the cap or disable path coverage",
+                        options.path_max_per_site, options.path_max_per_site
+                    ));
+                } else if path_total + count > options.path_max_total {
+                    excluded.push(format!(
+                        "path {site}: {count} paths would exceed path_max_total {} (already {path_total}); site excluded from the path census, raise the cap or disable path coverage",
+                        options.path_max_total
+                    ));
+                } else {
+                    for decisions in expr_paths(e, "root") {
+                        let signature = path_signature(&decisions);
+                        add(
+                            &mut points,
+                            CodeCoverageKind::Path,
+                            format!("path:{site}:{signature}"),
+                            format!("{site} path {signature}"),
+                            *span,
+                        )?;
+                    }
+                    path_total += count;
+                    path_sites.insert(site.clone());
+                }
+            }
         }
         // Source-span attribution census, never silent.
         match source_map {
@@ -1523,6 +1677,7 @@ impl CodeCoverage {
             excluded,
             toggle_signals,
             fsm_vars,
+            path_sites,
             samples: 0,
             enabled: true,
             mcdc_patterns: BTreeMap::new(),
@@ -1765,8 +1920,11 @@ impl CodeCoverage {
             .collect();
         for (target, expr) in &step {
             if self.enabled {
-                self.bump(&format!("statement:step:{target}"));
-                self.instrument(&format!("step:{target}"), expr, "root", &env, false);
+                let site = format!("step:{target}");
+                self.bump(&format!("statement:{site}"));
+                let mut decisions = Vec::new();
+                self.instrument(&site, expr, "root", &env, false, &mut decisions);
+                self.bump_path(&site, &decisions);
             }
             let value = expr.eval(&env);
             env.insert(target.clone(), value);
@@ -1775,8 +1933,11 @@ impl CodeCoverage {
         let mut next: BTreeMap<String, u128> = BTreeMap::new();
         for (name, expr) in &next_sites {
             if self.enabled {
-                self.bump(&format!("statement:next:{name}"));
-                self.instrument(&format!("next:{name}"), expr, "root", &env, false);
+                let site = format!("next:{name}");
+                self.bump(&format!("statement:{site}"));
+                let mut decisions = Vec::new();
+                self.instrument(&site, expr, "root", &env, false, &mut decisions);
+                self.bump_path(&site, &decisions);
             }
             next.insert(name.clone(), expr.eval(&env));
         }
@@ -1784,8 +1945,11 @@ impl CodeCoverage {
         let mut outputs: BTreeMap<String, u128> = BTreeMap::new();
         for (name, expr) in &output_sites {
             if self.enabled {
-                self.bump(&format!("statement:output:{name}"));
-                self.instrument(&format!("output:{name}"), expr, "root", &env, false);
+                let site = format!("output:{name}");
+                self.bump(&format!("statement:{site}"));
+                let mut decisions = Vec::new();
+                self.instrument(&site, expr, "root", &env, false, &mut decisions);
+                self.bump_path(&site, &decisions);
             }
             outputs.insert(name.clone(), expr.eval(&env));
         }
@@ -1849,6 +2013,18 @@ impl CodeCoverage {
         Ok(state)
     }
 
+    /// Bump the path point for one evaluated site, when
+    /// the site has a path census. The signature is the
+    /// decisions `instrument` recorded in reach order, so
+    /// it names exactly the census point for the path
+    /// this evaluation took.
+    fn bump_path(&mut self, site: &str, decisions: &[(String, bool)]) {
+        if self.path_sites.contains(site) {
+            let id = format!("path:{site}:{}", path_signature(decisions));
+            self.bump(&id);
+        }
+    }
+
     /// Count branch arms and condition outcomes reached in
     /// one design expression under `env`. Values come from
     /// `Expr::eval` itself, so instrumentation cannot
@@ -1865,17 +2041,19 @@ impl CodeCoverage {
         path: &str,
         env: &BTreeMap<String, u128>,
         in_decision: bool,
+        decisions: &mut Vec<(String, bool)>,
     ) {
         match expr {
             Expr::Ite(cond, then, els) => {
                 let taken = cond.eval(env) != 0;
                 let arm = if taken { "then" } else { "else" };
                 self.bump(&format!("branch:{site}:{path}:{arm}"));
-                self.instrument(site, cond, &child(path, 0), env, false);
+                decisions.push((path.to_string(), taken));
+                self.instrument(site, cond, &child(path, 0), env, false, decisions);
                 if taken {
-                    self.instrument(site, then, &child(path, 1), env, false);
+                    self.instrument(site, then, &child(path, 1), env, false, decisions);
                 } else {
-                    self.instrument(site, els, &child(path, 2), env, false);
+                    self.instrument(site, els, &child(path, 2), env, false, decisions);
                 }
             }
             Expr::And(operands) | Expr::Or(operands) => {
@@ -1891,7 +2069,7 @@ impl CodeCoverage {
                 for (i, operand) in operands.iter().enumerate() {
                     let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
-                    self.instrument(site, operand, &child(path, i), env, true);
+                    self.instrument(site, operand, &child(path, i), env, true, decisions);
                 }
                 self.record_mcdc(site, path, op, pattern);
             }
@@ -1906,7 +2084,7 @@ impl CodeCoverage {
                 for (i, operand) in [a.as_ref(), b.as_ref()].iter().enumerate() {
                     let outcome = if pattern[i] { "true" } else { "false" };
                     self.bump(&format!("condition:{site}:{path}:op{i}:{outcome}"));
-                    self.instrument(site, operand, &child(path, i), env, true);
+                    self.instrument(site, operand, &child(path, i), env, true, decisions);
                 }
                 self.record_mcdc(site, path, DecisionOp::Implies, pattern);
             }
@@ -1921,11 +2099,12 @@ impl CodeCoverage {
                     &child(path, 0),
                     env,
                     in_decision || decision,
+                    decisions,
                 );
             }
             _ => {
                 for (i, sub) in children(expr).iter().enumerate() {
-                    self.instrument(site, sub, &child(path, i), env, false);
+                    self.instrument(site, sub, &child(path, i), env, false, decisions);
                 }
             }
         }
@@ -2007,6 +2186,87 @@ fn children(expr: &Expr) -> Vec<&Expr> {
         Expr::App(_, args, _) | Expr::DataApp(_, args, _) => args.iter().collect(),
         Expr::Forall(_, body) | Expr::Exists(_, body) => vec![body.as_ref()],
     }
+}
+
+/// Whether an expression contains an `ite` anywhere
+/// (branching site for the path census).
+fn contains_ite(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ite(..)) || children(expr).iter().any(|sub| contains_ite(sub))
+}
+
+/// Syntactic path count of an expression, capped at
+/// `cap + 1` so an over-cap site is detected without
+/// enumerating (or overflowing on) its paths: an `ite`
+/// multiplies its condition paths by the sum of its arm
+/// paths, every other node multiplies its children's.
+fn path_count_capped(expr: &Expr, cap: usize) -> usize {
+    let limit = cap + 1;
+    let mul = |a: usize, b: usize| a.saturating_mul(b).min(limit);
+    match expr {
+        Expr::Ite(cond, then, els) => mul(
+            path_count_capped(cond, cap),
+            path_count_capped(then, cap)
+                .saturating_add(path_count_capped(els, cap))
+                .min(limit),
+        ),
+        _ => children(expr)
+            .iter()
+            .fold(1usize, |acc, sub| mul(acc, path_count_capped(sub, cap))),
+    }
+}
+
+/// Every syntactic path through an expression as the
+/// ordered `ite` decisions one evaluation reaching them
+/// records: an `ite` decision first, then its condition's
+/// decisions, then the taken arm's -- the same reach
+/// order `instrument` records, so a sampled evaluation's
+/// signature names exactly one of these. Callers gate on
+/// `path_count_capped` first; enumeration is exponential
+/// in independent `ite`s by definition.
+fn expr_paths(expr: &Expr, path: &str) -> Vec<Vec<(String, bool)>> {
+    match expr {
+        Expr::Ite(cond, then, els) => {
+            let cond_paths = expr_paths(cond, &child(path, 0));
+            let mut out = Vec::new();
+            for (taken, arm, index) in [(true, then, 1usize), (false, els, 2usize)] {
+                for cond_path in &cond_paths {
+                    for arm_path in expr_paths(arm, &child(path, index)) {
+                        let mut decisions = vec![(path.to_string(), taken)];
+                        decisions.extend(cond_path.iter().cloned());
+                        decisions.extend(arm_path);
+                        out.push(decisions);
+                    }
+                }
+            }
+            out
+        }
+        _ => {
+            let mut out: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+            for (i, sub) in children(expr).iter().enumerate() {
+                let sub_paths = expr_paths(sub, &child(path, i));
+                let mut next = Vec::with_capacity(out.len() * sub_paths.len());
+                for prefix in &out {
+                    for sub_path in &sub_paths {
+                        let mut decisions = prefix.clone();
+                        decisions.extend(sub_path.iter().cloned());
+                        next.push(decisions);
+                    }
+                }
+                out = next;
+            }
+            out
+        }
+    }
+}
+
+/// Path signature: `root=then,root.2=else` over the
+/// expression node paths branch points use.
+fn path_signature(decisions: &[(String, bool)]) -> String {
+    decisions
+        .iter()
+        .map(|(node, taken)| format!("{node}={}", if *taken { "then" } else { "else" }))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn census_expr(
