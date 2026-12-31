@@ -135,6 +135,10 @@ fn census_categories_and_exclusions() {
     // Branch arms: inc, gated, mode outer, mode inner, big
     // = 5 ite x 2 arms.
     assert_eq!(report.category(CodeCoverageKind::Branch), (0, 10));
+    // Paths: inc 2 + gated 2 + mode 3 (outer then, outer
+    // else + inner then/else) + big 2; straight-line
+    // sites get none.
+    assert_eq!(report.category(CodeCoverageKind::Path), (0, 9));
     // Condition operands: gated and (2), mode outer and (2)
     // = 4 operands x true/false. Obligations are assertion
     // category, not condition.
@@ -489,6 +493,13 @@ fn corpus_census_all_60() {
         let report = cc.report();
         let (hit, total) = report.category(CodeCoverageKind::Statement);
         assert_eq!(hit, total, "{} statement coverage", entry.name);
+        // Every corpus design has a path census; sites
+        // over the per-site cap are named exclusions.
+        assert!(
+            report.category(CodeCoverageKind::Path).1 > 0,
+            "{} path census",
+            entry.name
+        );
         assert!(total > 0, "{} has statements", entry.name);
         assert_eq!(report.samples, 2);
     }

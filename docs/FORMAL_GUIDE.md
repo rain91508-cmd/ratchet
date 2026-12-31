@@ -2717,6 +2717,26 @@ one point per SSA step / next-state / output assignment;
 branch = both arms of every
 `ite` in a design expression, counted only when reached
 (an `ite` in an untaken arm is not reached that tick);
+path = one point per syntactic control-flow path through
+each branching site (step / next-state / output
+assignment), a path being the ordered `ite` arm
+decisions one evaluation reaches, spelled
+`root=then,root.2=else` over the branch node paths --
+independent `ite`s in one expression multiply into
+combination paths branch coverage cannot distinguish,
+while straight-line sites get no path points (their
+statement point is the single path). The path census is
+syntactic: decision combinations no evaluation can take
+census and stay uncovered, so uncovered means
+unobserved, never proven unreachable.
+`report.uncovered_paths()` and
+`report.path_points(site)` name them. Census caps:
+`path_max_per_site` (default 256) and `path_max_total`
+(default 32768) in `CodeCoverageOptions`; a site over
+either cap is excluded by name in `excluded`, never
+partially censused, and `path_coverage: false` turns
+the category off. Whole-tick paths (product over sites)
+and multi-tick paths are not this category;
 condition = true/false outcome of every `and`/`or`/
 `implies` operand under the same reachability rule;
 mcdc = unique-cause MC/DC independence of every such
@@ -2754,7 +2774,9 @@ let mut cc = CodeCoverage::new(ts)?;
 cc.sample_trace(&input_rows)?;
 let report = cc.report();
 report.category(CodeCoverageKind::Branch); // (hit, total)
+report.category(CodeCoverageKind::Path);   // (hit, total)
 report.uncovered();                        // never-hit points
+report.uncovered_paths();                  // never-hit paths
 let json = report.to_json();               // ratchet.code-coverage/1
 let ucis = report.to_ucis_xml();           // UCIS code-coverage sections
 ```
@@ -2766,7 +2788,7 @@ assignment, the statement/expression it was lowered from
 assignments outside any source statement carry no span,
 never a fabricated line). Build the collector with
 `CodeCoverage::from_encoded(&enc)` (or `with_source_map`)
-and statement/branch/condition points carry `span`
+and statement/branch/path/condition points carry `span`
 (source index into `EncodeConfig::source_names`, 1-based
 lines); `report.source_lines()` rolls statement points up
 per source line and `report.uncovered_lines()` lists the
@@ -2802,7 +2824,12 @@ UCIS export emits the schema sections in schema order:
 `conditionCoverage` (`expr` per condition / MC/DC
 independence point, distinguished by `ratchet_id`),
 `branchCoverage` (one `statement` per `ite` site,
-`branch` per arm), `fsmCoverage` (one `fsm` per
+`branch` per arm; path points ride a second
+`branchCoverage` section with `statementType="path"`,
+one `statement` per site and one `branch` per path,
+because the UCIS 1.0 schema has no path-coverage
+section -- `ratchet_id` keeps the stable point id),
+`fsmCoverage` (one `fsm` per
 variable, `state` / `stateTransition`), and
 `assertionCoverage` (one `assertion` per obligation
 class with `passBin`/`failBin`), every point count

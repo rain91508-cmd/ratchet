@@ -465,6 +465,70 @@ fn pure_ufcs_round_trip() {
             dt, _ = run(["cargo", "test", "-q"], pure_ufcs_out, env)
             print(f"verify pure-ufcs: objects+cargo test ok ({dt:.3f}s)")
 
+            # copy_from_slice fixture: &Vec<T> (and every other
+            # deref-coercion source form) must copy element
+            # data, not the {cap, ptr, len} header (WHAT
+            # ratchet-picorv32 firmware load); untyped array
+            # literals take the destination element type;
+            # length mismatch panics instead of over-reading.
+            copy_slice_out = tmp / "copy-from-slice"
+            copy_slice_fixture = (
+                root
+                / "frontend/ratchet-frontend/fixtures/copy_from_slice.rs"
+            )
+            run(
+                [str(binary), "emit-tb", str(copy_slice_fixture), str(copy_slice_out)],
+                root,
+                env,
+            )
+            for obj in (
+                "model_method_Builder_build.o",
+                "model_method_Builder_mismatch.o",
+            ):
+                if not (copy_slice_out / obj).is_file():
+                    raise SystemExit(
+                        f"verify FAIL: copy-from-slice object {obj} missing "
+                        "(copy_from_slice fell back to rustc body)"
+                    )
+            (copy_slice_out / "tests").mkdir(exist_ok=True)
+            (copy_slice_out / "tests" / "copy_from_slice.rs").write_text(
+                """
+use retire_m0::{Builder, ProbeCL};
+#[test]
+fn copy_from_slice_variants() {
+    assert_eq!(Builder::build(7), 0x99af_d920_faf3_fff0);
+    let mut p = ProbeCL::cl_new();
+    p.up();
+    assert_eq!(p.total, 1);
+}
+#[test]
+fn copy_from_slice_length_mismatch_faults() {
+    // Plain-method stub wrappers ignore fault codes
+    // (pre-existing; the NO_STUB host surfaces them), so
+    // check the compiled symbol's fault return directly:
+    // a length mismatch must fault, never over-read.
+    extern "C" {
+        fn __cl_method_Builder_mismatch(
+            s: *mut u8,
+            out: *mut u8,
+            desc: *const u8,
+        ) -> i32;
+    }
+    let mut out = 0u64;
+    let code = unsafe {
+        __cl_method_Builder_mismatch(
+            std::ptr::null_mut(),
+            &mut out as *mut u64 as *mut u8,
+            &retire_m0::__CL_LAYOUTS as *const retire_m0::Layouts as *const u8,
+        )
+    };
+    assert_ne!(code, 0, "length mismatch must fault");
+}
+"""
+            )
+            dt, _ = run(["cargo", "test", "-q"], copy_slice_out, env)
+            print(f"verify copy-from-slice: objects+cargo test ok ({dt:.3f}s)")
+
             # Derived-rdy fixture (batch 5b): compiled
             # __cl_RdyCL___cl_rdy_* must agree with the
             # derive-generated typed __cl_rdy_* over

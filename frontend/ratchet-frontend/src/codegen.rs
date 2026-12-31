@@ -3917,7 +3917,11 @@ fn coerce_val_state(
         heap_as_slice_inline(builder, src, fat);
         return Ok(Val { ty: target.clone(), kind: ValKind::Addr(fat) });
     }
-    // Array -> slice.
+    // &Box<[T; N]> / &mut Box<[T; N]> -> &[T] / &mut [T]:
+    // the box slot holds the array data pointer. (Box<[T]>
+    // has no canonical fat representation here and falls
+    // through to the error below: honest fallback, never a
+    // guessed header copy.)
     let Ty::Slice(elem) = tinner else {
         return Err(format!(
             "cannot coerce {} to {}",
@@ -3925,6 +3929,45 @@ fn coerce_val_state(
             target.key()
         ));
     };
+    if let Ty::Ref(inner) | Ty::RefMut(inner) = &val.ty {
+        if let Ty::Box(boxed) = inner.as_ref() {
+            if let Ty::Array(ae, len) = boxed.as_ref() {
+                if ae.as_ref() != elem.as_ref()
+                    || (target_mut && matches!(val.ty, Ty::Ref(_)))
+                {
+                    return Err(format!(
+                        "cannot coerce {} to {}",
+                        val.ty.key(),
+                        target.key()
+                    ));
+                }
+                let slot = match &val.kind {
+                    ValKind::Addr(a) => *a,
+                    _ => {
+                        return Err(
+                            "slice argument must be an address".to_string()
+                        )
+                    }
+                };
+                let data_ptr = load_word(builder, slot, 0);
+                let count = match len {
+                    ArrayLen::Const(n) => {
+                        builder.ins().iconst(types::I64, *n as i64)
+                    }
+                    ArrayLen::Param(_) => {
+                        let arr_ty = Ty::Array(ae.clone(), len.clone());
+                        let key = format!("ty.{}.len", arr_ty.key());
+                        load_layout(builder, shared, state, &key)?
+                    }
+                };
+                let fat = alloc_local(builder, state, target, shared.model)?;
+                builder.ins().store(MemFlagsData::trusted(), data_ptr, fat, 0);
+                builder.ins().store(MemFlagsData::trusted(), count, fat, 8);
+                return Ok(Val { ty: target.clone(), kind: ValKind::Addr(fat) });
+            }
+        }
+    }
+    // Array -> slice.
     let (ae, len) = match &val.ty {
         Ty::Array(ae, len) => (ae, len),
         Ty::Ref(inner) | Ty::RefMut(inner) => match inner.as_ref() {
@@ -6759,6 +6802,15 @@ fn lower_expr(
                             );
                             ((**e).clone(), None, data, Some(len))
                         }
+                        // Vec base (`&v[a..b]`): base_addr is
+                        // the {cap, ptr, len} header; the
+                        // elements are at the data pointer.
+                        Ty::Vec(e) => (
+                            (**e).clone(),
+                            None,
+                            vec_data_value(builder, base_addr),
+                            Some(vec_len_value(builder, base_addr)),
+                        ),
                         _ => {
                             return Err(format!(
                                 "slice range on non-array {}",
@@ -6818,7 +6870,12 @@ fn lower_expr(
                     let fat = alloc_local(builder, state, &fat_ty, shared.model)?;
                     builder.ins().store(MemFlagsData::trusted(), data_ptr, fat, 0);
                     builder.ins().store(MemFlagsData::trusted(), count, fat, 8);
-                    let ty = Ty::Ref(Box::new(Ty::Slice(Box::new(elem_ty))));
+                    let slice_ty = Ty::Slice(Box::new(elem_ty));
+                    let ty = if r.mutability.is_some() {
+                        Ty::RefMut(Box::new(slice_ty))
+                    } else {
+                        Ty::Ref(Box::new(slice_ty))
+                    };
                     return Ok(Val { ty, kind: ValKind::Addr(fat) });
                 }
             }
@@ -9643,7 +9700,13 @@ fn infer_expr_ty(
             // already yields the fat reference type.
             if matches!(&*r.expr, syn::Expr::Index(ix) if matches!(&*ix.index, syn::Expr::Range(_)))
             {
-                return infer_expr_ty(shared, state, &r.expr);
+                let inner = infer_expr_ty(shared, state, &r.expr)?;
+                if r.mutability.is_some() {
+                    if let Ty::Ref(slice) = inner {
+                        return Some(Ty::RefMut(slice));
+                    }
+                }
+                return Some(inner);
             }
             let inner = infer_expr_ty(shared, state, &r.expr)?;
             if r.mutability.is_some() {
@@ -15363,39 +15426,94 @@ fn lower_method_call(
         }
     }
     if method == "copy_from_slice" && m.args.len() == 1 {
-        // dst[range].copy_from_slice(&src): both sides are
-        // fat slice references; copy dst_len * elem_size.
+        // dst.copy_from_slice(src): both sides coerce to
+        // slice references through
+        // coerce_val_state, so every deref-coercion form --
+        // &[T], &[T; N], &Vec<T>, &Box<[T; N]>, array and
+        // byte-string literals -- yields the element data
+        // pointer, never the container header. (The previous
+        // open-coded src handling fell through to val_ptr
+        // for &Vec and copied the {cap, ptr, len} header:
+        // the WHAT ratchet-picorv32 firmware load.) A source
+        // form with no coercion errors (honest fallback)
+        // instead of guessing a pointer.
+        // A receiver that already is a &mut [T] value is
+        // used as-is; any other receiver is a place taken
+        // by &mut (slice range, array, Vec, Box).
+        // Slice values lower as Ref(Slice) even when the
+        // source type is &mut [T] (mutability is not
+        // tracked), so both reference forms count here;
+        // (*s) with s a slice reference is the same value.
+        let recv_slice_expr: Option<&syn::Expr> = match &*m.receiver {
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                match infer_expr_ty(shared, state, &u.expr) {
+                    Some(Ty::Ref(inner) | Ty::RefMut(inner))
+                        if matches!(inner.as_ref(), Ty::Slice(_)) =>
+                    {
+                        Some(&u.expr)
+                    }
+                    _ => None,
+                }
+            }
+            _ => match infer_expr_ty(shared, state, &m.receiver) {
+                Some(Ty::Ref(inner) | Ty::RefMut(inner))
+                    if matches!(inner.as_ref(), Ty::Slice(_)) =>
+                {
+                    Some(&m.receiver)
+                }
+                _ => None,
+            },
+        };
+        let dst = if let Some(recv) = recv_slice_expr {
+            lower_expr(builder, module, shared, state, recv, None)?
+        } else {
         let dst_ref = syn::Expr::Reference(syn::ExprReference {
             attrs: Vec::new(),
             and_token: Default::default(),
             mutability: Some(Default::default()),
             expr: m.receiver.clone(),
         });
-        let dst = lower_expr(builder, module, shared, state, &dst_ref, None)?;
-        let dst_fat = val_ptr(builder, module, shared, state, &dst)?;
-        let dst_ptr = load_word(builder, dst_fat, 0);
-        let dst_len = load_word(builder, dst_fat, 8);
-        let src = lower_expr(builder, module, shared, state, &m.args[0], None)?;
-        let src_ptr = match &src.ty {
-            Ty::Ref(inner) | Ty::RefMut(inner)
-                if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _)) =>
-            {
-                let fat = val_ptr(builder, module, shared, state, &src)?;
-                if matches!(inner.as_ref(), Ty::Slice(_)) {
-                    load_word(builder, fat, 0)
-                } else {
-                    fat
-                }
-            }
-            _ => val_ptr(builder, module, shared, state, &src)?,
+            lower_expr(builder, module, shared, state, &dst_ref, None)?
         };
         let elem_ty = match &dst.ty {
             Ty::Ref(inner) | Ty::RefMut(inner) => match &**inner {
-                Ty::Slice(e) => (**e).clone(),
+                Ty::Slice(e) | Ty::Array(e, _) | Ty::Vec(e) => (**e).clone(),
+                Ty::Box(boxed) => match &**boxed {
+                    Ty::Slice(e) | Ty::Array(e, _) => (**e).clone(),
+                    t => return Err(format!("copy_from_slice on {}", t.key())),
+                },
                 t => return Err(format!("copy_from_slice on {}", t.key())),
             },
             t => return Err(format!("copy_from_slice on {}", t.key())),
         };
+        // Coerce to &[T], not &mut [T]: slice-range places
+        // lower as Ref(Slice) (mutability is not tracked
+        // there); only the data pointer and length are
+        // needed, and the receiver place was taken by &mut
+        // above (or already was a &mut [T] value).
+        let dst_target = Ty::Ref(Box::new(Ty::Slice(Box::new(elem_ty.clone()))));
+        let dst = coerce_val_state(builder, module, shared, state, &dst, &dst_target)?;
+        let dst_fat = val_ptr(builder, module, shared, state, &dst)?;
+        let dst_ptr = load_word(builder, dst_fat, 0);
+        let dst_len = load_word(builder, dst_fat, 8);
+        // Expected &[T] so untyped literals take the
+        // destination element type (&[11, ..] into a [u8; N]
+        // destination is a u8 array, not i32).
+        let src_target = Ty::Ref(Box::new(Ty::Slice(Box::new(elem_ty.clone()))));
+        let src = lower_expr(builder, module, shared, state, &m.args[0], Some(&src_target))?;
+        let src = coerce_val_state(builder, module, shared, state, &src, &src_target)?;
+        let src_fat = val_ptr(builder, module, shared, state, &src)?;
+        let src_ptr = load_word(builder, src_fat, 0);
+        let src_len = load_word(builder, src_fat, 8);
+        // Rust panics on a length mismatch; never over-read
+        // the source (or under-fill the destination).
+        let mismatch = builder.ins().icmp(IntCC::NotEqual, dst_len, src_len);
+        let code = alloc_fault(
+            shared,
+            "assert",
+            "copy_from_slice: source and destination lengths differ".to_string(),
+        );
+        emit_cond_fault(builder, state, mismatch, code);
         let esize = size_of_ty(builder, shared, state, &elem_ty)?;
         let bytes = builder.ins().imul(dst_len, esize);
         emit_copy(builder, state, dst_ptr, src_ptr, bytes)?;
@@ -24474,7 +24592,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "93";
+pub(crate) const CACHE_VERSION: &str = "94";
 
 
 
