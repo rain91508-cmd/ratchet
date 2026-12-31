@@ -639,8 +639,10 @@ fn theory_certificates_int_array_fp_datatype_check() {
         return;
     }
     let cfg = SolverConfig::from_env().expect("env config");
-    // Real cvc5 Alethe proofs for Int / array / FP /
-    // datatype UNSAT queries: anchor subproofs, theory
+    // Real cvc5 Alethe proofs for Int (linear and
+    // nonlinear) / array / FP (classification and exact
+    // arithmetic circuits) / datatype UNSAT queries:
+    // anchor subproofs, theory
     // lemmas (`la_generic`, `cong`, `undefined`, ...)
     // checked by the ground theory checker, never by
     // rule name. Each certificate must reach Checked
@@ -681,6 +683,72 @@ fn theory_certificates_int_array_fp_datatype_check() {
              (assert (fp.isNaN x))\n(assert (fp.eq x x))\n(check-sat)\n",
         ),
         (
+            "nia-square",
+            "QF_NIA",
+            "(set-logic QF_NIA)\n(declare-const x Int)\n\
+             (assert (= (* x x) 2))\n(check-sat)\n",
+        ),
+        (
+            "nia-commute",
+            "QF_NIA",
+            "(set-logic QF_NIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+             (assert (distinct (* x y) (* y x)))\n(check-sat)\n",
+        ),
+        (
+            "nia-mono",
+            "QF_NIA",
+            "(set-logic QF_NIA)\n(declare-const x Int)\n\
+             (assert (> x 2))\n(assert (< (* x x) (* 2 x)))\n(check-sat)\n",
+        ),
+        (
+            "fp-add-inf",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (fp.isNaN (fp.add roundNearestTiesToEven (_ +oo 8 24) (_ -oo 8 24)))))\n(check-sat)\n",
+        ),
+        // Concrete FP arithmetic: cvc5's proof steps carry
+        // the arithmetic equation, decided by the exact
+        // circuit. (Symbolic FP arithmetic proofs from
+        // cvc5 let-bind an exponential bit-blast DAG; those
+        // steps are unchecked by name at the let-expansion
+        // cap rather than expanded.)
+        (
+            "fp-add-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= (fp.add roundNearestTiesToEven (fp #b0 #b01111111 #b00000000000000000000000) (fp #b0 #b01111111 #b00000000000000000000000)) (fp #b0 #b10000000 #b00000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
+            "fp-mul-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= (fp.mul roundNearestTiesToEven (fp #b0 #b10000000 #b00000000000000000000000) (fp #b0 #b10000000 #b10000000000000000000000)) (fp #b0 #b10000001 #b10000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
+            "fp-sqrt-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= (fp.sqrt roundNearestTiesToEven (fp #b0 #b10000001 #b00000000000000000000000)) (fp #b0 #b10000000 #b00000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
+            "fp-rem-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= (fp.rem (fp #b0 #b10000001 #b01000000000000000000000) (fp #b0 #b10000000 #b00000000000000000000000)) (fp #b0 #b01111111 #b00000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
+            "fp-fma-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= (fp.fma roundNearestTiesToEven (fp #b0 #b10000000 #b00000000000000000000000) (fp #b0 #b10000000 #b10000000000000000000000) (fp #b0 #b01111111 #b00000000000000000000000)) (fp #b0 #b10000001 #b11000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
+            "fp-tofp-concrete",
+            "QF_FP",
+            "(set-logic QF_FP)\n\
+             (assert (not (= ((_ to_fp 8 24) roundNearestTiesToEven #x00000003) (fp #b0 #b10000000 #b10000000000000000000000))))\n(check-sat)\n",
+        ),
+        (
             "datatype-tester",
             "ALL",
             "(set-logic ALL)\n(declare-datatypes ((Lst 0)) (((nil) (cons (head Int) (tail Lst)))))\n\
@@ -696,6 +764,7 @@ fn theory_certificates_int_array_fp_datatype_check() {
         ),
     ];
     let mut fp_cert = None;
+    let mut nia_cert = None;
     for (name, logic, text) in cases {
         let needs = ratchet_formal::QueryNeeds::from_logic_name(logic).expect("logic");
         let cert = ratchet_formal::cert::certify_smtlib(&cfg, name, text, needs)
@@ -716,6 +785,8 @@ fn theory_certificates_int_array_fp_datatype_check() {
         assert_eq!(report.trust_steps, 0, "{name}: {}", report.summary());
         if *name == "fp-classify" {
             fp_cert = Some(cert);
+        } else if *name == "nia-commute" {
+            nia_cert = Some(cert);
         }
     }
 
@@ -742,6 +813,31 @@ fn theory_certificates_int_array_fp_datatype_check() {
         report.status,
         CertCheckStatus::Failed,
         "mutated FP lemma must fail: {}",
+        report.summary()
+    );
+
+    // Mutation: flip the nonlinear commutativity lemma
+    // in the cvc5 proof. `distinct (x*y) (y*x)` is false,
+    // so claiming it equals `true` must Fail by name.
+    let mut mutated = nia_cert.expect("nia cert");
+    let leg = mutated
+        .legs
+        .iter_mut()
+        .find(|l| l.engine == "cvc5")
+        .expect("cvc5 leg");
+    let proof = leg.proof_text.clone().expect("cvc5 proof");
+    let flipped = proof.replace(
+        "(= (distinct (* x y) (* y x)) false)",
+        "(= (distinct (* x y) (* y x)) true)",
+    );
+    assert_ne!(flipped, proof, "mutation anchor present in proof:\n{proof}");
+    leg.proof_sha256 = Some(sha256_hex(flipped.as_bytes()));
+    leg.proof_text = Some(flipped);
+    let report = check_certificate(&mutated, None);
+    assert_eq!(
+        report.status,
+        CertCheckStatus::Failed,
+        "mutated nonlinear lemma must fail: {}",
         report.summary()
     );
 }

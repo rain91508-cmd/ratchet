@@ -193,19 +193,36 @@ Evidence routes, by verdict:
   (`theory_steps`): lazy SMT over the step's atoms with
   exact rational-simplex + branch-and-bound linear Int
   arithmetic (div/mod by constant, abs, disequalities),
-  congruence closure with equality sharing, array
-  read-over-write and extensionality (including the
-  proof's skolem witness index), datatype constructor
-  distinctness/injectivity/selector/tester/acyclicity,
-  and FP classification/comparison/equality/abs/neg/
-  min/max decided over bit patterns (all NaNs equal,
-  `+0` distinct from `-0`). Quantified formulas are
-  instantiated at the step's ground terms with skolem
-  witnesses for the dual polarity. A step the checker
-  can only abstract -- nonlinear Int, FP
-  arithmetic/conversions, Real/String arithmetic,
-  recursive definitions, an undeclared name it cannot
-  place, or any encoding/branching cap -- makes the leg
+  nonlinear Int polynomials by ring normalization with
+  monomial relaxation (square/tangent/product-
+  monotonicity lemmas, sign branching, bounded
+  enumeration over relaxation-proven bounds, and
+  genuine-model search -- sound, and incomplete by name
+  outside that fragment, as ground nonlinear Int is
+  undecidable), congruence closure with equality
+  sharing, array read-over-write and extensionality
+  (including the proof's skolem witness index), datatype
+  constructor distinctness/injectivity/selector/tester/
+  acyclicity, and FP classification/comparison/equality/
+  abs/neg/min/max plus exact arithmetic/conversion
+  circuits (add/sub/mul/div/fma/sqrt/rem/
+  roundToIntegral, `to_fp`/`fp.to_sbv`/`fp.to_ubv`, all
+  five rounding modes, subnormals; a NaN result's bit
+  pattern is left unspecified as SMT-LIB leaves it, and
+  `fp.to_sbv`/`fp.to_ubv` are unconstrained when the
+  value is unrepresentable) decided over bit patterns
+  (all NaNs equal, `+0` distinct from `-0`). Quantified
+  formulas are instantiated at the step's ground terms
+  with skolem witnesses for the dual polarity. A step
+  the checker can only abstract -- nonlinear Int beyond
+  the relaxation/enumeration fragment, FP arithmetic
+  outside the circuit fragment or its caps (cvc5
+  symbolic FP proofs let-bind an exponential bit-blast
+  DAG; steps over the let-expansion cap are unchecked
+  by name, never expanded), Real/String
+  arithmetic, recursive definitions, an undeclared name
+  it cannot place, or any encoding/branching cap --
+  makes the leg
   `Unchecked`, named by rule and reason (`trust_steps`
   counts only unchecked trust steps); a genuine
   counterexample fails the step by name. Z3 native
