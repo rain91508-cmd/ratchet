@@ -795,6 +795,54 @@ struct InnerFn {
     ret_ty: Ty,
 }
 
+/// A let-bound (or adapter/immediate) closure with its
+/// definition-site captures. Non-move captures alias the
+/// defining local's slot, so FnMut mutation persists;
+/// move captures own snapshot slots copied at the let.
+/// Captured let-closures are cloned recursively, so a
+/// later shadowing binding cannot hijack the call.
+/// `blocked` names resolved to no local at the definition
+/// site (consts, helpers, enum variants): call-site
+/// locals with those names must not capture the body.
+/// `self_fields` snapshots direct `self.<field>` places
+/// for a move closure; empty means live `self`.
+///
+/// `owned_captures` / `owned_closures` name the captures
+/// this closure value owns (a `move` closure's snapshot
+/// slots and by-value captured closures); the rest are
+/// references to the defining slots. Copying the closure
+/// value — aliasing a `move` closure (`let g = f;`),
+/// capturing it by `move`, or consuming it as an adapter
+/// argument — copies exactly the owned state, recursively
+/// for owned captured closures, and shares the references,
+/// matching Rust `Copy` closure semantics and the SV
+/// snapshot. `owned_self_fields` is the same distinction
+/// for `self_fields`: a move closure's own snapshots are
+/// owned; fields inherited from an enclosing move closure
+/// are references to that closure's snapshot slots.
+/// Aliasing a non-`move` closure shares everything (the
+/// alias copies the references, so FnMut state is the
+/// captured local itself).
+#[derive(Clone)]
+struct LetClosure {
+    closure: syn::ExprClosure,
+    captures: Vec<(String, Local)>,
+    captured_closures: Vec<(String, LetClosure)>,
+    blocked: Vec<String>,
+    self_fields: Vec<(String, Ty, Value)>,
+    owned_captures: Vec<String>,
+    owned_closures: Vec<String>,
+    owned_self_fields: bool,
+}
+
+#[derive(Clone)]
+struct ClosureReturn {
+    merge: Block,
+    out: Option<(Ty, Value)>,
+    ret_ty: Ty,
+}
+
+#[derive(Clone)]
 struct State {
     comp_name: String,
     module_path: Vec<String>,
@@ -854,8 +902,14 @@ struct State {
     impl_type_args: Vec<(String, Ty)>,
     drain_iters: Vec<FastMap<String, DrainIter>>,
     inner_fns: Vec<FastMap<String, InnerFn>>,
-    let_closures: Vec<FastMap<String, syn::ExprClosure>>,
-    closure_returns: Vec<(Block, Option<(Ty, Value)>)>,
+    let_closures: Vec<FastMap<String, LetClosure>>,
+    /// Names blocked by an inlined closure's definition
+    /// scope, parallel to `scopes`.
+    blocked_names: Vec<FastSet<String>>,
+    /// Move-closure `self.<field>` snapshot places,
+    /// innermost last; empty map means live `self`.
+    self_field_overrides: Vec<FastMap<String, (Ty, Value)>>,
+    closure_returns: Vec<ClosureReturn>,
     loops: Vec<LoopCtx>,
     temp_guards: Vec<Value>,
     /// Checked design code (actions, probe evaluators,
@@ -870,21 +924,55 @@ struct State {
 
 impl State {
     fn lookup(&self, name: &str) -> Option<Local> {
-        for s in self.scopes.iter().rev() {
-            if let Some(l) = s.get(name) {
+        for i in (0..self.scopes.len()).rev() {
+            if self.blocked_names.get(i).map(|b| b.contains(name)).unwrap_or(false) {
+                return None;
+            }
+            if let Some(l) = self.scopes[i].get(name) {
                 return Some(l.clone());
+            }
+            if self.let_closures.get(i).map(|c| c.contains_key(name)).unwrap_or(false) {
+                return None;
+            }
+        }
+        None
+    }
+    fn lookup_let_closure(&self, name: &str) -> Option<LetClosure> {
+        for i in (0..self.scopes.len()).rev() {
+            if self.blocked_names.get(i).map(|b| b.contains(name)).unwrap_or(false) {
+                return None;
+            }
+            if self.scopes[i].contains_key(name) {
+                return None;
+            }
+            if let Some(c) = self.let_closures.get(i).and_then(|c| c.get(name)) {
+                return Some(c.clone());
             }
         }
         None
     }
     fn bind(&mut self, name: String, local: Local) {
+        if let Some(b) = self.blocked_names.last_mut() {
+            b.remove(&name);
+        }
+        if let Some(c) = self.let_closures.last_mut() {
+            c.remove(&name);
+        }
         self.scopes.last_mut().unwrap().insert(name, local);
+    }
+    fn bind_let_closure(&mut self, name: String, closure: LetClosure) {
+        if let Some(b) = self.blocked_names.last_mut() {
+            b.remove(&name);
+        }
+        self.scopes.last_mut().unwrap().remove(&name);
+        self.let_closures.last_mut().unwrap().insert(name, closure);
     }
     fn push_scope(&mut self) {
         self.scopes.push(FastMap::default());
         self.drain_iters.push(FastMap::default());
         self.inner_fns.push(FastMap::default());
         self.let_closures.push(FastMap::default());
+        self.blocked_names.push(FastSet::default());
         self.scope_guards.push(Vec::new());
     }
     fn pop_scope(&mut self) {
@@ -892,6 +980,7 @@ impl State {
         self.drain_iters.pop();
         self.inner_fns.pop();
         self.let_closures.pop();
+        self.blocked_names.pop();
         self.scope_guards.pop();
     }
     fn lookup_drain_iter(&self, name: &str) -> Option<DrainIter> {
@@ -903,6 +992,12 @@ impl State {
         None
     }
     fn bind_drain_iter(&mut self, name: String, d: DrainIter) {
+        if let Some(b) = self.blocked_names.last_mut() {
+            b.remove(&name);
+        }
+        if let Some(c) = self.let_closures.last_mut() {
+            c.remove(&name);
+        }
         self.drain_iters.last_mut().unwrap().insert(name, d);
     }
     fn lookup_inner_fn(&self, name: &str) -> Option<InnerFn> {
@@ -914,6 +1009,12 @@ impl State {
         None
     }
     fn bind_inner_fn(&mut self, name: String, f: InnerFn) {
+        if let Some(b) = self.blocked_names.last_mut() {
+            b.remove(&name);
+        }
+        if let Some(c) = self.let_closures.last_mut() {
+            c.remove(&name);
+        }
         self.inner_fns.last_mut().unwrap().insert(name, f);
     }
 }
@@ -4533,6 +4634,7 @@ fn register_inner_items(
             &inner.ret_ty,
             &cap_meta,
             Some((inner.fid, name)),
+            None,
         )?;
     }
     Ok(())
@@ -5840,6 +5942,66 @@ fn lower_let(
     inferred_vecs: &FastMap<String, Ty>,
     inferred_lets: &FastMap<String, Ty>,
 ) -> Result<(), String> {
+    // Let-bound closure first: an `impl Fn(..)` / fn-pointer
+    // annotation is not a plain-data type to resolve, and
+    // captures snapshot/alias at this definition site.
+    if let Some(init) = &local.init {
+        if init.diverge.is_none() {
+            let pat_ident = match &local.pat {
+                syn::Pat::Ident(pi) if pi.subpat.is_none() => Some(pi.ident.to_string()),
+                syn::Pat::Type(pt) => match &*pt.pat {
+                    syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+                        Some(pi.ident.to_string())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let closure_lit = match &*init.expr {
+                syn::Expr::Closure(c) => Some(c),
+                syn::Expr::Paren(par) => match &*par.expr {
+                    syn::Expr::Closure(c) => Some(c),
+                    _ => None,
+                },
+                syn::Expr::Group(g) => match &*g.expr {
+                    syn::Expr::Closure(c) => Some(c),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(name), Some(closure)) = (pat_ident.clone(), closure_lit) {
+                let entry = make_let_closure(builder, module, shared, state, closure)?;
+                state.bind_let_closure(name, entry);
+                return Ok(());
+            }
+            // `let g = f;`: alias a let-bound closure
+            // (chains and self-alias included: the source
+            // resolves before the new name binds). A
+            // non-`move` source shares its captures with
+            // the alias, so FnMut mutation through either
+            // name lands on the captured local; a `move`
+            // source's owned capture state is copied at
+            // the alias point (from its current state,
+            // including FnMut updates before the alias),
+            // so the two bindings diverge — Rust `Copy`
+            // semantics, matching SV/formal. Rust's
+            // use-after-move rejection for a non-`Copy`
+            // alias source is rustc's, not re-checked here.
+            if let Some(name) = pat_ident {
+                if let Some(src) = closure_alias_source(&init.expr) {
+                    if let Some(entry) = state.lookup_let_closure(&src) {
+                        let entry = if entry.closure.capture.is_some() {
+                            snapshot_let_closure(builder, shared, state, &entry)?
+                        } else {
+                            entry
+                        };
+                        state.bind_let_closure(name, entry);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let (pat, mut ann_ty) = match &local.pat {
         syn::Pat::Type(pt) => {
             let ty = resolve_state_ty(&pt.ty, shared, state)?;
@@ -5885,23 +6047,6 @@ fn lower_let(
         }
     }
     if let syn::Pat::Ident(pi) = pat {
-        if let syn::Expr::Closure(closure) = &*init.expr {
-            // Let-bound closure: inlined at call sites
-            // (captures resolve in the call-site scope,
-            // which is the definition scope for the
-            // straight-line uses this supports).
-            state
-                .let_closures
-                .last_mut()
-                .unwrap()
-                .insert(pi.ident.to_string(), closure.clone());
-            let addr = alloc_local(builder, state, &Ty::Unit, shared.model)?;
-            state.bind(
-                pi.ident.to_string(),
-                Local { ty: Ty::Unit, addr },
-            );
-            return Ok(());
-        }
         if let syn::Expr::MethodCall(mc) = &*init.expr {
             if mc.method == "drain" && mc.args.is_empty() {
                 let di = lower_drain_iter_expr(builder, module, shared, state, &mc.receiver)?;
@@ -6257,6 +6402,17 @@ fn lower_place(
             if name == "self" {
                 return Ok((state.self_ptr, self_ty(shared, state)));
             }
+            if state.lookup_let_closure(&name).is_some() {
+                return Err(if state.checked_code {
+                    format!(
+                        "closure: local closure `{name}` used as a value in checked code; a let-bound closure may only be called directly (`{name}(..)`) or aliased by a let binding (`let g = {name};`), not passed by name as an adapter argument, stored, returned, assigned, or passed as a value; spell a closure literal at the adapter site"
+                    )
+                } else {
+                    format!(
+                        "closure: local closure `{name}` used as a value; a let-bound closure may only be called directly, aliased by a let binding, or passed as an adapter argument, not stored, returned, assigned, or passed as a value"
+                    )
+                });
+            }
             let Some(l) = state.lookup(&name) else {
                 // Place of a const (`&CACHE_LINE_ZERO`,
                 // `&L2ReqPerCycle` in a range-contains):
@@ -6294,6 +6450,22 @@ fn lower_place(
             Ok((l.addr, l.ty))
         }
         syn::Expr::Field(f) => {
+            // Move-closure snapshot of a direct
+            // `self.<field>` place.
+            if let syn::Expr::Path(p) = &*f.base {
+                if p.qself.is_none() && p.path.is_ident("self") {
+                    if let syn::Member::Named(n) = &f.member {
+                        if let Some((ty, addr)) = state
+                            .self_field_overrides
+                            .last()
+                            .and_then(|m| m.get(&n.to_string()))
+                            .cloned()
+                        {
+                            return Ok((addr, ty));
+                        }
+                    }
+                }
+            }
             let (base_addr, mut base_ty) =
                 lower_base_place(builder, module, shared, state, &f.base)?;
             if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
@@ -6942,8 +7114,15 @@ fn lower_expr(
         syn::Expr::Block(b) => lower_block(builder, module, shared, state, &b.block, expected),
         syn::Expr::Try(t) => {
             let val = lower_expr(builder, module, shared, state, &t.expr, None)?;
+            // Inside an inlined closure, `?` returns from
+            // the closure, not the enclosing function.
+            let closure_ret = state.closure_returns.last().cloned();
+            let effective_ret_ty = closure_ret
+                .as_ref()
+                .map(|c| c.ret_ty.clone())
+                .unwrap_or_else(|| state.ret_ty.clone());
             if val.ty.is_option() {
-                if !state.ret_ty.is_option() {
+                if !effective_ret_ty.is_option() {
                     return Err("`?` on Option in non-Option-returning function".to_string());
                 }
                 let elem = val.ty.option_elem().cloned().unwrap();
@@ -6954,13 +7133,21 @@ fn lower_expr(
                 builder.ins().brif(is_some, some_block, &[], none_block, &[]);
                 state.terminated = true;
                 switch_block(builder, state, none_block);
-                let ret_ty = state.ret_ty.clone();
+                let ret_ty = effective_ret_ty.clone();
                 let none_addr = alloc_local(builder, state, &ret_ty, shared.model)?;
                 tagged_make(builder, shared, state, &ret_ty, 0, None, none_addr)?;
                 let none_val = Val { ty: ret_ty, kind: ValKind::Addr(none_addr) };
-                store_value_state(builder, module, shared, state, &none_val, state.out_ptr)?;
-                let zero = builder.ins().iconst(types::I32, 0);
-                builder.ins().return_(&[zero]);
+                if let Some(cr) = &closure_ret {
+                    if let Some((oty, slot)) = &cr.out {
+                        let v = coerce_val_state(builder, module, shared, state, &none_val, oty)?;
+                        store_value_state(builder, module, shared, state, &v, *slot)?;
+                    }
+                    builder.ins().jump(cr.merge, &[]);
+                } else {
+                    store_value_state(builder, module, shared, state, &none_val, state.out_ptr)?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    builder.ins().return_(&[zero]);
+                }
                 state.terminated = true;
                 switch_block(builder, state, some_block);
                 let tmp = alloc_local(builder, state, &elem, shared.model)?;
@@ -6979,7 +7166,7 @@ fn lower_expr(
                 builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
                 state.terminated = true;
                 switch_block(builder, state, err_block);
-                let ret_ty = state.ret_ty.clone();
+                let ret_ty = effective_ret_ty.clone();
                 let Ty::Result(_, ret_err) = &ret_ty else {
                     return Err("`?` on Result in function not returning Result".to_string());
                 };
@@ -6999,9 +7186,17 @@ fn lower_expr(
                     )?;
                 }
                 let err_val = Val { ty: ret_ty, kind: ValKind::Addr(err_addr) };
-                store_value_state(builder, module, shared, state, &err_val, state.out_ptr)?;
-                let zero = builder.ins().iconst(types::I32, 0);
-                builder.ins().return_(&[zero]);
+                if let Some(cr) = &closure_ret {
+                    if let Some((oty, slot)) = &cr.out {
+                        let v = coerce_val_state(builder, module, shared, state, &err_val, oty)?;
+                        store_value_state(builder, module, shared, state, &v, *slot)?;
+                    }
+                    builder.ins().jump(cr.merge, &[]);
+                } else {
+                    store_value_state(builder, module, shared, state, &err_val, state.out_ptr)?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    builder.ins().return_(&[zero]);
+                }
                 state.terminated = true;
                 switch_block(builder, state, ok_block);
                 if matches!(ok, Ty::Unit) {
@@ -7025,13 +7220,22 @@ fn lower_expr(
             }
         }
         syn::Expr::Return(r) => {
-            if let Some((merge_block, out_slot)) = state.closure_returns.last().cloned() {
-                if let (Some(e), Some((ty, slot))) = (&r.expr, &out_slot) {
-                    let v = lower_expr(builder, module, shared, state, e, Some(ty))?;
-                    let v = coerce_val_state(builder, module, shared, state, &v, ty)?;
-                    store_value_state(builder, module, shared, state, &v, *slot)?;
+            if let Some(cr) = state.closure_returns.last().cloned() {
+                if let Some(e) = &r.expr {
+                    match &cr.out {
+                        Some((ty, slot)) => {
+                            let v = lower_expr(builder, module, shared, state, e, Some(ty))?;
+                            let v = coerce_val_state(builder, module, shared, state, &v, ty)?;
+                            store_value_state(builder, module, shared, state, &v, *slot)?;
+                        }
+                        None => {
+                            // Discarded result: still lower
+                            // for side effects.
+                            let _ = lower_expr(builder, module, shared, state, e, None)?;
+                        }
+                    }
                 }
-                builder.ins().jump(merge_block, &[]);
+                builder.ins().jump(cr.merge, &[]);
                 state.terminated = true;
                 return Ok(Val {
                     ty: Ty::Unit,
@@ -7045,7 +7249,12 @@ fn lower_expr(
                     if !state.ret_ty.is_unit() {
                         state.dest_hint = Some((state.ret_ty.clone(), state.out_ptr));
                     }
-                    let v = lower_expr(builder, module, shared, state, e, Some(&state.ret_ty.clone()));
+                    let exp = if state.ret_ty.is_unit() {
+                        None
+                    } else {
+                        Some(state.ret_ty.clone())
+                    };
+                    let v = lower_expr(builder, module, shared, state, e, exp.as_ref());
                     state.dest_hint = None;
                     Some(v?)
                 }
@@ -7066,6 +7275,11 @@ fn lower_expr(
                 kind: ValKind::Unit,
             })
         }
+        syn::Expr::Closure(_) => Err(if state.checked_code {
+            "closure: closure literal used as a value in checked code; a closure may only be let-bound (and then called directly by name or aliased by a let binding), passed as a literal adapter argument, or called immediately, not stored, returned, or passed as a value".to_string()
+        } else {
+            "unsupported expression: closure literal as a value".to_string()
+        }),
         _ => Err(format!(
             "unsupported expression: {}",
             quote::quote!(#expr)
@@ -7480,6 +7694,28 @@ fn lower_path(
     p: &syn::ExprPath,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
+    if p.qself.is_none() && p.path.segments.len() == 1 {
+        let name = p.path.segments[0].ident.to_string();
+        if state.lookup_let_closure(&name).is_some() {
+            return Err(if state.checked_code {
+                format!(
+                    "closure: local closure `{name}` used as a value in checked code; a let-bound closure may only be called directly (`{name}(..)`) or aliased by a let binding (`let g = {name};`), not passed by name as an adapter argument, stored, returned, or passed as a value; spell a closure literal at the adapter site"
+                )
+            } else {
+                format!(
+                    "closure: local closure `{name}` used as a value; a let-bound closure may only be called directly, aliased by a let binding, or passed as an adapter argument, not stored, returned, or passed as a value"
+                )
+            });
+        }
+    }
+    if p.path.segments.len() >= 2
+        && p.path.segments.last().map(|seg| seg.ident == "default").unwrap_or(false)
+    {
+        let tname = p.path.segments[p.path.segments.len() - 2].ident.to_string();
+        return Err(format!(
+            "default: `{tname}::default` used as a value; spell the call `{tname}::default()` or pass it as an adapter argument"
+        ));
+    }
     if p.path.segments.len() == 2 && p.path.segments[0].ident == "Bits" {
         let vname = p.path.segments[1].ident.to_string();
         if vname == "ZERO" || vname == "ONES" {
@@ -7559,13 +7795,28 @@ fn lower_path(
             return lower_const_value(builder, module, shared, state, &c);
         }
         if name == "None" {
-            // No expected type (e.g. `let mut x = None; x = Some(..)`):
-            // default to Option<usize>; assignment lowering validates
-            // that later stores have a layout-compatible elem type,
-            // otherwise the function falls back honestly.
-            let ty = expected
-                .cloned()
-                .unwrap_or_else(|| Ty::Option(Box::new(Ty::Int(IntTy::usize()))));
+            // `None::<T>` names its element type; otherwise no
+            // expected type (e.g. `let mut x = None; x =
+            // Some(..)`) defaults to Option<usize>; assignment
+            // lowering validates that later stores have a
+            // layout-compatible elem type, otherwise the
+            // function falls back honestly.
+            let turbo_elem = match &p.path.segments[0].arguments {
+                syn::PathArguments::AngleBracketed(ab) => ab.args.iter().find_map(|a| {
+                    if let syn::GenericArgument::Type(t) = a {
+                        resolve_state_ty(t, shared, state).ok()
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            };
+            let ty = match turbo_elem {
+                Some(elem) => Ty::Option(Box::new(elem)),
+                None => expected
+                    .cloned()
+                    .unwrap_or_else(|| Ty::Option(Box::new(Ty::Int(IntTy::usize())))),
+            };
             if !ty.is_option() {
                 return Err("None used with non-Option expected type".to_string());
             }
@@ -9418,6 +9669,87 @@ fn infer_block_ty(shared: &Shared, state: &State, block: &syn::Block) -> Option<
     }
 }
 
+/// Non-emitting closure-entry construction for type
+/// inference: captures alias their defining slots (types are
+/// identical to the snapshot form), so no instructions are
+/// needed to learn the closure result type.
+fn closure_entry_for_infer(state: &State, expr: &syn::Expr) -> Option<LetClosure> {
+    match expr {
+        syn::Expr::Paren(p) => closure_entry_for_infer(state, &p.expr),
+        syn::Expr::Group(g) => closure_entry_for_infer(state, &g.expr),
+        syn::Expr::Reference(r) => closure_entry_for_infer(state, &r.expr),
+        syn::Expr::Closure(closure) => {
+            let mut input_names = FastSet::default();
+            for input in &closure.inputs {
+                collect_pat_names(input, &mut input_names);
+            }
+            let mut collector = FreeVarCollector {
+                bound: input_names,
+                names: Vec::new(),
+            };
+            syn::visit::Visit::visit_expr(&mut collector, &closure.body);
+            let mut captures = Vec::new();
+            let mut captured_closures = Vec::new();
+            let mut blocked = Vec::new();
+            for name in collector.names {
+                if name == "self" {
+                    continue;
+                }
+                if let Some(entry) = state.lookup_let_closure(&name) {
+                    captured_closures.push((name, entry));
+                } else if let Some(local) = state.lookup(&name) {
+                    captures.push((name, local.clone()));
+                } else {
+                    blocked.push(name);
+                }
+            }
+            let owned = closure.capture.is_some();
+            Some(LetClosure {
+                owned_captures: if owned {
+                    captures.iter().map(|(n, _)| n.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+                owned_closures: if owned {
+                    captured_closures.iter().map(|(n, _)| n.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+                owned_self_fields: false,
+                closure: closure.clone(),
+                captures,
+                captured_closures,
+                blocked,
+                self_fields: state
+                    .self_field_overrides
+                    .last()
+                    .map(|m| m.iter().map(|(k, v)| (k.clone(), v.0.clone(), v.1)).collect())
+                    .unwrap_or_default(),
+            })
+        }
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+            state.lookup_let_closure(&p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Path(p)
+            if p.path.segments.last().map(|s| s.ident == "default").unwrap_or(false) =>
+        {
+            let mut closure: syn::ExprClosure = syn::parse_quote!(|| ());
+            closure.body = Box::new(expr.clone());
+            Some(LetClosure {
+                closure,
+                captures: Vec::new(),
+                captured_closures: Vec::new(),
+                blocked: Vec::new(),
+                self_fields: Vec::new(),
+                owned_captures: Vec::new(),
+                owned_closures: Vec::new(),
+                owned_self_fields: false,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Mutable-state variant of branch inference: additionally
 /// resolves `Option::map`/`and_then` closure results and
 /// nested if/match joins through them. `infer_expr_ty`
@@ -9431,12 +9763,10 @@ fn infer_branch_ty_mut(shared: &Shared, state: &mut State, expr: &syn::Expr) -> 
             if (m.method == "map" || m.method == "and_then") && m.args.len() == 1 =>
         {
             let recv_ty = infer_branch_ty_mut(shared, state, &m.receiver)?;
-            let syn::Expr::Closure(closure) = &m.args[0] else {
-                return None;
-            };
+            let entry = closure_entry_for_infer(state, &m.args[0])?;
             match recv_ty {
                 Ty::Option(elem) => {
-                    let ret = infer_closure_ret_ty(shared, state, closure, &elem)?;
+                    let ret = infer_closure_entry_ret_ty(shared, state, &entry, &[ (*elem).clone() ], None);
                     if m.method == "map" {
                         Some(Ty::Option(Box::new(ret)))
                     } else {
@@ -9447,7 +9777,7 @@ fn infer_branch_ty_mut(shared: &Shared, state: &mut State, expr: &syn::Expr) -> 
                     }
                 }
                 Ty::Result(ok, err) if m.method == "map" => {
-                    let ret = infer_closure_ret_ty(shared, state, closure, &ok)?;
+                    let ret = infer_closure_entry_ret_ty(shared, state, &entry, &[ (*ok).clone() ], None);
                     Some(Ty::Result(Box::new(ret), err))
                 }
                 _ => None,
@@ -9674,6 +10004,19 @@ fn infer_expr_ty(
             }
             if p.path.segments.len() == 1 {
                 let name = p.path.segments[0].ident.to_string();
+                if name == "None" {
+                    if let syn::PathArguments::AngleBracketed(ab) =
+                        &p.path.segments[0].arguments
+                    {
+                        for a in &ab.args {
+                            if let syn::GenericArgument::Type(t) = a {
+                                if let Ok(elem) = resolve_state_ty(t, shared, state) {
+                                    return Some(Ty::Option(Box::new(elem)));
+                                }
+                            }
+                        }
+                    }
+                }
                 if name == "self" {
                     return Some(self_ty(shared, state));
                 }
@@ -9852,7 +10195,9 @@ fn infer_expr_ty(
                     _ => None,
                 },
                 Ty::Option(elem) => match method.as_str() {
-                    "unwrap" | "unwrap_or" => Some((*elem).clone()),
+                    "unwrap" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" => {
+                        Some((*elem).clone())
+                    }
                     "is_some" | "is_none" => Some(Ty::Bool),
                     "copied" | "cloned" => match &*elem {
                         Ty::Ref(inner) | Ty::RefMut(inner) => {
@@ -9873,7 +10218,9 @@ fn infer_expr_ty(
                     _ => None,
                 },
                 Ty::Result(ok, err) => match method.as_str() {
-                    "unwrap" | "unwrap_or" => Some((*ok).clone()),
+                    "unwrap" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" => {
+                        Some((*ok).clone())
+                    }
                     "unwrap_err" => Some((*err).clone()),
                     "ok" => Some(Ty::Option(ok.clone())),
                     "err" => Some(Ty::Option(err.clone())),
@@ -9964,6 +10311,72 @@ fn infer_expr_ty(
             Some(Ty::Tuple(ts))
         }
         syn::Expr::Call(c) => {
+            // Let-bound / immediate closure call and derived
+            // `Type::default()` result types.
+            {
+                let entry = match &*c.func {
+                    syn::Expr::Closure(_) | syn::Expr::Paren(_) | syn::Expr::Group(_) => {
+                        closure_entry_for_infer(state, &c.func)
+                    }
+                    syn::Expr::Path(p)
+                        if p.qself.is_none()
+                            && p.path.segments.len() == 1
+                            && p.path.segments[0].arguments.is_none() =>
+                    {
+                        state.lookup_let_closure(&p.path.segments[0].ident.to_string())
+                    }
+                    _ => None,
+                };
+                if let Some(entry) = entry {
+                    let arg_tys: Vec<Ty> = c
+                        .args
+                        .iter()
+                        .map(|a| {
+                            infer_expr_ty(shared, state, a)
+                                .unwrap_or(Ty::Int(IntTy::new(false, 64)))
+                        })
+                        .collect();
+                    let mut infer_state = state.clone();
+                    let ret = infer_closure_entry_ret_ty(
+                        shared,
+                        &mut infer_state,
+                        &entry,
+                        &arg_tys,
+                        None,
+                    );
+                    if !matches!(ret, Ty::Unknown) {
+                        return Some(ret);
+                    }
+                }
+                if c.args.is_empty() {
+                    if let syn::Expr::Path(p) = &*c.func {
+                        let segs = &p.path.segments;
+                        if segs.last().map(|s| s.ident == "default").unwrap_or(false) {
+                            if let Some(q) = &p.qself {
+                                if let Ok(t) = resolve_state_ty(&q.ty, shared, state) {
+                                    return Some(t);
+                                }
+                            } else if segs.len() >= 2 {
+                                let owner = segs[segs.len() - 2].ident.to_string();
+                                if owner != "Default" {
+                                    let mut path = p.path.clone();
+                                    path.segments.pop();
+                                    let ty = syn::Type::Path(syn::TypePath {
+                                        qself: None,
+                                        path,
+                                    });
+                                    if let Ok(t) = resolve_state_ty(&ty, shared, state) {
+                                        return Some(t);
+                                    }
+                                    if owner == "MethodBound" {
+                                        return Some(Ty::Opaque(owner));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let syn::Expr::Path(p) = &*c.func else { return None };
             let name = p.path.segments.last()?.ident.to_string();
             match name.as_str() {
@@ -12250,6 +12663,511 @@ fn ty_default_is_zero(ty: &Ty) -> bool {
     }
 }
 
+
+fn default_owner_name(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(n) | Ty::StructInst(n, _, _) | Ty::Enum(n) | Ty::EnumInst(n, _, _) => {
+            Some(n.rsplit("::").next().unwrap_or(n).to_string())
+        }
+        Ty::Param(n) => Some(n.clone()),
+        Ty::Opaque(n) => Some(
+            n.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect(),
+        ),
+        Ty::CompHandle(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+fn default_owner_in(set: &std::collections::BTreeSet<String>, ty: &Ty) -> bool {
+    let Some(owner) = default_owner_name(ty) else {
+        return false;
+    };
+    if set.contains(&owner) {
+        return true;
+    }
+    // Specialized/mangled names: `Wrap__s_Inner` owner is
+    // the generic `Wrap` definition.
+    if let Some(base) = owner.split("__").next() {
+        if set.contains(base) {
+            return true;
+        }
+    }
+    false
+}
+
+fn struct_def_for_default<'a>(shared: &'a Shared, ty: &Ty) -> Option<&'a StructDef> {
+    match ty {
+        Ty::Struct(name) => shared
+            .model
+            .structs
+            .get(name)
+            .or_else(|| shared.model.structs.get(name.rsplit("::").next().unwrap_or(name))),
+        Ty::StructInst(name, _, _) => {
+            let key = ty.key();
+            let mangled = key.strip_prefix("s_").unwrap_or(&key);
+            shared
+                .model
+                .structs
+                .get(mangled)
+                .or_else(|| shared.model.structs.get(name))
+                .or_else(|| {
+                    shared
+                        .model
+                        .structs
+                        .get(name.rsplit("::").next().unwrap_or(name))
+                })
+        }
+        _ => None,
+    }
+}
+
+fn enum_def_for_default<'a>(
+    shared: &'a Shared,
+    ty: &Ty,
+) -> Option<&'a crate::model::EnumDef> {
+    match ty {
+        Ty::Enum(name) | Ty::EnumInst(name, _, _) => shared
+            .model
+            .enums
+            .get(name)
+            .or_else(|| shared.model.enums.get(name.rsplit("::").next().unwrap_or(name))),
+        _ => None,
+    }
+}
+
+fn struct_default_field_tys(sd: &StructDef, ty: &Ty) -> Vec<Ty> {
+    if let Ty::StructInst(_, ts, cs) = ty {
+        if !sd.type_params.is_empty() || !sd.const_params.is_empty() {
+            // Only substitute against the generic definition;
+            // a specialized def already carries concrete
+            // field types and empty parameter lists.
+            let mut type_map: FastMap<String, Ty> = FastMap::default();
+            for (p, t) in sd.type_params.iter().zip(ts.iter()) {
+                type_map.insert(p.clone(), t.clone());
+            }
+            let mut const_map: FastMap<String, i128> = FastMap::default();
+            for (p, c) in sd.const_params.iter().zip(cs.iter()) {
+                if let ArrayLen::Const(v) = c {
+                    const_map.insert(p.clone(), *v as i128);
+                }
+            }
+            if !type_map.is_empty() || !const_map.is_empty() {
+                return sd
+                    .fields
+                    .iter()
+                    .map(|f| subst_ty(&f.ty, &type_map, &const_map))
+                    .collect();
+            }
+        }
+    }
+    sd.fields.iter().map(|f| f.ty.clone()).collect()
+}
+
+fn enum_default_variant_fields(
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+) -> Option<(String, Vec<Ty>, Option<i128>)> {
+    let ed = enum_def_for_default(shared, ty)?;
+    let variant = ed.default_variant.clone()?;
+    let raw = ed.variant_fields.get(&variant).cloned().unwrap_or_default();
+    let fields = specialize_enum_fields(shared, state, ed, ty, &variant, &raw);
+    let disc = ed
+        .variants
+        .iter()
+        .position(|v| v == &variant)
+        .and_then(|i| ed.discriminants.get(i).copied())
+        .flatten();
+    Some((variant, fields, disc))
+}
+
+/// Validate that `ty`'s Default is the derived/plain-data
+/// default the frontend lowers. Every refusal is named
+/// (`default: ...`); there is no silent zero-fill for a
+/// hand-written, unknown, or non-plain-data Default.
+fn validate_default_ty(
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    seen: &mut FastSet<String>,
+) -> Result<(), String> {
+    if default_owner_in(&shared.model.handwritten_default_owners, ty) {
+        let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+        return Err(format!(
+            "default: hand-written `impl Default for {owner}` in checked code; only the derived plain-data `Type::default()` lowers in compiled code, so spell the value explicitly or derive Default"
+        ));
+    }
+    if default_owner_in(&shared.model.inherent_default_owners, ty)
+        && !default_owner_in(&shared.model.pure_inherent_default_owners, ty)
+    {
+        let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+        return Err(format!(
+            "default: inherent `{owner}::default()` in checked code is not a marked #[cl_pure] helper and not the derived Default; mark it #[cl_pure] or derive Default"
+        ));
+    }
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Bits(_) => Ok(()),
+        // Empty containers/slots do not need a payload
+        // Default: None / fresh slot / empty batch.
+        Ty::Option(_) | Ty::Pending(_) | Ty::Next(_) | Ty::PendingBatch(_, _) => Ok(()),
+        Ty::ProbeVal(e) => validate_default_ty(shared, state, e, seen),
+        Ty::Array(e, _) => validate_default_ty(shared, state, e, seen),
+        Ty::Tuple(es) => {
+            for e in es {
+                validate_default_ty(shared, state, e, seen)?;
+            }
+            Ok(())
+        }
+        Ty::Struct(_) | Ty::StructInst(_, _, _) => {
+            let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+            let Some(sd) = struct_def_for_default(shared, ty) else {
+                return Err(format!(
+                    "default: unknown type `{owner}` for `{owner}::default()` in checked code; only a derived plain-data Default visible in the model lowers"
+                ));
+            };
+            if sd.is_component || shared.model.components.contains_key(&sd.name) {
+                return Err(format!(
+                    "default: component `{owner}::default()` in checked code is not plain data; construct it with `cl_new`"
+                ));
+            }
+            if !sd.derive_default {
+                return Err(format!(
+                    "default: `{owner}` has no derived Default visible in checked code; derive Default or spell the value explicitly"
+                ));
+            }
+            let key = ty.key();
+            if !seen.insert(key.clone()) {
+                return Ok(());
+            }
+            let field_tys = struct_default_field_tys(sd, ty);
+            let mut res = Ok(());
+            for fty in &field_tys {
+                if let Err(e) = validate_default_ty(shared, state, fty, seen) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            seen.remove(&key);
+            res
+        }
+        Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
+            let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+            let Some(ed) = enum_def_for_default(shared, ty) else {
+                return Err(format!(
+                    "default: unknown type `{owner}` for `{owner}::default()` in checked code; only a derived plain-data Default visible in the model lowers"
+                ));
+            };
+            if !ed.derive_default {
+                return Err(format!(
+                    "default: `{owner}` has no derived Default visible in checked code; derive Default or spell the value explicitly"
+                ));
+            }
+            let Some((variant, fields, _)) = enum_default_variant_fields(shared, state, ty)
+            else {
+                return Err(format!(
+                    "default: derived enum `{owner}` has no `#[default]` variant visible in checked code"
+                ));
+            };
+            let _ = variant;
+            let key = ty.key();
+            if !seen.insert(key.clone()) {
+                return Ok(());
+            }
+            let mut res = Ok(());
+            for fty in &fields {
+                if let Err(e) = validate_default_ty(shared, state, fty, seen) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            seen.remove(&key);
+            res
+        }
+        Ty::Opaque(name) if name == "MethodBound" => Ok(()),
+        Ty::Param(name) => Err(format!(
+            "default: type parameter `{name}::default()` in checked code cannot lower without a concrete derived plain-data type"
+        )),
+        Ty::Poison(_) => Err(
+            "default: `Poison::default()` does not exist; use `Poison::uninit()`".to_string(),
+        ),
+        Ty::Probe(_) | Ty::ProbeState(_) => Err(format!(
+            "default: `{}` is not plain data and has no derived Default in checked code",
+            ty.key()
+        )),
+        Ty::Vec(_)
+        | Ty::VecDeque(_)
+        | Ty::HashMap(_, _)
+        | Ty::Box(_)
+        | Ty::String
+        | Ty::Str
+        | Ty::Slice(_)
+        | Ty::Ref(_)
+        | Ty::RefMut(_)
+        | Ty::Result(_, _)
+        | Ty::Caller(_, _)
+        | Ty::LatencyCaller(_, _)
+        | Ty::CompHandle(_) => Err(format!(
+            "default: `{}` is not plain data; its Default does not lower in checked code",
+            ty.key()
+        )),
+        Ty::Opaque(name) => Err(format!(
+            "default: unknown type `{name}` for `{name}::default()` in checked code; only a derived plain-data Default visible in the model lowers"
+        )),
+        Ty::Unknown => Err(
+            "default: `Default::default()` needs an expected plain-data type in checked code"
+                .to_string(),
+        ),
+    }
+}
+
+fn default_is_zero_pattern(
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+    seen: &mut FastSet<String>,
+) -> bool {
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Bits(_) => true,
+        Ty::Option(_) | Ty::PendingBatch(_, _) => true,
+        Ty::ProbeVal(e) => default_is_zero_pattern(shared, state, e, seen),
+        Ty::Array(e, _) => default_is_zero_pattern(shared, state, e, seen),
+        Ty::Tuple(es) => es.iter().all(|e| default_is_zero_pattern(shared, state, e, seen)),
+        Ty::Struct(_) | Ty::StructInst(_, _, _) => {
+            let Some(sd) = struct_def_for_default(shared, ty) else {
+                return false;
+            };
+            if !sd.derive_default || sd.is_component {
+                return false;
+            }
+            let key = ty.key();
+            if !seen.insert(key.clone()) {
+                return true;
+            }
+            let field_tys = struct_default_field_tys(sd, ty);
+            let out = field_tys
+                .iter()
+                .all(|f| default_is_zero_pattern(shared, state, f, seen));
+            seen.remove(&key);
+            out
+        }
+        Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
+            let Some(ed) = enum_def_for_default(shared, ty) else {
+                return false;
+            };
+            if !ed.derive_default {
+                return false;
+            }
+            let Some((_, fields, disc)) = enum_default_variant_fields(shared, state, ty)
+            else {
+                return false;
+            };
+            disc == Some(0)
+                && fields
+                    .iter()
+                    .all(|f| default_is_zero_pattern(shared, state, f, seen))
+        }
+        Ty::Opaque(name) if name == "MethodBound" => true,
+        _ => false,
+    }
+}
+
+/// Emit the derived/plain-data default of `ty` into the
+/// slot at `addr`. Caller validates first
+/// (`validate_default_ty`); this still refuses by name
+/// rather than zero-filling an unknown shape.
+fn emit_default_into(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    ty: &Ty,
+    addr: Value,
+    seen: &mut FastSet<String>,
+) -> Result<(), String> {
+    if let Ty::Bits(ArrayLen::Const(n)) = ty {
+        shared.bits_widths.insert(*n);
+    }
+    if default_is_zero_pattern(shared, state, ty, &mut FastSet::default()) {
+        let len = size_of_ty(builder, shared, state, ty)?;
+        return emit_zero(builder, state, addr, len);
+    }
+    match ty {
+        Ty::Pending(_) | Ty::Next(_) | Ty::PendingBatch(_, _) => {
+            slot_new_inline(builder, shared, state, ty, addr)
+        }
+        Ty::Option(_) => tagged_make(builder, shared, state, ty, 0, None, addr),
+        Ty::ProbeVal(e) => emit_default_into(builder, module, shared, state, e, addr, seen),
+        Ty::Array(elem, len) => {
+            let size = size_of_ty(builder, shared, state, ty)?;
+            emit_zero(builder, state, addr, size)?;
+            let elem_size = size_of_ty(builder, shared, state, elem)?;
+            match len {
+                ArrayLen::Const(n) if *n <= 64 => {
+                    for i in 0..*n {
+                        let off = builder.ins().imul_imm_s(elem_size, i as i64);
+                        let eaddr = builder.ins().iadd(addr, off);
+                        emit_default_into(builder, module, shared, state, elem, eaddr, seen)?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let len_val = match len {
+                        ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                        ArrayLen::Param(_) => {
+                            let key = format!("ty.{}.len", ty.key());
+                            load_layout(builder, shared, state, &key).map_err(|e| {
+                                format!("default: cannot determine array length for `{}`: {e}", ty.key())
+                            })?
+                        }
+                    };
+                    let idx_addr = alloc_local(
+                        builder,
+                        state,
+                        &Ty::Int(IntTy::usize()),
+                        shared.model,
+                    )?;
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+                    let header = new_block(builder, state);
+                    let body = new_block(builder, state);
+                    let step = new_block(builder, state);
+                    let exit = new_block(builder, state);
+                    builder.ins().jump(header, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, header);
+                    let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len_val);
+                    builder.ins().brif(cond, body, &[], exit, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, body);
+                    let off = builder.ins().imul(idx, elem_size);
+                    let eaddr = builder.ins().iadd(addr, off);
+                    emit_default_into(builder, module, shared, state, elem, eaddr, seen)?;
+                    if !state.terminated {
+                        builder.ins().jump(step, &[]);
+                        state.terminated = true;
+                    }
+                    switch_block(builder, state, step);
+                    let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                    let next = builder.ins().iadd_imm_s(idx, 1);
+                    builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+                    builder.ins().jump(header, &[]);
+                    state.terminated = true;
+                    switch_block(builder, state, exit);
+                    Ok(())
+                }
+            }
+        }
+        Ty::Tuple(elems) => {
+            let size = size_of_ty(builder, shared, state, ty)?;
+            emit_zero(builder, state, addr, size)?;
+            let offsets = tuple_offsets_dynamic(builder, shared, state, elems)?;
+            for (i, ety) in elems.iter().enumerate() {
+                let eaddr = builder.ins().iadd(addr, offsets[i]);
+                emit_default_into(builder, module, shared, state, ety, eaddr, seen)?;
+            }
+            Ok(())
+        }
+        Ty::Struct(_) | Ty::StructInst(_, _, _) => {
+            let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+            let sd = struct_def_for_default(shared, ty).ok_or_else(|| {
+                format!("default: unknown type `{owner}` for `{owner}::default()`")
+            })?;
+            let field_tys = struct_default_field_tys(sd, ty);
+            let sd_name = sd.name.clone();
+            let field_names: Vec<String> =
+                sd.fields.iter().map(|fd| fd.name.clone()).collect();
+            let layout_ty = match ty {
+                Ty::StructInst(_, _, _) => {
+                    let key = ty.key();
+                    let mangled = key.strip_prefix("s_").unwrap_or(&key).to_string();
+                    if shared.model.structs.contains_key(&mangled) {
+                        Ty::Struct(mangled)
+                    } else {
+                        ty.clone()
+                    }
+                }
+                _ => Ty::Struct(sd_name),
+            };
+            let size = size_of_ty(builder, shared, state, ty)?;
+            emit_zero(builder, state, addr, size)?;
+            let key_seen = ty.key();
+            if !seen.insert(key_seen.clone()) {
+                return Err(format!(
+                    "default: recursive derived Default for `{owner}` cannot lower"
+                ));
+            }
+            let mut res = Ok(());
+            for (fd_name, fty) in field_names.iter().zip(field_tys.iter()) {
+                let key = format!("ty.{}.f.{}.off", layout_ty.key(), fd_name);
+                let off = match load_layout(builder, shared, state, &key) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        res = Err(format!(
+                            "default: missing layout for `{owner}.{}`: {e}",
+                            fd_name
+                        ));
+                        break;
+                    }
+                };
+                let faddr = builder.ins().iadd(addr, off);
+                if let Err(e) =
+                    emit_default_into(builder, module, shared, state, fty, faddr, seen)
+                {
+                    res = Err(e);
+                    break;
+                }
+            }
+            seen.remove(&key_seen);
+            res
+        }
+        Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
+            let owner = default_owner_name(ty).unwrap_or_else(|| ty.key());
+            let (variant, fields, _) =
+                enum_default_variant_fields(shared, state, ty).ok_or_else(|| {
+                    format!(
+                        "default: derived enum `{owner}` has no `#[default]` variant visible"
+                    )
+                })?;
+            let mut ptrs = Vec::new();
+            for fty in &fields {
+                let tmp = alloc_local(builder, state, fty, shared.model)?;
+                emit_default_into(builder, module, shared, state, fty, tmp, seen)?;
+                ptrs.push(tmp);
+            }
+            enum_make_inline(builder, shared, state, ty, &variant, &fields, &ptrs, addr)
+                .map_err(|e| format!("default: cannot emit `{owner}::default()`: {e}"))
+        }
+        _ => Err(format!(
+            "default: `{}` has no derived plain-data Default to lower",
+            ty.key()
+        )),
+    }
+}
+
+fn lower_default_value(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    ty: &Ty,
+) -> Result<Val, String> {
+    validate_default_ty(shared, state, ty, &mut FastSet::default())?;
+    let addr = alloc_local(builder, state, ty, shared.model)?;
+    emit_default_into(
+        builder,
+        module,
+        shared,
+        state,
+        ty,
+        addr,
+        &mut FastSet::default(),
+    )?;
+    load_from_addr(builder, ty, addr)
+}
+
 /// Probe constructors: `ProbeState::__cl_new(default)`
 /// (synthesized cl_new), `ProbeVal::new(v)` /
 /// `ProbeVal::from(v)` / `ProbeVal::default()`, in
@@ -12410,6 +13328,155 @@ fn lower_probe_ctor(
     })())
 }
 
+
+/// `Type::default()` / `Default::default()` /
+/// `<Type as Default>::default()` intercept. Returns
+/// None to fall through to the ordinary call paths
+/// (a #[cl_pure] inherent `default()` helper, or, in
+/// unchecked plain/TB code, a hand-written Default plain
+/// method / honest fallback). In checked code every
+/// other form either lowers the derived plain-data
+/// default or refuses by name.
+fn lower_default_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &syn::ExprCall,
+    expected: Option<&Ty>,
+) -> Option<Result<Val, String>> {
+    if !c.args.is_empty() {
+        return None;
+    }
+    let syn::Expr::Path(p) = &*c.func else {
+        return None;
+    };
+    let segs = &p.path.segments;
+    if segs.last().map(|seg| seg.ident != "default").unwrap_or(true) {
+        return None;
+    }
+    let mut trait_form = false;
+    let target: Result<Ty, String> = if let Some(q) = &p.qself {
+        trait_form = q.position > 0
+            && segs
+                .get(q.position - 1)
+                .map(|seg| seg.ident == "Default")
+                .unwrap_or(false);
+        resolve_state_ty(&q.ty, shared, state)
+    } else {
+        if segs.len() < 2 {
+            return None;
+        }
+        let owner_seg = &segs[segs.len() - 2];
+        let owner = owner_seg.ident.to_string();
+        if owner == "Default" {
+            trait_form = true;
+            match expected {
+                Some(exp) if !matches!(exp, Ty::Unknown) => Ok(exp.clone()),
+                _ => Err(
+                    "default: `Default::default()` needs an expected plain-data type in checked code"
+                        .to_string(),
+                ),
+            }
+        } else if owner == "Self" {
+            let name = state
+                .impl_type
+                .clone()
+                .unwrap_or_else(|| state.comp_name.clone());
+            if state.impl_type_args.is_empty() && state.impl_const_args.is_empty() {
+                Ok(Ty::Struct(name))
+            } else {
+                Ok(Ty::StructInst(
+                    name,
+                    state.impl_type_args.iter().map(|(_, t)| t.clone()).collect(),
+                    state
+                        .impl_const_args
+                        .iter()
+                        .map(|(_, _, v)| ArrayLen::Const(*v as usize))
+                        .collect(),
+                ))
+            }
+        } else if owner == "ClOpt" {
+            let elem = match &owner_seg.arguments {
+                syn::PathArguments::AngleBracketed(ab) => ab.args.iter().find_map(|a| {
+                    if let syn::GenericArgument::Type(t) = a {
+                        resolve_state_ty(t, shared, state).ok()
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            }
+            .or_else(|| match expected {
+                Some(Ty::Option(e)) => Some((**e).clone()),
+                _ => None,
+            });
+            match elem {
+                Some(e) => Ok(Ty::Option(Box::new(e))),
+                None => Err(
+                    "default: `ClOpt::default()` needs an element type in checked code"
+                        .to_string(),
+                ),
+            }
+        } else if owner == "MethodBound" {
+            Ok(Ty::Opaque("MethodBound".to_string()))
+        } else if owner == "char" {
+            Err("default: `char::default()` is not supported in checked code".to_string())
+        } else {
+            let mut path = syn::Path {
+                leading_colon: p.path.leading_colon,
+                segments: syn::punctuated::Punctuated::new(),
+            };
+            for seg in segs.iter().take(segs.len() - 1) {
+                path.segments.push(seg.clone());
+            }
+            let ty = syn::Type::Path(syn::TypePath { qself: None, path });
+            match resolve_state_ty(&ty, shared, state) {
+                Ok(t) => Ok(t),
+                Err(_) => {
+                    // No turbofish element (e.g.
+                    // `ProbeVal::default()`): the expected
+                    // type determines the target.
+                    match expected {
+                        Some(exp)
+                            if default_owner_name(exp).as_deref() == Some(owner.as_str()) =>
+                        {
+                            Ok(exp.clone())
+                        }
+                        _ => Err(format!(
+                            "default: unknown type `{owner}` for `{owner}::default()` in checked code; only a derived plain-data Default visible in the model lowers"
+                        )),
+                    }
+                }
+            }
+        }
+    };
+    let ty = match target {
+        Ok(t) => t,
+        Err(e) => {
+            return if state.checked_code {
+                Some(Err(e))
+            } else {
+                None
+            };
+        }
+    };
+    if !trait_form
+        && default_owner_in(&shared.model.pure_inherent_default_owners, &ty)
+    {
+        return None;
+    }
+    if !state.checked_code {
+        // Plain/TB code: hand-written Default plain
+        // methods and unknown foreign types keep their
+        // ordinary resolution / honest fallback.
+        if validate_default_ty(shared, state, &ty, &mut FastSet::default()).is_err() {
+            return None;
+        }
+    }
+    Some(lower_default_value(builder, module, shared, state, &ty))
+}
+
 fn lower_call(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -12418,18 +13485,44 @@ fn lower_call(
     c: &syn::ExprCall,
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
-    // Let-bound closure call: inline the body.
+    // Let-bound closure call: inline the body with its
+    // definition-site captures.
     if let syn::Expr::Path(p) = &*c.func {
-        if p.path.segments.len() == 1 && p.path.segments[0].arguments.is_none() {
+        if p.qself.is_none()
+            && p.path.segments.len() == 1
+            && p.path.segments[0].arguments.is_none()
+        {
             let name = p.path.segments[0].ident.to_string();
-            let closure = state
-                .let_closures
-                .iter()
-                .rev()
-                .find_map(|s| s.get(&name).cloned());
-            if let Some(closure) = closure {
-                return lower_let_closure_call(builder, module, shared, state, &closure, c, expected);
+            if let Some(entry) = state.lookup_let_closure(&name) {
+                return lower_closure_entry_call(builder, module, shared, state, &entry, c, expected);
             }
+            if state.checked_code
+                && state.lookup(&name).is_some()
+                && state.lookup_inner_fn(&name).is_none()
+            {
+                return Err(format!(
+                    "closure: calling local value `{name}` in checked code; only a let-bound closure may be called by name, closure/function values are not plain data"
+                ));
+            }
+        }
+    }
+    // Immediate closure call: `(|x| x + 1)(v)`.
+    {
+        let immediate = match &*c.func {
+            syn::Expr::Closure(cl) => Some(cl),
+            syn::Expr::Paren(par) => match &*par.expr {
+                syn::Expr::Closure(cl) => Some(cl),
+                _ => None,
+            },
+            syn::Expr::Group(g) => match &*g.expr {
+                syn::Expr::Closure(cl) => Some(cl),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(cl) = immediate {
+            let entry = make_let_closure(builder, module, shared, state, cl)?;
+            return lower_closure_entry_call(builder, module, shared, state, &entry, c, expected);
         }
     }
     // Inner `fn` item call: compiled like a capture-free closure
@@ -12496,6 +13589,9 @@ fn lower_call(
             }
             return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
         }
+    }
+    if let Some(v) = lower_default_call(builder, module, shared, state, c, expected) {
+        return v;
     }
     if let Some(v) = lower_probe_ctor(builder, module, shared, state, c, expected) {
         return v;
@@ -14208,6 +15304,22 @@ fn lower_collect_seq(
         }
         _ => unreachable!(),
     };
+    // Adapter closures are created once, before the loop:
+    // FnMut capture state persists across elements.
+    let mut op_entries: Vec<Option<LetClosure>> = Vec::new();
+    for op in &ops {
+        let method = op.method.to_string();
+        if method == "map" || method == "filter_map" {
+            if op.args.len() != 1 {
+                return Err(format!("closure: `{method}` expects one closure argument"));
+            }
+            op_entries.push(Some(closure_arg(
+                builder, module, shared, state, &op.args[0], &method,
+            )?));
+        } else {
+            op_entries.push(None);
+        }
+    }
     let vec_ty = Ty::Vec(Box::new(out_elem.clone()));
     let vec_addr = alloc_local(builder, state, &vec_ty, shared.model)?;
     vec_new_inline(builder, shared, state, &out_elem, vec_addr)?;
@@ -14240,7 +15352,7 @@ fn lower_collect_seq(
     let mut cur_val = Val { ty: elem.clone(), kind: ValKind::Addr(eaddr) };
     let mut cur_ty = elem.clone();
     let mut skip_block: Option<Block> = None;
-    for op in &ops {
+    for (op, op_entry) in ops.iter().zip(op_entries.iter()) {
         match op.method.to_string().as_str() {
             "iter" | "into_iter" | "copied" | "cloned" => {}
             "enumerate" => {
@@ -14257,19 +15369,15 @@ fn lower_collect_seq(
                 cur_ty = tuple_ty;
             }
             "map" => {
-                let syn::Expr::Closure(closure) = &op.args[0] else {
-                    return Err("map expects a closure".to_string());
-                };
+                let entry = op_entry.as_ref().unwrap();
                 // Closure arg may be &(..) pattern; pass value.
-                cur_val = apply_closure(builder, module, shared, state, closure, &[cur_val], Some(&out_elem))?;
+                cur_val = apply_closure_entry(builder, module, shared, state, entry, &[cur_val], Some(&out_elem))?;
                 cur_ty = out_elem.clone();
             }
             "filter_map" => {
-                let syn::Expr::Closure(closure) = &op.args[0] else {
-                    return Err("filter_map expects a closure".to_string());
-                };
+                let entry = op_entry.as_ref().unwrap();
                 let opt_ty = Ty::Option(Box::new(out_elem.clone()));
-                let res = apply_closure(builder, module, shared, state, closure, &[cur_val], Some(&opt_ty))?;
+                let res = apply_closure_entry(builder, module, shared, state, entry, &[cur_val], Some(&opt_ty))?;
                 let res_addr = val_ptr(builder, module, shared, state, &res)?;
                 let is_some = opt_is_some(builder, res_addr);
                 let some_block = new_block(builder, state);
@@ -15532,10 +16640,8 @@ fn lower_method_call(
                 };
                 let key_val = lower_expr(builder, module, shared, state, &entry_call.args[0], Some(&k))?;
                 let key_ptr = val_ptr(builder, module, shared, state, &key_val)?;
-                let syn::Expr::Closure(closure) = &m.args[0] else {
-                    return Err("or_insert_with expects a closure".to_string());
-                };
-                let (fid, ctx_addr) = compile_closure_with_captures(builder, module, shared, state, closure, &[], &v)?;
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "or_insert_with")?;
+                let (fid, ctx_addr) = compile_closure_entry_with_captures(builder, module, shared, state, &entry, &[], &v)?;
                 let local = module.declare_func_in_func(fid, builder.func);
                 let faddr = builder.ins().func_addr(types::I64, local);
                 let out_ty = Ty::RefMut(Box::new((*v).clone()));
@@ -15674,15 +16780,13 @@ fn lower_method_call(
                         ))
                     }
                 };
-                let syn::Expr::Closure(closure) = &m.args[0] else {
-                    return Err(format!("{method} expects a closure"));
-                };
-                let (fid, ctx_addr) = compile_closure_with_captures(
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], &method)?;
+                let (fid, ctx_addr) = compile_closure_entry_with_captures(
                     builder,
                     module,
                     shared,
                     state,
-                    closure,
+                    &entry,
                     &[elem.clone()],
                     &Ty::Bool,
                 )?;
@@ -15819,14 +16923,12 @@ fn lower_method_call(
                     let Some(Ty::Vec(elem)) = expected.cloned() else {
                         return Err("collect needs an expected Vec type".to_string());
                     };
-                    let syn::Expr::Closure(closure) = &map_call.args[0] else {
-                        return Err("collect map expects a closure".to_string());
-                    };
                     let from = range.start.as_ref().ok_or("collect range needs start")?;
                     let to = range.end.as_ref().ok_or("collect range needs end")?;
                     let idx_ty = Ty::Int(IntTy::usize());
                     let start_v = lower_expr(builder, module, shared, state, from, Some(&idx_ty))?;
                     let end_v = lower_expr(builder, module, shared, state, to, Some(&idx_ty))?;
+                    let entry = closure_arg(builder, module, shared, state, &map_call.args[0], "map")?;
                     let vec_ty = Ty::Vec(elem.clone());
                     let vec_addr = alloc_local(builder, state, &vec_ty, shared.model)?;
                     vec_new_inline(builder, shared, state, &elem, vec_addr)?;
@@ -15849,7 +16951,7 @@ fn lower_method_call(
                     switch_block(builder, state, body);
                     state.loops.push(LoopCtx { break_block: exit, continue_block: step });
                     let idx_val = Val { ty: idx_ty.clone(), kind: ValKind::Scalar(idx_v) };
-                    let elem_val = apply_closure(builder, module, shared, state, closure, &[idx_val], Some(&elem))?;
+                    let elem_val = apply_closure_entry(builder, module, shared, state, &entry, &[idx_val], Some(&elem))?;
                     let elem_ptr = val_ptr(builder, module, shared, state, &elem_val)?;
                     vec_push_inline(builder, module, shared, state, &elem, vec_addr, elem_ptr)?;
                     state.loops.pop();
@@ -16084,9 +17186,7 @@ fn lower_method_call(
     if method == "map_err" && m.args.len() == 1 {
         if let Ty::Result(ok, err) = &recv_ty {
             let (ok, err) = ((**ok).clone(), (**err).clone());
-            let syn::Expr::Closure(closure) = &m.args[0] else {
-                return Err("map_err expects a closure".to_string());
-            };
+            let entry = closure_arg(builder, module, shared, state, &m.args[0], "map_err")?;
             let new_err = match expected {
                 Some(Ty::Result(_, e)) => (**e).clone(),
                 _ => Ty::String,
@@ -16119,7 +17219,7 @@ fn lower_method_call(
                 builder, shared, state, &recv_ty, recv_addr, err_tmp, &err, 1,
             )?;
             let err_val = Val { ty: err.clone(), kind: ValKind::Addr(err_tmp) };
-            let mapped = apply_closure(builder, module, shared, state, closure, &[err_val], Some(&new_err))?;
+            let mapped = apply_closure_entry(builder, module, shared, state, &entry, &[err_val], Some(&new_err))?;
             let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
             tagged_make(
                 builder, shared, state, &out_ty, 1, Some((&new_err, mapped_ptr)), out_addr,
@@ -16367,15 +17467,13 @@ fn lower_method_call(
                     if m.args.len() != 1 {
                         return Err("Sim::tick_with expects one closure".to_string());
                     }
-                    let syn::Expr::Closure(closure) = &m.args[0] else {
-                        return Err("Sim::tick_with expects a closure".to_string());
-                    };
-                    let (fid, ctx_addr) = compile_closure_with_captures(
+                    let entry = closure_arg(builder, module, shared, state, &m.args[0], "tick_with")?;
+                    let (fid, ctx_addr) = compile_closure_entry_with_captures(
                         builder,
                         module,
                         shared,
                         state,
-                        closure,
+                        &entry,
                         &[],
                         &Ty::Unit,
                     )?;
@@ -18239,13 +19337,10 @@ fn lower_method_call(
                 if m.args.len() != 1 {
                     return Err("Option::map expects one closure".to_string());
                 }
-                let syn::Expr::Closure(closure) = &m.args[0] else {
-                    return Err("Option::map expects a closure".to_string());
-                };
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "map")?;
                 let out_elem = match expected {
                     Some(Ty::Option(e)) => (**e).clone(),
-                    _ => infer_closure_ret_ty(shared, state, closure, elem)
-                        .ok_or_else(|| "Option::map needs an expected Option type".to_string())?,
+                    _ => infer_closure_entry_ret_ty(shared, state, &entry, &[ (**elem).clone() ], None),
                 };
                 let out_ty = Ty::Option(Box::new(out_elem.clone()));
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
@@ -18278,7 +19373,7 @@ fn lower_method_call(
                     tmp
                 };
                 let elem_val = Val { ty: (**elem).clone(), kind: ValKind::Addr(elem_addr) };
-                let mapped = apply_closure(builder, module, shared, state, closure, &[elem_val], Some(&out_elem))?;
+                let mapped = apply_closure_entry(builder, module, shared, state, &entry, &[elem_val], Some(&out_elem))?;
                 let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
                 tagged_make(
                     builder, shared, state, &out_ty, 1, Some((&out_elem, mapped_ptr)), out_addr,
@@ -18294,13 +19389,11 @@ fn lower_method_call(
                 if m.args.len() != 1 {
                     return Err("Option::and_then expects one closure".to_string());
                 }
-                let syn::Expr::Closure(closure) = &m.args[0] else {
-                    return Err("Option::and_then expects a closure".to_string());
-                };
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "and_then")?;
                 let out_elem = match expected {
                     Some(Ty::Option(e)) => (**e).clone(),
-                    _ => match infer_closure_ret_ty(shared, state, closure, elem) {
-                        Some(Ty::Option(e)) => (*e).clone(),
+                    _ => match infer_closure_entry_ret_ty(shared, state, &entry, &[ (**elem).clone() ], None) {
+                        Ty::Option(e) => (*e).clone(),
                         _ => {
                             return Err(
                                 "Option::and_then needs an expected Option type"
@@ -18335,12 +19428,12 @@ fn lower_method_call(
                     tmp
                 };
                 let elem_val = Val { ty: (**elem).clone(), kind: ValKind::Addr(elem_addr) };
-                let mapped = apply_closure(
+                let mapped = apply_closure_entry(
                     builder,
                     module,
                     shared,
                     state,
-                    closure,
+                    &entry,
                     &[elem_val],
                     Some(&out_ty),
                 )?;
@@ -18446,6 +19539,117 @@ fn lower_method_call(
                 )?;
                 load_from_addr(builder, elem, res_addr)
             }
+            "unwrap_or_else" => {
+                if m.args.len() != 1 {
+                    return Err("Option::unwrap_or_else expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "unwrap_or_else")?;
+                let res_addr = alloc_local(builder, state, elem, shared.model)?;
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, res_addr, elem, 1,
+                )?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                let v = apply_closure_entry(builder, module, shared, state, &entry, &[], Some(elem))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, elem)?;
+                store_value_state(builder, module, shared, state, &v, res_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                load_from_addr(builder, elem, res_addr)
+            }
+            "unwrap_or_default" => {
+                if !m.args.is_empty() {
+                    return Err("Option::unwrap_or_default expects no args".to_string());
+                }
+                // Derived default construction is pure; the
+                // validation refusal applies on either branch.
+                let default = lower_default_value(builder, module, shared, state, elem)?;
+                let default_ptr = val_ptr(builder, module, shared, state, &default)?;
+                let res_addr = alloc_local(builder, state, elem, shared.model)?;
+                opt_unwrap_or_inline(
+                    builder, shared, state, &recv_ty, elem, recv_addr, default_ptr, res_addr,
+                )?;
+                load_from_addr(builder, elem, res_addr)
+            }
+            "or_else" => {
+                if m.args.len() != 1 {
+                    return Err("Option::or_else expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "or_else")?;
+                let res_addr = alloc_local(builder, state, &recv_ty, shared.model)?;
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                let size = size_of_ty(builder, shared, state, &recv_ty)?;
+                emit_copy(builder, state, res_addr, recv_addr, size)?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                let v = apply_closure_entry(builder, module, shared, state, &entry, &[], Some(&recv_ty))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &recv_ty)?;
+                store_value_state(builder, module, shared, state, &v, res_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: recv_ty.clone(), kind: ValKind::Addr(res_addr) })
+            }
+            "map_or_else" => {
+                if m.args.len() != 2 {
+                    return Err("Option::map_or_else expects two closures".to_string());
+                }
+                let default_entry = closure_arg(builder, module, shared, state, &m.args[0], "map_or_else")?;
+                let map_entry = closure_arg(builder, module, shared, state, &m.args[1], "map_or_else")?;
+                let out_ty = expected.cloned().unwrap_or_else(|| {
+                    infer_closure_entry_ret_ty(shared, state, &map_entry, &[ (**elem).clone() ], None)
+                });
+                let res_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_some = opt_is_some(builder, recv_addr);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                let tmp = alloc_local(builder, state, elem, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, elem, 1,
+                )?;
+                let elem_val = Val { ty: (**elem).clone(), kind: ValKind::Addr(tmp) };
+                let v = apply_closure_entry(builder, module, shared, state, &map_entry, &[elem_val], Some(&out_ty))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &out_ty)?;
+                store_value_state(builder, module, shared, state, &v, res_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, none_block);
+                let v = apply_closure_entry(builder, module, shared, state, &default_entry, &[], Some(&out_ty))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &out_ty)?;
+                store_value_state(builder, module, shared, state, &v, res_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                load_from_addr(builder, &out_ty, res_addr)
+            }
             "ok_or" | "ok_or_else" => {
                 // Option<T> -> Result<T, E>: Some -> Ok,
                 // None -> Err(arg) (ok_or evaluates its
@@ -18468,6 +19672,11 @@ fn lower_method_call(
                 let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
                 // Eager argument for ok_or, lowered before
                 // the branch (Rust evaluation order).
+                let lazy_entry = if method == "ok_or_else" {
+                    Some(closure_arg(builder, module, shared, state, &m.args[0], "ok_or_else")?)
+                } else {
+                    None
+                };
                 let eager_err = if method == "ok_or" {
                     let v = lower_expr(
                         builder,
@@ -18512,17 +19721,13 @@ fn lower_method_call(
                 let err_ptr = match eager_err {
                     Some(p) => p,
                     None => {
-                        let syn::Expr::Closure(closure) = &m.args[0] else {
-                            return Err(
-                                "Option::ok_or_else expects a closure".to_string()
-                            );
-                        };
-                        let v = apply_closure(
+                        let entry = lazy_entry.as_ref().unwrap();
+                        let v = apply_closure_entry(
                             builder,
                             module,
                             shared,
                             state,
-                            closure,
+                            entry,
                             &[],
                             Some(&err_ty),
                         )?;
@@ -18664,6 +19869,208 @@ fn lower_method_call(
                 state.terminated = true;
                 switch_block(builder, state, merge_block);
                 load_from_addr(builder, ok, res_addr)
+            }
+            "unwrap_or_else" => {
+                if m.args.len() != 1 {
+                    return Err("Result::unwrap_or_else expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "unwrap_or_else")?;
+                let res_addr = alloc_local(builder, state, ok, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, res_addr, ok, 0,
+                )?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                let err_tmp = alloc_local(builder, state, err, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, err_tmp, err, 1,
+                )?;
+                let err_val = Val { ty: (**err).clone(), kind: ValKind::Addr(err_tmp) };
+                let v = apply_closure_entry(builder, module, shared, state, &entry, &[err_val], Some(ok))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, ok)?;
+                store_value_state(builder, module, shared, state, &v, res_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                load_from_addr(builder, ok, res_addr)
+            }
+            "unwrap_or_default" => {
+                if !m.args.is_empty() {
+                    return Err("Result::unwrap_or_default expects no args".to_string());
+                }
+                let default = lower_default_value(builder, module, shared, state, ok)?;
+                let default_ptr = val_ptr(builder, module, shared, state, &default)?;
+                let res_addr = alloc_local(builder, state, ok, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, res_addr, ok, 0,
+                )?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                let size = size_of_ty(builder, shared, state, ok)?;
+                emit_copy(builder, state, res_addr, default_ptr, size)?;
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, merge_block);
+                load_from_addr(builder, ok, res_addr)
+            }
+            "map" => {
+                if m.args.len() != 1 {
+                    return Err("Result::map expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "map")?;
+                let new_ok = match expected {
+                    Some(Ty::Result(o, _)) => (**o).clone(),
+                    _ => infer_closure_entry_ret_ty(shared, state, &entry, &[ (**ok).clone() ], None),
+                };
+                let out_ty = Ty::Result(Box::new(new_ok.clone()), err.clone());
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                if matches!(&**err, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 1, None, out_addr)?;
+                } else {
+                    let tmp = alloc_local(builder, state, err, shared.model)?;
+                    tagged_payload_copy(
+                        builder, shared, state, &recv_ty, recv_addr, tmp, err, 1,
+                    )?;
+                    tagged_make(
+                        builder, shared, state, &out_ty, 1, Some((err, tmp)), out_addr,
+                    )?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                let tmp = alloc_local(builder, state, ok, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, ok, 0,
+                )?;
+                let ok_val = Val { ty: (**ok).clone(), kind: ValKind::Addr(tmp) };
+                let mapped = apply_closure_entry(builder, module, shared, state, &entry, &[ok_val], Some(&new_ok))?;
+                let mapped_ptr = val_ptr(builder, module, shared, state, &mapped)?;
+                tagged_make(
+                    builder, shared, state, &out_ty, 0, Some((&new_ok, mapped_ptr)), out_addr,
+                )?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
+            "and_then" => {
+                if m.args.len() != 1 {
+                    return Err("Result::and_then expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "and_then")?;
+                let out_ty = match expected {
+                    Some(t @ Ty::Result(_, _)) => t.clone(),
+                    _ => infer_closure_entry_ret_ty(shared, state, &entry, &[ (**ok).clone() ], None),
+                };
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                if matches!(&**err, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 1, None, out_addr)?;
+                } else {
+                    let tmp = alloc_local(builder, state, err, shared.model)?;
+                    tagged_payload_copy(
+                        builder, shared, state, &recv_ty, recv_addr, tmp, err, 1,
+                    )?;
+                    tagged_make(
+                        builder, shared, state, &out_ty, 1, Some((err, tmp)), out_addr,
+                    )?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                let tmp = alloc_local(builder, state, ok, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, tmp, ok, 0,
+                )?;
+                let ok_val = Val { ty: (**ok).clone(), kind: ValKind::Addr(tmp) };
+                let v = apply_closure_entry(builder, module, shared, state, &entry, &[ok_val], Some(&out_ty))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &out_ty)?;
+                store_value_state(builder, module, shared, state, &v, out_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
+            "or_else" => {
+                if m.args.len() != 1 {
+                    return Err("Result::or_else expects one closure".to_string());
+                }
+                let entry = closure_arg(builder, module, shared, state, &m.args[0], "or_else")?;
+                let out_ty = match expected {
+                    Some(t @ Ty::Result(_, _)) => t.clone(),
+                    _ => infer_closure_entry_ret_ty(shared, state, &entry, &[ (**err).clone() ], None),
+                };
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let is_ok = res_is_ok(builder, recv_addr);
+                let ok_block = new_block(builder, state);
+                let err_block = new_block(builder, state);
+                let merge_block = new_block(builder, state);
+                builder.ins().brif(is_ok, ok_block, &[], err_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, ok_block);
+                if matches!(&**ok, Ty::Unit) {
+                    tagged_make(builder, shared, state, &out_ty, 0, None, out_addr)?;
+                } else {
+                    let tmp = alloc_local(builder, state, ok, shared.model)?;
+                    tagged_payload_copy(
+                        builder, shared, state, &recv_ty, recv_addr, tmp, ok, 0,
+                    )?;
+                    tagged_make(
+                        builder, shared, state, &out_ty, 0, Some((ok, tmp)), out_addr,
+                    )?;
+                }
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, err_block);
+                let err_tmp = alloc_local(builder, state, err, shared.model)?;
+                tagged_payload_copy(
+                    builder, shared, state, &recv_ty, recv_addr, err_tmp, err, 1,
+                )?;
+                let err_val = Val { ty: (**err).clone(), kind: ValKind::Addr(err_tmp) };
+                let v = apply_closure_entry(builder, module, shared, state, &entry, &[err_val], Some(&out_ty))?;
+                let v = coerce_val_state(builder, module, shared, state, &v, &out_ty)?;
+                store_value_state(builder, module, shared, state, &v, out_addr)?;
+                if !state.terminated {
+                    builder.ins().jump(merge_block, &[]);
+                    state.terminated = true;
+                }
+                switch_block(builder, state, merge_block);
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
             }
             _ => Err(format!("unsupported Result method `{method}`")),
         },
@@ -20901,6 +22308,502 @@ fn bind_closure_pattern(
     bind_pat_at(builder, module, shared, state, pat, ty, addr)
 }
 
+
+struct SelfUseCollector {
+    fields: Vec<String>,
+    whole: bool,
+}
+
+impl<'ast> Visit<'ast> for SelfUseCollector {
+    fn visit_expr_field(&mut self, f: &'ast syn::ExprField) {
+        if let syn::Expr::Path(p) = &*f.base {
+            if p.qself.is_none() && p.path.is_ident("self") {
+                if let syn::Member::Named(n) = &f.member {
+                    let name = n.to_string();
+                    if !self.fields.contains(&name) {
+                        self.fields.push(name);
+                    }
+                    return;
+                }
+            }
+        }
+        syn::visit::visit_expr_field(self, f);
+    }
+    fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        if p.qself.is_none() && p.path.is_ident("self") {
+            self.whole = true;
+        }
+        syn::visit::visit_expr_path(self, p);
+    }
+}
+
+fn snapshot_addr(
+    builder: &mut FunctionBuilder,
+    shared: &mut Shared,
+    state: &mut State,
+    ty: &Ty,
+    addr: Value,
+) -> Result<Value, String> {
+    let slot = alloc_local(builder, state, ty, shared.model)?;
+    if !matches!(ty, Ty::Unit) {
+        let len = size_of_ty(builder, shared, state, ty)?;
+        emit_copy(builder, state, slot, addr, len)?;
+    }
+    Ok(slot)
+}
+
+/// Copy a closure value at this program point: the owned
+/// capture state (a `move` closure's snapshot slots, its
+/// own `self` field snapshots, and recursively the owned
+/// state of by-value captured closures) is copied into
+/// fresh slots; referenced captures stay shared. This is
+/// Rust's copy of a closure over plain-data captures and
+/// the SV `snapshot_local_closure`: aliasing a `move`
+/// closure, capturing a closure by `move`, and consuming
+/// a `move` closure as an adapter argument all copy
+/// exactly this state, so FnMut counters owned by the
+/// closure diverge from the copy point while a captured
+/// local mutated through a reference stays shared.
+fn snapshot_let_closure(
+    builder: &mut FunctionBuilder,
+    shared: &mut Shared,
+    state: &mut State,
+    entry: &LetClosure,
+) -> Result<LetClosure, String> {
+    let mut out = entry.clone();
+    for (name, local) in &mut out.captures {
+        if entry.owned_captures.contains(name) {
+            local.addr =
+                snapshot_addr(builder, shared, state, &local.ty.clone(), local.addr)?;
+        }
+    }
+    if entry.owned_self_fields {
+        for (_, ty, addr) in &mut out.self_fields {
+            *addr = snapshot_addr(builder, shared, state, &ty.clone(), *addr)?;
+        }
+    }
+    let mut captured = Vec::new();
+    for (name, inner) in &entry.captured_closures {
+        let inner = if entry.owned_closures.contains(name) {
+            snapshot_let_closure(builder, shared, state, inner)?
+        } else {
+            inner.clone()
+        };
+        captured.push((name.clone(), inner));
+    }
+    out.captured_closures = captured;
+    Ok(out)
+}
+
+/// The alias source of a let initializer: a bare local
+/// name through parens/groups (`let g = f;` / `let g =
+/// (f);`), the SV alias source form. The caller checks
+/// the name is a let-bound closure.
+fn closure_alias_source(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Paren(p) => closure_alias_source(&p.expr),
+        syn::Expr::Group(g) => closure_alias_source(&g.expr),
+        _ => None,
+    }
+}
+
+/// Build a closure entry at its definition site. This is
+/// the one place capture identity is decided: later
+/// shadowing, mutation, or adapter consumption cannot
+/// change which slots the body reads.
+fn make_let_closure(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    closure: &syn::ExprClosure,
+) -> Result<LetClosure, String> {
+    if closure.asyncness.is_some() {
+        return Err(if state.checked_code {
+            "closure: async closure in checked code is not supported".to_string()
+        } else {
+            "unsupported async closure".to_string()
+        });
+    }
+    let mut bound = FastSet::default();
+    for pat in &closure.inputs {
+        collect_pat_names(pat, &mut bound);
+    }
+    let mut collector = FreeVarCollector { names: Vec::new(), bound };
+    collector.visit_expr(&closure.body);
+    let is_move = closure.capture.is_some();
+    let mut captures = Vec::new();
+    let mut captured_closures = Vec::new();
+    let mut blocked = Vec::new();
+    for name in collector.names {
+        if name == "self" {
+            continue;
+        }
+        if let Some(inner) = state.lookup_let_closure(&name) {
+            let inner = if is_move {
+                snapshot_let_closure(builder, shared, state, &inner)?
+            } else {
+                inner
+            };
+            captured_closures.push((name, inner));
+        } else if let Some(local) = state.lookup(&name) {
+            let local = if is_move {
+                Local {
+                    ty: local.ty.clone(),
+                    addr: snapshot_addr(builder, shared, state, &local.ty, local.addr)?,
+                }
+            } else {
+                local
+            };
+            captures.push((name, local));
+        } else {
+            blocked.push(name);
+        }
+    }
+    let mut self_use = SelfUseCollector { fields: Vec::new(), whole: false };
+    self_use.visit_expr(&closure.body);
+    let inherited: Vec<(String, Ty, Value)> = state
+        .self_field_overrides
+        .last()
+        .map(|m| m.iter().map(|(n, (t, a))| (n.clone(), t.clone(), *a)).collect())
+        .unwrap_or_default();
+    let self_fields = if is_move && !self_use.fields.is_empty() {
+        if self_use.whole {
+            return Err(if state.checked_code {
+                "closure: move closure mixing direct `self.<field>` captures with whole-`self` use is not supported in checked code; capture the needed fields into locals first".to_string()
+            } else {
+                "unsupported move closure mixing self field and whole self".to_string()
+            });
+        }
+        let mut fields = Vec::new();
+        for fname in &self_use.fields {
+            let ident = syn::Ident::new(fname, proc_macro2::Span::call_site());
+            let place: syn::Expr = syn::parse_quote!(self.#ident);
+            let (addr, ty) = lower_place(builder, module, shared, state, &place)?;
+            let slot = snapshot_addr(builder, shared, state, &ty, addr)?;
+            fields.push((fname.clone(), ty, slot));
+        }
+        fields
+    } else if self_use.whole && !inherited.is_empty() {
+        return Err(if state.checked_code {
+            "closure: whole-`self` use inside a move closure that captured `self` fields is not supported in checked code; capture the needed fields into locals first".to_string()
+        } else {
+            "unsupported whole self inside move closure".to_string()
+        });
+    } else {
+        inherited
+    };
+    Ok(LetClosure {
+        // A `move` closure owns its capture snapshots and
+        // its by-value captured closures; a non-`move`
+        // closure references the defining slots. Its own
+        // `self` field snapshots are owned; inherited
+        // fields reference the enclosing move closure's
+        // snapshot slots.
+        owned_captures: if is_move {
+            captures.iter().map(|(n, _)| n.clone()).collect()
+        } else {
+            Vec::new()
+        },
+        owned_closures: if is_move {
+            captured_closures.iter().map(|(n, _)| n.clone()).collect()
+        } else {
+            Vec::new()
+        },
+        owned_self_fields: is_move && !self_use.fields.is_empty(),
+        closure: closure.clone(),
+        captures,
+        captured_closures,
+        blocked,
+        self_fields,
+    })
+}
+
+/// The closure argument of an adapter site: a literal
+/// (captured here), a reference to a literal, or a
+/// `Type::default` path. In checked code a let-bound
+/// closure passed by name — an alias of one included —
+/// refuses by name (the checker is the gate; this is the
+/// same refusal if codegen is reached without it),
+/// matching the macro/SV/formal closure-as-value rule.
+/// Outside checked code a let-bound closure still lowers
+/// here (definition captures; a move closure's owned
+/// state is copied because the adapter consumes a
+/// copy/move of the value).
+fn closure_arg(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    expr: &syn::Expr,
+    method: &str,
+) -> Result<LetClosure, String> {
+    match expr {
+        syn::Expr::Closure(c) => make_let_closure(builder, module, shared, state, c),
+        syn::Expr::Paren(p) => closure_arg(builder, module, shared, state, &p.expr, method),
+        syn::Expr::Group(g) => closure_arg(builder, module, shared, state, &g.expr, method),
+        syn::Expr::Reference(r) => closure_arg(builder, module, shared, state, &r.expr, method),
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+            let name = p.path.segments[0].ident.to_string();
+            match state.lookup_let_closure(&name) {
+                Some(_) if state.checked_code => Err(format!(
+                    "closure: local closure `{name}` used as a value in checked code; a let-bound closure may only be called directly (`{name}(..)`) or aliased by a let binding (`let g = {name};`), not passed by name as an adapter argument (`{method}`), stored, returned, or passed as a value; spell a closure literal at the adapter site"
+                )),
+                Some(entry) if entry.closure.capture.is_some() => {
+                    snapshot_let_closure(builder, shared, state, &entry)
+                }
+                Some(entry) => Ok(entry),
+                None => Err(format!(
+                    "closure: `{method}` expects a closure literal{}, not `{name}`",
+                    if state.checked_code {
+                        ""
+                    } else {
+                        " or let-bound closure"
+                    }
+                )),
+            }
+        }
+        syn::Expr::Path(p)
+            if p.path.segments.len() >= 2
+                && p.path.segments.last().map(|seg| seg.ident == "default").unwrap_or(false) =>
+        {
+            let closure = syn::ExprClosure {
+                attrs: Vec::new(),
+                lifetimes: None,
+                constness: None,
+                movability: None,
+                asyncness: None,
+                capture: None,
+                or1_token: Default::default(),
+                inputs: syn::punctuated::Punctuated::new(),
+                or2_token: Default::default(),
+                output: syn::ReturnType::Default,
+                body: Box::new(expr.clone()),
+            };
+            make_let_closure(builder, module, shared, state, &closure)
+        }
+        _ => Err(format!(
+            "closure: `{method}` expects a closure literal{}",
+            if state.checked_code {
+                ""
+            } else {
+                " or let-bound closure"
+            }
+        )),
+    }
+}
+
+fn push_closure_scope(state: &mut State, entry: &LetClosure) {
+    state.push_scope();
+    for name in &entry.blocked {
+        state.blocked_names.last_mut().unwrap().insert(name.clone());
+    }
+    for (name, local) in &entry.captures {
+        state.bind(name.clone(), local.clone());
+    }
+    for (name, inner) in &entry.captured_closures {
+        state.bind_let_closure(name.clone(), inner.clone());
+    }
+    state.self_field_overrides.push(
+        entry
+            .self_fields
+            .iter()
+            .map(|(n, t, a)| (n.clone(), (t.clone(), *a)))
+            .collect(),
+    );
+}
+
+fn pop_closure_scope(state: &mut State) {
+    state.self_field_overrides.pop();
+    state.pop_scope();
+}
+
+struct ReturnExprCollector {
+    exprs: Vec<syn::Expr>,
+}
+
+impl<'ast> Visit<'ast> for ReturnExprCollector {
+    fn visit_expr_closure(&mut self, _c: &'ast syn::ExprClosure) {}
+    fn visit_item_fn(&mut self, _f: &'ast syn::ItemFn) {}
+    fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
+        if let Some(e) = &r.expr {
+            self.exprs.push((**e).clone());
+        }
+    }
+}
+
+fn infer_closure_entry_ret_ty(
+    shared: &Shared,
+    state: &mut State,
+    entry: &LetClosure,
+    arg_tys: &[Ty],
+    expected: Option<&Ty>,
+) -> Ty {
+    if let syn::ReturnType::Type(_, t) = &entry.closure.output {
+        if let Ok(ty) = resolve_state_ty(t, shared, state) {
+            return ty;
+        }
+    }
+    if let Some(exp) = expected {
+        if !exp.is_unit() && !matches!(exp, Ty::Unknown) {
+            return exp.clone();
+        }
+    }
+    push_closure_scope(state, entry);
+    for (pat, ty) in entry.closure.inputs.iter().zip(arg_tys.iter()) {
+        bind_pat_ty_for_infer(state, pat, ty);
+    }
+    let mut inferred = infer_branch_ty_mut(shared, state, &entry.closure.body);
+    let mut returns = ReturnExprCollector { exprs: Vec::new() };
+    returns.visit_expr(&entry.closure.body);
+    for e in &returns.exprs {
+        if let Some(t) = infer_branch_ty_mut(shared, state, e) {
+            inferred = Some(match inferred {
+                None => t,
+                Some(prev) if prev.is_unit() => t,
+                Some(prev) => join_result_ty(&prev, &t).unwrap_or(prev),
+            });
+        }
+    }
+    pop_closure_scope(state);
+    inferred.unwrap_or(Ty::Unit)
+}
+
+/// Inline a closure entry with already-evaluated argument
+/// values. `return` and `?` are scoped to this closure;
+/// loops outside it are not break/continue targets.
+fn apply_closure_entry(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    entry: &LetClosure,
+    args: &[Val],
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if entry.closure.inputs.len() != args.len() {
+        return Err("closure: closure arity mismatch".to_string());
+    }
+    let arg_tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+    let ret_ty = infer_closure_entry_ret_ty(shared, state, entry, &arg_tys, expected);
+    push_closure_scope(state, entry);
+    let mut bind_result: Result<(), String> = Ok(());
+    for (pat, val) in entry.closure.inputs.iter().zip(args.iter()) {
+        let r = (|| -> Result<(), String> {
+            let addr = alloc_local(builder, state, &val.ty, shared.model)?;
+            store_value_state(builder, module, shared, state, val, addr)?;
+            bind_closure_pattern(builder, module, shared, state, pat, &val.ty, addr)
+        })();
+        if let Err(e) = r {
+            bind_result = Err(e);
+            break;
+        }
+    }
+    if let Err(e) = bind_result {
+        pop_closure_scope(state);
+        return Err(e);
+    }
+    let merge_block = new_block(builder, state);
+    let out_slot = if ret_ty.is_unit() {
+        None
+    } else {
+        Some((ret_ty.clone(), alloc_local(builder, state, &ret_ty, shared.model)?))
+    };
+    let saved_loops = std::mem::take(&mut state.loops);
+    let saved_dest = state.dest_hint.take();
+    state.closure_returns.push(ClosureReturn {
+        merge: merge_block,
+        out: out_slot.clone(),
+        ret_ty: ret_ty.clone(),
+    });
+    let body_expected = if ret_ty.is_unit() { None } else { Some(&ret_ty) };
+    let body_result = lower_expr(builder, module, shared, state, &entry.closure.body, body_expected);
+    state.closure_returns.pop();
+    state.loops = saved_loops;
+    state.dest_hint = saved_dest;
+    let body_val = match body_result {
+        Ok(v) => v,
+        Err(e) => {
+            pop_closure_scope(state);
+            return Err(e);
+        }
+    };
+    if !state.terminated {
+        if let Some((ty, slot)) = &out_slot {
+            let v = coerce_val_state(builder, module, shared, state, &body_val, ty)?;
+            store_value_state(builder, module, shared, state, &v, *slot)?;
+        }
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, merge_block);
+    pop_closure_scope(state);
+    match out_slot {
+        None => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
+        Some((ty, slot)) => load_from_addr(builder, &ty, slot),
+    }
+}
+
+fn apply_closure(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    closure: &syn::ExprClosure,
+    args: &[Val],
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let entry = make_let_closure(builder, module, shared, state, closure)?;
+    apply_closure_entry(builder, module, shared, state, &entry, args, expected)
+}
+
+/// Direct call of a closure entry: arguments evaluate in
+/// the caller scope first (reference parameters alias the
+/// argument place), then the body inlines with the
+/// definition-site captures.
+fn lower_closure_entry_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    entry: &LetClosure,
+    c: &syn::ExprCall,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if entry.closure.inputs.len() != c.args.len() {
+        return Err("closure: closure arity mismatch".to_string());
+    }
+    let mut args = Vec::new();
+    for (pat, arg) in entry.closure.inputs.iter().zip(c.args.iter()) {
+        let ann_ty = match pat {
+            syn::Pat::Type(pt) => resolve_state_ty(&pt.ty, shared, state).ok(),
+            _ => None,
+        };
+        let val = match &ann_ty {
+            Some(Ty::Ref(_)) | Some(Ty::RefMut(_)) => {
+                let place = match arg {
+                    syn::Expr::Reference(r) => &*r.expr,
+                    e => e,
+                };
+                let (addr, _) = lower_place(builder, module, shared, state, place)?;
+                Val { ty: ann_ty.clone().unwrap(), kind: ValKind::Addr(addr) }
+            }
+            _ => {
+                let v = lower_expr(builder, module, shared, state, arg, ann_ty.as_ref())?;
+                match &ann_ty {
+                    Some(t) => coerce_val_state(builder, module, shared, state, &v, t)?,
+                    None => v,
+                }
+            }
+        };
+        args.push(val);
+    }
+    apply_closure_entry(builder, module, shared, state, entry, &args, expected)
+}
+
 fn compile_closure_fn(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -20911,7 +22814,7 @@ fn compile_closure_fn(
     ret_ty: &Ty,
     captures: &[(String, Ty, usize)],
 ) -> Result<FuncId, String> {
-    compile_closure_fn_predeclared(builder, module, shared, outer, closure, arg_tys, ret_ty, captures, None)
+    compile_closure_fn_predeclared(builder, module, shared, outer, closure, arg_tys, ret_ty, captures, None, None)
 }
 
 /// As `compile_closure_fn`, but with a FuncId declared up front
@@ -20927,6 +22830,7 @@ fn compile_closure_fn_predeclared(
     ret_ty: &Ty,
     captures: &[(String, Ty, usize)],
     predeclared: Option<(FuncId, String)>,
+    closure_entry: Option<&LetClosure>,
 ) -> Result<FuncId, String> {
     let mut params: Vec<Type> = vec![types::I64]; // ctx
     params.extend(vec![types::I64; arg_tys.len()]);
@@ -20998,13 +22902,16 @@ fn compile_closure_fn_predeclared(
         impl_type_args: outer.impl_type_args.clone(),
         drain_iters: vec![FastMap::default()],
         inner_fns: outer.inner_fns.clone(),
-        let_closures: outer.let_closures.clone(),
+        let_closures: vec![FastMap::default()],
+        blocked_names: vec![FastSet::default()],
+        self_field_overrides: Vec::new(),
         closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
         checked_code: outer.checked_code,
     };
+    let mut loaded_slots: Vec<Value> = Vec::new();
     for (name, ty, off) in captures {
         let val = b
             .ins()
@@ -21013,7 +22920,20 @@ fn compile_closure_fn_predeclared(
             cstate.desc = val;
             continue;
         }
-        cstate.bind(name.clone(), Local { ty: ty.clone(), addr: val });
+        if name == "__cl_self_ptr" {
+            cstate.self_ptr = val;
+            continue;
+        }
+        if closure_entry.is_some() {
+            loaded_slots.push(val);
+        } else {
+            cstate.bind(name.clone(), Local { ty: ty.clone(), addr: val });
+        }
+    }
+    if let Some(entry) = closure_entry {
+        let fallback = cstate.desc;
+        let remapped = remap_let_closure(entry, &mut loaded_slots.into_iter(), fallback);
+        push_closure_scope(&mut cstate, &remapped);
     }
     for (i, pat) in closure.inputs.iter().enumerate() {
         bind_closure_pattern(&mut b, module, shared, &mut cstate, pat, &arg_tys[i], arg_ptrs[i])?;
@@ -21044,28 +22964,68 @@ fn compile_closure_fn_predeclared(
     Ok(fid)
 }
 
-fn compile_closure_with_captures(
+fn flatten_let_closure_slots(entry: &LetClosure, out: &mut Vec<(Ty, Value)>) {
+    for (_, local) in &entry.captures {
+        out.push((local.ty.clone(), local.addr));
+    }
+    for (_, ty, addr) in &entry.self_fields {
+        out.push((ty.clone(), *addr));
+    }
+    for (_, inner) in &entry.captured_closures {
+        flatten_let_closure_slots(inner, out);
+    }
+}
+
+fn remap_let_closure(
+    entry: &LetClosure,
+    slots: &mut impl Iterator<Item = Value>,
+    fallback: Value,
+) -> LetClosure {
+    let mut out = entry.clone();
+    for (_, local) in &mut out.captures {
+        local.addr = slots.next().unwrap_or(fallback);
+    }
+    for (_, _, addr) in &mut out.self_fields {
+        *addr = slots.next().unwrap_or(fallback);
+    }
+    let mut captured = Vec::new();
+    for (name, inner) in &entry.captured_closures {
+        captured.push((name.clone(), remap_let_closure(inner, slots, fallback)));
+    }
+    out.captured_closures = captured;
+    out
+}
+
+/// Compile a closure entry as a separate function whose
+/// context carries the addresses of its capture slots
+/// (recursively, for captured let-closures and move
+/// `self` field snapshots), so the body sees exactly the
+/// definition-site places.
+fn compile_closure_entry_with_captures(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
-    closure: &syn::ExprClosure,
+    entry: &LetClosure,
     arg_tys: &[Ty],
     ret_ty: &Ty,
 ) -> Result<(FuncId, Value), String> {
-    let mut bound = FastSet::default();
-    for p in &closure.inputs {
-        collect_pat_names(p, &mut bound);
-    }
-    let mut collector = FreeVarCollector { names: Vec::new(), bound };
-    collector.visit_expr(&closure.body);
+    let mut slots: Vec<(Ty, Value)> = Vec::new();
+    flatten_let_closure_slots(entry, &mut slots);
+    let mut self_use = SelfUseCollector { fields: Vec::new(), whole: false };
+    self_use.visit_expr(&entry.closure.body);
+    let needs_self = (self_use.whole || !self_use.fields.is_empty())
+        && entry.self_fields.is_empty();
     let mut captures: Vec<(String, Ty, Value)> = Vec::new();
-    for name in collector.names {
-        if name == "self" {
-            captures.push((name, Ty::Struct(state.comp_name.clone()), state.self_ptr));
-        } else if let Some(local) = state.lookup(&name) {
-            captures.push((name, local.ty, local.addr));
-        }
+    if needs_self {
+        captures.push((
+            "__cl_self_ptr".to_string(),
+            Ty::Struct(state.comp_name.clone()),
+            state.self_ptr,
+        ));
+    }
+    for (i, (ty, addr)) in slots.into_iter().enumerate() {
+        captures.push((format!("__cl_slot_{i}"), ty, addr));
     }
     let ctx_ty = Ty::Array(
         Box::new(Ty::Int(IntTy::new(false, 64))),
@@ -21085,150 +23045,32 @@ fn compile_closure_with_captures(
     for (i, (n, t, _)) in captures.iter().enumerate() {
         cap_meta.push((n.clone(), t.clone(), (i + 1) * 8));
     }
-    let fid = compile_closure_fn(
+    let fid = compile_closure_fn_predeclared(
         builder,
         module,
         shared,
         state,
-        closure,
+        &entry.closure,
         arg_tys,
         ret_ty,
         &cap_meta,
+        None,
+        Some(entry),
     )?;
     Ok((fid, ctx_addr))
 }
 
-/// Inline a let-bound closure call. Parameters bind by
-/// annotation when present (reference params alias the
-/// argument place, so `&mut` writes land in the caller);
-/// `return` inside the body jumps to the merge block via
-/// the closure_returns stack.
-fn lower_let_closure_call(
+fn compile_closure_with_captures(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
     shared: &mut Shared,
     state: &mut State,
     closure: &syn::ExprClosure,
-    c: &syn::ExprCall,
-    expected: Option<&Ty>,
-) -> Result<Val, String> {
-    if closure.inputs.len() != c.args.len() {
-        return Err("let closure arity mismatch".to_string());
-    }
-    let ret_ty = match &closure.output {
-        syn::ReturnType::Type(_, t) => resolve_state_ty(t, shared, state)?,
-        syn::ReturnType::Default => expected.cloned().unwrap_or(Ty::Unit),
-    };
-    state.push_scope();
-    let mut bind_result: Result<(), String> = Ok(());
-    for (pat, arg) in closure.inputs.iter().zip(c.args.iter()) {
-        let (inner_pat, ann_ty) = match pat {
-            syn::Pat::Type(pt) => (
-                &*pt.pat,
-                resolve_state_ty(&pt.ty, shared, state).ok(),
-            ),
-            p => (p, None),
-        };
-        let r = (|| -> Result<(), String> {
-            match &ann_ty {
-                Some(Ty::Ref(inner)) | Some(Ty::RefMut(inner)) => {
-                    let place = match arg {
-                        syn::Expr::Reference(r) => &*r.expr,
-                        e => e,
-                    };
-                    let (addr, _ty) = lower_place(builder, module, shared, state, place)?;
-                    let _ = inner;
-                    bind_closure_pattern(
-                        builder,
-                        module,
-                        shared,
-                        state,
-                        inner_pat,
-                        ann_ty.as_ref().unwrap(),
-                        addr,
-                    )
-                }
-                _ => {
-                    let v = lower_expr(
-                        builder,
-                        module,
-                        shared,
-                        state,
-                        arg,
-                        ann_ty.as_ref(),
-                    )?;
-                    let ty = ann_ty.clone().unwrap_or_else(|| v.ty.clone());
-                    let v = coerce_val_state(builder, module, shared, state, &v, &ty)?;
-                    let addr = alloc_local(builder, state, &ty, shared.model)?;
-                    store_value_state(builder, module, shared, state, &v, addr)?;
-                    bind_closure_pattern(builder, module, shared, state, inner_pat, &ty, addr)
-                }
-            }
-        })();
-        if let Err(e) = r {
-            bind_result = Err(e);
-            break;
-        }
-    }
-    if let Err(e) = bind_result {
-        state.pop_scope();
-        return Err(e);
-    }
-    let merge_block = new_block(builder, state);
-    let out_slot = if ret_ty.is_unit() {
-        None
-    } else {
-        Some((ret_ty.clone(), alloc_local(builder, state, &ret_ty, shared.model)?))
-    };
-    state
-        .closure_returns
-        .push((merge_block, out_slot.clone()));
-    let body_result = lower_expr(builder, module, shared, state, &closure.body, Some(&ret_ty));
-    state.closure_returns.pop();
-    let body_val = match body_result {
-        Ok(v) => v,
-        Err(e) => {
-            state.pop_scope();
-            return Err(e);
-        }
-    };
-    if !state.terminated {
-        if let Some((ty, slot)) = &out_slot {
-            let v = coerce_val_state(builder, module, shared, state, &body_val, ty)?;
-            store_value_state(builder, module, shared, state, &v, *slot)?;
-        }
-        builder.ins().jump(merge_block, &[]);
-        state.terminated = true;
-    }
-    switch_block(builder, state, merge_block);
-    state.pop_scope();
-    match out_slot {
-        None => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
-        Some((ty, slot)) => load_from_addr(builder, &ty, slot),
-    }
-}
-
-fn apply_closure(
-    builder: &mut FunctionBuilder,
-    module: &mut ObjectModule,
-    shared: &mut Shared,
-    state: &mut State,
-    closure: &syn::ExprClosure,
-    args: &[Val],
-    expected: Option<&Ty>,
-) -> Result<Val, String> {
-    if closure.inputs.len() != args.len() {
-        return Err("closure arity mismatch".to_string());
-    }
-    state.push_scope();
-    for (pat, val) in closure.inputs.iter().zip(args.iter()) {
-        let addr = alloc_local(builder, state, &val.ty, shared.model)?;
-        store_value_state(builder, module, shared, state, val, addr)?;
-        bind_closure_pattern(builder, module, shared, state, pat, &val.ty, addr)?;
-    }
-    let res = lower_expr(builder, module, shared, state, &closure.body, expected);
-    state.pop_scope();
-    res
+    arg_tys: &[Ty],
+    ret_ty: &Ty,
+) -> Result<(FuncId, Value), String> {
+    let entry = make_let_closure(builder, module, shared, state, closure)?;
+    compile_closure_entry_with_captures(builder, module, shared, state, &entry, arg_tys, ret_ty)
 }
 
 fn lower_iter_fold(
@@ -21252,7 +23094,7 @@ fn lower_iter_fold(
         }
         _ => return Err("iterator base must be an address".to_string()),
     };
-    let mut map_closure: Option<&syn::ExprClosure> = None;
+    let mut map_closure: Option<LetClosure> = None;
     let mut drain = false;
     for op in &ops {
         match op.method.to_string().as_str() {
@@ -21262,10 +23104,7 @@ fn lower_iter_fold(
                 if op.args.len() != 1 {
                     return Err("map expects one closure".to_string());
                 }
-                match &op.args[0] {
-                    syn::Expr::Closure(c) => map_closure = Some(c),
-                    _ => return Err("map expects a closure".to_string()),
-                }
+                map_closure = Some(closure_arg(builder, module, shared, state, &op.args[0], "map")?);
             }
             other => return Err(format!("unsupported iterator method `{other}`")),
         }
@@ -21327,7 +23166,7 @@ fn lower_iter_fold_loop(
     base_addr: Value,
     elem_ty: Ty,
     len_val: Value,
-    map_closure: Option<&syn::ExprClosure>,
+    map_closure: Option<LetClosure>,
 ) -> Result<Val, String> {
     if method == "count" {
         return Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(len_val) });
@@ -21336,10 +23175,7 @@ fn lower_iter_fold_loop(
         return Err("fold expects init and closure".to_string());
     }
     let init = lower_expr(builder, module, shared, state, &m.args[0], None)?;
-    let fold_closure = match &m.args[1] {
-        syn::Expr::Closure(c) => c,
-        _ => return Err("fold expects a closure".to_string()),
-    };
+    let fold_closure = closure_arg(builder, module, shared, state, &m.args[1], "fold")?;
     let acc_ty = init.ty.clone();
     let acc_addr = alloc_local(builder, state, &acc_ty, shared.model)?;
     store_value_state(builder, module, shared, state, &init, acc_addr)?;
@@ -21384,8 +23220,8 @@ fn lower_iter_fold_loop(
     } else {
         Val { ty: elem_ty.clone(), kind: ValKind::Addr(eaddr) }
     };
-    let elem_val = if let Some(c) = map_closure {
-        apply_closure(builder, module, shared, state, c, &[elem_val], None)?
+    let elem_val = if let Some(c) = &map_closure {
+        apply_closure_entry(builder, module, shared, state, c, &[elem_val], None)?
     } else {
         elem_val
     };
@@ -21397,12 +23233,12 @@ fn lower_iter_fold_loop(
     } else {
         Val { ty: acc_ty.clone(), kind: ValKind::Addr(acc_addr) }
     };
-    let next_acc = apply_closure(
+    let next_acc = apply_closure_entry(
         builder,
         module,
         shared,
         state,
-        fold_closure,
+        &fold_closure,
         &[acc_val, elem_val],
         Some(&acc_ty),
     )?;
@@ -26447,6 +28283,12 @@ fn is_probe_hard_error(e: &str) -> bool {
         "probe constructor:",
         "ProbeState::",
         "ProbeVal::",
+        // Checked-code closure/default refusals are named
+        // hard errors, never a silent rustc fallback. Plain
+        // and TB entries keep their honest fallback through
+        // the entry-kind gate at the merge sites.
+        "closure:",
+        "default:",
     ]
     .iter()
     .any(|marker| {
@@ -30055,6 +31897,8 @@ fn compile_helper_fn(
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
+        blocked_names: vec![FastSet::default()],
+        self_field_overrides: Vec::new(),
         closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
@@ -33361,6 +35205,8 @@ fn compile_action_named(
         drain_iters: vec![FastMap::default()],
         inner_fns: vec![FastMap::default()],
         let_closures: vec![FastMap::default()],
+        blocked_names: vec![FastSet::default()],
+        self_field_overrides: Vec::new(),
         closure_returns: Vec::new(),
         loops: Vec::new(),
         temp_guards: Vec::new(),
@@ -33678,6 +35524,18 @@ mod probe_ctor_tests {
         ));
         assert!(is_probe_hard_error(
             "11:25: C.step: probe: stateful probe `.get()` read in checked code is banned"
+        ));
+        assert!(is_probe_hard_error(
+            "closure: local closure `f` used as a value in checked code"
+        ));
+        assert!(is_probe_hard_error(
+            "11:25: C.step: closure: local closure `f` used as a value in checked code"
+        ));
+        assert!(is_probe_hard_error(
+            "default: hand-written `impl Default for Sneaky` in checked code"
+        ));
+        assert!(is_probe_hard_error(
+            "11:25: C.step: default: unknown type `Nope` for `Nope::default()`"
         ));
         assert!(!is_probe_hard_error("unsupported method `foo`"));
         assert!(!is_probe_hard_error("hashmap probe: non-scalar key"));

@@ -1404,6 +1404,10 @@ struct StructDef {
     const_defaults: Vec<Option<syn::Expr>>,
     fields: Vec<(String, syn::Type)>,
     tuple_fields: Option<Vec<syn::Type>>,
+    /// `#[derive(Default)]` visible on the definition:
+    /// the only `Type::default()` form the encoder
+    /// expands for a named plain-data struct.
+    derive_default: bool,
 }
 
 #[derive(Clone)]
@@ -1415,6 +1419,17 @@ struct EnumDef {
     variants: Vec<(String, Vec<syn::Type>)>,
     /// Struct-variant field names, parallel to variants.
     variant_fields: Vec<Vec<Option<String>>>,
+    /// `#[derive(Default)]` visible on the definition.
+    derive_default: bool,
+    /// Index of the `#[default]` variant, when exactly
+    /// one unit variant carries the attribute. The
+    /// encoder tag is the variant index, so a default
+    /// variant past the first has a non-zero tag.
+    default_variant: Option<usize>,
+    /// Malformed `#[default]` marking (duplicate, or a
+    /// payload variant), refused by name when a default
+    /// value of this enum is requested.
+    default_err: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1436,6 +1451,10 @@ struct FnDef {
     /// refused by name when the helper is inlined
     /// (collect_world is infallible).
     total_variant_err: Option<String>,
+    /// Inherent/trait impl self type this helper was
+    /// collected from (`None` for a free fn); resolves
+    /// `Self::default()` inside the helper body.
+    impl_type: Option<String>,
 }
 
 /// Parse a `#[total]` attribute: bare, or
@@ -1524,6 +1543,44 @@ struct World {
     raw_enums: Vec<RawEnumDef>,
     raw_interfaces: Vec<RawInterfaceDef>,
     raw_fns: Vec<RawHelperSig>,
+    /// Types with a hand-written `impl Default for X`
+    /// visible in the parsed sources. Their `default()`
+    /// is refused by name: only derived `Default` over
+    /// plain data encodes (a foreign impl is the
+    /// driver's authority, not the encoder's).
+    default_impls: BTreeSet<String>,
+    /// Types with an inherent `fn default` visible:
+    /// `Type::default()` resolves to the inherent
+    /// method in Rust, ahead of any trait impl, and
+    /// inlines as a plain helper.
+    inherent_defaults: BTreeSet<String>,
+}
+
+/// `#[derive(... Default ...)]` on a struct/enum
+/// definition. A `cfg_attr`-gated derive is not
+/// captured: its `Type::default()` refuses as unknown
+/// rather than guessing the cfg outcome.
+fn derives_default(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if attr_name(a) != "derive" {
+            return false;
+        }
+        let syn::Meta::List(list) = &a.meta else {
+            return false;
+        };
+        let Ok(paths) = syn::punctuated::Punctuated::<
+            syn::Path,
+            syn::Token![,],
+        >::parse_terminated
+        .parse2(list.tokens.clone()) else {
+            return false;
+        };
+        paths.iter().any(|path| {
+            path.segments
+                .last()
+                .is_some_and(|seg| seg.ident == "Default")
+        })
+    })
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -1628,6 +1685,7 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                     const_defaults: cd,
                     fields,
                     tuple_fields,
+                    derive_default: derives_default(&s.attrs),
                 });
             }
             syn::Item::Enum(e) => {
@@ -1664,6 +1722,25 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                     })
                     .collect();
                 let (td, cd) = generic_defaults(&e.generics);
+                let mut default_variant: Option<usize> = None;
+                let mut default_err: Option<String> = None;
+                for (vi, v) in e.variants.iter().enumerate() {
+                    if v.attrs.iter().any(|a| attr_name(a) == "default") {
+                        if default_variant.is_some() {
+                            default_err = Some(format!(
+                                "enum {} has more than one #[default] variant; derived Default is malformed (named refusal)",
+                                e.ident
+                            ));
+                        } else if !matches!(v.fields, syn::Fields::Unit) {
+                            default_err = Some(format!(
+                                "enum {} #[default] variant {} carries a payload; derived Default requires a unit default variant (named refusal)",
+                                e.ident, v.ident
+                            ));
+                        } else {
+                            default_variant = Some(vi);
+                        }
+                    }
+                }
                 world.raw_enums.push(RawEnumDef {
                     name: e.ident.to_string(),
                     params: raw_generic_params(&e.generics),
@@ -1704,6 +1781,9 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                     const_defaults: cd,
                     variants,
                     variant_fields,
+                    derive_default: derives_default(&e.attrs),
+                    default_variant,
+                    default_err,
                 });
             }
             syn::Item::Trait(t)
@@ -1782,6 +1862,7 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                     block: (*f.block).clone(),
                     total_variant,
                     total_variant_err,
+                    impl_type: None,
                 });
             }
             syn::Item::Const(c) => {
@@ -1808,6 +1889,24 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                         .map(|seg| seg.ident.to_string()),
                     _ => None,
                 };
+                let trait_name = imp.trait_.as_ref().and_then(|(_, path, _)| {
+                    path.segments
+                        .last()
+                        .map(|seg| seg.ident.to_string())
+                });
+                if trait_name.as_deref() == Some("Default") {
+                    if let Some(st) = &self_ty {
+                        world.default_impls.insert(st.clone());
+                    }
+                } else if trait_name.is_none() {
+                    if let Some(st) = &self_ty {
+                        if imp.items.iter().any(|it| {
+                            matches!(it, syn::ImplItem::Fn(m) if m.sig.ident == "default")
+                        }) {
+                            world.inherent_defaults.insert(st.clone());
+                        }
+                    }
+                }
                 for it in &imp.items {
                     if let syn::ImplItem::Const(c) = it {
                         if let Some(st) = &self_ty {
@@ -1862,6 +1961,7 @@ fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
                             block: m.block.clone(),
                             total_variant,
                             total_variant_err,
+                            impl_type: self_ty.clone(),
                         });
                     }
                 }
@@ -4766,6 +4866,16 @@ impl<'a> Scanner<'a> {
                 }
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
+            syn::Expr::Closure(c) => {
+                // Local closure: its body executes in this
+                // action at its call sites; charge its
+                // touches here, at the definition site in
+                // the defining scope (the summary scan is
+                // an over-approximation, as for branches).
+                // The rdy walk expands at the call site,
+                // where program order is exact.
+                self.scan_expr(&c.body, sum);
+            }
             syn::Expr::Macro(m) => {
                 // ghost!(..)/probe!(..) updates carry no
                 // schedule touches: both are sinks, their RHS
@@ -6178,6 +6288,11 @@ struct RdyWalk<'a> {
     batch_segment: BTreeMap<(String, Elem), usize>,
     batch_segment_max: BTreeMap<(String, Elem), usize>,
     batch_drained: BTreeSet<(String, Elem)>,
+    /// Locally bound closure bodies by name, expanded
+    /// at their call sites so a free/set pair split
+    /// across definition and call orders exactly.
+    closures: BTreeMap<String, syn::Expr>,
+    closure_depth: usize,
 }
 
 impl<'a> RdyWalk<'a> {
@@ -6231,15 +6346,71 @@ impl<'a> RdyWalk<'a> {
     }
 
     fn walk_block(&mut self, block: &syn::Block, dominating: bool) {
+        // Closure bindings are block-scoped.
+        let saved = self.closures.clone();
         for stmt in &block.stmts {
             self.walk_stmt(stmt, dominating);
         }
+        self.closures = saved;
     }
     fn walk_stmt(&mut self, stmt: &syn::Stmt, dominating: bool) {
         match stmt {
             syn::Stmt::Local(l) => {
                 if let Some(init) = &l.init {
-                    self.walk_expr(&init.expr, dominating);
+                    // `let f = |..| body;` records the body
+                    // for call-site expansion; the body
+                    // itself does not execute here.
+                    let body = match &*init.expr {
+                        syn::Expr::Closure(c) => Some((*c.body).clone()),
+                        syn::Expr::Paren(p) => match &*p.expr {
+                            syn::Expr::Closure(c) => {
+                                Some((*c.body).clone())
+                            }
+                            _ => None,
+                        },
+                        syn::Expr::Group(g) => match &*g.expr {
+                            syn::Expr::Closure(c) => {
+                                Some((*c.body).clone())
+                            }
+                            _ => None,
+                        },
+                        // `let g = f;` alias of a locally
+                        // bound closure: the alias expands
+                        // at its call sites exactly as `f`
+                        // does.
+                        syn::Expr::Path(p)
+                            if p.path.segments.len() == 1 =>
+                        {
+                            self.closures
+                                .get(
+                                    &p.path
+                                        .segments
+                                        .last()
+                                        .unwrap()
+                                        .ident
+                                        .to_string(),
+                                )
+                                .cloned()
+                        }
+                        _ => None,
+                    };
+                    if let (Some(body), syn::Pat::Ident(pi)) =
+                        (body, &l.pat)
+                    {
+                        self.closures
+                            .insert(pi.ident.to_string(), body);
+                    } else {
+                        self.walk_expr(&init.expr, dominating);
+                        // A non-closure binding shadows a
+                        // same-named closure for the rest
+                        // of the block (the block walk
+                        // restores the outer binding).
+                        let mut bound = Vec::new();
+                        collect_pat_names(&l.pat, &mut bound);
+                        for name in bound {
+                            self.closures.remove(&name);
+                        }
+                    }
                 }
             }
             syn::Stmt::Expr(e, _) => self.walk_expr(e, dominating),
@@ -6290,6 +6461,50 @@ impl<'a> RdyWalk<'a> {
                 for a in &c.args {
                     self.walk_expr(a, dominating);
                 }
+                // Local closure call / immediate closure:
+                // expand the body at the call point.
+                let closure_body = match &*c.func {
+                    syn::Expr::Closure(cl) => Some((*cl.body).clone()),
+                    syn::Expr::Paren(p) => match &*p.expr {
+                        syn::Expr::Closure(cl) => {
+                            Some((*cl.body).clone())
+                        }
+                        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                            self.closures
+                                .get(
+                                    &p.path
+                                        .segments
+                                        .last()
+                                        .unwrap()
+                                        .ident
+                                        .to_string(),
+                                )
+                                .cloned()
+                        }
+                        _ => None,
+                    },
+                    syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                        self.closures
+                            .get(
+                                &p.path
+                                    .segments
+                                    .last()
+                                    .unwrap()
+                                    .ident
+                                    .to_string(),
+                            )
+                            .cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(body) = closure_body {
+                    if self.closure_depth < 16 {
+                        self.closure_depth += 1;
+                        self.walk_expr(&body, dominating);
+                        self.closure_depth -= 1;
+                    }
+                    return;
+                }
                 let fname = match &*c.func {
                     syn::Expr::Path(p) => p
                         .path
@@ -6318,6 +6533,58 @@ impl<'a> RdyWalk<'a> {
                 }
             }
             syn::Expr::Assign(a) => {
+                // `g = f;` alias / `g = |..| ..;` rebind
+                // of a closure variable: record the body
+                // for call-site expansion; it does not
+                // execute at the assignment.
+                let rebound = match (&*a.left, &*a.right) {
+                    (
+                        syn::Expr::Path(lp),
+                        syn::Expr::Path(rp),
+                    ) if lp.path.segments.len() == 1
+                        && rp.path.segments.len() == 1 =>
+                    {
+                        self.closures
+                            .get(
+                                &rp.path
+                                    .segments
+                                    .last()
+                                    .unwrap()
+                                    .ident
+                                    .to_string(),
+                            )
+                            .cloned()
+                            .map(|body| {
+                                (
+                                    lp.path
+                                        .segments
+                                        .last()
+                                        .unwrap()
+                                        .ident
+                                        .to_string(),
+                                    body,
+                                )
+                            })
+                    }
+                    (syn::Expr::Path(lp), syn::Expr::Closure(c))
+                        if lp.path.segments.len() == 1 =>
+                    {
+                        Some((
+                            lp.path
+                                .segments
+                                .last()
+                                .unwrap()
+                                .ident
+                                .to_string(),
+                            (*c.body).clone(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((name, body)) = rebound {
+                    self.closures.insert(name, body);
+                    return;
+                }
                 self.walk_expr(&a.right, dominating);
                 if let Some((field, elem)) = self.scanner().place(&a.left) {
                     if matches!(
@@ -6342,7 +6609,16 @@ impl<'a> RdyWalk<'a> {
             syn::Expr::Match(m) => {
                 self.walk_expr(&m.expr, dominating);
                 for arm in &m.arms {
+                    // Arm bindings shadow same-named
+                    // closures inside the arm only.
+                    let saved = self.closures.clone();
+                    let mut bound = Vec::new();
+                    collect_pat_names(&arm.pat, &mut bound);
+                    for name in bound {
+                        self.closures.remove(&name);
+                    }
                     self.walk_expr(&arm.body, false);
+                    self.closures = saved;
                 }
             }
             syn::Expr::While(w) => {
@@ -6353,7 +6629,16 @@ impl<'a> RdyWalk<'a> {
                 // A drain in the for header executes once,
                 // dominating the body and what follows.
                 self.walk_expr(&fl.expr, dominating);
+                // The loop binding shadows a same-named
+                // closure inside the body only.
+                let saved = self.closures.clone();
+                let mut bound = Vec::new();
+                collect_pat_names(&fl.pat, &mut bound);
+                for name in bound {
+                    self.closures.remove(&name);
+                }
                 self.walk_block(&fl.body, false);
+                self.closures = saved;
             }
             syn::Expr::Loop(l) => self.walk_block(&l.body, false),
             syn::Expr::Block(b) => self.walk_block(&b.block, dominating),
@@ -6404,6 +6689,13 @@ impl<'a> RdyWalk<'a> {
                     self.walk_expr(&e, dominating);
                 }
             }
+            syn::Expr::Closure(c) => {
+                // Closure in a value/adapter position:
+                // lowering refuses it by name, but walk
+                // the body non-dominating so a set inside
+                // still records its slot check.
+                self.walk_expr(&c.body, false);
+            }
             _ => {}
         }
     }
@@ -6423,6 +6715,8 @@ fn rdy_analysis(comp: &Component, world: &World, m: &Method) -> RdyAnalysis {
         batch_segment: BTreeMap::new(),
         batch_segment_max: BTreeMap::new(),
         batch_drained: BTreeSet::new(),
+        closures: BTreeMap::new(),
+        closure_depth: 0,
     };
     walk.walk_block(&m.block, true);
     let mut out = RdyAnalysis {
@@ -6449,6 +6743,82 @@ fn rdy_analysis(comp: &Component, world: &World, m: &Method) -> RdyAnalysis {
 }
 
 // ---------- lowering ----------
+
+/// A locally bound closure, inline-expanded at each
+/// direct call site in the enclosing encoder
+/// environment: parameters bind to the encoded
+/// argument values, captures resolve against the
+/// enclosing locals/fields at call time (by-reference
+/// capture), and a `move` closure instead swaps in
+/// the environment snapshot taken at its definition
+/// (by-value capture, updated across `FnMut` calls).
+/// `let g = f;` aliases a locally bound closure under
+/// a new binding identity (a `move` alias starts from
+/// the source's current snapshot, then evolves
+/// independently, as a copy/move of the closure value
+/// does). A closure used as a value, stored, or passed
+/// otherwise (outside the existing adapter refusals)
+/// refuses by name. A non-closure binding of the same
+/// name shadows the closure.
+#[derive(Clone)]
+struct ClosureDef {
+    /// Binding identity, stable across block-scope
+    /// snapshot/restore of the closure map; keys the
+    /// `move` snapshot updates.
+    id: u64,
+    name: String,
+    inputs: Vec<syn::Pat>,
+    output: Option<syn::Type>,
+    body: syn::Expr,
+    /// Mangling prefix / substitution / impl self type
+    /// of the defining scope.
+    prefix: String,
+    subst: Subst,
+    self_type: Option<String>,
+    move_snapshot: Option<MoveSnapshot>,
+}
+
+/// Environment snapshot captured by a `move` closure
+/// at its definition point.
+#[derive(Clone)]
+struct MoveSnapshot {
+    env_cur: BTreeMap<String, Expr>,
+    env_cur_spans: BTreeMap<String, SourceSpan>,
+    local_tys: BTreeMap<String, Ty>,
+    concrete: BTreeMap<String, (i128, Expr)>,
+    aliases: BTreeMap<String, String>,
+    params: BTreeSet<String>,
+}
+
+/// One enclosing binding saved when a closure body
+/// first binds (parameter or local) a name, restored
+/// when the call returns: closure-local bindings are
+/// scoped, while assignments to captured locals
+/// (which never pass through a binding) persist.
+#[derive(Clone)]
+struct SavedBinding {
+    local_ty: Option<Ty>,
+    concrete: Option<(i128, Expr)>,
+    alias: Option<String>,
+    in_params: bool,
+    closure: Option<ClosureDef>,
+    env_leaves: Vec<(String, Expr)>,
+}
+
+struct ClosureScope {
+    prefix: String,
+    saved: BTreeMap<String, SavedBinding>,
+}
+
+/// One evaluated closure argument, ready to bind:
+/// a value, or a reference place aliasing the
+/// caller's local/field (the helper `&mut` form).
+struct ClosureBind {
+    pat: syn::Pat,
+    val: Option<Val>,
+    alias: Option<(String, Ty)>,
+    origin: LocalOrigin,
+}
 
 struct Lower<'a> {
     comp: &'a Component,
@@ -6518,6 +6888,31 @@ struct Lower<'a> {
     /// RHS derivation of the assignment currently lowering
     /// (array-element type upgrade origin).
     assign_deriv: Option<(ValueTyDeriv, String, Subst)>,
+    /// Locally bound closures by mangled name.
+    closures: BTreeMap<String, ClosureDef>,
+    /// Updated `move` snapshots by closure id.
+    closure_move_state: BTreeMap<u64, MoveSnapshot>,
+    closure_counter: u64,
+    /// Binding scopes of closure calls currently
+    /// inline-expanding (innermost last).
+    closure_scopes: Vec<ClosureScope>,
+    /// Mangled names of closures currently expanding
+    /// (a recursive call by name refuses by name).
+    closure_call_stack: Vec<String>,
+    /// Impl self type of the helper body currently
+    /// lowering, for `Self::default()`; `None` in
+    /// actions/plain methods, where `Self` is the
+    /// component and not plain data.
+    self_type: Option<String>,
+    /// Return type expected at the direct tail of the
+    /// body currently lowering (helper/plain/callee/
+    /// closure), for `Default::default()` in tail
+    /// position, with the block depth it was pushed
+    /// at: only a block one level deeper (the body
+    /// block, or a tail if/match branch block) carries
+    /// the expectation.
+    tail_expected: Vec<(Ty, usize)>,
+    block_depth: usize,
 }
 
 impl<'a> Lower<'a> {
@@ -6556,7 +6951,10 @@ impl<'a> Lower<'a> {
         let saved_span = self.env.cur_span;
         self.cur_source = source;
         self.env.cur_span = None;
+        self.tail_expected
+            .push((self.ret_ty.clone(), self.block_depth));
         let r = self.block_value(block, cond);
+        self.tail_expected.pop();
         self.cur_source = saved_source;
         self.env.cur_span = saved_span;
         r
@@ -7322,14 +7720,23 @@ impl<'a> Lower<'a> {
         cond: &Expr,
         origin: LocalOrigin,
     ) {
+        // A value binding inside a closure body shadows
+        // the enclosing binding of the same name for
+        // the call's duration only.
+        self.save_closure_binding(name);
         let mangled = self.mangle(name);
-        self.record_local_event(
-            name,
-            mangled.clone(),
-            &val.ty,
-            origin,
-            None,
-        );
+        // A value binding shadows any locally bound
+        // closure of the same name.
+        self.closures.remove(&mangled);
+        if !self.in_closure_scope() {
+            self.record_local_event(
+                name,
+                mangled.clone(),
+                &val.ty,
+                origin,
+                None,
+            );
+        }
         self.local_tys.insert(mangled.clone(), val.ty.clone());
         self.set_concrete(&mangled, &val, cond);
         self.write_leaves(&mangled, &val, cond);
@@ -7869,7 +8276,10 @@ impl<'a> Lower<'a> {
             let saved_prefix = std::mem::take(&mut self.oblig_prefix);
             self.oblig_prefix = "guard-".to_string();
             self.in_guard = true;
-            let gv = self.expr(g, &Expr::Bool(true))?;
+            let saved_self_type = self.self_type.take();
+            let gv = self.expr(g, &Expr::Bool(true));
+            self.self_type = saved_self_type;
+            let gv = gv?;
             self.in_guard = false;
             self.oblig_prefix = saved_prefix;
             legality.push(gv.expr());
@@ -7976,6 +8386,7 @@ impl<'a> Lower<'a> {
         let saved_ret = self.ret_val.take();
         let saved_ret_ty = self.ret_ty.clone();
         let saved_subst = self.subst.clone();
+        let saved_self_type = self.self_type.take();
         if let Some((owner, _)) = callee_name.split_once("__") {
             if let Some(subst) = self.comp.instance_substs.get(owner) {
                 self.subst = subst.clone();
@@ -8069,6 +8480,7 @@ impl<'a> Lower<'a> {
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
         self.subst = saved_subst;
+        self.self_type = saved_self_type;
         if pushed_total {
             self.total_context.pop();
         }
@@ -9021,7 +9433,7 @@ impl<'a> Lower<'a> {
                 // Enum discriminant cast.
                 let v = self.expr(&c.expr, cond)?;
                 let target_res =
-                    resolve_ty(&c.ty, self.cfg, &self.subst, self.world);
+                    self.resolve_ty_here(&c.ty, &self.subst.clone());
                 self.record_body_site(
                     "cast",
                     &c.ty,
@@ -9122,9 +9534,9 @@ impl<'a> Lower<'a> {
             syn::Expr::Range(_) => {
                 err("range value outside for-loop outside formal subset (named refusal)")
             }
-            syn::Expr::Closure(_) => {
-                err("closure outside formal subset (named refusal)")
-            }
+            syn::Expr::Closure(_) => err(
+                "closure used as a value (stored, returned, or passed) outside formal subset; only a direct call of a locally bound closure encodes (named refusal)",
+            ),
             syn::Expr::Try(t) => {
                 // Option `?`: None returns None from the
                 // enclosing function; Some unwraps.
@@ -9214,7 +9626,12 @@ impl<'a> Lower<'a> {
     fn do_return(&mut self, e: Option<&syn::Expr>, cond: &Expr) -> EncResult<()> {
         self.shape("early-return");
         if let Some(e) = e {
-            let v = self.expr(e, cond)?;
+            let ret_ty = self.ret_ty.clone();
+            let v = if ret_ty != Ty::Unit {
+                self.expr_expected(e, Some(&ret_ty), cond)?
+            } else {
+                self.expr(e, cond)?
+            };
             let merged = match self.ret_val.take() {
                 None => {
                     let zero = Val::zero(self.ret_ty.clone());
@@ -9238,6 +9655,1075 @@ impl<'a> Lower<'a> {
             syn::Expr::Paren(p) => self.alias_of(&p.expr),
             _ => None,
         }
+    }
+}
+
+/// Rewrite `Self` in a type to the impl self type,
+/// recursively (`Self`, `Option<Self>`, `[Self; N]`).
+fn rewrite_self_type(
+    ty: &syn::Type,
+    self_type: Option<&str>,
+) -> syn::Type {
+    let Some(name) = self_type else {
+        return ty.clone();
+    };
+    match ty {
+        syn::Type::Path(p)
+            if p.qself.is_none()
+                && p.path.segments.len() == 1
+                && p.path.segments.last().unwrap().ident == "Self" =>
+        {
+            syn::parse_str(name).unwrap_or_else(|_| ty.clone())
+        }
+        syn::Type::Path(p) => {
+            let mut p = p.clone();
+            for seg in p.path.segments.iter_mut() {
+                if let syn::PathArguments::AngleBracketed(ab) =
+                    &mut seg.arguments
+                {
+                    for arg in ab.args.iter_mut() {
+                        if let syn::GenericArgument::Type(t) = arg {
+                            *t = rewrite_self_type(t, self_type);
+                        }
+                    }
+                }
+            }
+            syn::Type::Path(p)
+        }
+        syn::Type::Reference(r) => {
+            let mut r = r.clone();
+            r.elem = Box::new(rewrite_self_type(&r.elem, self_type));
+            syn::Type::Reference(r)
+        }
+        syn::Type::Paren(p) => {
+            let mut p = p.clone();
+            p.elem = Box::new(rewrite_self_type(&p.elem, self_type));
+            syn::Type::Paren(p)
+        }
+        syn::Type::Group(g) => {
+            let mut g = g.clone();
+            g.elem = Box::new(rewrite_self_type(&g.elem, self_type));
+            syn::Type::Group(g)
+        }
+        syn::Type::Tuple(t) => {
+            let mut t = t.clone();
+            for elem in t.elems.iter_mut() {
+                *elem = rewrite_self_type(elem, self_type);
+            }
+            syn::Type::Tuple(t)
+        }
+        syn::Type::Array(a) => {
+            let mut a = a.clone();
+            a.elem = Box::new(rewrite_self_type(&a.elem, self_type));
+            syn::Type::Array(a)
+        }
+        syn::Type::Slice(sl) => {
+            let mut sl = sl.clone();
+            sl.elem = Box::new(rewrite_self_type(&sl.elem, self_type));
+            syn::Type::Slice(sl)
+        }
+        other => other.clone(),
+    }
+}
+
+fn unwrap_paren(e: &syn::Expr) -> &syn::Expr {
+    match e {
+        syn::Expr::Paren(p) => unwrap_paren(&p.expr),
+        syn::Expr::Group(g) => unwrap_paren(&g.expr),
+        other => other,
+    }
+}
+
+fn closure_expr(e: &syn::Expr) -> Option<&syn::ExprClosure> {
+    match unwrap_paren(e) {
+        syn::Expr::Closure(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// All names a pattern binds, for shadowing a
+/// same-named locally bound closure.
+fn collect_pat_names(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            out.push(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_names(sub, out);
+            }
+        }
+        syn::Pat::Reference(pr) => collect_pat_names(&pr.pat, out),
+        syn::Pat::Tuple(tp) => {
+            for e in &tp.elems {
+                collect_pat_names(e, out);
+            }
+        }
+        syn::Pat::Type(pt) => collect_pat_names(&pt.pat, out),
+        syn::Pat::Paren(pp) => collect_pat_names(&pp.pat, out),
+        syn::Pat::TupleStruct(ts) => {
+            for e in &ts.elems {
+                collect_pat_names(e, out);
+            }
+        }
+        syn::Pat::Struct(ps) => {
+            for f in &ps.fields {
+                collect_pat_names(&f.pat, out);
+            }
+        }
+        syn::Pat::Or(po) => {
+            for c in &po.cases {
+                collect_pat_names(c, out);
+            }
+        }
+        syn::Pat::Slice(ps) => {
+            for e in &ps.elems {
+                collect_pat_names(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bound name of a simple pattern (`x`, `mut x`,
+/// `x: T`, `&x`), for closure parameter binding.
+fn pat_ident_name(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Ident(pi) => Some(pi.ident.to_string()),
+        syn::Pat::Type(t) => pat_ident_name(&t.pat),
+        syn::Pat::Reference(r) => pat_ident_name(&r.pat),
+        syn::Pat::Paren(p) => pat_ident_name(&p.pat),
+        _ => None,
+    }
+}
+
+fn pat_ascription(pat: &syn::Pat) -> Option<syn::Type> {
+    match pat {
+        syn::Pat::Type(t) => Some((*t.ty).clone()),
+        syn::Pat::Paren(p) => pat_ascription(&p.pat),
+        _ => None,
+    }
+}
+
+/// `?` in a closure body returns from the closure, so
+/// its `None` value needs the closure's return type:
+/// without a return ascription that type is unknown.
+/// Nested closures have their own return scope.
+fn closure_body_has_try(e: &syn::Expr) -> bool {
+    struct Finder(bool);
+    impl syn::visit::Visit<'_> for Finder {
+        fn visit_expr_try(&mut self, _: &syn::ExprTry) {
+            self.0 = true;
+        }
+        fn visit_expr_closure(&mut self, _: &syn::ExprClosure) {}
+    }
+    let mut f = Finder(false);
+    syn::visit::Visit::visit_expr(&mut f, e);
+    f.0
+}
+
+/// Coerce a lowered value to a declared type the way
+/// a let ascription does: scalar width/sign repair,
+/// `None` expansion, nested width repair.
+fn coerce_to_ty(val: Val, ty: &Ty) -> Val {
+    if let (Some(sort), Some(_)) = (ty.scalar_sort(), val.ty.scalar_sort()) {
+        return Val::scalar(
+            ty.clone(),
+            coerce_signed(val.expr(), val.ty.is_signed(), sort),
+        );
+    }
+    coerce_val_width(&expand_none(&val, ty), ty)
+}
+
+impl<'a> Lower<'a> {
+    /// Resolve a type with `Self` rewritten to the
+    /// given impl self type.
+    fn resolve_ty_as(
+        &self,
+        ty: &syn::Type,
+        subst: &Subst,
+        self_type: Option<&str>,
+    ) -> EncResult<Ty> {
+        let rewritten = rewrite_self_type(ty, self_type);
+        resolve_ty(&rewritten, self.cfg, subst, self.world)
+    }
+
+    fn resolve_ty_here(
+        &self,
+        ty: &syn::Type,
+        subst: &Subst,
+    ) -> EncResult<Ty> {
+        self.resolve_ty_as(ty, subst, self.self_type.as_deref())
+    }
+
+    fn in_closure_scope(&self) -> bool {
+        self.closure_scopes
+            .last()
+            .is_some_and(|sc| sc.prefix == self.prefix)
+    }
+
+    /// Save the enclosing binding of `name` the first
+    /// time a closure body binds it (parameter or
+    /// local), so the call restores it on return.
+    /// Assignments to captured locals do not pass
+    /// through here and persist (FnMut capture).
+    fn save_closure_binding(&mut self, name: &str) {
+        let mangled = self.mangle(name);
+        let Some(scope) = self.closure_scopes.last_mut() else {
+            return;
+        };
+        if scope.prefix != self.prefix || scope.saved.contains_key(&mangled) {
+            return;
+        }
+        let env_leaves: Vec<(String, Expr)> = self
+            .env
+            .cur
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() == mangled
+                    || k.strip_prefix(&mangled)
+                        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let saved = SavedBinding {
+            local_ty: self.local_tys.get(&mangled).cloned(),
+            concrete: self.concrete.get(&mangled).cloned(),
+            alias: self.aliases.get(&mangled).cloned(),
+            in_params: self.params.contains(&mangled),
+            closure: self.closures.get(&mangled).cloned(),
+            env_leaves,
+        };
+        self.closure_scopes
+            .last_mut()
+            .unwrap()
+            .saved
+            .insert(mangled, saved);
+    }
+
+    fn restore_closure_scope(&mut self, scope: ClosureScope) {
+        for (mangled, saved) in scope.saved {
+            match saved.local_ty {
+                Some(ty) => {
+                    self.local_tys.insert(mangled.clone(), ty);
+                }
+                None => {
+                    self.local_tys.remove(&mangled);
+                }
+            }
+            match saved.concrete {
+                Some(v) => {
+                    self.concrete.insert(mangled.clone(), v);
+                }
+                None => {
+                    self.concrete.remove(&mangled);
+                }
+            }
+            match saved.alias {
+                Some(a) => {
+                    self.aliases.insert(mangled.clone(), a);
+                }
+                None => {
+                    self.aliases.remove(&mangled);
+                }
+            }
+            if saved.in_params {
+                self.params.insert(mangled.clone());
+            } else {
+                self.params.remove(&mangled);
+            }
+            match saved.closure {
+                Some(def) => {
+                    self.closures.insert(mangled.clone(), def);
+                }
+                None => {
+                    self.closures.remove(&mangled);
+                }
+            }
+            let stale: Vec<String> = self
+                .env
+                .cur
+                .keys()
+                .filter(|k| {
+                    k.as_str() == mangled
+                        || k.strip_prefix(&mangled).is_some_and(|rest| {
+                            rest.starts_with('.') || rest.starts_with('[')
+                        })
+                })
+                .cloned()
+                .collect();
+            for k in stale {
+                self.env.cur.remove(&k);
+            }
+            for (k, v) in saved.env_leaves {
+                self.env.cur.insert(k, v);
+            }
+        }
+    }
+
+    fn make_closure_def(
+        &mut self,
+        name: &str,
+        cl: &syn::ExprClosure,
+    ) -> ClosureDef {
+        self.closure_counter += 1;
+        let move_snapshot = cl.capture.as_ref().map(|_| MoveSnapshot {
+            env_cur: self.env.cur.clone(),
+            env_cur_spans: self.env.cur_spans.clone(),
+            local_tys: self.local_tys.clone(),
+            concrete: self.concrete.clone(),
+            aliases: self.aliases.clone(),
+            params: self.params.clone(),
+        });
+        ClosureDef {
+            id: self.closure_counter,
+            name: name.to_string(),
+            inputs: cl.inputs.iter().cloned().collect(),
+            output: match &cl.output {
+                syn::ReturnType::Default => None,
+                syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
+            },
+            body: (*cl.body).clone(),
+            prefix: self.prefix.clone(),
+            subst: self.subst.clone(),
+            self_type: self.self_type.clone(),
+            move_snapshot,
+        }
+    }
+
+    fn bind_closure(&mut self, name: &str, cl: &syn::ExprClosure) {
+        self.shape("local-closure");
+        self.save_closure_binding(name);
+        let def = self.make_closure_def(name, cl);
+        let mangled = self.mangle(name);
+        self.closures.insert(mangled, def);
+    }
+
+    /// `let g = f;` / `g = f;`: alias the locally bound
+    /// closure `source` under `name`. The alias is a
+    /// distinct binding identity: a `move` alias starts
+    /// from the source's current snapshot (including
+    /// `FnMut` updates from calls before the alias, not
+    /// a re-snapshot of the enclosing locals) and then
+    /// evolves independently, as a copy/move of the
+    /// closure value does; by-reference captures keep
+    /// resolving in the enclosing environment. Returns
+    /// false when `source` is not a locally bound
+    /// closure.
+    fn bind_closure_alias(&mut self, name: &str, source: &str) -> bool {
+        let Some(mut def) =
+            self.closures.get(&self.mangle(source)).cloned()
+        else {
+            return false;
+        };
+        self.shape("local-closure");
+        self.save_closure_binding(name);
+        if def.move_snapshot.is_some() {
+            if let Some(current) =
+                self.closure_move_state.get(&def.id).cloned()
+            {
+                def.move_snapshot = Some(current);
+            }
+        }
+        self.closure_counter += 1;
+        def.id = self.closure_counter;
+        def.name = name.to_string();
+        let mangled = self.mangle(name);
+        self.closures.insert(mangled, def);
+        true
+    }
+
+    /// Type of a reference place argument, when it can
+    /// be named without evaluating it: a component
+    /// field, a local, or a struct field of either.
+    fn reference_place(
+        &mut self,
+        place: &syn::Expr,
+        cond: &Expr,
+    ) -> EncResult<Option<(String, Ty)>> {
+        if let Some((field, elem, _)) = self.field_place(place, cond)? {
+            let f = self.field(&field)?.clone();
+            let ty = match &f.kind {
+                FieldKind::State { ty, .. } => Some(ty.clone()),
+                FieldKind::Next { ty } => Some(ty.clone()),
+                FieldKind::Pending { payload, .. } => Some(payload.clone()),
+                FieldKind::Batch { payload, .. } => Some(payload.clone()),
+                FieldKind::Plain { ty } => ty.clone(),
+                FieldKind::Ghost { ty } => Some(ty.clone()),
+                FieldKind::Caller { arg, .. } => Some(arg.clone()),
+                FieldKind::Probe { .. } => None,
+            };
+            if let Some(ty) = ty {
+                let ty = match (elem, &ty) {
+                    (Some(_), Ty::Array(inner, _)) => (**inner).clone(),
+                    _ => ty,
+                };
+                return Ok(Some((self.slot_prefix(&field, elem), ty)));
+            }
+            return Ok(None);
+        }
+        if let syn::Expr::Path(p) = unwrap_paren(place) {
+            if p.path.segments.len() == 1 {
+                let id = p.path.segments.last().unwrap().ident.to_string();
+                if let Some(ty) = self.local_tys.get(&self.mangle(&id)).cloned() {
+                    return Ok(Some((self.mangle(&id), ty)));
+                }
+                if let Some(prefix) = self.aliases.get(&self.mangle(&id)).cloned() {
+                    if let Some(ty) = self.local_tys.get(&prefix).cloned() {
+                        return Ok(Some((prefix, ty)));
+                    }
+                }
+            }
+        }
+        if let Some(prefix) = self.place_prefix(place, cond)? {
+            if let Some(ty) = self.local_tys.get(&prefix).cloned() {
+                return Ok(Some((prefix, ty)));
+            }
+            // local.field / self.state.field: derive the
+            // field type from the base value type.
+            if let syn::Expr::Field(f) = unwrap_paren(place) {
+                let member = match &f.member {
+                    syn::Member::Named(id) => id.to_string(),
+                    syn::Member::Unnamed(i) => i.index.to_string(),
+                };
+                let base_ty = match unwrap_paren(&f.base) {
+                    syn::Expr::Path(p)
+                        if p.path.is_ident("self")
+                            && self.read_local("self").is_none() =>
+                    {
+                        None
+                    }
+                    syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                        let id =
+                            p.path.segments.last().unwrap().ident.to_string();
+                        self.local_tys.get(&self.mangle(&id)).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(Ty::Struct(_, fields)) = base_ty {
+                    if let Some((_, ty)) =
+                        fields.iter().find(|(n, _)| n == &member)
+                    {
+                        return Ok(Some((prefix, ty.clone())));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Inline-expand a local closure call in the
+    /// enclosing encoder environment.
+    fn call_closure(
+        &mut self,
+        def: &ClosureDef,
+        arg_exprs: &[syn::Expr],
+        cond: &Expr,
+    ) -> EncResult<Val> {
+        self.shape("local-closure");
+        if self.helper_depth >= 16 {
+            return err(
+                "closure inlining depth exceeded (recursive closure outside formal subset; named refusal)",
+            );
+        }
+        if arg_exprs.len() != def.inputs.len() {
+            return err(format!(
+                "closure `{}` called with {} argument(s) for {} parameter(s) (named refusal)",
+                def.name,
+                arg_exprs.len(),
+                def.inputs.len()
+            ));
+        }
+        if def.output.is_none() && closure_body_has_try(&def.body) {
+            return err(format!(
+                "closure `{}` uses `?` without a return type ascription; the closure return type is unknown (named refusal)",
+                def.name
+            ));
+        }
+        let ret_ty = match &def.output {
+            Some(ty) => Some(self.resolve_ty_as(
+                ty,
+                &def.subst,
+                def.self_type.as_deref(),
+            )?),
+            None => None,
+        };
+        // Evaluate arguments in the caller environment,
+        // in program order; a reference place argument
+        // aliases the caller's local/field, as for a
+        // helper `&mut` parameter.
+        let mut binds: Vec<ClosureBind> = Vec::new();
+        for (pat, arg) in def.inputs.iter().zip(arg_exprs.iter()) {
+            let (subst_types, subst_consts) =
+                Self::subst_snapshot(&self.subst);
+            let origin = LocalOrigin::Param {
+                arg: Some(value_deriv(arg)),
+                param: pat_ascription(pat).as_ref().map(raw_type),
+                coerce: true,
+                deriv_prefix: self.prefix.clone(),
+                subst_types,
+                subst_consts,
+            };
+            let mut alias = None;
+            if pat_ident_name(pat).is_some() {
+                if let syn::Expr::Reference(r) = unwrap_paren(arg) {
+                    if def.move_snapshot.is_some() {
+                        return err(format!(
+                            "reference argument to move closure `{}` outside formal subset (named refusal)",
+                            def.name
+                        ));
+                    }
+                    alias = self.reference_place(&r.expr, cond)?;
+                    if let (Some((_, ty)), Some(pty)) =
+                        (&mut alias, pat_ascription(pat))
+                    {
+                        if let Ok(resolved) = self.resolve_ty_as(
+                            &pty,
+                            &def.subst,
+                            def.self_type.as_deref(),
+                        ) {
+                            *ty = resolved;
+                        }
+                    }
+                }
+            }
+            let val = if alias.is_none() {
+                if is_default_default_call(arg) {
+                    match pat_ascription(pat) {
+                        Some(pty) => Some(self.default_of_type(&pty)?),
+                        None => Some(self.expr(arg, cond)?),
+                    }
+                } else {
+                    Some(self.expr(arg, cond)?)
+                }
+            } else {
+                None
+            };
+            binds.push(ClosureBind {
+                pat: pat.clone(),
+                val,
+                alias,
+                origin,
+            });
+        }
+        // Save the enclosing lowering state; the body
+        // runs under its defining scope with its own
+        // return/break scope.
+        let saved_prefix = self.prefix.clone();
+        let saved_subst = self.subst.clone();
+        let saved_self_type = self.self_type.clone();
+        let saved_returned = self.returned.clone();
+        let saved_ret = self.ret_val.take();
+        let saved_ret_ty = self.ret_ty.clone();
+        let saved_loop_flags = std::mem::take(&mut self.loop_flags);
+        let mangled = format!("{}{}", def.prefix, def.name);
+        // The closure's own name inside its body is the
+        // captured enclosing binding of that name (if
+        // any), never the closure itself: Rust closures
+        // do not recurse by name.
+        let saved_entry = match self.closures.get(&mangled) {
+            Some(entry) if entry.id == def.id => {
+                self.closures.remove(&mangled)
+            }
+            _ => None,
+        };
+        self.prefix = def.prefix.clone();
+        self.subst = def.subst.clone();
+        self.self_type = def.self_type.clone();
+        self.returned = Expr::Bool(false);
+        self.ret_val = None;
+        self.ret_ty = ret_ty.clone().unwrap_or(Ty::Unit);
+        self.closure_call_stack.push(mangled.clone());
+        // A move closure runs against its definition
+        // snapshot; capture mutations land in the
+        // snapshot, updated for the next call, and the
+        // enclosing environment is restored untouched.
+        let snapshot = def.move_snapshot.as_ref().map(|initial| {
+            self.closure_move_state
+                .get(&def.id)
+                .cloned()
+                .unwrap_or_else(|| initial.clone())
+        });
+        let outer = snapshot.as_ref().map(|snap| {
+            let outer = MoveSnapshot {
+                env_cur: std::mem::replace(
+                    &mut self.env.cur,
+                    snap.env_cur.clone(),
+                ),
+                env_cur_spans: std::mem::replace(
+                    &mut self.env.cur_spans,
+                    snap.env_cur_spans.clone(),
+                ),
+                local_tys: std::mem::replace(
+                    &mut self.local_tys,
+                    snap.local_tys.clone(),
+                ),
+                concrete: std::mem::replace(
+                    &mut self.concrete,
+                    snap.concrete.clone(),
+                ),
+                aliases: std::mem::replace(
+                    &mut self.aliases,
+                    snap.aliases.clone(),
+                ),
+                params: std::mem::replace(
+                    &mut self.params,
+                    snap.params.clone(),
+                ),
+            };
+            outer
+        });
+        self.helper_depth += 1;
+        let result = self.call_closure_body(def, binds, cond, ret_ty.as_ref());
+        self.helper_depth -= 1;
+        if let Some(outer) = outer {
+            let updated = MoveSnapshot {
+                env_cur: std::mem::replace(&mut self.env.cur, outer.env_cur),
+                env_cur_spans: std::mem::replace(
+                    &mut self.env.cur_spans,
+                    outer.env_cur_spans,
+                ),
+                local_tys: std::mem::replace(
+                    &mut self.local_tys,
+                    outer.local_tys,
+                ),
+                concrete: std::mem::replace(
+                    &mut self.concrete,
+                    outer.concrete,
+                ),
+                aliases: std::mem::replace(
+                    &mut self.aliases,
+                    outer.aliases,
+                ),
+                params: std::mem::replace(&mut self.params, outer.params),
+            };
+            self.closure_move_state.insert(def.id, updated);
+        }
+        self.closure_call_stack.pop();
+        if let Some(entry) = saved_entry {
+            self.closures.insert(mangled, entry);
+        }
+        self.prefix = saved_prefix;
+        self.subst = saved_subst;
+        self.self_type = saved_self_type;
+        self.returned = saved_returned;
+        self.ret_val = saved_ret;
+        self.ret_ty = saved_ret_ty;
+        self.loop_flags = saved_loop_flags;
+        result
+    }
+
+    fn call_closure_body(
+        &mut self,
+        def: &ClosureDef,
+        binds: Vec<ClosureBind>,
+        cond: &Expr,
+        ret_ty: Option<&Ty>,
+    ) -> EncResult<Val> {
+        self.closure_scopes.push(ClosureScope {
+            prefix: def.prefix.clone(),
+            saved: BTreeMap::new(),
+        });
+        let result = (|| -> EncResult<Val> {
+            for bind in binds {
+                let name = pat_ident_name(&bind.pat);
+                match (bind.alias, bind.val) {
+                    (Some((prefix, ty)), _) => {
+                        let name = name.ok_or(
+                            "closure reference parameter without a name (named refusal)",
+                        )?;
+                        self.save_closure_binding(&name);
+                        let mangled = self.mangle(&name);
+                        self.closures.remove(&mangled);
+                        self.aliases.insert(mangled, prefix.clone());
+                        self.local_tys.insert(prefix, ty);
+                        self.params.insert(self.mangle(&name));
+                    }
+                    (None, Some(val)) => {
+                        let val = match pat_ascription(&bind.pat) {
+                            Some(pty) => {
+                                let resolved = self.resolve_ty_here(
+                                    &pty,
+                                    &self.subst.clone(),
+                                )?;
+                                coerce_to_ty(val, &resolved)
+                            }
+                            None => val,
+                        };
+                        self.bind_pattern(&bind.pat, val, cond, &bind.origin)?;
+                        if let Some(name) = &name {
+                            self.params.insert(self.mangle(name));
+                        }
+                    }
+                    (None, None) => unreachable!("closure bind without value"),
+                }
+            }
+            self.tail_expected.push((
+                ret_ty.cloned().unwrap_or(Ty::Unit),
+                self.block_depth,
+            ));
+            let tail = match ret_ty {
+                Some(ty) => self.expr_expected(&def.body, Some(ty), cond),
+                None => self.expr(&def.body, cond),
+            };
+            self.tail_expected.pop();
+            let tail = tail?;
+            let value = self.finish_value(tail);
+            Ok(match ret_ty {
+                Some(ty) => coerce_to_ty(value, ty),
+                None => value,
+            })
+        })();
+        let scope = self.closure_scopes.pop().unwrap();
+        self.restore_closure_scope(scope);
+        result
+    }
+}
+
+
+/// Last path segment name of a type, through
+/// reference/paren/group wrappers.
+fn syn_type_name(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|seg| seg.ident.to_string()),
+        syn::Type::Reference(r) => syn_type_name(&r.elem),
+        syn::Type::Paren(p) => syn_type_name(&p.elem),
+        syn::Type::Group(g) => syn_type_name(&g.elem),
+        _ => None,
+    }
+}
+
+/// `Default::default()` with no type named: only an
+/// expected type (let ascription, struct-update rest,
+/// assignment/return/argument position) can resolve
+/// it; anywhere else it refuses as unknown.
+fn is_default_default_call(e: &syn::Expr) -> bool {
+    let syn::Expr::Call(c) = unwrap_paren(e) else {
+        return false;
+    };
+    if !c.args.is_empty() {
+        return false;
+    }
+    let syn::Expr::Path(p) = unwrap_paren(&c.func) else {
+        return false;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect();
+    segs.len() >= 2
+        && segs[segs.len() - 2] == "Default"
+        && segs[segs.len() - 1] == "default"
+}
+
+impl<'a> Lower<'a> {
+    /// Derived-`Default` gate for a named plain-data
+    /// type: a hand-written `impl Default` visible in
+    /// the parsed sources refuses by name, as does a
+    /// named type with no derived `Default` visible
+    /// (unknown/foreign impls are the driver's
+    /// authority, not the encoder's).
+    fn check_derived_default(&self, name: &str) -> EncResult<()> {
+        if self.world.default_impls.contains(name) {
+            return err(format!(
+                "hand-written `impl Default for {name}` visible in the parsed source; only derived Default over plain data encodes (named refusal)"
+            ));
+        }
+        if let Some(def) = self.world.structs.get(name) {
+            if !def.derive_default {
+                return err(format!(
+                    "`{name}::default()`: no derived Default visible for {name} in the parsed source (unknown Default impl; named refusal)"
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(def) = self.world.enums.get(name) {
+            if !def.derive_default {
+                return err(format!(
+                    "`{name}::default()`: no derived Default visible for {name} in the parsed source (unknown Default impl; named refusal)"
+                ));
+            }
+            if let Some(e) = &def.default_err {
+                return err(e.clone());
+            }
+            if def.default_variant.is_none() {
+                return err(format!(
+                    "enum {name} derives Default but has no #[default] variant (named refusal)"
+                ));
+            }
+            return Ok(());
+        }
+        err(format!(
+            "`{name}::default()`: unknown type {name} (foreign Default impl is the driver's authority; named refusal)"
+        ))
+    }
+
+    /// The derived-`Default` value of a resolved
+    /// plain-data type: numeric/bool zero, `None`,
+    /// elementwise tuple/array/struct defaults, and
+    /// the enum `#[default]` variant (tag = variant
+    /// index, non-zero when the default variant is not
+    /// first). `syn_ty`, when present, recovers the
+    /// named type a resolved `Ty` drops (tuple
+    /// structs) and the nested field/element types.
+    fn default_val(
+        &self,
+        syn_ty: Option<&syn::Type>,
+        ty: &Ty,
+    ) -> EncResult<Val> {
+        let rewritten = syn_ty
+            .map(|t| rewrite_self_type(t, self.self_type.as_deref()));
+        let syn_ty = rewritten.as_ref();
+        if let Some(name) = syn_ty.and_then(syn_type_name) {
+            if name == "Poison" || name == "Const" {
+                return err(format!(
+                    "`{name}::default()` outside formal subset: {name} is not plain data with a derived Default (named refusal)"
+                ));
+            }
+            if self.world.default_impls.contains(&name)
+                || self.world.structs.contains_key(&name)
+                || self.world.enums.contains_key(&name)
+            {
+                self.check_derived_default(&name)?;
+            }
+        }
+        match ty {
+            Ty::Bool | Ty::Int { .. } | Ty::Unit | Ty::ProbeVal(_) => {
+                Ok(Val::zero(ty.clone()))
+            }
+            // `Option<T>: Default` is unconditional in
+            // Rust: `None`, whatever `T`'s impl is.
+            Ty::Option(_) => Ok(Val::zero(ty.clone())),
+            Ty::Array(inner, n) => {
+                let elem_syn = match syn_ty {
+                    Some(syn::Type::Array(arr)) => Some(&*arr.elem),
+                    _ => None,
+                };
+                let elem = self.default_val(elem_syn, inner)?;
+                let mut leaves = BTreeMap::new();
+                for i in 0..*n {
+                    elem.with_prefix(&format!("[{i}]"), &mut leaves);
+                }
+                Ok(Val { ty: ty.clone(), leaves })
+            }
+            Ty::Tuple(ts) => {
+                if ts.len() > 12 {
+                    return err(format!(
+                        "tuple of {} elements has no derived Default in Rust (named refusal)",
+                        ts.len()
+                    ));
+                }
+                let elem_syns: Vec<Option<syn::Type>> = match syn_ty {
+                    Some(syn::Type::Tuple(t)) => {
+                        t.elems.iter().map(|e| Some(e.clone())).collect()
+                    }
+                    Some(st) => match syn_type_name(st)
+                        .and_then(|name| self.world.structs.get(&name))
+                        .and_then(|def| def.tuple_fields.clone())
+                    {
+                        Some(tfs) => {
+                            tfs.into_iter().map(Some).collect()
+                        }
+                        None => vec![None; ts.len()],
+                    },
+                    None => vec![None; ts.len()],
+                };
+                let mut leaves = BTreeMap::new();
+                for (i, t) in ts.iter().enumerate() {
+                    let elem_syn = elem_syns
+                        .get(i)
+                        .and_then(|o| o.as_ref());
+                    let elem = self.default_val(elem_syn, t)?;
+                    elem.with_prefix(&format!(".{i}"), &mut leaves);
+                }
+                Ok(Val { ty: ty.clone(), leaves })
+            }
+            Ty::Struct(name, fields) => {
+                self.check_derived_default(name)?;
+                let def = self.world.structs.get(name).cloned();
+                let mut leaves = BTreeMap::new();
+                for (fname, fty) in fields {
+                    let field_syn = def.as_ref().and_then(|d| {
+                        d.fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .map(|(_, t)| t.clone())
+                    });
+                    let v = self.default_val(field_syn.as_ref(), fty)?;
+                    v.with_prefix(&format!(".{fname}"), &mut leaves);
+                }
+                Ok(Val { ty: ty.clone(), leaves })
+            }
+            Ty::Enum(name, _) => {
+                self.check_derived_default(name)?;
+                let def = self.world.enums.get(name).ok_or_else(|| {
+                    format!(
+                        "`{name}::default()`: unknown type {name} (named refusal)"
+                    )
+                })?;
+                let variant = def.default_variant.ok_or_else(|| {
+                    format!(
+                        "enum {name} derives Default but has no #[default] variant (named refusal)"
+                    )
+                })?;
+                let mut v = Val::zero(ty.clone());
+                v.leaves.insert(
+                    ".tag".to_string(),
+                    Expr::bv(variant as u128, 8),
+                );
+                Ok(v)
+            }
+        }
+    }
+
+    /// `Type::default()` for a spelled type: resolve
+    /// it, then expand the derived-Default value.
+    fn default_of_type(&mut self, syn_ty: &syn::Type) -> EncResult<Val> {
+        self.shape("default-value");
+        let rewritten =
+            rewrite_self_type(syn_ty, self.self_type.as_deref());
+        let ty_res =
+            resolve_ty(&rewritten, self.cfg, &self.subst, self.world);
+        self.record_body_site(
+            "default-value",
+            syn_ty,
+            &self.subst.clone(),
+            ty_res.as_ref().ok(),
+            None,
+        );
+        let ty = ty_res.map_err(|e| {
+            format!(
+                "`{}::default()`: unknown type (foreign Default impl is the driver's authority; {e}; named refusal)",
+                ty_text(syn_ty)
+            )
+        })?;
+        self.default_val(Some(&rewritten), &ty)
+    }
+
+    /// Lower an expression in an expected-type
+    /// position, where `Default::default()` resolves
+    /// against the expected plain-data type.
+    fn expr_expected(
+        &mut self,
+        e: &syn::Expr,
+        expected: Option<&Ty>,
+        cond: &Expr,
+    ) -> EncResult<Val> {
+        if is_default_default_call(e) {
+            if let Some(ty) = expected {
+                self.shape("default-value");
+                return self.default_val(None, ty);
+            }
+        }
+        self.expr(e, cond)
+    }
+
+    /// `Type::default()` call interception. `None`
+    /// falls through to the existing call forms
+    /// (inherent `fn default`, plain method, helper).
+    fn default_call(
+        &mut self,
+        p: &syn::ExprPath,
+        segs: &[String],
+        arg_exprs: &[syn::Expr],
+        cond: &Expr,
+    ) -> Option<EncResult<Val>> {
+        if segs.last().map(|s| s.as_str()) != Some("default") {
+            return None;
+        }
+        let (syn_ty, type_name) = if let Some(qself) = &p.qself {
+            let rest = &segs[qself.position.min(segs.len())..];
+            if rest != ["default"] {
+                return None;
+            }
+            let ty = (*qself.ty).clone();
+            let name = syn_type_name(&ty).unwrap_or_default();
+            (ty, name)
+        } else if segs.len() >= 2 {
+            let mut path = syn::Path {
+                leading_colon: p.path.leading_colon,
+                segments: syn::punctuated::Punctuated::new(),
+            };
+            for seg in p.path.segments.iter().take(segs.len() - 1) {
+                path.segments.push(seg.clone());
+            }
+            let ty = syn::Type::Path(syn::TypePath {
+                qself: None,
+                path,
+            });
+            (ty, segs[segs.len() - 2].clone())
+        } else {
+            return None;
+        };
+        // `Default::default()` names no type, unless a
+        // plain-data type is actually named `Default`.
+        if type_name == "Default"
+            && !self.world.structs.contains_key("Default")
+            && !self.world.enums.contains_key("Default")
+        {
+            return Some(err(
+                "`Default::default()` without a named or expected type: unknown Default impl (named refusal)",
+            ));
+        }
+        let (syn_ty, type_name) = if type_name == "Self" {
+            match &self.self_type {
+                Some(name) => {
+                    let ty: syn::Type = syn::parse_str(name).unwrap();
+                    (ty, name.clone())
+                }
+                None => {
+                    // A plain component method named
+                    // `default` keeps its existing form.
+                    if self.comp.methods.iter().any(|m| {
+                        m.name == "default"
+                            && m.kind == MethodKind::Plain
+                            && m.usable
+                    }) {
+                        return None;
+                    }
+                    return Some(err(
+                        "`Self::default()`: Self is the component here, not a plain-data type with a derived Default (named refusal)",
+                    ));
+                }
+            }
+        } else {
+            (syn_ty, type_name)
+        };
+        // An inherent `fn default` resolves ahead of
+        // the trait impl in Rust and inlines as a
+        // plain helper, as before.
+        if self.world.inherent_defaults.contains(&type_name) {
+            if let Some(fdef) = self
+                .world
+                .fns
+                .iter()
+                .find(|f| {
+                    f.name == "default"
+                        && f.impl_type.as_deref() == Some(&type_name)
+                })
+                .cloned()
+            {
+                return Some(self.call_helper(
+                    &fdef,
+                    arg_exprs,
+                    None,
+                    None,
+                    cond,
+                    None,
+                ));
+            }
+            return None;
+        }
+        if !arg_exprs.is_empty() {
+            return Some(err(format!(
+                "`{type_name}::default()` takes no arguments (named refusal)"
+            )));
+        }
+        Some(self.default_of_type(&syn_ty))
     }
 }
 
@@ -9313,6 +10799,11 @@ impl<'a> Lower<'a> {
             ));
         }
         if segs.len() == 1 {
+            if self.closures.contains_key(&self.mangle(&last)) {
+                return err(format!(
+                    "closure `{last}` used as a value (stored, returned, or passed) outside formal subset; only a direct call of a locally bound closure encodes (named refusal)"
+                ));
+            }
             // Local variable.
             if let Some(v) = self.read_local(&last) {
                 return Ok(v);
@@ -9384,7 +10875,14 @@ impl<'a> Lower<'a> {
         }
         // Qualified associated const: Type::NAME.
         if segs.len() >= 2 {
-            let key = format!("{}::{}", segs[segs.len() - 2], last);
+            let owner = if segs[segs.len() - 2] == "Self" {
+                self.self_type
+                    .clone()
+                    .unwrap_or_else(|| segs[segs.len() - 2].clone())
+            } else {
+                segs[segs.len() - 2].clone()
+            };
+            let key = format!("{owner}::{last}");
             if let Some(ce) = self.world.consts.get(&key).cloned() {
                 self.shape("associated-const");
                 return self.expr(&ce, cond);
@@ -9392,7 +10890,7 @@ impl<'a> Lower<'a> {
             // Type-parameter associated const (`T::FRESH`):
             // the fresh/zero value of the resolved payload
             // type. Named assumption: payload fresh = zero.
-            let tp_name = segs[segs.len() - 2].clone();
+            let tp_name = owner.clone();
             let tp_ty = self
                 .subst
                 .types
@@ -9421,7 +10919,14 @@ impl<'a> Lower<'a> {
         }
         // Qualified: Enum::Variant unit form.
         if segs.len() >= 2 {
-            let ename = &segs[segs.len() - 2];
+            let ename_owned = if segs[segs.len() - 2] == "Self" {
+                self.self_type
+                    .clone()
+                    .unwrap_or_else(|| segs[segs.len() - 2].clone())
+            } else {
+                segs[segs.len() - 2].clone()
+            };
+            let ename = &ename_owned;
             if let Some(def) = self.world.enums.get(ename).cloned() {
                 if let Some((vi, _)) = def
                     .variants
@@ -9790,6 +11295,11 @@ impl<'a> Lower<'a> {
             .last()
             .map(|seg| seg.ident.to_string())
             .unwrap_or_default();
+        let name = if name == "Self" {
+            self.self_type.clone().unwrap_or(name)
+        } else {
+            name
+        };
         self.shape("struct-value");
         // Evaluate field values first: a bare struct literal
         // (`PacketBeat { payload: self.chunks, .. }`) carries
@@ -9807,12 +11317,36 @@ impl<'a> Lower<'a> {
                 syn::Member::Named(id) => id.to_string(),
                 syn::Member::Unnamed(i) => i.index.to_string(),
             };
-            let v = self.expr(&f.expr, cond)?;
+            // `field: Default::default()` resolves
+            // against the declared field type.
+            let v = if is_default_default_call(&f.expr) {
+                match self
+                    .world
+                    .structs
+                    .get(&name)
+                    .and_then(|def| {
+                        def.fields
+                            .iter()
+                            .find(|(n, _)| n == &fname)
+                            .map(|(_, t)| t.clone())
+                    }) {
+                    Some(field_ty) => self.default_of_type(&field_ty)?,
+                    None => self.expr(&f.expr, cond)?,
+                }
+            } else {
+                self.expr(&f.expr, cond)?
+            };
             field_vals.push((fname, v));
         }
+        // `..Default::default()` resolves against the
+        // struct type itself, once resolved below.
+        let rest_is_default =
+            s.rest.as_ref().is_some_and(|r| is_default_default_call(r));
         let rest_base = match &s.rest {
-            Some(rest) => Some(self.expr(rest, cond)?),
-            None => None,
+            Some(rest) if !rest_is_default => {
+                Some(self.expr(rest, cond)?)
+            }
+            _ => None,
         };
         let mut subst = self.subst.clone();
         if let Some(def) = self.world.structs.get(&name).cloned() {
@@ -9858,9 +11392,22 @@ impl<'a> Lower<'a> {
         }
         // Resolve struct type (generic args from path, else
         // inferred from field values above).
+        let mut sty_path = s.path.clone();
+        if sty_path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "Self")
+        {
+            if let Some(self_name) = &self.self_type {
+                if let Some(seg) = sty_path.segments.last_mut() {
+                    seg.ident =
+                        syn::Ident::new(self_name, seg.ident.span());
+                }
+            }
+        }
         let sty = syn::Type::Path(syn::TypePath {
             qself: None,
-            path: s.path.clone(),
+            path: sty_path,
         });
         let sty_res = resolve_ty(&sty, self.cfg, &subst, self.world);
         self.record_body_site(
@@ -9886,6 +11433,12 @@ impl<'a> Lower<'a> {
             }),
         );
         let ty = sty_res?;
+        let rest_base = if rest_is_default {
+            self.shape("default-value");
+            Some(self.default_val(Some(&sty), &ty)?)
+        } else {
+            rest_base
+        };
         let fields = match &ty {
             Ty::Struct(_, fs) => fs.clone(),
             _ => return err(format!("struct literal {name} is not a struct type")),
@@ -10105,6 +11658,52 @@ impl<'a> Lower<'a> {
             }
         };
         rhs_purity(right)?;
+        // A local closure called in the RHS expands
+        // inline: its body must meet the same purity
+        // bar (no slot/interface mutation, no assign).
+        {
+            fn closure_calls(
+                e: &syn::Expr,
+                out: &mut Vec<String>,
+            ) {
+                struct Finder<'a>(&'a mut Vec<String>);
+                impl syn::visit::Visit<'_> for Finder<'_> {
+                    fn visit_expr_call(&mut self, c: &syn::ExprCall) {
+                        if let syn::Expr::Path(p) = unwrap_paren(&c.func) {
+                            if p.path.segments.len() == 1 {
+                                self.0.push(
+                                    p.path
+                                        .segments
+                                        .last()
+                                        .unwrap()
+                                        .ident
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        syn::visit::visit_expr_call(self, c);
+                    }
+                }
+                let mut f = Finder(out);
+                syn::visit::Visit::visit_expr(&mut f, e);
+            }
+            let mut seen: BTreeSet<u64> = BTreeSet::new();
+            let mut work: Vec<syn::Expr> = vec![right.clone()];
+            while let Some(e) = work.pop() {
+                let mut names = Vec::new();
+                closure_calls(&e, &mut names);
+                for name in names {
+                    if let Some(def) =
+                        self.closures.get(&self.mangle(&name)).cloned()
+                    {
+                        if seen.insert(def.id) {
+                            rhs_purity(&def.body)?;
+                            work.push(def.body.clone());
+                        }
+                    }
+                }
+            }
+        }
         let saved = self.in_ghost;
         self.in_ghost = true;
         let rhs = self.expr(right, cond);
@@ -10627,7 +12226,21 @@ impl<'a> Lower<'a> {
                 effective = Expr::and(vec![pc.clone(), g.expr()]);
                 arm_cond = Expr::and(vec![arm_cond, g.expr()]);
             }
-            let v = self.expr(&arm.body, &arm_cond)?;
+            // A match in tail position propagates the
+            // return expectation to its arm bodies.
+            let expected = match self.tail_expected.last() {
+                Some((ty, depth))
+                    if *depth == self.block_depth && *ty != Ty::Unit =>
+                {
+                    Some(ty.clone())
+                }
+                _ => None,
+            };
+            let v = self.expr_expected(
+                &arm.body,
+                expected.as_ref(),
+                &arm_cond,
+            )?;
             result = Some(match result {
                 None => {
                     let zero = Val::zero(v.ty.clone());
@@ -10820,9 +12433,13 @@ impl<'a> Lower<'a> {
         if let Some((field, elem, idx)) = self.field_place(&mc.receiver, cond)? {
             let f = self.field(&field)?.clone();
             match &f.kind {
-                FieldKind::Pending { .. } => {
+                FieldKind::Pending { payload, .. } => {
                     let arg = if mname == "set" {
-                        Some(self.expr(&mc.args[0], cond)?)
+                        Some(self.expr_expected(
+                            &mc.args[0],
+                            Some(payload),
+                            cond,
+                        )?)
                     } else {
                         None
                     };
@@ -10835,9 +12452,13 @@ impl<'a> Lower<'a> {
                         cond,
                     );
                 }
-                FieldKind::Batch { .. } => {
+                FieldKind::Batch { payload, .. } => {
                     let arg = if mname == "push" {
-                        Some(self.expr(&mc.args[0], cond)?)
+                        Some(self.expr_expected(
+                            &mc.args[0],
+                            Some(payload),
+                            cond,
+                        )?)
                     } else {
                         None
                     };
@@ -10850,20 +12471,28 @@ impl<'a> Lower<'a> {
                         cond,
                     );
                 }
-                FieldKind::Next { .. } => {
+                FieldKind::Next { ty } => {
                     let arg = if mname == "set" {
-                        Some(self.expr(&mc.args[0], cond)?)
+                        Some(self.expr_expected(
+                            &mc.args[0],
+                            Some(ty),
+                            cond,
+                        )?)
                     } else {
                         None
                     };
                     return self.next_op(&field, &mname, arg, cond);
                 }
-                FieldKind::Caller { .. } => {
+                FieldKind::Caller { arg: arg_ty, .. } => {
                     // Evaluate argument for obligations/effects
                     // and contract composition / hierarchy
                     // inlining (the value is the callee's arg).
                     let arg = if !mc.args.is_empty() {
-                        Some(self.expr(&mc.args[0], cond)?)
+                        Some(self.expr_expected(
+                            &mc.args[0],
+                            Some(arg_ty),
+                            cond,
+                        )?)
                     } else {
                         None
                     };
@@ -11138,9 +12767,15 @@ impl<'a> Lower<'a> {
                     .unwrap_or(Expr::Bool(false));
                 let some_v = base.sub(".value", inner.clone());
                 let none_v = if mname == "unwrap_or" {
-                    arg(self, 0)?
+                    if is_default_default_call(&mc.args[0]) {
+                        self.shape("default-value");
+                        self.default_val(None, &inner)?
+                    } else {
+                        arg(self, 0)?
+                    }
                 } else {
-                    Val::zero(inner)
+                    self.shape("default-value");
+                    self.default_val(None, &inner)?
                 };
                 Ok(self.merge_val(&is_some, some_v, none_v))
             }
@@ -11456,6 +13091,14 @@ impl<'a> Lower<'a> {
                     helper_sites: Vec::new(),
                     local_events: Vec::new(),
                     assign_deriv: None,
+                    closures: BTreeMap::new(),
+                    closure_move_state: BTreeMap::new(),
+                    closure_counter: 0,
+                    closure_scopes: Vec::new(),
+                    closure_call_stack: Vec::new(),
+                    self_type: None,
+                    tail_expected: Vec::new(),
+                    block_depth: 0,
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -11669,6 +13312,19 @@ impl<'a> Lower<'a> {
                 "closure method {mname} outside formal subset (named refusal)"
             )),
             other => {
+                if other == "default" {
+                    let base_name = match &base.ty {
+                        Ty::Struct(n, _) | Ty::Enum(n, _) => Some(n.clone()),
+                        _ => None,
+                    };
+                    if let Some(n) = base_name {
+                        if self.world.default_impls.contains(&n) {
+                            return err(format!(
+                                "hand-written `impl Default for {n}` visible in the parsed source; only derived Default over plain data encodes (named refusal)"
+                            ));
+                        }
+                    }
+                }
                 // Plain helper method on a struct value, or a
                 // free helper named like a method.
                 if let Some(fdef) = self.world.find_fn(other).cloned() {
@@ -11693,7 +13349,15 @@ impl<'a> Lower<'a> {
     }
 
     fn call_expr(&mut self, c: &syn::ExprCall, cond: &Expr) -> EncResult<Val> {
-        let (segs, turbo) = match &*c.func {
+        // Immediately invoked closure: `(|x: u64| x + 1)(v)`.
+        if let Some(cl) = closure_expr(&c.func) {
+            let cl = cl.clone();
+            let def = self.make_closure_def("<immediate>", &cl);
+            let arg_exprs: Vec<syn::Expr> =
+                c.args.iter().cloned().collect();
+            return self.call_closure(&def, &arg_exprs, cond);
+        }
+        let (segs, turbo) = match unwrap_paren(&c.func) {
             syn::Expr::Path(p) => {
                 let segs: Vec<String> = p
                     .path
@@ -11720,6 +13384,21 @@ impl<'a> Lower<'a> {
         };
         let last = segs.last().cloned().unwrap_or_default();
         let arg_exprs: Vec<syn::Expr> = c.args.iter().cloned().collect();
+        // Direct call of a locally bound closure; the
+        // binding shadows any helper/variant of the
+        // same name, as in Rust.
+        if segs.len() == 1 {
+            if let Some(def) =
+                self.closures.get(&self.mangle(&last)).cloned()
+            {
+                return self.call_closure(&def, &arg_exprs, cond);
+            }
+            if self.closure_call_stack.contains(&self.mangle(&last)) {
+                return err(format!(
+                    "recursive call of closure `{last}` by name outside formal subset (named refusal)"
+                ));
+            }
+        }
         match last.as_str() {
             "Some" => {
                 self.shape("option-value");
@@ -11818,7 +13497,13 @@ impl<'a> Lower<'a> {
         }
         // Enum tuple variant: Enum::Variant(args) or Variant(args).
         let enum_name = if segs.len() >= 2 {
-            Some(segs[segs.len() - 2].clone())
+            Some(if segs[segs.len() - 2] == "Self" {
+                self.self_type
+                    .clone()
+                    .unwrap_or_else(|| segs[segs.len() - 2].clone())
+            } else {
+                segs[segs.len() - 2].clone()
+            })
         } else {
             self.world
                 .enums
@@ -11857,6 +13542,28 @@ impl<'a> Lower<'a> {
                         payload.push(self.expr(a, cond)?);
                     }
                     return Ok(self.enum_val(ty, vi, payload));
+                }
+            }
+        }
+        // `Type::default()`: derived Default over
+        // plain data (enum variants named `default`
+        // and ProbeVal::default keep their forms
+        // above; inherent/plain `default` falls
+        // through inside default_call).
+        if last == "default" {
+            if let syn::Expr::Path(p) = unwrap_paren(&c.func) {
+                let p = p.clone();
+                if let Some(result) =
+                    self.default_call(&p, &segs, &arg_exprs, cond)
+                {
+                    return result;
+                }
+                if segs.len() == 1
+                    && !self.world.default_impls.is_empty()
+                {
+                    return err(
+                        "unqualified `default()` with a hand-written `impl Default` visible: unknown type (named refusal)",
+                    );
                 }
             }
         }
@@ -11907,15 +13614,19 @@ impl<'a> Lower<'a> {
         }
         let mut arg_vals = Vec::new();
         let mut arg_origins = Vec::new();
-        for a in arg_exprs {
+        for (i, a) in arg_exprs.iter().enumerate() {
             arg_origins.push(self.value_origin(a));
-            arg_vals.push(self.expr(a, cond)?);
+            let expected = m.args.get(i).map(|(_, t)| t.clone());
+            arg_vals.push(
+                self.expr_expected(a, expected.as_ref(), cond)?,
+            );
         }
         self.call_counter += 1;
         let saved_prefix = self.prefix.clone();
         let saved_returned = self.returned.clone();
         let saved_ret = self.ret_val.take();
         let saved_ret_ty = self.ret_ty.clone();
+        let saved_self_type = self.self_type.take();
         self.prefix = format!("__h{}_", self.call_counter);
         for (((name, _), v), origin) in
             m.args.iter().zip(arg_vals).zip(arg_origins)
@@ -11943,6 +13654,7 @@ impl<'a> Lower<'a> {
         self.returned = saved_returned;
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
+        self.self_type = saved_self_type;
         result
     }
 
@@ -12001,7 +13713,12 @@ impl<'a> Lower<'a> {
                     self.shape("helper-mut-field");
                     let prefix = self.slot_prefix(&field, elem);
                     let resolved = param_ty.as_ref().and_then(|t| {
-                        resolve_ty(t, self.cfg, &subst, self.world).ok()
+                        self.resolve_ty_as(
+                            t,
+                            &subst,
+                            fdef.impl_type.as_deref(),
+                        )
+                        .ok()
                     });
                     arg_kinds.push(HelperArg::FieldAlias(
                         resolved.as_ref().map(ty_res),
@@ -12041,7 +13758,29 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            let v = self.expr(a, cond)?;
+            let v = if is_default_default_call(a) {
+                match param_ty
+                    .as_ref()
+                    .and_then(|pt| {
+                        self.resolve_ty_as(
+                            pt,
+                            &subst,
+                            fdef.impl_type.as_deref(),
+                        )
+                        .ok()
+                    }) {
+                    Some(pty) => {
+                        self.shape("default-value");
+                        self.default_val(
+                            param_ty.as_ref(),
+                            &pty,
+                        )?
+                    }
+                    None => self.expr(a, cond)?,
+                }
+            } else {
+                self.expr(a, cond)?
+            };
             if let Some(pt) = &param_ty {
                 infer_subst(pt, &v.ty, self.cfg, &mut subst, self.world);
             }
@@ -12055,7 +13794,11 @@ impl<'a> Lower<'a> {
             let _ = sv;
         }
         let ret_res = match &fdef.ret {
-            Some(t) => resolve_ty(t, self.cfg, &subst, self.world),
+            Some(t) => self.resolve_ty_as(
+                t,
+                &subst,
+                fdef.impl_type.as_deref(),
+            ),
             None => Ok(Ty::Unit),
         };
         // Coercion resolutions the bind loop below performs
@@ -12065,9 +13808,13 @@ impl<'a> Lower<'a> {
             .enumerate()
             .map(|(i, b)| match (b, fdef.args.get(i)) {
                 (ArgBind::Val(..), Some((_, pt))) => Some(
-                    resolve_ty(pt, self.cfg, &subst, self.world)
-                        .ok()
-                        .map(|t| ty_res(&t)),
+                    self.resolve_ty_as(
+                        pt,
+                        &subst,
+                        fdef.impl_type.as_deref(),
+                    )
+                    .ok()
+                    .map(|t| ty_res(&t)),
                 ),
                 _ => None,
             })
@@ -12098,6 +13845,8 @@ impl<'a> Lower<'a> {
         let saved_ret = self.ret_val.take();
         let saved_ret_ty = self.ret_ty.clone();
         let saved_subst = self.subst.clone();
+        let saved_self_type = self.self_type.clone();
+        self.self_type = fdef.impl_type.clone();
         self.prefix = format!("__h{}_", self.call_counter);
         self.subst = subst;
         if let Some(sv) = self_val {
@@ -12119,7 +13868,7 @@ impl<'a> Lower<'a> {
                     // Coerce scalar args to parameter width.
                     let v = if let Some((_, pt)) = fdef.args.get(i) {
                         if let Ok(pty) =
-                            resolve_ty(pt, self.cfg, &self.subst, self.world)
+                            self.resolve_ty_here(pt, &self.subst.clone())
                         {
                             if let Some(sort) = pty.scalar_sort() {
                                 if v.ty.scalar_sort().is_some() {
@@ -12195,6 +13944,7 @@ impl<'a> Lower<'a> {
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
         self.subst = saved_subst;
+        self.self_type = saved_self_type;
         result
     }
 }
@@ -12234,6 +13984,26 @@ impl<'a> Lower<'a> {
     }
 
     fn block_value(&mut self, block: &syn::Block, cond: &Expr) -> EncResult<Val> {
+        // Closure bindings are block-scoped: a closure
+        // bound or shadowed inside the block does not
+        // leak past it (`move` snapshot updates live in
+        // `closure_move_state`, keyed by closure id, so
+        // restoring the map loses no FnMut state).
+        let saved_closures = self.closures.clone();
+        self.block_depth += 1;
+        let result = self.block_value_inner(block, cond);
+        self.block_depth -= 1;
+        self.closures = saved_closures;
+        result
+    }
+
+    fn block_value_inner(&mut self, block: &syn::Block, cond: &Expr) -> EncResult<Val> {
+        let tail_ty = match self.tail_expected.last() {
+            Some((ty, depth)) if *depth + 1 == self.block_depth => {
+                Some(ty.clone())
+            }
+            _ => None,
+        };
         let mut tail = Val::unit();
         let n = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
@@ -12243,10 +14013,21 @@ impl<'a> Lower<'a> {
             }
             if i + 1 == n {
                 if let syn::Stmt::Expr(e, None) = stmt {
-                    if !matches!(e, syn::Expr::If(_) | syn::Expr::Match(_))
-                        || matches!(e, syn::Expr::If(_))
                     {
-                        tail = self.expr(e, &eff)?;
+                        tail = match &tail_ty {
+                            Some(ty) if *ty != Ty::Unit => {
+                                // A tail if/match/block
+                                // propagates the expectation
+                                // to its branch blocks.
+                                self.tail_expected
+                                    .push((ty.clone(), self.block_depth));
+                                let r =
+                                    self.expr_expected(e, Some(ty), &eff);
+                                self.tail_expected.pop();
+                                r?
+                            }
+                            _ => self.expr(e, &eff)?,
+                        };
                         continue;
                     }
                 }
@@ -12274,6 +14055,110 @@ impl<'a> Lower<'a> {
                     .init
                     .as_ref()
                     .ok_or("let without init outside formal subset (named refusal)")?;
+                // Local closure binding: recorded for
+                // inline expansion at its direct call
+                // sites, not lowered as a value.
+                if let Some(cl) = closure_expr(&init.expr) {
+                    if init.diverge.is_some() {
+                        return err(
+                            "let-else closure binding outside formal subset (named refusal)",
+                        );
+                    }
+                    let name = match &local.pat {
+                        syn::Pat::Ident(pi) => pi.ident.to_string(),
+                        syn::Pat::Type(t) => {
+                            if !matches!(&*t.ty, syn::Type::Infer(_)) {
+                                return err(
+                                    "closure binding with a type ascription outside formal subset; annotate the closure parameters instead (named refusal)",
+                                );
+                            }
+                            pat_ident_name(&t.pat).ok_or(
+                                "closure binding pattern outside formal subset (named refusal)",
+                            )?
+                        }
+                        _ => {
+                            return err(
+                                "closure binding pattern outside formal subset; bind a closure to a plain local name (named refusal)",
+                            )
+                        }
+                    };
+                    let cl = cl.clone();
+                    self.bind_closure(&name, &cl);
+                    return Ok(Val::unit());
+                }
+                // `let g = f;` alias of a locally bound
+                // closure (the macro's alias form): binds
+                // the same body under the new name for
+                // direct calls; every other closure-as-
+                // value use still refuses by name below.
+                if let syn::Expr::Path(p) = &*init.expr {
+                    if p.qself.is_none()
+                        && p.path.segments.len() == 1
+                    {
+                        let source = p
+                            .path
+                            .segments
+                            .last()
+                            .unwrap()
+                            .ident
+                            .to_string();
+                        if self
+                            .closures
+                            .contains_key(&self.mangle(&source))
+                        {
+                            if init.diverge.is_some() {
+                                return err(
+                                    "let-else closure alias binding outside formal subset (named refusal)",
+                                );
+                            }
+                            let name = match &local.pat {
+                                syn::Pat::Ident(pi) => {
+                                    pi.ident.to_string()
+                                }
+                                syn::Pat::Type(t) => {
+                                    if !matches!(
+                                        &*t.ty,
+                                        syn::Type::Infer(_)
+                                    ) {
+                                        return err(
+                                            "closure alias binding with a type ascription outside formal subset; annotate the closure parameters instead (named refusal)",
+                                        );
+                                    }
+                                    pat_ident_name(&t.pat).ok_or(
+                                        "closure alias binding pattern outside formal subset (named refusal)",
+                                    )?
+                                }
+                                _ => {
+                                    return err(
+                                        "closure alias binding pattern outside formal subset; bind a closure alias to a plain local name (named refusal)",
+                                    )
+                                }
+                            };
+                            let bound =
+                                self.bind_closure_alias(&name, &source);
+                            debug_assert!(bound);
+                            return Ok(Val::unit());
+                        }
+                    }
+                }
+                // `let x: T = Default::default();`: the
+                // ascription names the plain-data type.
+                if is_default_default_call(&init.expr) {
+                    if let syn::Pat::Type(t) = &local.pat {
+                        if init.diverge.is_none() {
+                            let v = self.default_of_type(&t.ty)?;
+                            let origin =
+                                self.declared_origin(&raw_type(&t.ty));
+                            self.bind_pattern(
+                                &local.pat,
+                                v,
+                                cond,
+                                &origin,
+                            )?;
+                            return Ok(Val::unit());
+                        }
+                    }
+                }
                 // let-else
                 if let Some((_, diverge)) = &init.diverge {
                     self.shape("let-else");
@@ -12327,7 +14212,7 @@ impl<'a> Lower<'a> {
                 // Type ascription coercion.
                 if let syn::Pat::Type(t) = &local.pat {
                     let pty_res =
-                        resolve_ty(&t.ty, self.cfg, &self.subst, self.world);
+                        self.resolve_ty_here(&t.ty, &self.subst.clone());
                     self.record_body_site(
                         "let-ascription",
                         &t.ty,
@@ -12442,12 +14327,110 @@ impl<'a> Lower<'a> {
         op: Option<&syn::BinOp>,
         cond: &Expr,
     ) -> EncResult<()> {
+        // Closure variable assignment: rebinding a
+        // locally bound closure to a new closure body.
+        if let syn::Expr::Path(p) = unwrap_paren(left) {
+            if p.path.segments.len() == 1 {
+                let name =
+                    p.path.segments.last().unwrap().ident.to_string();
+                let is_closure =
+                    self.closures.contains_key(&self.mangle(&name));
+                if let Some(cl) = closure_expr(right) {
+                    if op.is_some() {
+                        return err(
+                            "compound assignment of a closure outside formal subset (named refusal)",
+                        );
+                    }
+                    if !is_closure {
+                        return err(format!(
+                            "assigning a closure to `{name}`, which is not a locally bound closure, outside formal subset (named refusal)"
+                        ));
+                    }
+                    let cl = cl.clone();
+                    self.bind_closure(&name, &cl);
+                    return Ok(());
+                }
+                if is_closure {
+                    // `g = f;` rebinds a closure variable
+                    // to an alias of another locally bound
+                    // closure, as `g = |..| ..;` rebinds
+                    // it to a new body.
+                    if op.is_none() {
+                        if let syn::Expr::Path(p) = right {
+                            if p.qself.is_none()
+                                && p.path.segments.len() == 1
+                            {
+                                let source = p
+                                    .path
+                                    .segments
+                                    .last()
+                                    .unwrap()
+                                    .ident
+                                    .to_string();
+                                if self.bind_closure_alias(
+                                    &name, &source,
+                                ) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    return err(format!(
+                        "assigning a non-closure value to closure `{name}` outside formal subset (named refusal)"
+                    ));
+                }
+            }
+        }
         self.assign_deriv = Some((
             value_deriv(right),
             self.prefix.clone(),
             self.subst.clone(),
         ));
-        let rhs = self.expr(right, cond)?;
+        let rhs = if is_default_default_call(right) && op.is_none() {
+            let expected = match unwrap_paren(left) {
+                syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                    let name =
+                        p.path.segments.last().unwrap().ident.to_string();
+                    self.local_tys.get(&self.mangle(&name)).cloned()
+                }
+                syn::Expr::Field(f) => {
+                    let member = match &f.member {
+                        syn::Member::Named(id) => Some(id.to_string()),
+                        _ => None,
+                    };
+                    match (unwrap_paren(&f.base), member) {
+                        (syn::Expr::Path(p), Some(name))
+                            if p.path.is_ident("self") =>
+                        {
+                            self.comp
+                                .fields
+                                .iter()
+                                .find(|fld| fld.name == name)
+                                .and_then(|fld| match &fld.kind {
+                                    FieldKind::State { ty, .. } => {
+                                        Some(ty.clone())
+                                    }
+                                    FieldKind::Next { ty } => {
+                                        Some(ty.clone())
+                                    }
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match expected {
+                Some(ty) => {
+                    self.shape("default-value");
+                    self.default_val(None, &ty)?
+                }
+                None => self.expr(right, cond)?,
+            }
+        } else {
+            self.expr(right, cond)?
+        };
         let out = self.assign_val(left, rhs, op, cond);
         self.assign_deriv = None;
         out
@@ -12704,13 +14687,15 @@ impl<'a> Lower<'a> {
                             .strip_prefix(&self.prefix.clone())
                             .unwrap_or(&prefix)
                             .to_string();
-                        self.record_local_event(
-                            &ev_name,
-                            prefix.clone(),
-                            &Ty::Array(Box::new(v.ty.clone()), len),
-                            origin,
-                            None,
-                        );
+                        if !self.in_closure_scope() {
+                            self.record_local_event(
+                                &ev_name,
+                                prefix.clone(),
+                                &Ty::Array(Box::new(v.ty.clone()), len),
+                                origin,
+                                None,
+                            );
+                        }
                         self.local_tys.insert(
                             prefix.clone(),
                             Ty::Array(Box::new(v.ty.clone()), len),
@@ -12801,13 +14786,15 @@ impl<'a> Lower<'a> {
                         .collect();
                     v = Val { ty: cur_ty, leaves };
                 }
-                self.record_local_event(
-                    &name,
-                    mangled.clone(),
-                    &v.ty,
-                    LocalOrigin::Previous,
-                    None,
-                );
+                if !self.in_closure_scope() {
+                    self.record_local_event(
+                        &name,
+                        mangled.clone(),
+                        &v.ty,
+                        LocalOrigin::Previous,
+                        None,
+                    );
+                }
                 self.local_tys.insert(mangled.clone(), v.ty.clone());
                 self.set_concrete(&mangled, &v, cond);
                 self.write_leaves(&mangled, &v, cond);
@@ -14693,6 +16680,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         helper_sites: Vec::new(),
         local_events: Vec::new(),
         assign_deriv: None,
+        closures: BTreeMap::new(),
+        closure_move_state: BTreeMap::new(),
+        closure_counter: 0,
+        closure_scopes: Vec::new(),
+        closure_call_stack: Vec::new(),
+        self_type: None,
+        tail_expected: Vec::new(),
+        block_depth: 0,
     };
 
     // Plain config fields: specialized from config values;

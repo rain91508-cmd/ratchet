@@ -4,7 +4,7 @@
 use crate::{EmitError, SourceFile};
 use ratchet::sv::SynthClass;
 use ratchet::Vis;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, Fields, Generics, ImplItem, Item, Signature, Token, Type};
@@ -65,6 +65,10 @@ pub struct EnumDef {
     pub generics: Generics,
     /// Variant name -> payload fields (field name if struct-style).
     pub variants: Vec<(String, Vec<(Option<String>, Type)>)>,
+    /// Index of the `#[default]` variant, when marked: the
+    /// derived-`Default` value's discriminant is this index,
+    /// which need not be 0 (`Type::default()` lowering).
+    pub default_variant: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -96,6 +100,10 @@ pub struct MethodDef {
 pub struct ImplDef {
     pub self_name: String,
     pub methods: Vec<MethodDef>,
+    /// `impl Trait for X` (vs inherent `impl X`): an inherent
+    /// `fn default()` takes precedence over a trait `default`
+    /// at a `Type::default()` call site.
+    pub is_trait_impl: bool,
 }
 
 #[derive(Clone)]
@@ -196,6 +204,17 @@ pub struct World {
     pub aliases: BTreeMap<String, Type>,
     /// Declared `#[latency]` methods, pre-expansion.
     pub latency_units: Vec<LatencyUnit>,
+    /// Types with a hand-written `impl Default for X` visible
+    /// in the supplied sources. `Type::default()` lowering
+    /// produces the derived-Default value only, so a visible
+    /// hand-written impl is a named refusal (the driver
+    /// verifies the derived case for impls not supplied).
+    pub handwritten_default: BTreeSet<String>,
+    /// Types with an inherent `fn default()` visible: a
+    /// `Type::default()` call resolves to the inherent method
+    /// in Rust, so it inlines as a plain helper instead of
+    /// lowering to the derived-Default value.
+    pub inherent_default: BTreeSet<String>,
 }
 
 impl World {
@@ -671,13 +690,43 @@ impl World {
                             (v.ident.to_string(), payload)
                         })
                         .collect();
+                    let default_variant = e
+                        .variants
+                        .iter()
+                        .position(|v| has_attr(&v.attrs, "default"));
                     self.enums.entry(name.clone()).or_insert(EnumDef {
                         generics: e.generics.clone(),
                         variants,
+                        default_variant,
                     });
                 }
                 Item::Impl(im) => {
                     if let Some(self_name) = type_name(&im.self_ty) {
+                        match &im.trait_ {
+                            Some((None, trait_path, _)) => {
+                                if trait_path
+                                    .segments
+                                    .last()
+                                    .is_some_and(|s| s.ident == "Default")
+                                {
+                                    self.handwritten_default
+                                        .insert(self_name.clone());
+                                }
+                            }
+                            Some((Some(_), _, _)) => {}
+                            None => {
+                                if im.items.iter().any(|it| {
+                                    matches!(
+                                        it,
+                                        ImplItem::Fn(m)
+                                            if m.sig.ident == "default"
+                                    )
+                                }) {
+                                    self.inherent_default
+                                        .insert(self_name.clone());
+                                }
+                            }
+                        }
                         let mut methods = Vec::new();
                         for it in &im.items {
                             match it {
@@ -696,7 +745,11 @@ impl World {
                             }
                         }
                         let _ = has_attr(&im.attrs, "cl_impl");
-                        self.impls.push(ImplDef { self_name, methods });
+                        self.impls.push(ImplDef {
+                            self_name,
+                            methods,
+                            is_trait_impl: im.trait_.is_some(),
+                        });
                     }
                 }
                 Item::Fn(f) => {
@@ -922,6 +975,17 @@ impl World {
         let mut out = Vec::new();
         for im in &self.impls {
             if im.self_name == type_name {
+                out.extend(im.methods.iter());
+            }
+        }
+        out
+    }
+
+    /// Inherent methods only (`impl X`, not `impl Trait for X`).
+    pub fn inherent_methods_of(&self, type_name: &str) -> Vec<&MethodDef> {
+        let mut out = Vec::new();
+        for im in &self.impls {
+            if im.self_name == type_name && !im.is_trait_impl {
                 out.extend(im.methods.iter());
             }
         }

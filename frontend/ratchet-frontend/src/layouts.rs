@@ -2176,6 +2176,7 @@ mod tests {
                 name: "StoreToDCacheReq".to_string(),
                 is_component: false,
                 cl_trace: false,
+                derive_default: false,
                 fields: Vec::new(),
                 rust_name: "StoreToDCacheReq".to_string(),
                 rust_path: "crate::cl::types::StoreToDCacheReq".to_string(),

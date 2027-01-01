@@ -3446,6 +3446,8 @@ impl<'w> Elab<'w> {
             aliases: self.world.aliases.clone(),
             interfaces: self.world.interfaces.clone(),
             latency_units: self.world.latency_units.clone(),
+            handwritten_default: self.world.handwritten_default.clone(),
+            inherent_default: self.world.inherent_default.clone(),
         })
     }
 

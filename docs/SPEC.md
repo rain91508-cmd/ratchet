@@ -1,4 +1,12 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.34)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.35)
+
+v0.35 (2026-12-31): local closure calls + `Type::default()`
+(§2): a `let f = |..| ..` binding called directly (body
+checked at definition, touches charged per call site;
+closure-as-value rejected), and derived-Default plain-data
+construction `Req::default()` (driver verifies the impl is
+derived, hand-written `impl Default` rejected by name).
+SV/VPP, formal, and frontend lower both forms. Additive.
 
 v0.34 (2026-12-29): probe payload values (§1):
 `ProbeVal<T: Copy>` tags riding inside payload/state/
@@ -1170,6 +1178,27 @@ like a variant does not launder an unchecked body. A capitalized
 associated helper is therefore spelled snake_case
 (`pure::Msg::decode`), the convention the constructor spelling
 relies on. Any other call target is rejected.
+Two further constructor-like forms are legal. A **local
+closure** bound by `let f = |x| ..;` (or aliased `let g = f;`,
+or called directly `(|x| ..)(v)`) may be called by name: the
+body is purity-checked at the definition site (an impure body
+rejects even if never called) and its touches charge at each
+call site in program order, exactly as if inlined there —
+captures of locals and `self` fields included, `FnMut`
+mutation of a captured local included. Using the closure as a
+value (passing, storing, returning, adapter argument) is
+rejected by name: its effects would hide from the derived
+summary; spell a `pure::` helper for a callable value.
+**`Type::default()`** (zero arguments, any module prefix or
+turbofish, primitive spellings, `<T as Default>::default()`)
+is plain-data construction like a tuple variant: the derived
+value (field defaults recursively, enum `#[default]` variant).
+The macro layer admits the spelling; the driver verifies the
+resolved impl is derived (or a core plain-data impl) and
+rejects a hand-written `impl Default` by name, because
+SV/VPP, formal, and frontend lower the derived value only —
+a hand-written default with non-derived semantics spells a
+`pure::` helper instead.
 Payload and state types are plain data — no interior-mutability
 fields — so a helper receiving values has no mutation channel
 except the globals the module check forbids.

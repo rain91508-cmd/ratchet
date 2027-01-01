@@ -96,6 +96,10 @@ run_fixture ghost-wiring      reject "interface-only access"
 run_fixture clean-latency     accept ""
 run_fixture clean-const-paths accept ""
 run_fixture impure-const-paths reject "impure const initializer"
+run_fixture clean-closure     accept ""
+run_fixture impure-closure    reject "static"
+run_fixture clean-default     accept ""
+run_fixture handwritten-default reject "hand-written Default"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

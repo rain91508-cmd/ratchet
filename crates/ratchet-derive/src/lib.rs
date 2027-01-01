@@ -621,6 +621,8 @@ pub fn derive_action_summary(
             family_param: family_param.map(|s| s.to_string()),
             method_kinds: kinds.clone(),
             errors: Vec::new(),
+            closures: Vec::new(),
+            closure_depth: 0,
         };
         deriver.walk_expr(guard_expr, false);
         if let Some(e) = deriver.errors.into_iter().next() {
@@ -633,6 +635,8 @@ pub fn derive_action_summary(
         family_param: family_param.map(|s| s.to_string()),
         method_kinds: kinds,
         errors: Vec::new(),
+        closures: Vec::new(),
+        closure_depth: 0,
     };
     deriver.walk_block(body, true);
     deriver.finalize(guard_derived.as_ref());
@@ -1345,11 +1349,27 @@ enum MethodKind {
     Latency,
 }
 
+/// A local closure definition with its definition-site closure
+/// captures snapshot: `let f = |x| f(x) + 1;` captures the
+/// previous `f`, and later shadowing cannot hijack the body.
+#[derive(Clone)]
+struct ClosureDef {
+    closure: syn::ExprClosure,
+    captures: HashMap<String, Option<Box<ClosureDef>>>,
+}
+
 struct Deriver {
     d: Derived,
     family_param: Option<String>,
     method_kinds: HashMap<String, MethodKind>,
     errors: Vec<Error>,
+    /// Lexical local-closure bindings (§2): name -> closure expr
+    /// for a `let f = |..| ..` binding, `None` for a shadowing
+    /// non-closure binding. A call through a bound name expands
+    /// the (already purity-walked) body at the call site so its
+    /// touches charge there, per call.
+    closures: Vec<HashMap<String, Option<Box<ClosureDef>>>>,
+    closure_depth: usize,
 }
 
 /// Path segments of a call target, if it is a path.
@@ -1469,7 +1489,94 @@ fn descriptor_path(func: &Expr) -> Option<TokenStream2> {
 /// A(a), a capitalized type path was exempt, which made
 /// `Msg::helper(&mut self.val_next)` a legal spelling with an
 /// unchecked body and an underived summary.)
-fn check_call_target(func: &Expr) -> Option<Error> {
+/// `Type::default()` (§2): plain-data derived-Default
+/// construction, constructor-like. Any module prefix, turbofish
+/// on the type segment, primitive spellings (`u64::default()`),
+/// and the qualified `<T as Default>::default()` form (path
+/// segments `Default::default`). Zero arguments only. The macro
+/// layer is name-based like constructors; the driver verifies
+/// the resolved impl is derived (or a core plain-data impl) and
+/// rejects a hand-written `impl Default` by name, since
+/// SV/formal/frontend lower the derived value only.
+fn is_default_call(func: &Expr, nargs: usize) -> bool {
+    if nargs != 0 {
+        return false;
+    }
+    match call_path_segs(func) {
+        Some(segs) if segs.len() >= 2 && segs[segs.len() - 1] == "default" => {
+            let ty = &segs[segs.len() - 2];
+            is_capitalized(ty)
+                || matches!(
+                    ty.as_str(),
+                    "bool" | "char" | "f32" | "f64" | "i8" | "i16" | "i32"
+                        | "i64" | "i128" | "isize" | "u8" | "u16" | "u32"
+                        | "u64" | "u128" | "usize"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Direct closure expression, through parens/groups.
+fn closure_of(expr: &Expr) -> Option<syn::ExprClosure> {
+    match expr {
+        Expr::Closure(c) => Some(c.clone()),
+        Expr::Paren(p) => closure_of(&p.expr),
+        Expr::Group(g) => closure_of(&g.expr),
+        _ => None,
+    }
+}
+
+/// Expression through parens/groups.
+fn unwrap_expr(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(p) => unwrap_expr(&p.expr),
+        Expr::Group(g) => unwrap_expr(&g.expr),
+        _ => expr,
+    }
+}
+
+/// Single identifier bound by a pattern (`f`, `mut f`, `f: T`).
+fn pat_single_ident(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Ident(i) if i.subpat.is_none() => Some(i.ident.to_string()),
+        syn::Pat::Type(t) => pat_single_ident(&t.pat),
+        syn::Pat::Paren(p) => pat_single_ident(&p.pat),
+        _ => None,
+    }
+}
+
+/// Every identifier a pattern binds (shadowing registration).
+fn pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(i) => {
+            out.push(i.ident.to_string());
+            if let Some((_, sub)) = &i.subpat {
+                pat_idents(sub, out);
+            }
+        }
+        syn::Pat::Tuple(t) => t.elems.iter().for_each(|p| pat_idents(p, out)),
+        syn::Pat::TupleStruct(t) => {
+            t.elems.iter().for_each(|p| pat_idents(p, out))
+        }
+        syn::Pat::Struct(t) => t
+            .fields
+            .iter()
+            .for_each(|f| pat_idents(&f.pat, out)),
+        syn::Pat::Type(t) => pat_idents(&t.pat, out),
+        syn::Pat::Paren(p) => pat_idents(&p.pat, out),
+        syn::Pat::Reference(r) => pat_idents(&r.pat, out),
+        syn::Pat::Slice(t) => t.elems.iter().for_each(|p| pat_idents(p, out)),
+        syn::Pat::Or(t) => {
+            if let Some(first) = t.cases.first() {
+                pat_idents(first, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_call_target(func: &Expr, nargs: usize) -> Option<Error> {
     let err = |msg: String| Some(Error::new_spanned(func, msg));
     match call_path_segs(func) {
         Some(segs) => {
@@ -1478,6 +1585,9 @@ fn check_call_target(func: &Expr) -> Option<Error> {
             }
             if is_constructor_segs(&segs) {
                 return None; // value constructor (variant / tuple struct)
+            }
+            if is_default_call(func, nargs) {
+                return None; // Type::default(): derived plain-data construction
             }
             if segs.len() == 2 && segs[0] == "Bits" {
                 return None; // Bits<N> constructors: plain-data value construction (§1)
@@ -2212,20 +2322,137 @@ impl Deriver {
         self.d.order = lens.20;
     }
 
+    fn closure_binding(&self, name: &str) -> Option<Option<Box<ClosureDef>>> {
+        self.closures
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn bind_local(&mut self, name: String, closure: Option<Box<ClosureDef>>) {
+        if self.closures.is_empty() {
+            self.closures.push(HashMap::new());
+        }
+        self.closures.last_mut().unwrap().insert(name, closure);
+    }
+
+    fn make_closure_def(&self, closure: syn::ExprClosure) -> Box<ClosureDef> {
+        let mut captures = HashMap::new();
+        for scope in &self.closures {
+            for (k, v) in scope {
+                captures.insert(k.clone(), v.clone());
+            }
+        }
+        Box::new(ClosureDef { closure, captures })
+    }
+
+    /// Purity-walk a closure body at its definition site,
+    /// discarding touches: effects charge at call sites, but an
+    /// impure body rejects even if never called.
+    fn check_closure_def(&mut self, def: &ClosureDef) {
+        let c = &def.closure;
+        let saved = std::mem::take(&mut self.d);
+        self.closures.push(def.captures.clone());
+        self.closures.push(HashMap::new());
+        for input in &c.inputs {
+            let mut names = Vec::new();
+            pat_idents(input, &mut names);
+            for n in names {
+                self.bind_local(n, None);
+            }
+        }
+        self.walk_expr(&c.body, false);
+        self.closures.pop();
+        self.closures.pop();
+        self.d = saved;
+    }
+
+    /// Expand a local closure call: arguments first (caller
+    /// order), then the body with parameters shadowing.
+    fn expand_closure_call(
+        &mut self,
+        def: &ClosureDef,
+        args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+        top: bool,
+    ) {
+        let c = &def.closure;
+        for arg in args {
+            self.walk_expr(arg, false);
+        }
+        if self.closure_depth >= 32 {
+            self.errors.push(Error::new_spanned(
+                c,
+                "purity (§2): local closure expansion depth exceeded;                  a closure reassigned to capture itself cannot be                  summary-derived — spell a pure:: helper",
+            ));
+            return;
+        }
+        self.closure_depth += 1;
+        self.closures.push(def.captures.clone());
+        self.closures.push(HashMap::new());
+        for input in &c.inputs {
+            let mut names = Vec::new();
+            pat_idents(input, &mut names);
+            for n in names {
+                self.bind_local(n, None);
+            }
+        }
+        self.walk_expr(&c.body, top);
+        self.closures.pop();
+        self.closures.pop();
+        self.closure_depth -= 1;
+    }
+
     fn walk_block(&mut self, block: &syn::Block, top: bool) {
+        self.closures.push(HashMap::new());
         for stmt in &block.stmts {
             self.walk_stmt(stmt, top);
         }
+        self.closures.pop();
     }
 
     fn walk_stmt(&mut self, stmt: &syn::Stmt, top: bool) {
         match stmt {
             syn::Stmt::Local(local) => {
+                // `let f = |..| ..` / `let g = f;` (alias): the
+                // body is purity-walked now, touches charge at
+                // each call site. Any other binding shadows a
+                // same-named closure.
+                let single = pat_single_ident(&local.pat);
+                let bound_closure = match (&single, &local.init) {
+                    (Some(_), Some(init)) => closure_of(&init.expr)
+                        .map(|cl| self.make_closure_def(cl))
+                        .or_else(|| match unwrap_expr(&init.expr) {
+                            Expr::Path(p) => p
+                                .path
+                                .get_ident()
+                                .and_then(|i| {
+                                    self.closure_binding(&i.to_string())
+                                })
+                                .flatten(),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let (Some(name), Some(def)) = (&single, &bound_closure) {
+                    self.check_closure_def(def);
+                    if let Some(init) = &local.init {
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.walk_expr(diverge, false);
+                        }
+                    }
+                    self.bind_local(name.clone(), bound_closure);
+                    return;
+                }
                 if let Some(init) = &local.init {
                     self.walk_expr(&init.expr, top);
                     if let Some((_, diverge)) = &init.diverge {
                         self.walk_expr(diverge, false);
                     }
+                }
+                let mut names = Vec::new();
+                pat_idents(&local.pat, &mut names);
+                for n in names {
+                    self.bind_local(n, None);
                 }
             }
             syn::Stmt::Expr(expr, _) => self.walk_expr(expr, top),
@@ -2539,6 +2766,29 @@ impl Deriver {
                 self.walk_expr(&idx.index, false);
             }
             Expr::Assign(a) => {
+                if let Expr::Path(lp) = &*a.left {
+                    if let Some(name) = lp.path.get_ident().map(|i| i.to_string()) {
+                        let bound = closure_of(&a.right)
+                            .map(|cl| self.make_closure_def(cl))
+                            .or_else(|| match unwrap_expr(&a.right) {
+                                Expr::Path(p) => p.path.get_ident().and_then(|i| {
+                                    self.closure_binding(&i.to_string())
+                                }).flatten(),
+                                _ => None,
+                            });
+                        match bound {
+                            Some(def) => {
+                                self.check_closure_def(&def);
+                                self.bind_local(name, Some(def));
+                            }
+                            _ => {
+                                self.walk_expr(&a.right, false);
+                                self.bind_local(name, None);
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Some((field, _)) = self.self_field(&a.left) {
                     Derived::push_unique(&mut self.d.field_writes, field);
                     if let Expr::Index(idx) = &*a.left {
@@ -2611,7 +2861,26 @@ impl Deriver {
                 }
             }
             Expr::Call(c) => {
-                if let Some(e) = check_call_target(&c.func) {
+                // Local closure call (§2): `let f = |x| ..; f(v)`
+                // or direct `(|x| ..)(v)`. The body was
+                // purity-walked at definition; expand it here so
+                // touches charge per call, in program order.
+                let local_closure = closure_of(&c.func)
+                    .map(|cl| self.make_closure_def(cl))
+                    .or_else(|| match &*c.func {
+                        Expr::Path(p) => p.path.get_ident().and_then(|i| {
+                            match self.closure_binding(&i.to_string()) {
+                                Some(Some(def)) => Some(def),
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    });
+                if let Some(cl) = local_closure {
+                    self.expand_closure_call(&cl, &c.args, top);
+                    return;
+                }
+                if let Some(e) = check_call_target(&c.func, c.args.len()) {
                     self.errors.push(e);
                 }
                 let pure_call = is_pure_helper_call(&c.func);
@@ -2663,10 +2932,17 @@ impl Deriver {
             Expr::Match(m) => {
                 self.walk_expr(&m.expr, false);
                 for arm in &m.arms {
+                    self.closures.push(HashMap::new());
+                    let mut names = Vec::new();
+                    pat_idents(&arm.pat, &mut names);
+                    for n in names {
+                        self.bind_local(n, None);
+                    }
                     if let Some((_, guard)) = &arm.guard {
                         self.walk_expr(guard, false);
                     }
                     self.walk_expr(&arm.body, false);
+                    self.closures.pop();
                 }
             }
             Expr::ForLoop(f) => {
@@ -2675,7 +2951,14 @@ impl Deriver {
                 // self.batch.drain()`) dominates following pushes
                 // exactly as a top-level statement does (§3).
                 self.walk_expr(&f.expr, top);
+                self.closures.push(HashMap::new());
+                let mut names = Vec::new();
+                pat_idents(&f.pat, &mut names);
+                for n in names {
+                    self.bind_local(n, None);
+                }
                 self.walk_block(&f.body, false);
+                self.closures.pop();
             }
             Expr::While(w) => {
                 self.walk_expr(&w.cond, false);
@@ -2751,12 +3034,36 @@ impl Deriver {
                     self.walk_expr(e, false);
                 }
             }
-            Expr::Path(_) => {
+            Expr::Path(p) => {
+                if let Some(name) = p.path.get_ident().map(|i| i.to_string()) {
+                    if matches!(self.closure_binding(&name), Some(Some(_))) {
+                        self.errors.push(Error::new_spanned(
+                            expr,
+                            format!(
+                                "purity (§2): local closure `{name}` used as a                                  value; a checked local closure may only be                                  called directly (`{name}(..)`) or aliased by                                  a let binding — passing/storing/returning it                                  hides its effects from the derived summary;                                  spell a pure:: helper for a callable value"
+                            ),
+                        ));
+                        return;
+                    }
+                }
                 if let Some(e) = check_path_expr(expr) {
                     self.errors.push(e);
                 }
             }
-            Expr::Closure(c) => self.walk_expr(&c.body, false),
+            Expr::Closure(c) => {
+                // Inline (adapter-argument) closure: body charges
+                // here, parameters shadow same-named closures.
+                self.closures.push(HashMap::new());
+                for input in &c.inputs {
+                    let mut names = Vec::new();
+                    pat_idents(input, &mut names);
+                    for n in names {
+                        self.bind_local(n, None);
+                    }
+                }
+                self.walk_expr(&c.body, false);
+                self.closures.pop();
+            }
             Expr::Range(r) => {
                 if let Some(e) = &r.start {
                     self.walk_expr(e, false);
@@ -4177,6 +4484,9 @@ fn check_default_expr(expr: &Expr) -> Option<Error> {
         Expr::Call(c) if is_probe_val_ctor(&c.func) => {
             c.args.iter().find_map(check_default_expr)
         }
+        // Derived-Default construction (§2): `Req::default()` as
+        // a state default; driver verifies the impl is derived.
+        Expr::Call(c) if is_default_call(&c.func, c.args.len()) => None,
         _ => err(
             "purity (§2): state default must be value construction (literal,              array, tuple, struct literal, arithmetic); calls and macros in              defaults run unchecked in generated construct/reset code",
         ),
@@ -5816,6 +6126,8 @@ pub fn expand_impl_with(
                 family_param: family_param.clone(),
                 method_kinds: method_kinds.clone(),
                 errors: Vec::new(),
+                closures: Vec::new(),
+                closure_depth: 0,
             };
             deriver.walk_expr(guard_expr, false);
             errors.extend(deriver.errors);
@@ -5828,6 +6140,8 @@ pub fn expand_impl_with(
             family_param: family_param.clone(),
             method_kinds: method_kinds.clone(),
             errors: Vec::new(),
+            closures: Vec::new(),
+            closure_depth: 0,
         };
         // A guard is a pure test over own state/pending/batch
         // occupancy (§3): it makes no interface calls, not even
@@ -7011,6 +7325,8 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                     info: PureFnInfo::default(),
                     op_seq: Vec::new(),
                     order: 0,
+                    closures: Vec::new(),
+                    closure_depth: 0,
                 };
                 walk.expr(&c.expr, false)?;
                 out_items.push(item.to_token_stream());
@@ -7182,6 +7498,8 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
                     info: PureFnInfo::default(),
                     op_seq: Vec::new(),
                     order: 0,
+                    closures: Vec::new(),
+                    closure_depth: 0,
                 };
                 walk.expr(&c.expr, false)?;
                 out_items.push(it.to_token_stream());
@@ -7371,6 +7689,8 @@ fn check_pure_fn(f: &syn::ItemFn, ctx: &PureCtx) -> syn::Result<PureFnInfo> {
         info: PureFnInfo::default(),
         op_seq: Vec::new(),
         order: 0,
+        closures: Vec::new(),
+        closure_depth: 0,
     };
     walk.block(&f.block, true)?;
     walk.finalize();
@@ -7384,6 +7704,8 @@ struct PureWalk<'a> {
     // (op, top_level, order) for consume-before-set derivation.
     op_seq: Vec<(&'static str, bool, usize)>,
     order: usize,
+    closures: Vec<HashMap<String, Option<Box<ClosureDef>>>>,
+    closure_depth: usize,
 }
 
 impl PureWalk<'_> {
@@ -7459,7 +7781,96 @@ impl PureWalk<'_> {
         })
     }
 
+    fn closure_binding(&self, name: &str) -> Option<Option<Box<ClosureDef>>> {
+        self.closures
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn bind_local(&mut self, name: String, closure: Option<Box<ClosureDef>>) {
+        if self.closures.is_empty() {
+            self.closures.push(HashMap::new());
+        }
+        self.closures.last_mut().unwrap().insert(name, closure);
+    }
+
+    fn make_closure_def(&self, closure: syn::ExprClosure) -> Box<ClosureDef> {
+        let mut captures = HashMap::new();
+        for scope in &self.closures {
+            for (k, v) in scope {
+                captures.insert(k.clone(), v.clone());
+            }
+        }
+        Box::new(ClosureDef { closure, captures })
+    }
+
+    fn check_closure_def(&mut self, def: &ClosureDef) -> syn::Result<()> {
+        let c = &def.closure;
+        let saved_info = std::mem::take(&mut self.info);
+        let saved_seq = std::mem::take(&mut self.op_seq);
+        let saved_order = self.order;
+        self.closures.push(def.captures.clone());
+        self.closures.push(HashMap::new());
+        for input in &c.inputs {
+            let mut names = Vec::new();
+            pat_idents(input, &mut names);
+            for n in names {
+                self.bind_local(n, None);
+            }
+        }
+        let r = self.expr(&c.body, false);
+        self.closures.pop();
+        self.closures.pop();
+        self.info = saved_info;
+        self.op_seq = saved_seq;
+        self.order = saved_order;
+        r
+    }
+
+    fn expand_closure_call(
+        &mut self,
+        def: &ClosureDef,
+        args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+        top: bool,
+    ) -> syn::Result<()> {
+        let c = &def.closure;
+        for arg in args {
+            self.call_arg(arg, None)?;
+        }
+        if self.closure_depth >= 32 {
+            return Err(Error::new_spanned(
+                c,
+                "purity (§2): local closure expansion depth exceeded; \
+                 a closure reassigned to capture itself cannot be \
+                 summary-derived — spell a pure:: helper",
+            ));
+        }
+        self.closure_depth += 1;
+        self.closures.push(def.captures.clone());
+        self.closures.push(HashMap::new());
+        for input in &c.inputs {
+            let mut names = Vec::new();
+            pat_idents(input, &mut names);
+            for n in names {
+                self.bind_local(n, None);
+            }
+        }
+        let r = self.expr(&c.body, top);
+        self.closures.pop();
+        self.closures.pop();
+        self.closure_depth -= 1;
+        r
+    }
+
     fn block(&mut self, block: &syn::Block, top: bool) -> syn::Result<()> {
+        self.closures.push(HashMap::new());
+        let r = self.block_inner(block, top);
+        self.closures.pop();
+        r
+    }
+
+    fn block_inner(&mut self, block: &syn::Block, top: bool) -> syn::Result<()> {
         for stmt in &block.stmts {
             match stmt {
                 syn::Stmt::Item(syn::Item::Static(s)) => {
@@ -7487,10 +7898,37 @@ impl PureWalk<'_> {
                             ));
                         }
                     }
-                    if let Some(init) = &local.init {
-                        self.expr(&init.expr, top)?;
-                        if let Some((_, diverge)) = &init.diverge {
-                            self.expr(diverge, false)?;
+                    let single = pat_single_ident(&local.pat);
+                    let bound_closure = match (&single, &local.init) {
+                        (Some(_), Some(init)) => closure_of(&init.expr)
+                            .map(|cl| self.make_closure_def(cl))
+                            .or_else(|| match unwrap_expr(&init.expr) {
+                                Expr::Path(p) => p.path.get_ident().and_then(|i| {
+                                    self.closure_binding(&i.to_string())
+                                }).flatten(),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    if let (Some(name), Some(def)) = (&single, &bound_closure) {
+                        self.check_closure_def(def)?;
+                        if let Some(init) = &local.init {
+                            if let Some((_, diverge)) = &init.diverge {
+                                self.expr(diverge, false)?;
+                            }
+                        }
+                        self.bind_local(name.clone(), bound_closure);
+                    } else {
+                        if let Some(init) = &local.init {
+                            self.expr(&init.expr, top)?;
+                            if let Some((_, diverge)) = &init.diverge {
+                                self.expr(diverge, false)?;
+                            }
+                        }
+                        let mut names = Vec::new();
+                        pat_idents(&local.pat, &mut names);
+                        for n in names {
+                            self.bind_local(n, None);
                         }
                     }
                 }
@@ -7658,6 +8096,30 @@ impl PureWalk<'_> {
                 Ok(())
             }
             Expr::Assign(a) => {
+                if let Expr::Path(lp) = &*a.left {
+                    if let Some(name) = lp.path.get_ident().map(|i| i.to_string()) {
+                        let bound = closure_of(&a.right)
+                            .map(|cl| self.make_closure_def(cl))
+                            .or_else(|| match unwrap_expr(&a.right) {
+                                Expr::Path(p) => p.path.get_ident().and_then(|i| {
+                                    self.closure_binding(&i.to_string())
+                                }).flatten(),
+                                _ => None,
+                            });
+                        return match bound {
+                            Some(def) => {
+                                self.check_closure_def(&def)?;
+                                self.bind_local(name, Some(def));
+                                Ok(())
+                            }
+                            _ => {
+                                self.expr(&a.right, false)?;
+                                self.bind_local(name, None);
+                                Ok(())
+                            }
+                        };
+                    }
+                }
                 if self.tracked_root(&a.left) {
                     self.push_op("Write", top);
                     if let Expr::Index(idx) = &*a.left {
@@ -7714,7 +8176,20 @@ impl PureWalk<'_> {
                     self.expr(&r.expr, false)
                 }
             }
-            Expr::Path(_) => {
+            Expr::Path(p) => {
+                if let Some(name) = p.path.get_ident().map(|i| i.to_string()) {
+                    if matches!(self.closure_binding(&name), Some(Some(_))) {
+                        return Err(Error::new_spanned(
+                            expr,
+                            format!(
+                                "purity (§2): local closure `{name}` used as a \
+                                 value in #[cl_pure] code; a checked local \
+                                 closure may only be called directly \
+                                 (`{name}(..)`) or aliased by a let binding"
+                            ),
+                        ));
+                    }
+                }
                 if let Some(e) = check_path_expr(expr) {
                     return Err(e);
                 }
@@ -7747,17 +8222,35 @@ impl PureWalk<'_> {
             Expr::Match(m) => {
                 self.expr(&m.expr, false)?;
                 for arm in &m.arms {
-                    if let Some((_, guard)) = &arm.guard {
-                        self.expr(guard, false)?;
+                    self.closures.push(HashMap::new());
+                    let mut names = Vec::new();
+                    pat_idents(&arm.pat, &mut names);
+                    for n in names {
+                        self.bind_local(n, None);
                     }
-                    self.expr(&arm.body, false)?;
+                    let r = (|| {
+                        if let Some((_, guard)) = &arm.guard {
+                            self.expr(guard, false)?;
+                        }
+                        self.expr(&arm.body, false)
+                    })();
+                    self.closures.pop();
+                    r?;
                 }
                 Ok(())
             }
             Expr::ForLoop(f) => {
                 // Header executes once: see Deriver::walk_expr.
                 self.expr(&f.expr, top)?;
-                self.block(&f.body, false)
+                self.closures.push(HashMap::new());
+                let mut names = Vec::new();
+                pat_idents(&f.pat, &mut names);
+                for n in names {
+                    self.bind_local(n, None);
+                }
+                let r = self.block(&f.body, false);
+                self.closures.pop();
+                r
             }
             Expr::While(w) => {
                 self.expr(&w.cond, false)?;
@@ -7833,12 +8326,22 @@ impl PureWalk<'_> {
             Expr::Try(t) => self.expr(&t.expr, false),
             Expr::Let(l) => self.expr(&l.expr, false),
             Expr::Closure(c) => {
+                self.closures.push(HashMap::new());
+                for input in &c.inputs {
+                    let mut names = Vec::new();
+                    pat_idents(input, &mut names);
+                    for n in names {
+                        self.bind_local(n, None);
+                    }
+                }
                 if self.mentions_tracked(&c.body.to_token_stream()) {
                     // A closure capturing the parameter may escape;
                     // charge conservatively as well as walking it.
                     self.push_op("All", false);
                 }
-                self.expr(&c.body, false)
+                let r = self.expr(&c.body, false);
+                self.closures.pop();
+                r
             }
             Expr::Range(r) => {
                 if let Some(e) = &r.start {
@@ -7900,7 +8403,21 @@ impl PureWalk<'_> {
         }
     }
 
-    fn call(&mut self, c: &syn::ExprCall, _top: bool) -> syn::Result<()> {
+    fn call(&mut self, c: &syn::ExprCall, top: bool) -> syn::Result<()> {
+        let local_closure = closure_of(&c.func)
+            .map(|cl| self.make_closure_def(cl))
+            .or_else(|| match &*c.func {
+                Expr::Path(p) => p.path.get_ident().and_then(|i| {
+                    match self.closure_binding(&i.to_string()) {
+                        Some(Some(def)) => Some(def),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            });
+        if let Some(cl) = local_closure {
+            return self.expand_closure_call(&cl, &c.args, top);
+        }
         // Resolve the call target to a descriptor path, if it is a
         // checked helper: sibling fn, `pure::...` path, `Self::...`,
         // or an associated fn on a type whose impl is in this module.
@@ -7948,7 +8465,7 @@ impl PureWalk<'_> {
                 Some(quote!(#ty::#d))
             }
             _ => {
-                if let Some(e) = check_call_target(&c.func) {
+                if let Some(e) = check_call_target(&c.func, c.args.len()) {
                     return Err(e);
                 }
                 None
@@ -9756,6 +10273,108 @@ mod tests {
             }
         ));
         assert!(msg.contains("static/global"), "{msg}");
+    }
+
+    #[test]
+    fn local_closure_call_and_type_default_accepted() {
+        // Component action: local closure capturing state, alias,
+        // direct closure call, Type::default() spellings.
+        let item: ItemImpl = syn::parse2(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let f = |x: u64| x + self.x;
+                    let g = f;
+                    let a = g(1);
+                    let b = (|x: u64| x + a)(2);
+                    let f = |x: u64| f(x) + 1;
+                    let c = f(b);
+                    let req = Req::default();
+                    let n = u64::default();
+                    let m = <Req as Default>::default();
+                    self.y = c + req.v + n + m.v;
+                }
+            }
+        })
+        .expect("parse impl");
+        expand_impl(&item).expect("closure/default expansion ok");
+        // Summary charges the closure body's state read at the
+        // call site (once, deduplicated), not at definition.
+        let (summary, _) = derive_action_summary(
+            "up",
+            "once",
+            None,
+            None,
+            &syn::parse_quote!({
+                let f = |x: u64| { self.out.set(x); };
+                f(1);
+                f(2);
+            }),
+            &[],
+        )
+        .expect("summary");
+        assert_eq!(summary.set_writes.len(), 1); assert_eq!(summary.set_writes[0].field, "out");
+        // #[cl_pure] helper: same forms.
+        let m: syn::ItemMod = syn::parse2(quote! {
+            pub mod pure {
+                pub fn f(v: u64) -> u64 {
+                    let inc = |x: u64| x + v;
+                    let req = Req::default();
+                    inc(req.v)
+                }
+            }
+        })
+        .expect("parse mod");
+        expand_pure(&m).expect("pure closure/default ok");
+    }
+
+    #[test]
+    fn local_closure_escape_and_impure_body_rejected() {
+        // Passed as a value.
+        let msg = impl_err(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let f = |x: u64| x + 1;
+                    self.y = pure::apply(f);
+                }
+            }
+        });
+        assert!(msg.contains("used as a"), "{msg}");
+        // Impure body rejects even if never called.
+        let msg = impl_err(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let f = |x: u64| x + COUNTER.fetch_add(1, Ordering::SeqCst);
+                    self.y = 0;
+                }
+            }
+        });
+        assert!(msg.contains("static/global"), "{msg}");
+        // Shadowing by a non-closure binding: call is a plain
+        // free-function call again and rejects.
+        let msg = impl_err(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let f = |x: u64| x + 1;
+                    let f = 3u64;
+                    self.y = f(1);
+                }
+            }
+        });
+        assert!(msg.contains("pure::foo"), "{msg}");
+        // Pure helper escape.
+        let msg = pure_err(quote! {
+            pub mod pure {
+                pub fn f(v: u64) -> u64 {
+                    let inc = |x: u64| x + 1;
+                    pure::apply(inc)
+                }
+            }
+        });
+        assert!(msg.contains("used as a"), "{msg}");
     }
 
     #[test]

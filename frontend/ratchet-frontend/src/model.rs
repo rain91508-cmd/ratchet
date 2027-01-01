@@ -39,6 +39,9 @@ pub struct StructDef {
     /// tables: derived structs flatten, others trace
     /// as one opaque leaf).
     pub cl_trace: bool,
+    /// `#[derive(Default)]` present: `Type::default()` in
+    /// checked code lowers to the derived field defaults.
+    pub derive_default: bool,
     pub fields: Vec<FieldDef>,
     pub rust_name: String,
     pub rust_path: String,
@@ -53,6 +56,10 @@ pub struct EnumDef {
     pub name: String,
     /// `#[derive(ClTrace)]` present (batch 10c).
     pub cl_trace: bool,
+    /// `#[derive(Default)]` present, with the
+    /// `#[default]` variant name when marked.
+    pub derive_default: bool,
+    pub default_variant: Option<String>,
     pub variants: Vec<String>,
     /// Discriminant per variant (parallel to `variants`):
     /// explicit value evaluated, else previous + 1. `None`
@@ -338,6 +345,18 @@ pub struct Model {
     pub plain_traits: Vec<syn::ItemTrait>,
     pub inherent_impls: Vec<syn::ItemImpl>,
     pub trait_impls: Vec<syn::ItemImpl>,
+    /// Owners (bare type name) with a hand-written
+    /// `impl Default` visible in the source. Checked code
+    /// must refuse `Type::default()` for these by name:
+    /// only the derived plain-data default is lowered.
+    pub handwritten_default_owners: BTreeSet<String>,
+    /// Owners with an inherent zero-argument `fn default()`
+    /// (which shadows the trait method at `Type::default()`
+    /// call sites), and the subset declared `#[cl_pure]`
+    /// (compiled as a pure helper; the rest refuse by name
+    /// in checked code).
+    pub inherent_default_owners: BTreeSet<String>,
+    pub pure_inherent_default_owners: BTreeSet<String>,
     pub cl_impls: Vec<syn::ItemImpl>,
     pub plain_methods: BTreeMap<(String, String), PlainMethodDef>,
     pub assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)>,
@@ -385,6 +404,11 @@ fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
 
 /// `#[derive(.., ClTrace, ..)]` present (batch 10c).
 fn has_cl_trace_derive(attrs: &[syn::Attribute]) -> bool {
+    has_derive(attrs, "ClTrace")
+}
+
+/// `#[derive(.., <name>, ..)]` present.
+fn has_derive(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("derive")
             && a.parse_args_with(
@@ -394,7 +418,7 @@ fn has_cl_trace_derive(attrs: &[syn::Attribute]) -> bool {
                 paths.iter().any(|p| {
                     p.segments
                         .last()
-                        .map(|seg| seg.ident == "ClTrace")
+                        .map(|seg| seg.ident == name)
                         .unwrap_or(false)
                 })
             })
@@ -2735,6 +2759,10 @@ fn specialize_generic_structs(
                 name: mangled.clone(),
                 is_component: false,
                 cl_trace: structs.get(&name).map(|o| o.cl_trace).unwrap_or(false),
+                derive_default: structs
+                    .get(&name)
+                    .map(|o| o.derive_default)
+                    .unwrap_or(false),
                 fields,
                 rust_name,
                 rust_path: inst_rust_path,
@@ -4849,8 +4877,12 @@ fn parse_model_inner(
             BTreeMap::new();
         let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
         let mut variant_field_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut default_variant: Option<String> = None;
         let mut ok = true;
         for v in &e.variants {
+            if has_attr(&v.attrs, "default") {
+                default_variant = Some(v.ident.to_string());
+            }
             let vname = v.ident.to_string();
             let mut fields = Vec::new();
             let named = matches!(v.fields, syn::Fields::Named(_));
@@ -4910,6 +4942,8 @@ fn parse_model_inner(
                 EnumDef {
                     name: key.clone(),
                     cl_trace: has_cl_trace_derive(&e.attrs),
+                    derive_default: has_derive(&e.attrs, "Default"),
+                    default_variant,
                     variants,
                     discriminants,
                     variant_fields,
@@ -5049,6 +5083,7 @@ fn parse_model_inner(
                 name: key.clone(),
                 is_component,
                 cl_trace: has_cl_trace_derive(&s.attrs),
+                derive_default: has_derive(&s.attrs, "Default"),
                 fields,
                 rust_name: rust_name_for(&name, &s.generics),
                 rust_path,
@@ -5832,6 +5867,7 @@ fn parse_model_inner(
             name: inst.mangled.clone(),
             is_component: true,
             cl_trace: false,
+            derive_default: false,
             fields,
             rust_name,
             rust_path: sdef_rust_path,
@@ -6999,6 +7035,7 @@ fn parse_model_inner(
         name: "TapEvent".to_string(),
         is_component: false,
         cl_trace: false,
+        derive_default: false,
         fields: vec![
             FieldDef {
                 name: "cycle".to_string(),
@@ -7042,6 +7079,36 @@ fn parse_model_inner(
     phase!("final");
     if timing {
         eprintln!("timing parse model-build: {:.3}s", t_model.elapsed().as_secs_f64());
+    }
+    let mut handwritten_default_owners: BTreeSet<String> = BTreeSet::new();
+    for imp in &trait_impls {
+        let is_default = imp
+            .trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .map(|s| s.ident == "Default")
+            .unwrap_or(false);
+        if is_default {
+            if let Some(owner) = type_name(&imp.self_ty) {
+                handwritten_default_owners.insert(owner);
+            }
+        }
+    }
+    let mut inherent_default_owners: BTreeSet<String> = BTreeSet::new();
+    let mut pure_inherent_default_owners: BTreeSet<String> = BTreeSet::new();
+    for imp in &inherent_impls {
+        let Some(owner) = type_name(&imp.self_ty) else {
+            continue;
+        };
+        for ii in &imp.items {
+            let syn::ImplItem::Fn(f) = ii else { continue };
+            if f.sig.ident == "default" && f.sig.inputs.is_empty() {
+                inherent_default_owners.insert(owner.clone());
+                if has_attr(&imp.attrs, "cl_pure") || has_attr(&f.attrs, "cl_pure") {
+                    pure_inherent_default_owners.insert(owner.clone());
+                }
+            }
+        }
     }
     let model = Model {
         structs,
@@ -7094,6 +7161,9 @@ fn parse_model_inner(
         plain_traits,
         inherent_impls: supported_inherent_impls,
         trait_impls,
+        handwritten_default_owners,
+        inherent_default_owners,
+        pure_inherent_default_owners,
         cl_impls: supported_cl_impls,
         plain_methods,
         assoc_consts,

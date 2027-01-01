@@ -58,6 +58,18 @@ struct Checker {
     inherent_methods: FastMap<(String, String), Vec<usize>>,
     trait_methods: FastMap<(String, String), Vec<usize>>,
     trait_impls: FastMap<(String, String), Vec<usize>>,
+    /// Owners with a hand-written `impl Default` visible
+    /// in the source: `Type::default()` in checked code
+    /// refuses by name (only the derived plain-data
+    /// default lowers; foreign impls are the driver's
+    /// authority, so an unknown type name is accepted
+    /// here and refused by name in codegen).
+    handwritten_default: FastSet<String>,
+    /// Owners with an inherent zero-argument
+    /// `fn default()` (shadows the trait method), and
+    /// the `#[cl_pure]` subset (a pure helper spelling).
+    inherent_default: FastSet<String>,
+    pure_inherent_default: FastSet<String>,
     overflow_pin: bool,
 }
 
@@ -141,6 +153,23 @@ fn parse_guard_attrs(attrs: &[Attribute]) -> Vec<Expr> {
         });
     }
     out
+}
+
+/// Element type name of `Option<T>` / ok type name of
+/// `Result<T, E>`, for `unwrap_or_default()` gating.
+fn option_or_result_ok_name(ty: &Type) -> Option<String> {
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != "Option" && seg.ident != "Result" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+        return None;
+    };
+    match ab.args.first() {
+        Some(syn::GenericArgument::Type(t)) => type_last_name(t),
+        _ => None,
+    }
 }
 
 fn type_last_name(ty: &Type) -> Option<String> {
@@ -268,6 +297,9 @@ impl Checker {
             inherent_methods: FastMap::default(),
             trait_methods: FastMap::default(),
             trait_impls: FastMap::default(),
+            handwritten_default: FastSet::default(),
+            inherent_default: FastSet::default(),
+            pure_inherent_default: FastSet::default(),
             overflow_pin,
         }
     }
@@ -405,7 +437,21 @@ impl Checker {
                         .as_ref()
                         .and_then(|(_, path, _)| path.segments.last().map(|s| s.ident.to_string()));
                     let impl_pure = inherited_pure || has_attr(&im.attrs, "cl_pure");
+                    if trait_name.as_deref() == Some("Default") && !self_ty.is_empty() {
+                        self.handwritten_default.insert(self_ty.clone());
+                    }
                     for ii in &im.items {
+                        if trait_name.is_none() {
+                            if let syn::ImplItem::Fn(m) = ii {
+                                if m.sig.ident == "default" && m.sig.inputs.is_empty() {
+                                    self.inherent_default.insert(self_ty.clone());
+                                    if impl_pure || has_attr(&m.attrs, "cl_pure") {
+                                        self.pure_inherent_default
+                                            .insert(self_ty.clone());
+                                    }
+                                }
+                            }
+                        }
                         if let syn::ImplItem::Fn(m) = ii {
                             let name = m.sig.ident.to_string();
                             let is_action = ["callee", "callee_family", "once", "commit", "latency"]
@@ -772,11 +818,233 @@ struct BodyCtx<'a> {
     /// is the one legal probe-field touch in checked
     /// code. (component, field)
     probe_allow: Option<(String, String)>,
+    /// Lexical frames of local bindings: name -> is a
+    /// let-bound closure. A let-bound closure may only be
+    /// called directly or aliased by a let binding
+    /// (`let g = f;`, chains included, matching the
+    /// macro/SV/formal alias form); every other use
+    /// (including being passed by name as an adapter
+    /// argument) is a closure value, refused by name.
+    /// Non-closure bindings are recorded too so shadowing
+    /// resolves correctly.
+    closures: Vec<FastMap<String, bool>>,
+}
+
+fn pat_bound_names(pat: &Pat, out: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(pi) => {
+            out.push(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                pat_bound_names(sub, out);
+            }
+        }
+        Pat::Reference(pr) => pat_bound_names(&pr.pat, out),
+        Pat::Tuple(tp) => {
+            for e in &tp.elems {
+                pat_bound_names(e, out);
+            }
+        }
+        Pat::Type(pt) => pat_bound_names(&pt.pat, out),
+        Pat::TupleStruct(ts) => {
+            for e in &ts.elems {
+                pat_bound_names(e, out);
+            }
+        }
+        Pat::Struct(ps) => {
+            for f in &ps.fields {
+                pat_bound_names(&f.pat, out);
+            }
+        }
+        Pat::Or(po) => {
+            for c in &po.cases {
+                pat_bound_names(c, out);
+            }
+        }
+        Pat::Slice(ps) => {
+            for e in &ps.elems {
+                pat_bound_names(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Methods whose last argument is a closure the frontend
+/// inlines at the adapter site (iterator / Option /
+/// Result / entry adapters). Only a closure literal (or
+/// a `Type::default` path) may appear there: a let-bound
+/// closure passed by name is a closure value and refuses
+/// by name, as anywhere else.
+fn is_adapter_method(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "filter_map"
+            | "flat_map"
+            | "fold"
+            | "for_each"
+            | "find"
+            | "any"
+            | "all"
+            | "position"
+            | "sort_by"
+            | "sort_by_key"
+            | "min_by"
+            | "max_by"
+            | "retain"
+            | "and_then"
+            | "or_else"
+            | "unwrap_or_else"
+            | "ok_or_else"
+            | "map_err"
+            | "map_or_else"
+            | "or_insert_with"
+            | "get_or_insert_with"
+            | "then_with"
+            | "tick_with"
+    )
 }
 
 impl<'a> BodyCtx<'a> {
     fn err(&self, msg: impl Into<String>) -> String {
         format!("ratchet driver: {}: {}", self.root, msg.into())
+    }
+
+    fn bind_closure_name(&mut self, name: String, is_closure: bool) {
+        if self.closures.is_empty() {
+            self.closures.push(FastMap::default());
+        }
+        self.closures.last_mut().unwrap().insert(name, is_closure);
+    }
+
+    fn is_closure_name(&self, name: &str) -> bool {
+        for frame in self.closures.iter().rev() {
+            if let Some(is_closure) = frame.get(name) {
+                return *is_closure;
+            }
+        }
+        false
+    }
+
+    /// The alias source of a let initializer: a bare
+    /// let-bound closure name through parens/groups
+    /// (`let g = f;` / `let g = (f);`), matching the SV
+    /// alias source form.
+    fn alias_source(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                self.is_closure_name(&name).then_some(name)
+            }
+            Expr::Paren(p) => self.alias_source(&p.expr),
+            Expr::Group(g) => self.alias_source(&g.expr),
+            _ => None,
+        }
+    }
+
+    fn closure_value_err(&self, name: &str) -> String {
+        self.err(format!(
+            "closure: local closure `{name}` used as a value in checked code; a let-bound closure may only be called directly (`{name}(..)`) or aliased by a let binding (`let g = {name};`), not passed by name as an adapter argument (map/fold/and_then/...), stored, returned, or passed as a value; spell a closure literal at the adapter site"
+        ))
+    }
+
+    /// Check a closure body in an allowed position
+    /// (let binding, adapter argument, immediate call).
+    /// Captures resolve against the enclosing scope, so
+    /// impure captures (statics, probe reads, hand-written
+    /// defaults) reject exactly as in the enclosing body.
+    fn check_closure_body(&mut self, c: &syn::ExprClosure) -> Result<(), String> {
+        if c.asyncness.is_some() {
+            return Err(self.err(
+                "closure: async closure in checked code is not supported",
+            ));
+        }
+        let saved_env = self.env.clone();
+        self.closures.push(FastMap::default());
+        for p in &c.inputs {
+            let mut bound = Vec::new();
+            pat_bound_names(p, &mut bound);
+            for n in bound {
+                self.bind_closure_name(n, false);
+            }
+            match p {
+                Pat::Ident(pi) => {
+                    self.env.insert(pi.ident.to_string(), mk_ty("u64"));
+                }
+                Pat::Type(pt) => {
+                    if let Pat::Ident(pi) = &*pt.pat {
+                        self.env
+                            .insert(pi.ident.to_string(), (*pt.ty).clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let res = self.check_expr(&c.body);
+        self.closures.pop();
+        self.env = saved_env;
+        res
+    }
+
+    /// The closure argument of an adapter method: a
+    /// closure literal, a reference to a literal, or a
+    /// `Type::default` function path. A let-bound closure
+    /// name there (through parens/a reference too) is a
+    /// closure-as-value use and refuses by name, matching
+    /// the macro; anything else checks as an ordinary
+    /// expression (so a closure value there refuses).
+    fn check_adapter_arg(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Closure(c) => self.check_closure_body(c),
+            Expr::Paren(p) => self.check_adapter_arg(&p.expr),
+            Expr::Group(g) => self.check_adapter_arg(&g.expr),
+            Expr::Reference(r) => self.check_adapter_arg(&r.expr),
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if self.is_closure_name(&name) {
+                    Err(self.closure_value_err(&name))
+                } else {
+                    self.check_expr(expr)
+                }
+            }
+            Expr::Path(p)
+                if p.path.segments.len() >= 2
+                    && p.path.segments.last().map(|s| s.ident == "default").unwrap_or(false) =>
+            {
+                let tname = p.path.segments[p.path.segments.len() - 2]
+                    .ident
+                    .to_string();
+                self.check_default_owner(&tname)
+            }
+            _ => self.check_expr(expr),
+        }
+    }
+
+    /// `Type::default()` owner gate: a hand-written
+    /// `impl Default` visible in the source refuses by
+    /// name, as does an unmarked inherent `fn default()`
+    /// shadowing the trait method. Derived, primitive,
+    /// runtime, and unknown (foreign; driver authority)
+    /// owners accept here.
+    fn check_default_owner(&self, tname: &str) -> Result<(), String> {
+        let owner = if tname == "Self" {
+            self.self_ty.clone().unwrap_or_else(|| tname.to_string())
+        } else {
+            tname.to_string()
+        };
+        if self.checker.handwritten_default.contains(&owner) {
+            return Err(self.err(format!(
+                "default: hand-written `impl Default for {owner}` in checked code; only the derived plain-data `Type::default()` lowers in compiled code, so spell the value explicitly or derive Default"
+            )));
+        }
+        if self.checker.inherent_default.contains(&owner)
+            && !self.checker.pure_inherent_default.contains(&owner)
+        {
+            return Err(self.err(format!(
+                "default: inherent `{owner}::default()` in checked code is not a marked #[cl_pure] helper and not the derived Default; mark it #[cl_pure] or derive Default"
+            )));
+        }
+        Ok(())
     }
 
     fn check_fn(&mut self, idx: usize) -> Result<(), String> {
@@ -798,6 +1066,7 @@ impl<'a> BodyCtx<'a> {
         let saved_env = self.env.clone();
         let saved_self = self.self_ty.clone();
         let saved_allow = self.probe_allow.take();
+        let saved_closures = std::mem::replace(&mut self.closures, vec![FastMap::default()]);
         if let Some(st) = &f.self_ty {
             self.self_ty = Some(st.clone());
             self.env.insert("self".to_string(), mk_ty(st));
@@ -808,6 +1077,11 @@ impl<'a> BodyCtx<'a> {
                 FnArg::Typed(pt) => {
                     if let Pat::Ident(pi) = &*pt.pat {
                         self.env.insert(pi.ident.to_string(), (*pt.ty).clone());
+                    }
+                    let mut bound = Vec::new();
+                    pat_bound_names(&pt.pat, &mut bound);
+                    for n in bound {
+                        self.bind_closure_name(n, false);
                     }
                     let mut seen = FastSet::default();
                     self.checker.walk_storage_type(&pt.ty, self.synth, true, &mut seen)?;
@@ -824,6 +1098,7 @@ impl<'a> BodyCtx<'a> {
         self.env = saved_env;
         self.self_ty = saved_self;
         self.probe_allow = saved_allow;
+        self.closures = saved_closures;
         self.stack.pop();
         Ok(())
     }
@@ -973,6 +1248,13 @@ impl<'a> BodyCtx<'a> {
     }
 
     fn check_block(&mut self, block: &syn::Block) -> Result<(), String> {
+        self.closures.push(FastMap::default());
+        let res = self.check_block_stmts(block);
+        self.closures.pop();
+        res
+    }
+
+    fn check_block_stmts(&mut self, block: &syn::Block) -> Result<(), String> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Local(l) => {
@@ -981,10 +1263,56 @@ impl<'a> BodyCtx<'a> {
                         _ => None,
                     };
                     let mut inferred = explicit.clone();
-                    if let Some(init) = &l.init {
+                    // `let f = |..| ..;` binds a local
+                    // closure: checked in place, callable
+                    // directly or aliased by a let binding
+                    // (`let g = f;`), refused as a value
+                    // everywhere else (adapter argument
+                    // included). The alias body was checked
+                    // at the original binding; the source
+                    // resolves before the new name binds, so
+                    // chains and self-alias (`let f = f;`)
+                    // work. A let-else alias is not the
+                    // alias form and refuses as a value.
+                    let closure_init: Option<&syn::ExprClosure> = match &l.init {
+                        Some(init) => match &*init.expr {
+                            Expr::Closure(c) => Some(c),
+                            Expr::Paren(p) => match &*p.expr {
+                                Expr::Closure(c) => Some(c),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    let pat_ident: Option<String> = match &l.pat {
+                        Pat::Ident(pi) => Some(pi.ident.to_string()),
+                        Pat::Type(pt) => match &*pt.pat {
+                            Pat::Ident(pi) => Some(pi.ident.to_string()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let alias_src: Option<String> = match &l.init {
+                        Some(init)
+                            if init.diverge.is_none() && pat_ident.is_some() =>
+                        {
+                            self.alias_source(&init.expr)
+                        }
+                        _ => None,
+                    };
+                    if let (Some(c), Some(_)) = (closure_init, &pat_ident) {
+                        self.check_closure_body(c)?;
+                        inferred = None;
+                    } else if alias_src.is_some() {
+                        inferred = None;
+                    } else if let Some(init) = &l.init {
                         self.check_expr(&init.expr)?;
                         if inferred.is_none() {
                             inferred = self.infer_expr(&init.expr);
+                        }
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.check_expr(diverge)?;
                         }
                     }
                     if let Some(ty) = &inferred {
@@ -999,6 +1327,17 @@ impl<'a> BodyCtx<'a> {
                     } else if let Pat::Type(pt) = &l.pat {
                         if let Pat::Ident(pi) = &*pt.pat {
                             self.env.insert(pi.ident.to_string(), (*pt.ty).clone());
+                        }
+                    }
+                    if (closure_init.is_some() || alias_src.is_some())
+                        && pat_ident.is_some()
+                    {
+                        self.bind_closure_name(pat_ident.unwrap(), true);
+                    } else {
+                        let mut bound = Vec::new();
+                        pat_bound_names(&l.pat, &mut bound);
+                        for n in bound {
+                            self.bind_closure_name(n, false);
                         }
                     }
                 }
@@ -1031,6 +1370,26 @@ impl<'a> BodyCtx<'a> {
     fn check_expr(&mut self, expr: &Expr) -> Result<(), String> {
         match expr {
             Expr::Path(p) => {
+                if p.path.segments.len() == 1 {
+                    let name = p.path.segments[0].ident.to_string();
+                    if self.is_closure_name(&name) {
+                        return Err(self.closure_value_err(&name));
+                    }
+                }
+                if p.path.segments.len() >= 2
+                    && p.path
+                        .segments
+                        .last()
+                        .map(|s| s.ident == "default")
+                        .unwrap_or(false)
+                {
+                    let tname = p.path.segments[p.path.segments.len() - 2]
+                        .ident
+                        .to_string();
+                    return Err(self.err(format!(
+                        "default: `{tname}::default` used as a value in checked code; spell the call `{tname}::default()` or pass it as an adapter argument"
+                    )));
+                }
                 if let Some(last) = p.path.segments.last() {
                     let n = last.ident.to_string();
                     if self.checker.statics.contains(&n) {
@@ -1089,8 +1448,20 @@ impl<'a> BodyCtx<'a> {
                     }
                 }
                 self.check_expr(&m.receiver)?;
-                for a in &m.args {
-                    self.check_expr(a)?;
+                let nargs = m.args.len();
+                for (i, a) in m.args.iter().enumerate() {
+                    if is_adapter_method(&method) && i + 1 == nargs {
+                        self.check_adapter_arg(a)?;
+                    } else {
+                        self.check_expr(a)?;
+                    }
+                }
+                if method == "unwrap_or_default" {
+                    if let Some(rt) = self.infer_expr(&m.receiver) {
+                        if let Some(elem) = option_or_result_ok_name(&rt) {
+                            self.check_default_owner(&elem)?;
+                        }
+                    }
                 }
                 if method == "sum" || method == "product" {
                     return Err(self.err(
@@ -1132,6 +1503,114 @@ impl<'a> BodyCtx<'a> {
             Expr::Call(c) => {
                 for a in &c.args {
                     self.check_expr(a)?;
+                }
+                // Direct local-closure call: body was
+                // checked at the let binding.
+                if let Expr::Path(p) = &*c.func {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        if self.is_closure_name(&name) {
+                            return Ok(());
+                        }
+                        if self.env.contains_key(&name)
+                            && !self.checker.free_fns.contains_key(&name)
+                        {
+                            return Err(self.err(format!(
+                                "closure: calling local value `{name}` in checked code; only a let-bound closure may be called by name, closure/function values are not plain data"
+                            )));
+                        }
+                    }
+                }
+                // Immediate closure call.
+                match &*c.func {
+                    Expr::Closure(cl) => {
+                        self.check_closure_body(cl)?;
+                        return Ok(());
+                    }
+                    Expr::Paren(par) => {
+                        if let Expr::Closure(cl) = &*par.expr {
+                            self.check_closure_body(cl)?;
+                            return Ok(());
+                        }
+                    }
+                    Expr::Group(g) => {
+                        if let Expr::Closure(cl) = &*g.expr {
+                            self.check_closure_body(cl)?;
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                // `Type::default()` / `Default::default()` /
+                // `<Type as Default>::default()`, zero-arg:
+                // capitalized or primitive owner, accepted
+                // unless a hand-written impl is visible.
+                if c.args.is_empty() {
+                    let owner: Option<Option<String>> = match &*c.func {
+                        Expr::Path(p)
+                            if p.path.segments.len() >= 2
+                                && p.path
+                                    .segments
+                                    .last()
+                                    .map(|s| s.ident == "default")
+                                    .unwrap_or(false) =>
+                        {
+                            Some(Some(
+                                p.path.segments[p.path.segments.len() - 2]
+                                    .ident
+                                    .to_string(),
+                            ))
+                        }
+                        Expr::Path(p) if p.qself.is_some() => {
+                            let last = p
+                                .path
+                                .segments
+                                .last()
+                                .map(|s| s.ident.to_string())
+                                .unwrap_or_default();
+                            if last == "default" {
+                                Some(
+                                    p.qself
+                                        .as_ref()
+                                        .and_then(|q| type_last_name(&q.ty)),
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner) = owner {
+                        match owner {
+                            Some(tname) if tname != "Default" => {
+                                self.check_default_owner(&tname)?;
+                                // A #[cl_pure] inherent
+                                // default() is a pure helper:
+                                // check its body as a callee.
+                                if self
+                                    .checker
+                                    .pure_inherent_default
+                                    .contains(&tname)
+                                {
+                                    if let Expr::Path(p) = &*c.func {
+                                        let segs: Vec<String> = p
+                                            .path
+                                            .segments
+                                            .iter()
+                                            .map(|s| s.ident.to_string())
+                                            .collect();
+                                        if let Some(idx) =
+                                            self.resolve_call_path(&segs)
+                                        {
+                                            self.check_fn(idx)?;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        return Ok(());
+                    }
                 }
                 if let Expr::Path(p) = &*c.func {
                     let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -1264,6 +1743,9 @@ impl<'a> BodyCtx<'a> {
                 for f in &s.fields {
                     self.check_expr(&f.expr)?;
                 }
+                if let Some(rest) = &s.rest {
+                    self.check_expr(rest)?;
+                }
                 if let Some(n) = type_last_name(&Type::Path(syn::TypePath { qself: None, path: s.path.clone() })) {
                     if let Some(idx) = self.checker.find_trait_impl(&n, "Drop") {
                         self.check_fn(idx)?;
@@ -1274,16 +1756,36 @@ impl<'a> BodyCtx<'a> {
             Expr::Match(m) => {
                 self.check_expr(&m.expr)?;
                 for arm in &m.arms {
-                    if let Some((_, g)) = &arm.guard {
-                        self.check_expr(g)?;
+                    let mut bound = Vec::new();
+                    pat_bound_names(&arm.pat, &mut bound);
+                    self.closures.push(FastMap::default());
+                    for n in bound {
+                        self.bind_closure_name(n, false);
                     }
-                    self.check_expr(&arm.body)?;
+                    let res = (|| {
+                        if let Some((_, g)) = &arm.guard {
+                            self.check_expr(g)?;
+                        }
+                        self.check_expr(&arm.body)
+                    })();
+                    self.closures.pop();
+                    res?;
                 }
                 Ok(())
             }
             Expr::If(i) => {
                 self.check_expr(&i.cond)?;
-                self.check_block(&i.then_branch)?;
+                let mut bound = Vec::new();
+                if let Expr::Let(l) = &*i.cond {
+                    pat_bound_names(&l.pat, &mut bound);
+                }
+                self.closures.push(FastMap::default());
+                for n in bound {
+                    self.bind_closure_name(n, false);
+                }
+                let res = self.check_block(&i.then_branch);
+                self.closures.pop();
+                res?;
                 if let Some((_, e)) = &i.else_branch {
                     self.check_expr(e)?;
                 }
@@ -1291,8 +1793,17 @@ impl<'a> BodyCtx<'a> {
             }
             Expr::While(w) => {
                 self.check_expr(&w.cond)?;
-                self.check_block(&w.body)?;
-                Ok(())
+                let mut bound = Vec::new();
+                if let Expr::Let(l) = &*w.cond {
+                    pat_bound_names(&l.pat, &mut bound);
+                }
+                self.closures.push(FastMap::default());
+                for n in bound {
+                    self.bind_closure_name(n, false);
+                }
+                let res = self.check_block(&w.body);
+                self.closures.pop();
+                res
             }
             Expr::ForLoop(f) => {
                 self.check_expr(&f.expr)?;
@@ -1300,9 +1811,16 @@ impl<'a> BodyCtx<'a> {
                 if let Pat::Ident(pi) = &*f.pat {
                     self.env.insert(pi.ident.to_string(), mk_ty("u64"));
                 }
-                self.check_block(&f.body)?;
+                let mut bound = Vec::new();
+                pat_bound_names(&f.pat, &mut bound);
+                self.closures.push(FastMap::default());
+                for n in bound {
+                    self.bind_closure_name(n, false);
+                }
+                let res = self.check_block(&f.body);
+                self.closures.pop();
                 self.env = saved;
-                Ok(())
+                res
             }
             Expr::Loop(l) => self.check_block(&l.body),
             Expr::Block(b) => self.check_block(&b.block),
@@ -1350,17 +1868,9 @@ impl<'a> BodyCtx<'a> {
                 Ok(())
             }
             Expr::Try(t) => self.check_expr(&t.expr),
-            Expr::Closure(c) => {
-                let saved = self.env.clone();
-                for p in &c.inputs {
-                    if let Pat::Ident(pi) = p {
-                        self.env.insert(pi.ident.to_string(), mk_ty("u64"));
-                    }
-                }
-                self.check_expr(&c.body)?;
-                self.env = saved;
-                Ok(())
-            }
+            Expr::Closure(_) => Err(self.err(
+                "closure: closure literal used as a value in checked code; a closure may only be let-bound (and then called directly by name or aliased by a let binding), passed as a literal adapter argument (map/fold/and_then/...), or called immediately, not stored, returned, or passed as a value",
+            )),
             Expr::Macro(m) => {
                 let name = m
                     .mac
@@ -2058,6 +2568,7 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
             stack: Vec::new(),
             visited: FastSet::default(),
             probe_allow: None,
+            closures: vec![FastMap::default()],
         };
         ctx.check_fn(idx)?;
     }
@@ -2108,6 +2619,7 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
                     stack: Vec::new(),
                     visited: FastSet::default(),
                     probe_allow: None,
+                    closures: vec![FastMap::default()],
                 };
                 ctx.check_expr(e)?;
             }
@@ -2124,6 +2636,7 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
                     stack: Vec::new(),
                     visited: FastSet::default(),
                     probe_allow: None,
+                    closures: vec![FastMap::default()],
                 };
                 ctx.check_expr(e)?;
             }
@@ -2241,5 +2754,154 @@ impl Comp {{ #[once] pub fn step(&mut self) {{ probe!(self.cycles /= 2); }} }}
         );
         let err = check_src("bad-op", &bad_op).unwrap_err();
         assert!(err.contains("only `=`, `+=`, `-=`, `*=`"), "{err}");
+    }
+
+    #[test]
+    fn closure_and_derived_default_accepted() {
+        let src = format!(
+            "{HEAD}
+#[derive(Clone, Copy, Default)]
+pub struct Inner {{ pub x: u64 }}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+}}
+#[cl_impl]
+impl Comp {{
+    #[once] pub fn step(&mut self) {{
+        let base = self.pc;
+        let f = |x: u64| x.wrapping_add(base);
+        let h = |x: u64| x.wrapping_add(self.pc);
+        let g = |x: u64| f(x).wrapping_add(1);
+        let f2 = f;
+        let f3 = f2;
+        let f = f;
+        let mut counter = 0u64;
+        let mut bump = || {{
+            counter = counter.wrapping_add(1);
+            counter
+        }};
+        let _ = bump();
+        let mut bump2 = bump;
+        let mut mc = 0u64;
+        let mut minc = move || {{
+            mc = mc.wrapping_add(1);
+            mc
+        }};
+        let _ = minc();
+        let mut minc2 = minc;
+        let i = Inner::default();
+        let r = None::<Inner>.unwrap_or_default();
+        let s = Some(1u64).map(|x: u64| x.wrapping_add(1)).unwrap_or(0);
+        self.pc_next.set(g(h(1)).wrapping_add(f3(0)).wrapping_add(f(0)).wrapping_add(bump2()).wrapping_add(minc2()).wrapping_add(minc()).wrapping_add(i.x).wrapping_add(r.x).wrapping_add(s));
+    }}
+}}
+"
+        );
+        assert_eq!(check_src("closure-default", &src), Ok(()));
+    }
+
+    #[test]
+    fn closure_impure_and_as_value_rejected_by_name() {
+        let head = "use ratchet::{cl_component, cl_impl, Next};
+static SECRET: u64 = 1;
+";
+        let comp = "
+#[cl_component(synth)]
+pub struct Comp {
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+}
+";
+        let impure = format!(
+            "{head}{comp}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{
+    let f = |x: u64| x.wrapping_add(SECRET);
+    self.pc_next.set(f(1));
+}} }}
+"
+        );
+        let err = check_src("closure-static", &impure).unwrap_err();
+        assert!(err.contains("SECRET"), "{err}");
+
+        // Aliasing a let-bound closure by a let binding
+        // is accepted (chains and self-alias included),
+        // matching the macro/SV/formal alias form; the
+        // alias is callable directly like the original.
+        let alias = format!(
+            "{head}{comp}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{
+    let f = |x: u64| x.wrapping_add(1);
+    let g = f;
+    let h = g;
+    let f = f;
+    self.pc_next.set(h(1).wrapping_add(f(2)));
+}} }}
+"
+        );
+        assert_eq!(check_src("closure-alias", &alias), Ok(()));
+
+        // Storing a let-bound closure as a value still
+        // refuses by name.
+        let as_value = format!(
+            "{head}{comp}
+#[cl_impl]
+impl Comp {{ #[once] pub fn step(&mut self) {{
+    let f = |x: u64| x.wrapping_add(1);
+    let pair = (f, 1u64);
+    self.pc_next.set(pair.1);
+}} }}
+"
+        );
+        let err = check_src("closure-value", &as_value).unwrap_err();
+        assert!(
+            err.contains("closure: local closure `f` used as a value"),
+            "{err}"
+        );
+
+        // A let-bound closure passed by name to an
+        // adapter is a closure-as-value use (matching
+        // the macro/SV/formal refusal); only a closure
+        // literal may be an adapter argument. Parens and
+        // a reference do not launder the name.
+        for arg in ["f", "(f)", "&f"] {
+            let adapter = format!(
+                "{head}{comp}\n#[cl_impl]\nimpl Comp {{ #[once] pub fn step(&mut self) {{\n    let f = |x: u64| x.wrapping_add(1);\n    let s = Some(1u64).map({arg}).unwrap_or(0);\n    self.pc_next.set(s);\n}} }}\n"
+            );
+            let err = check_src("closure-adapter", &adapter).unwrap_err();
+            assert!(
+                err.contains("closure: local closure `f` used as a value"),
+                "{arg}: {err}"
+            );
+            assert!(err.contains("adapter"), "{arg}: {err}");
+        }
+    }
+
+    #[test]
+    fn handwritten_default_rejected_by_name() {
+        let src = format!(
+            "{HEAD}
+pub struct Sneaky {{ pub x: u64 }}
+impl Default for Sneaky {{
+    fn default() -> Self {{ Sneaky {{ x: 0x5eed }} }}
+}}
+#[cl_component(synth)]
+pub struct Comp {{
+    #[state(default = 0)] pub pc: u64,
+    #[next] pub pc_next: Next<u64>,
+}}
+#[cl_impl]
+impl Comp {{
+    #[once] pub fn step(&mut self) {{
+        self.pc_next.set(Sneaky::default().x);
+    }}
+}}
+"
+        );
+        let err = check_src("handwritten-default", &src).unwrap_err();
+        assert!(err.contains("hand-written"), "{err}");
     }
 }

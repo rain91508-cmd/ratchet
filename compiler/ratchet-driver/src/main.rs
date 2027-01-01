@@ -40,7 +40,37 @@
 //!    decides — constructors lower to MIR aggregates, never calls,
 //!    so a call resolving to a capitalized function that is not a
 //!    marked `#[cl_pure]` helper rejects: the constructor spelling
-//!    cannot launder an unchecked body. A `#[cl_pure]` helper in a
+//!    cannot launder an unchecked body. A local closure call
+//!    (`let f = |x| ..; f(v)`) resolves in MIR to the closure def
+//!    itself (or, through a copied/moved closure value, to a
+//!    closure-typed place); the driver recurses the closure body
+//!    like any local callee, so impurity captured or referenced
+//!    inside the closure rejects by name, while fn-pointer and
+//!    `dyn Fn` dispatch remain indirect-call rejections (a generic
+//!    `Fn`-bound call passes like other generic trait calls; the
+//!    concrete closure body is recursed where its type appears in
+//!    the caller's locals). `Type::default()` is constructor-like
+//!    plain-data construction only when the resolved `Default`
+//!    impl is derived (`#[automatically_derived]` on the parent
+//!    impl, local or foreign — the attribute survives in crate
+//!    metadata) or a plain-data core/ratchet impl (numeric/bool/
+//!    char, `Option`, array/tuple elementwise, `PhantomData`,
+//!    `Bits`/`Pending`/`PendingBatch`/`Next`, `ProbeVal<T>` with
+//!    `T` verified); a hand-written `impl Default` (or inherent
+//!    `Type::default()` associated fn) rejects by name, since
+//!    SV/formal/frontend lower the derived default value only.
+//!    Derived bodies are recursed (field defaults), and the
+//!    substituted field types of a derived struct are verified
+//!    elementwise, so a generic derived struct instantiated with a
+//!    hand-written-Default type rejects at the concrete call site;
+//!    a bare generic `T::default()` cannot be verified and rejects
+//!    unless it occurs inside a derived `Default` impl itself
+//!    (whose concrete instantiation is verified at its call site).
+//!    The indirect spellings that construct a default inside core
+//!    (`Option`/`Result::unwrap_or_default`,
+//!    `Option::get_or_insert_default`, `core::mem::take`, and
+//!    `Default::default` passed as a function value) verify the
+//!    constructed type the same way. A `#[cl_pure]` helper in a
 //!    foreign crate is recognized by its summary descriptor: the
 //!    `ratchet_cl::pure` tool attribute is inert and does not
 //!    survive into crate metadata, but the macro always emits a
@@ -310,6 +340,14 @@ struct Checker<'tcx> {
     component_adts: FxHashSet<DefId>,
     /// Field class of the storage field currently being checked.
     cur_field_class: Option<String>,
+    /// Fn whose MIR is currently being checked (for the derived-
+    /// `Default` generic-parameter exemption: `T::default()`
+    /// inside a derived impl body is verified at the concrete
+    /// instantiation site, not here).
+    cur_fn: Option<DefId>,
+    /// Cached `core::default::Default::default` trait method def
+    /// (outer `None` = not looked up yet).
+    default_fn: Option<Option<DefId>>,
 }
 
 impl<'tcx> Checker<'tcx> {
@@ -1572,6 +1610,7 @@ impl<'tcx> Checker<'tcx> {
         let span = self.tcx.def_span(def);
         let saved_root = std::mem::replace(&mut self.root, root_desc.to_string());
         let saved_cur = std::mem::replace(&mut self.cur_local, def.as_local());
+        let saved_fn = std::mem::replace(&mut self.cur_fn, Some(def));
         let saved_synth = std::mem::replace(&mut self.cur_synth, synth);
         self.fn_stack.push(def);
 
@@ -1721,6 +1760,7 @@ impl<'tcx> Checker<'tcx> {
         }
         self.fn_stack.pop();
         self.cur_synth = saved_synth;
+        self.cur_fn = saved_fn;
         self.cur_local = saved_cur;
         self.root = saved_root;
     }
@@ -2408,6 +2448,17 @@ impl<'tcx> Checker<'tcx> {
 
     fn check_operand(&mut self, op: &Operand<'tcx>, span: Span, code_defs: &mut Vec<DefId>) {
         if let Operand::Constant(c) = op {
+            // `Default::default` passed as a function value
+            // (`unwrap_or_else(Default::default)`,
+            // `repeat_with(Default::default)`) constructs the
+            // same value as the direct call: verify the type.
+            if let ty::FnDef(def, args) = c.const_.ty().kind() {
+                if let Some(self_ty) =
+                    self.default_self_ty(def, args.skip_binder())
+                {
+                    self.verify_default_ty(self_ty, span, 0);
+                }
+            }
             collect_code_defs(c.const_.ty(), code_defs);
             match c.const_ {
                 rustc_middle::mir::Const::Val(val, _) => {
@@ -2586,6 +2637,395 @@ impl<'tcx> Checker<'tcx> {
         false
     }
 
+    /// The `core::default::Default::default` trait method def,
+    /// found through the core crate's `default` module (`Default`
+    /// is not a lang item at the pinned nightly). Cached; `None`
+    /// if core is not in the crate graph, in which case no
+    /// `Default` call can have resolved either.
+    fn default_fn_def(&mut self) -> Option<DefId> {
+        if let Some(cached) = self.default_fn {
+            return cached;
+        }
+        let mut found = None;
+        for krate in self.tcx.crates(()) {
+            if !matches!(
+                self.tcx.crate_name(*krate).to_string().as_str(),
+                "core" | "std"
+            ) {
+                continue;
+            }
+            let root = DefId {
+                krate: *krate,
+                index: rustc_hir::def_id::CRATE_DEF_INDEX,
+            };
+            for child in self.tcx.module_children(root) {
+                if child.ident.to_string() != "default" {
+                    continue;
+                }
+                let Some(module) = child.res.opt_def_id() else {
+                    continue;
+                };
+                for item in self.tcx.module_children(module) {
+                    if item.ident.to_string() != "Default" {
+                        continue;
+                    }
+                    let Some(trait_def) = item.res.opt_def_id() else {
+                        continue;
+                    };
+                    if !self.is_default_trait(trait_def) {
+                        continue;
+                    }
+                    for assoc in self
+                        .tcx
+                        .associated_items(trait_def)
+                        .in_definition_order()
+                    {
+                        if assoc.name().to_string() == "default" {
+                            found = Some(assoc.def_id);
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        self.default_fn = Some(found);
+        found
+    }
+
+    /// Is `def` the `Default` trait? (`def_path_str` spells it
+    /// `std::default::Default` when std is in the graph, the
+    /// re-export path winning over the defining `core` path.)
+    fn is_default_trait(&self, def: DefId) -> bool {
+        matches!(self.tcx.def_kind(def), DefKind::Trait)
+            && matches!(
+                self.tcx.def_path_str(def).as_str(),
+                "core::default::Default" | "std::default::Default"
+            )
+    }
+
+    /// Is `def` the `Default::default` trait method itself (as
+    /// opposed to an impl method or an inherent `default`)?
+    fn is_default_trait_method(&self, def: DefId) -> bool {
+        matches!(self.tcx.def_kind(def), DefKind::AssocFn)
+            && self.tcx.item_name(def).to_string() == "default"
+            && self.is_default_trait(self.tcx.parent(def))
+    }
+
+    /// Self type of a `Default::default` call/function value, in
+    /// either MIR form: the trait method (`<T as
+    /// Default>::default()`, `Default::default()`, generic
+    /// `T::default()` — generic argument 0 is `Self`), or the
+    /// impl method directly (`Type::default()` resolves the
+    /// `FnDef` to the impl item, whose generic arguments are the
+    /// impl's — `Self` is the impl's self type instantiated
+    /// with them). `None` if `def` is neither form.
+    fn default_self_ty(
+        &self,
+        def: DefId,
+        args: ty::GenericArgs<'tcx>,
+    ) -> Option<Ty<'tcx>> {
+        if self.is_default_trait_method(def) {
+            return args.iter().next().and_then(|a| a.as_type());
+        }
+        if !matches!(self.tcx.def_kind(def), DefKind::AssocFn)
+            || self.tcx.item_name(def).to_string() != "default"
+        {
+            return None;
+        }
+        let parent = self.tcx.parent(def);
+        if matches!(self.tcx.def_kind(parent), DefKind::Impl { .. })
+            && self
+                .tcx
+                .impl_opt_trait_id(parent)
+                .is_some_and(|t| self.is_default_trait(t))
+        {
+            return Some(
+                self.tcx
+                    .type_of(parent)
+                    .instantiate(self.tcx, args)
+                    .skip_norm_wip(),
+            );
+        }
+        None
+    }
+
+    /// Is the fn currently being checked a derived `Default`
+    /// impl method? Its generic field defaults (`T::default()`
+    /// for a type parameter) cannot be verified in generic form;
+    /// the concrete instantiation is verified at the call site
+    /// that reaches this impl (substituted field types), so the
+    /// generic form is exempt here and only here.
+    fn cur_is_derived_default(&self) -> bool {
+        let Some(def) = self.cur_fn else {
+            return false;
+        };
+        let parent = self.tcx.parent(def);
+        matches!(self.tcx.def_kind(parent), DefKind::Impl { .. })
+            && self.tcx.is_automatically_derived(parent)
+            && self
+                .tcx
+                .impl_opt_trait_id(parent)
+                .is_some_and(|t| self.is_default_trait(t))
+    }
+
+    fn err_default(&mut self, span: Span, ty: Ty<'tcx>, why: &str) {
+        // One named error per (type, reason): the field-type walk
+        // and the derived-body recursion can both reach the same
+        // hand-written impl from one call site.
+        let key = format!("default|{ty}|{why}");
+        if !self.local_err_seen.insert(key) {
+            return;
+        }
+        self.err(
+            span,
+            format!(
+                "ratchet driver: {}: hand-written Default impl for `{}` in \
+                 checked code ({why}); `Type::default()` is plain-data \
+                 construction only when the resolved Default impl is \
+                 derived (#[derive(Default)]) or a core/ratchet \
+                 plain-data impl (numeric/bool/Option/array/tuple/\
+                 PendingBatch/ProbeVal/Bits), because SV/formal/\
+                 frontend lower the derived default value only — \
+                 spell a pure:: helper constructing the value \
+                 explicitly (pure::zero()) or derive Default (spec §2)",
+                self.root, ty
+            ),
+        );
+    }
+
+    fn err_default_via(
+        &mut self,
+        via: Option<&str>,
+        span: Span,
+        ty: Ty<'tcx>,
+        why: &str,
+    ) {
+        match via {
+            Some(via) => {
+                self.err_default(span, ty, &format!("{why}; via {via}"))
+            }
+            None => self.err_default(span, ty, why),
+        }
+    }
+
+    /// Verify that constructing `ty` by `Default::default()` is
+    /// derived/plain-data construction: the resolved impl must
+    /// be `#[automatically_derived]` (parent impl checked via
+    /// `tcx.is_automatically_derived`, which reads the attribute
+    /// from HIR locally and from crate metadata for foreign
+    /// impls) or a whitelisted plain-data core/ratchet impl.
+    /// Derived struct field types are verified elementwise with
+    /// the call site's substitution, and a local derived body is
+    /// recursed like any local callee (field defaults).
+    fn verify_default_ty(&mut self, ty: Ty<'tcx>, span: Span, depth: usize) {
+        self.verify_default_ty_via(ty, span, depth, None)
+    }
+
+    fn verify_default_ty_via(
+        &mut self,
+        ty: Ty<'tcx>,
+        span: Span,
+        depth: usize,
+        via: Option<&str>,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        // Resolve a projection/opaque alias to the type whose
+        // impl actually runs, where possible.
+        let ty = match ty.kind() {
+            ty::Alias(..) => self
+                .cur_local
+                .and_then(|owner| {
+                    self.tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::codegen(self.tcx, owner),
+                            ty::Unnormalized::new_wip(ty),
+                        )
+                        .ok()
+                })
+                .unwrap_or(ty),
+            _ => ty,
+        };
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_) => {}
+            ty::Tuple(elems) => {
+                for elem in elems.iter() {
+                    self.verify_default_ty_via(elem, span, depth + 1, via);
+                }
+            }
+            ty::Array(elem, _) => {
+                self.verify_default_ty_via(elem, span, depth + 1, via)
+            }
+            // `&str` / `&[T]` default to the empty slice; the
+            // element type is never constructed.
+            ty::Ref(_, inner, _)
+                if matches!(inner.kind(), ty::Str | ty::Slice(_)) => {}
+            ty::Param(_) => {
+                if !self.cur_is_derived_default() {
+                    self.err_default_via(
+                        via,
+                        span,
+                        ty,
+                        "generic parameter: the concrete Default impl \
+                         cannot be verified in generic form",
+                    );
+                }
+            }
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+                // Plain-data impls hand-written in core/ratchet by
+                // design. `Option` defaults to `None` (the payload
+                // type is never constructed); `ProbeVal<T>`
+                // constructs `T::default()`, so `T` is verified;
+                // the slot/batch/next defaults are the empty
+                // occupancy state and construct no payload.
+                match (krate.as_str(), name.as_str()) {
+                    ("core" | "std" | "alloc", "Option")
+                    | ("core" | "std" | "alloc", "PhantomData")
+                    | ("core" | "std" | "alloc", "PhantomPinned")
+                    | ("ratchet", "Bits")
+                    | ("ratchet", "Pending")
+                    | ("ratchet", "PendingBatch")
+                    | ("ratchet", "Next") => return,
+                    ("ratchet", "ProbeVal") => {
+                        if let Some(inner) =
+                            args.iter().find_map(|a| a.as_type())
+                        {
+                            self.verify_default_ty_via(
+                                inner,
+                                span,
+                                depth + 1,
+                                via,
+                            );
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                let Some(default_fn) = self.default_fn_def() else {
+                    self.err_default_via(
+                        via,
+                        span,
+                        ty,
+                        "the Default trait could not be located to \
+                         verify the impl",
+                    );
+                    return;
+                };
+                let env_owner =
+                    self.cur_local.map(|d| d.to_def_id()).unwrap_or(def);
+                let resolved = ty::Instance::try_resolve(
+                    self.tcx,
+                    ty::TypingEnv::codegen(self.tcx, env_owner),
+                    default_fn,
+                    self.tcx.mk_args(&[ty.into()]),
+                )
+                .ok()
+                .flatten()
+                .map(|inst| inst.def_id());
+                let Some(resolved) = resolved.filter(|r| *r != default_fn)
+                else {
+                    // No concrete impl: `ty` mentions a generic
+                    // parameter of the enclosing fn (or an
+                    // unresolvable projection). Inside a derived
+                    // Default impl this is the generic field form,
+                    // verified at the concrete call site; anywhere
+                    // else it is unverifiable and rejects.
+                    if !self.cur_is_derived_default() {
+                        self.err_default_via(
+                        via,
+                            span,
+                            ty,
+                            "generic type: the concrete Default impl \
+                             cannot be verified in generic form",
+                        );
+                    }
+                    return;
+                };
+                let impl_def = self.tcx.parent(resolved);
+                let is_default_impl = matches!(
+                    self.tcx.def_kind(impl_def),
+                    DefKind::Impl { .. }
+                ) && self
+                    .tcx
+                    .impl_opt_trait_id(impl_def)
+                    .is_some_and(|t| self.is_default_trait(t));
+                if !is_default_impl {
+                    self.err_default_via(
+                        via,
+                        span,
+                        ty,
+                        "the resolved default constructor is not a \
+                         Default trait impl",
+                    );
+                    return;
+                }
+                if self.tcx.is_automatically_derived(impl_def) {
+                    // Derived struct: every field default runs, so
+                    // verify the substituted field types (this is
+                    // what rejects a generic derived struct
+                    // instantiated with a hand-written-Default
+                    // field type, whose generic body alone cannot
+                    // see it). A derived enum's default variant is
+                    // a unit variant by construction: no field
+                    // defaults run.
+                    if adt.is_struct() {
+                        for field in adt.all_fields() {
+                            let fty = field
+                                .ty(self.tcx, args)
+                                .skip_norm_wip();
+                            self.verify_default_ty_via(
+                                fty,
+                                span,
+                                depth + 1,
+                                Some(&format!(
+                                    "field of derived `{ty}`"
+                                )),
+                            );
+                        }
+                    }
+                    if resolved.is_local() {
+                        let desc = format!(
+                            "{} (derived Default reachable from {})",
+                            self.tcx.def_path_str(resolved),
+                            self.root
+                        );
+                        let synth = self.cur_synth;
+                        self.check_fn(resolved, &desc, false, synth);
+                    }
+                    return;
+                }
+                let impl_path = self.tcx.def_path_str(impl_def);
+                self.err_default_via(
+                        via,
+                    span,
+                    ty,
+                    &format!("impl `{impl_path}` is not derived"),
+                );
+            }
+            _ => {
+                if !self.cur_is_derived_default() {
+                    self.err_default_via(
+                        via,
+                        span,
+                        ty,
+                        "the concrete Default impl cannot be verified \
+                         for this type form",
+                    );
+                }
+            }
+        }
+    }
+
     fn check_call(
         &mut self,
         body: &Body<'tcx>,
@@ -2595,6 +3035,46 @@ impl<'tcx> Checker<'tcx> {
     ) {
         let func_ty = match func {
             Operand::Constant(c) => c.const_.ty(),
+            // A copied/moved closure value (`let g = f; g(v)`, a
+            // closure returned from a helper): the place type
+            // names the exact local closure def, so recurse its
+            // body like the direct-call form below. Fn-pointer,
+            // `dyn Fn`, and fn-item places stay indirect.
+            Operand::Copy(place) | Operand::Move(place) => {
+                let place_ty = place.ty(body, self.tcx).ty;
+                if let ty::Closure(def, _) = place_ty.kind() {
+                    if def.is_local() {
+                        let desc = format!(
+                            "{} (closure called from {})",
+                            self.tcx.def_path_str(def),
+                            self.root
+                        );
+                        let synth = self.cur_synth;
+                        self.check_fn(def, &desc, false, synth);
+                    } else {
+                        self.err(
+                            span,
+                            format!(
+                                "ratchet driver: {}: call to a closure \
+                                 defined in a foreign crate in checked \
+                                 code; its body is not checked here \
+                                 (spec §2) — spell a pure:: helper",
+                                self.root
+                            ),
+                        );
+                    }
+                    return;
+                }
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: indirect call in checked code; \
+                         dispatch is an unchecked code channel (spec §2)",
+                        self.root
+                    ),
+                );
+                return;
+            }
             _ => {
                 self.err(
                     span,
@@ -2642,6 +3122,132 @@ impl<'tcx> Checker<'tcx> {
         .unwrap_or(def);
         let def_path = self.tcx.def_path_str(resolved);
         let krate = self.crate_name(resolved);
+        // Local closure call: MIR spells `f(v)` for a local
+        // closure `f` as a direct call to the closure def (the
+        // `Fn::call` sugar resolved by the type system), so the
+        // resolved target is the closure itself. Recurse its
+        // body like any local callee — captures and referenced
+        // statics inside it are checked there. (A closure def
+        // has no item name; this must precede every
+        // `item_name(resolved)` below.)
+        if matches!(self.tcx.def_kind(resolved), DefKind::Closure) {
+            if resolved.is_local() {
+                let desc = format!(
+                    "{} (closure called from {})",
+                    def_path, self.root
+                );
+                let synth = self.cur_synth;
+                self.check_fn(resolved, &desc, false, synth);
+            } else {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: call to a closure defined \
+                         in a foreign crate in checked code; its body \
+                         is not checked here (spec §2) — spell a \
+                         pure:: helper",
+                        self.root
+                    ),
+                );
+            }
+            return;
+        }
+        // `Type::default()` / `Default::default()` /
+        // `<T as Default>::default()`: verify the resolved impl
+        // is derived or plain-data (see verify_default_ty).
+        if let Some(self_ty) = self.default_self_ty(def, args) {
+            self.verify_default_ty(self_ty, span, 0);
+            return;
+        }
+        // Inherent `Type::default()` associated fn: the same
+        // constructor-like spelling with a hand-written body
+        // behind it. Marked `#[cl_pure]` helpers named `default`
+        // and core/ratchet plain-data constructors are exempt;
+        // anything else rejects like a hand-written impl.
+        {
+            let parent = self.tcx.parent(resolved);
+            if self.tcx.item_name(resolved).to_string() == "default"
+                && matches!(
+                    self.tcx.def_kind(parent),
+                    DefKind::Impl { .. }
+                )
+                && self.tcx.impl_opt_trait_id(parent).is_none()
+                && !matches!(krate.as_str(), "core" | "alloc" | "std" | "ratchet")
+            {
+                let marked_pure = resolved
+                    .as_local()
+                    .and_then(|local| marker(self.tcx, local))
+                    .map(|(kind, _)| {
+                        kind == "pure" || kind == "descriptor"
+                    })
+                    .unwrap_or(false)
+                    || (!resolved.is_local()
+                        && self.is_foreign_pure(resolved));
+                if !marked_pure {
+                    let self_ty = self
+                        .tcx
+                        .type_of(parent)
+                        .instantiate(self.tcx, args)
+                        .skip_norm_wip();
+                    self.err_default(
+                        span,
+                        self_ty,
+                        "inherent `default()` associated function, \
+                         not a derived Default impl",
+                    );
+                    return;
+                }
+            }
+        }
+        // Indirect default construction inside core:
+        // `Option`/`Result::unwrap_or_default`,
+        // `Option::get_or_insert_default`, and `core::mem::take`
+        // construct `T::default()` in unchecked core code, so
+        // verify `T` here.
+        if krate == "core" {
+            let callee = self.tcx.item_name(resolved).to_string();
+            if matches!(
+                callee.as_str(),
+                "unwrap_or_default" | "get_or_insert_default"
+            ) {
+                {
+                    // Inherent impl method: generic arguments are
+                    // the impl's (`Option<T>` args are `[T]`), so
+                    // `Self` is the impl self type instantiated.
+                    let self_ty = self
+                        .tcx
+                        .type_of(self.tcx.parent(resolved))
+                        .instantiate(self.tcx, args)
+                        .skip_norm_wip();
+                    if let ty::Adt(adt, sargs) = self_ty.kind() {
+                        let self_name =
+                            self.tcx.item_name(adt.did()).to_string();
+                        if matches!(self_name.as_str(), "Option" | "Result")
+                        {
+                            if let Some(inner) =
+                                sargs.iter().find_map(|a| a.as_type())
+                            {
+                                self.verify_default_ty(inner, span, 0);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if callee == "take"
+                && matches!(
+                    def_path.as_str(),
+                    "core::mem::take" | "std::mem::take"
+                )
+            {
+                if let Some(inner) =
+                    args.iter().next().and_then(|a| a.as_type())
+                {
+                    self.verify_default_ty(inner, span, 0);
+                }
+                return;
+            }
+        }
         // SV P0 div/mod census (D4), call form: wrapping_/checked_/
         // saturating_ div/rem and primitive trait Div/Rem.
         if self.cur_synth {
@@ -2988,6 +3594,8 @@ fn check_crate(tcx: TyCtxt<'_>) {
         suppress_embedded: false,
         component_adts: FxHashSet::default(),
         cur_field_class: None,
+        cur_fn: None,
+        default_fn: None,
         fn_stack: Vec::new(),
         cur_synth: false,
         synth_comps: FxHashSet::default(),

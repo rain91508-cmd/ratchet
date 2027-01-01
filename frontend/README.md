@@ -180,7 +180,18 @@ test binary.
   `concat`, slices, extensions, bitwise/arithmetic ops), `Pending`/`Next`/
   `Poison`/`PendingBatch`/`Caller`/`LatencyCaller` ops, `Vec` sanctioned
   storage, loops (`while`, `loop`, `for` ranges and `PendingBatch::drain`),
-  iterator chains (`iter`/`copied`/`map`/`fold`/`count`), references
+  iterator chains (`iter`/`copied`/`map`/`fold`/`count`), local closure
+  calls (definition-site captures of locals and `self` fields, `FnMut`
+  mutation, block bodies with closure-scoped `return`, aliasing by a let
+  binding — `let g = f;` chains share a non-`move` closure's captures and
+  copy a `move` closure's owned state at the alias point; a let-bound
+  closure passed by name as an adapter argument, or a closure
+  stored/passed as a value elsewhere, is a named hard refusal — only a
+  closure literal may be an adapter argument),
+  derived plain-data `Type::default()` (recursive struct/enum `#[default]`
+  variant/array/`Option`/`PendingBatch`/`ProbeVal` defaults and
+  `unwrap_or_default`; a hand-written `Default` visible in source and an
+  unknown default type are named refusals in checked code), references
   (`&`/`&mut` locals, fields, indexing), local `PendingBatch`/`Poison`
   construction, `assert!`, `panic!`, `ghost!`, `const_lit!`, `specialize!`.
 - Pure helpers: inline `#[cl_pure]` functions, generic helpers with

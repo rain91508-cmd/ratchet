@@ -36,6 +36,9 @@ pub enum Ty {
     Enum {
         name: String,
         variants: Vec<(String, Vec<Ty>)>,
+        /// Index of the `#[default]` variant (derived-`Default`
+        /// discriminant), `None` when no variant is marked.
+        default_variant: Option<usize>,
     },
     Option(Box<Ty>),
     Array(Box<Ty>, usize),
@@ -271,7 +274,7 @@ impl Ty {
                     .map(|(n, t)| (n.clone(), t.layout()))
                     .collect(),
             ),
-            Ty::Enum { name, variants } => TypeLayout::enum_of(
+            Ty::Enum { name, variants, .. } => TypeLayout::enum_of(
                 name,
                 variants
                     .iter()
@@ -337,7 +340,7 @@ impl Ty {
                     .collect();
                 format!("struct {name}<{}>{{{}}}", self.width(), inner.join(","))
             }
-            Ty::Enum { name, variants } => {
+            Ty::Enum { name, variants, .. } => {
                 let (tag, payload) = self.enum_parts().unwrap_or((0, 0));
                 let inner: Vec<String> = variants
                     .iter()

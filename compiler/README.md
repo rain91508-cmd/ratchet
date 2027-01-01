@@ -73,8 +73,29 @@ containing markers are checked; other crates pass through.
    `mem::transmute`, raw-pointer writes, `UnsafeCell`). Ratchet
    runtime operations are whitelisted by crate. Closure/fn-item
    types reachable from checked bodies (e.g. passed to iterator
-   adapters) are recursed into. Drop terminators resolve user
-   `Drop` impls in the dropped type and check them.
+   adapters) are recursed into; a direct local closure call
+   (`let f = |x| ..; f(v)`, also through a copied/moved closure
+   value) resolves to the closure def and recurses its body,
+   while fn-pointer/`dyn Fn` dispatch stays an indirect-call
+   rejection. `Type::default()` verifies the resolved `Default`
+   impl is derived (`#[automatically_derived]` on the parent
+   impl, read from HIR locally and crate metadata for foreign
+   impls) or a plain-data core/ratchet impl (numeric/bool/char,
+   `Option`, array/tuple elementwise, `PhantomData`,
+   `Bits`/`Pending`/`PendingBatch`/`Next`, `ProbeVal<T>` with
+   `T` verified); a hand-written `impl Default` or inherent
+   `default()` rejects by name (SV/formal/frontend lower the
+   derived value only), derived bodies are recursed and
+   substituted field types verified (a generic derived struct
+   instantiated with a hand-written-Default field type rejects
+   at the concrete call site), and a bare generic
+   `T::default()` rejects outside a derived impl body, where
+   the concrete instantiation is verified at its call site.
+   Indirect default construction inside core
+   (`unwrap_or_default`, `get_or_insert_default`,
+   `core::mem::take`, `Default::default` as a function value)
+   verifies the constructed type the same way. Drop terminators
+   resolve user `Drop` impls in the dropped type and check them.
 3. **Registration.** A `#[cl_component]` type appearing in another
    component's storage — embedded by value, including nested
    inside a plain struct — rejects: registration is explicit
