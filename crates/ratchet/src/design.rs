@@ -22,16 +22,36 @@
 //! bindings and the schedule are final; before elaboration the
 //! schedule is empty and caller targets may still change.
 //!
-//! Source locations are not part of the live records (registration
-//! carries no file/line), so the snapshot has none. Emitters that
-//! need locations must synthesize a placeholder or wait for a
-//! source-text layer.
+//! Source locations ride the live records where registration
+//! knows them (derive spans on the rustc path, frontend model
+//! spans on the descriptor path): component/field/action/method
+//! definition sites, and per-leaf declaration sites — a struct
+//! member leaf points at the member definition in its struct
+//! type, not at the instance field. `None` where unknown
+//! (hand-built registration, synthetic fields); emitters fall
+//! back to a placeholder listing for those.
 
 use crate::interface::ContractInfo;
 use crate::summary::{ActionKind, FieldInfo, Summary, Vis};
 use crate::sv::SynthClass;
 use crate::trace::TraceSignalDef;
 use crate::Target;
+
+/// A definition site in model source: file path as the
+/// compiler/frontend knew it (relative to the crate/workspace
+/// root on the rustc path, the parsed source path on the
+/// frontend path) and 1-based line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceLoc {
+    pub file: String,
+    pub line: u32,
+}
+
+impl SourceLoc {
+    pub fn new(file: &str, line: u32) -> Self {
+        SourceLoc { file: file.to_string(), line }
+    }
+}
 
 /// One component field: its registration record joined with the
 /// waveform leaf signals it contributes (full scope paths, in FST
@@ -47,6 +67,8 @@ pub struct FieldSnapshot {
 /// One registered component instance.
 #[derive(Clone, Debug)]
 pub struct ComponentSnapshot {
+    /// Component struct definition site, when known.
+    pub loc: Option<SourceLoc>,
     /// Registration id (`CompHandle::id`); index into
     /// [`DesignSnapshot::components`].
     pub id: usize,
@@ -75,6 +97,8 @@ pub struct ActionSnapshot {
     /// Owning component id.
     pub comp: usize,
     pub name: String,
+    /// Action definition site, when known.
+    pub loc: Option<SourceLoc>,
     pub kind: ActionKind,
     pub summary: Summary,
 }
@@ -85,6 +109,8 @@ pub struct MethodSnapshot {
     /// Owning component id.
     pub comp: usize,
     pub name: String,
+    /// Callee definition site, when known.
+    pub loc: Option<SourceLoc>,
     pub summary: Summary,
     pub guard: Summary,
     pub vis: Option<Vis>,
@@ -103,6 +129,8 @@ pub struct CallerFieldSnapshot {
     /// Owning component id.
     pub comp: usize,
     pub name: String,
+    /// Caller field definition site, when known.
+    pub loc: Option<SourceLoc>,
     /// Array element index; `None` for a single caller field.
     pub elem: Option<usize>,
     pub target: Option<Target>,
@@ -164,6 +192,8 @@ pub enum ScheduleStep {
 pub struct ProbeSnapshot {
     pub comp: usize,
     pub name: String,
+    /// Probe field definition site, when known.
+    pub loc: Option<SourceLoc>,
     /// `<component scope>.<probe field>` dotted.
     pub path: String,
     pub layer: String,
@@ -197,6 +227,17 @@ pub struct ComposeEdgeSnapshot {
     pub edge: String,
 }
 
+/// Source file content carried with a snapshot, for emitters
+/// that embed a source table (KDB). The typed `Sim` snapshot
+/// leaves this empty (the emitter reads `SourceLoc` files
+/// from disk); the frontend host snapshot fills it from the
+/// sidecar, where the parsed sources are already in hand.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    pub path: String,
+    pub content: String,
+}
+
 /// Owned copy of everything an emitter needs from a live `Sim`.
 /// See the module docs for naming and lifetime rules.
 #[derive(Clone, Debug)]
@@ -226,4 +267,8 @@ pub struct DesignSnapshot {
     /// under their own wrapper name). Empty for designs elaborated
     /// without the composition layer.
     pub compose_edges: Vec<ComposeEdgeSnapshot>,
+    /// Source contents for `SourceLoc` files, when the
+    /// snapshot producer has them (frontend host); empty on
+    /// the typed path.
+    pub sources: Vec<SourceFile>,
 }

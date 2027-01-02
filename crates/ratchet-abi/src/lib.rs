@@ -398,6 +398,7 @@ impl ClComponent for DynComponent {
                     probe_layer: None,
                     probe_target: None,
                     probe_state: false,
+                    loc: None,
                 });
             }
         }
@@ -418,6 +419,7 @@ impl ClComponent for DynComponent {
         let clear = hook_closure(&rc, desc.clear);
         reg.comp(
             unsafe { str_from_raw(desc.name, desc.name_len) },
+            None,
             synth(desc.synth),
             fields,
             trace_fields,
@@ -437,6 +439,7 @@ impl ClActions for DynComponent {
                 reg.method(
                     comp,
                     unsafe { str_from_raw(m.name, m.name_len) },
+                    None,
                     unsafe { summary_from_desc(m.summary) },
                     unsafe { summary_from_desc(m.guard) },
                     vis(m.vis),
@@ -454,6 +457,7 @@ impl ClActions for DynComponent {
                 reg.action(
                     comp,
                     unsafe { str_from_raw(a.name, a.name_len) },
+                    None,
                     action_kind(a.kind),
                     unsafe { summary_from_desc(a.summary) },
                     Vec::new(),

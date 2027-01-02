@@ -26428,7 +26428,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "94";
+pub(crate) const CACHE_VERSION: &str = "95";
 
 
 
@@ -30381,6 +30381,7 @@ fn hook_action(
         sig: syn::parse_quote!(fn #nident(&mut self)),
         line: 0,
         col: 0,
+        file: None,
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -30553,6 +30554,7 @@ fn probe_hook_action(
         sig: syn::parse_quote!(fn #nident(&mut self)),
         line: 0,
         col: 0,
+        file: None,
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -31566,6 +31568,7 @@ pub fn rdy_action(
         sig,
         line: action.line,
         col: action.col,
+        file: None,
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -32155,6 +32158,7 @@ fn compile_one_const(
         method_kinds: Vec::new(),
         registration: None,
         registration_error: None,
+        loc: None,
     };
     let expr = (*item.expr).clone();
     let action = ActionDef {
@@ -32172,6 +32176,7 @@ fn compile_one_const(
         sig: syn::parse_quote!(fn __cl_const()),
         line: 0,
         col: 0,
+        file: None,
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -32453,6 +32458,7 @@ fn compile_one_cl_new(
         sig: syn::parse_quote!(fn __cl_cl_new()),
         line: 0,
         col: 0,
+        file: None,
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -32656,6 +32662,7 @@ fn compile_one_plaincall(
                         probe_target: None,
                         probe_state: false,
                         probe_default: None,
+                        loc: None,
                     })
                     .collect(),
                 actions: Vec::new(),
@@ -32671,6 +32678,7 @@ fn compile_one_plaincall(
                 method_kinds: Vec::new(),
                 registration: None,
                 registration_error: None,
+                loc: None,
             }
         };
         for (name, v) in const_params.iter().zip(shim.const_args.iter().copied()) {
@@ -32725,6 +32733,7 @@ fn compile_one_plaincall(
                     probe_target: None,
                     probe_state: false,
                     probe_default: None,
+                    loc: None,
                 })
                 .collect(),
             actions: Vec::new(),
@@ -32778,6 +32787,7 @@ fn compile_one_plaincall(
             method_kinds: Vec::new(),
             registration: None,
             registration_error: None,
+            loc: None,
         };
         (pm, comp)
     };
@@ -32801,6 +32811,7 @@ fn compile_one_plaincall(
         sig: pm.sig.clone(),
         line: pm.line,
         col: pm.col,
+        file: pm.file.clone(),
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),
@@ -32954,6 +32965,7 @@ fn compile_one_plain_method(
             method_kinds: Vec::new(),
             registration: None,
             registration_error: None,
+            loc: None,
         }
     } else {
         let sd = model
@@ -32992,6 +33004,7 @@ fn compile_one_plain_method(
                     probe_target: None,
                     probe_state: false,
                     probe_default: None,
+                    loc: None,
                 })
                 .collect(),
             actions: Vec::new(),
@@ -33007,6 +33020,7 @@ fn compile_one_plain_method(
             method_kinds: Vec::new(),
             registration: None,
             registration_error: None,
+            loc: None,
         }
     };
     let action = ActionDef {
@@ -33024,6 +33038,7 @@ fn compile_one_plain_method(
         sig: pm.sig.clone(),
         line: pm.line,
         col: pm.col,
+        file: pm.file.clone(),
         guard: None,
         summary: Default::default(),
         guard_summary: Default::default(),

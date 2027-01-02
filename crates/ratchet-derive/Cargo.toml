@@ -6,7 +6,7 @@ license.workspace = true
 description = "Syntactic summary derivation, body analysis, and code generation for Ratchet (no proc-macro dependency; reusable by a future compiler driver)"
 
 [dependencies]
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "parsing", "printing"] }
 

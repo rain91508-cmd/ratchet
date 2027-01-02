@@ -36,12 +36,14 @@ unsafe extern "C" fn raw_inc(instance: u64, _desc: u64) -> i32 {
 
 static DESC: RawCompDesc = RawCompDesc {
     name: "Counter",
+    loc_file: "", loc_line: 0,
     mangled: "Counter",
     synth: "none",
     instance_size: 0,
     fields: &[],
     actions: &[RawActionDesc {
         name: "inc",
+        loc_file: "", loc_line: 0,
         kind: "commit",
         exec: Some(raw_inc),
         summary: &[],

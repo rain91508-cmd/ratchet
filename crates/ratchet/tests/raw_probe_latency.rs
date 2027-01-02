@@ -103,6 +103,7 @@ unsafe extern "C" fn raw_clear(state: u64, _desc: u64) -> i32 {
 
 static DESC: RawCompDesc = RawCompDesc {
     name: "Unit",
+    loc_file: "", loc_line: 0,
     mangled: "Unit",
     synth: "none",
     instance_size: 0,
@@ -110,6 +111,7 @@ static DESC: RawCompDesc = RawCompDesc {
     actions: &[],
     methods: &[RawMethodDesc {
         name: "compute",
+        loc_file: "", loc_line: 0,
         family: false,
         vis: Some("pipe"),
         latency_cycles: 2,
@@ -138,6 +140,7 @@ static DESC: RawCompDesc = RawCompDesc {
     probes: &[
         RawProbeDesc {
             name: "val_probe",
+            loc_file: "", loc_line: 0,
             layer: "debug",
             rw: false,
             apply_at_end: false,
@@ -147,6 +150,7 @@ static DESC: RawCompDesc = RawCompDesc {
         },
         RawProbeDesc {
             name: "val_force",
+            loc_file: "", loc_line: 0,
             layer: "debug",
             rw: true,
             apply_at_end: false,

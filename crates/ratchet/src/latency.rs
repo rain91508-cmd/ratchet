@@ -420,6 +420,7 @@ pub fn bind_latency<T: 'static, A: 'static, R: 'static>(
                 width: 1,
                 kind: TraceKind::Bit,
                 enum_names: None,
+                loc: None,
             });
         });
     let resp_describe = m.resp_describe.clone();

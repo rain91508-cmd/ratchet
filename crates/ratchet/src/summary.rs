@@ -8,6 +8,7 @@ use crate::trace::{
     FieldTrace, LatencyTraceMeta, SharedCapture, TraceGate, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
+use crate::design::SourceLoc;
 use crate::interface::ContractInfo;
 use crate::trace::TraceLeaf;
 use crate::{
@@ -384,6 +385,8 @@ pub struct FieldInfo {
     /// `ProbeState<T>`, written only through `probe!(..)`);
     /// false for computed/`rw` probes and every other class.
     pub probe_state: bool,
+    /// Field definition site, when registration knows it.
+    pub loc: Option<SourceLoc>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,6 +603,8 @@ unsafe extern "C" fn raw_trace_post<A, R>(ctx: u64, _entry: u64, _state: u64, re
 }
 
 pub struct CompRecord {
+    /// Component struct definition site, when known.
+    pub loc: Option<SourceLoc>,
     /// Component type name (the FST scope's component annotation).
     pub name: String,
     /// Synthesis class from `#[cl_component(synth|blackbox)]`
@@ -626,6 +631,7 @@ pub struct CompRecord {
 pub struct ActionRecord {
     pub comp: usize,
     pub name: String,
+    pub loc: Option<SourceLoc>,
     pub kind: ActionKind,
     pub summary: Summary,
     /// Div/mod sites in the body (D4 cost report), macro-collected.
@@ -638,6 +644,7 @@ pub struct ActionRecord {
 pub struct MethodRecord {
     pub comp: usize,
     pub name: String,
+    pub loc: Option<SourceLoc>,
     /// Latency contract when this method is a `#[latency(..)]`
     /// unit accept interface.
     pub latency: Option<crate::latency::LatencyInfo>,
@@ -661,6 +668,7 @@ pub struct MethodRecord {
 pub struct ProbeRecord {
     pub comp: usize,
     pub name: String,
+    pub loc: Option<SourceLoc>,
     pub layer: String,
     pub sample: Rc<dyn Fn()>,
     pub cell: Rc<dyn std::any::Any>,
@@ -708,6 +716,7 @@ pub struct LatencyRecord {
 pub struct CallerFieldRecord {
     pub comp: usize,
     pub name: String,
+    pub loc: Option<SourceLoc>,
     pub elem: Option<usize>,
     pub state: Rc<dyn CallerState>,
 }
@@ -738,6 +747,7 @@ impl Registrar {
     pub fn comp(
         &mut self,
         name: &str,
+        loc: Option<SourceLoc>,
         synth: SynthClass,
         fields: Vec<FieldInfo>,
         trace_fields: Vec<FieldTrace>,
@@ -747,6 +757,7 @@ impl Registrar {
     ) -> usize {
         let id = self.comps.len();
         self.comps.push(CompRecord {
+            loc,
             name: name.to_string(),
             synth,
             instance_name: None,
@@ -771,6 +782,7 @@ impl Registrar {
         &mut self,
         comp: usize,
         name: &str,
+        loc: Option<SourceLoc>,
         kind: ActionKind,
         summary: Summary,
         divmod: Vec<DivModSite>,
@@ -780,6 +792,7 @@ impl Registrar {
         self.actions.push(ActionRecord {
             comp,
             name: name.to_string(),
+            loc,
             kind,
             summary,
             divmod,
@@ -793,6 +806,7 @@ impl Registrar {
         &mut self,
         comp: usize,
         name: &str,
+        loc: Option<SourceLoc>,
         summary: Summary,
         guard: Summary,
         vis: Option<Vis>,
@@ -803,6 +817,7 @@ impl Registrar {
         self.methods.push(MethodRecord {
             comp,
             name: name.to_string(),
+            loc,
             latency: None,
             summary,
             guard,
@@ -854,6 +869,7 @@ impl Registrar {
                 probe_layer: None,
                 probe_target: None,
                 probe_state: false,
+                loc: None,
             });
         }
         if let Some(m) = self
@@ -877,12 +893,14 @@ impl Registrar {
         &mut self,
         comp: usize,
         name: &str,
+        loc: Option<SourceLoc>,
         elem: Option<usize>,
         state: Rc<dyn CallerState>,
     ) {
         self.caller_fields.push(CallerFieldRecord {
             comp,
             name: name.to_string(),
+            loc,
             elem,
             state,
         });
@@ -892,6 +910,7 @@ impl Registrar {
         &mut self,
         comp: usize,
         name: &str,
+        loc: Option<SourceLoc>,
         layer: &str,
         sample: Rc<dyn Fn()>,
         cell: Rc<dyn std::any::Any>,
@@ -909,6 +928,7 @@ impl Registrar {
         self.probes.push(ProbeRecord {
             comp,
             name: name.to_string(),
+            loc,
             layer: layer.to_string(),
             sample,
             cell,

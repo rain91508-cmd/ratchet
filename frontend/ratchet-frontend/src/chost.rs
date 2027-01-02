@@ -43,6 +43,13 @@ fn cstr(text: &str) -> String {
     out.push('"');
     out
 }
+fn loc_c(v: &Value) -> String {
+    if v.is_null() {
+        "{NULL, 0}".to_string()
+    } else {
+        format!("{{{}, {}}}", cstr(s(&v["file"])), u(&v["line"]))
+    }
+}
 fn cstr_opt(v: &Value) -> String {
     if v.is_null() {
         "NULL".to_string()
@@ -522,13 +529,14 @@ impl Gen {
                 (n, tag_map.len())
             };
             rows.push(format!(
-                "{{{}, {}, {}, {enums}, {n_enums}, {}ULL, {}ULL, {}, {conds_name}, {n_conds}, {tag_name}, {n_tag}}}",
+                "{{{}, {}, {}, {enums}, {n_enums}, {}ULL, {}ULL, {}, {conds_name}, {n_conds}, {tag_name}, {n_tag}, {}}}",
                 cstr_opt(&l["path"]),
                 u(&l["width"]),
                 i(&l["kind"]),
                 u(&l["offset"]),
                 u(&l["byte_len"]),
                 i(&l["mode"]),
+                loc_c(&l["loc"]),
             ));
         }
         let name = self.fresh("leaves");
@@ -622,7 +630,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                     u(&f["offset"]) as i64
                 };
                 g.out.push_str(&format!(
-                    "  {{{}, {}, {}, {}, {}ULL, {offset}, {}ULL, {}, {}, {}}},\n",
+                    "  {{{}, {}, {}, {}, {}ULL, {offset}, {}ULL, {}, {}, {}, {}}},\n",
                     cstr(s(&f["name"])),
                     cstr(s(&f["class"])),
                     cstr_opt(&f["vis"]),
@@ -632,6 +640,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                     i32::from(b(&f["batch"])),
                     cstr_opt(&f["paired_state"]),
                     cstr(s(&f["ty_key"])),
+                    loc_c(&f["loc"]),
                 ));
             }
             g.out.push_str("};\n");
@@ -652,10 +661,11 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                     u(&f["offset"]) as i64
                 };
                 g.out.push_str(&format!(
-                    "  {{{}, {offset}, {}ULL, {}ULL}},\n",
+                    "  {{{}, {offset}, {}ULL, {}ULL, {}}},\n",
                     cstr(s(&f["name"])),
                     u(&f["elems"]),
                     u(&f["stride"]),
+                    loc_c(&f["loc"]),
                 ));
             }
             g.out.push_str("};\n");
@@ -687,7 +697,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                     )
                 };
                 rows.push(format!(
-                    "{{{}, {}, {}, {latency}, {cycles}ULL, {kind}, {call_fn}, {rdy_fn}, {advance_fn}, {clear_fn}, {}, {}ULL, {}ULL, {}ULL, {}ULL, {arg_leaves}, {n_arg}, {ret_leaves}, {n_ret}, {resp_leaves}, {n_resp}, {summary}, {n_summary}, {guard}, {n_guard}}}",
+                    "{{{}, {}, {}, {latency}, {cycles}ULL, {kind}, {call_fn}, {rdy_fn}, {advance_fn}, {clear_fn}, {}, {}ULL, {}ULL, {}ULL, {}ULL, {arg_leaves}, {n_arg}, {ret_leaves}, {n_ret}, {resp_leaves}, {n_resp}, {summary}, {n_summary}, {guard}, {n_guard}, {}}}",
                     cstr(s(&m["name"])),
                     i32::from(b(&m["family"])),
                     cstr_opt(&m["vis"]),
@@ -696,6 +706,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                     u(&m["resp_align"]),
                     u(&m["entry_stride"]),
                     u(&m["payload_off"]),
+                    loc_c(&m["loc"]),
                 ));
             }
             let n = g.fresh("methods");
@@ -715,10 +726,11 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                 let (summary, n_summary) = g.summary_array(&a["summary_refs"]);
                 let exec_fn = g.fn_ptr(&a["exec_symbol"], "ClTrampFn");
                 rows.push(format!(
-                    "{{{}, {}, {exec_fn}, {}, {summary}, {n_summary}}}",
+                    "{{{}, {}, {exec_fn}, {}, {summary}, {n_summary}, {}}}",
                     cstr(s(&a["name"])),
                     cstr(s(&a["kind"])),
                     i32::from(b(&a["exec_compiled"])),
+                    loc_c(&a["loc"]),
                 ));
             }
             let n = g.fresh("actions");
@@ -739,13 +751,14 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
                 let apply_fn = g.fn_ptr(&p["apply_symbol"], "ClTrampFn");
                 let clear_fn = g.fn_ptr(&p["clear_force_symbol"], "ClTrampFn");
                 rows.push(format!(
-                    "{{{}, {}, {}, {}, {}, {}, {sample_fn}, {apply_fn}, {clear_fn}}}",
+                    "{{{}, {}, {}, {}, {}, {}, {sample_fn}, {apply_fn}, {clear_fn}, {}}}",
                     cstr(s(&p["name"])),
                     cstr(s(&p["layer"])),
                     i32::from(b(&p["rw"])),
                     i32::from(b(&p["apply_at_end"])),
                     cstr_opt(&p["target"]),
                     i32::from(b(&p["state"])),
+                    loc_c(&p["loc"]),
                 ));
             }
             let n = g.fresh("probes");
@@ -845,7 +858,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
         let auto_commit_fn = g.fn_ptr(&d["auto_commit_symbol"], "ClTrampFn");
         let clear_fn = g.fn_ptr(&d["clear_symbol"], "ClTrampFn");
         desc_rows.push(format!(
-            "{{{}, {}, {}, {}ULL, {}ULL, {}, {}, {}, {}, {fields_name}, {}, {cfs_name}, {}, {methods_name}, {}, {actions_name}, {}, {reset_fn}, {auto_commit_fn}, {clear_fn}, {probes_name}, {}, {sections_name}, {}, {contracts_name}, {}}}",
+            "{{{}, {}, {}, {}ULL, {}ULL, {}, {}, {}, {}, {fields_name}, {}, {cfs_name}, {}, {methods_name}, {}, {actions_name}, {}, {reset_fn}, {auto_commit_fn}, {clear_fn}, {probes_name}, {}, {sections_name}, {}, {contracts_name}, {}, {}}}",
             cstr(s(&d["mangled"])),
             cstr_opt(&d["name"]),
             cstr_opt(&d["synth"]),
@@ -862,6 +875,7 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
             probes.len(),
             sections.len(),
             contracts.len(),
+            loc_c(&d["loc"]),
         ));
     }
     if desc_rows.is_empty() {
@@ -991,6 +1005,37 @@ pub fn descriptors_c(runtime: &Value, faults: &[(i32, String)]) -> String {
              const uint32_t cl_n_type_layouts = {};\n\n",
             rows.join(",\n  "),
             rows.len()
+        ));
+    }
+
+    // Model source contents for KDB source locations.
+    let source_files = arr(&runtime["source_files"]);
+    if source_files.is_empty() {
+        g.out.push_str(
+            "const ClSourceFile cl_source_files[1] = {{0}};\n\
+             const uint32_t cl_n_source_files = 0;\n\n",
+        );
+    } else {
+        g.out.push_str("const ClSourceFile cl_source_files[] = {\n");
+        for sf in source_files {
+            let content = s(&sf["content"]);
+            let mut lit = String::new();
+            for chunk in content.split_inclusive('\n') {
+                lit.push_str(&cstr(chunk));
+                lit.push_str("\n    ");
+            }
+            if lit.is_empty() {
+                lit = "\"\"".to_string();
+            }
+            g.out.push_str(&format!(
+                "  {{{}, {lit}}},\n",
+                cstr(s(&sf["path"])),
+            ));
+        }
+        g.out.push_str("};\n");
+        g.out.push_str(&format!(
+            "const uint32_t cl_n_source_files = {};\n\n",
+            source_files.len()
         ));
     }
 

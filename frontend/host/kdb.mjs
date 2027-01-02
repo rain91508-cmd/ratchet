@@ -57,6 +57,7 @@ function expandSection(sec, counts, compPath, out) {
           width: leaf.width,
           kind: leaf.kind,
           enum_names: leaf.enum_names?.length ? [...leaf.enum_names] : null,
+          loc: leaf.loc ?? null,
         });
       }
       return;
@@ -75,6 +76,7 @@ function leafDef(base, leaf) {
     width: leaf.width,
     kind: leaf.kind,
     enum_names: leaf.enum_names?.length ? [...leaf.enum_names] : null,
+    loc: leaf.loc ?? null,
   };
 }
 
@@ -96,6 +98,7 @@ export function designSnapshot(host, sim) {
     const probesByName = new Map((desc.probes ?? []).map((p) => [p.name, p]));
     return {
       id: ci,
+      loc: desc.loc ?? null,
       type_name: desc.name,
       synth: desc.synth ?? 'none',
       instance_name: comp.name || null,
@@ -109,6 +112,7 @@ export function designSnapshot(host, sim) {
         const probe = probesByName.get(f.name);
         return {
           info: {
+            loc: f.loc ?? null,
             name: f.name,
             class: f.class,
             vis: f.vis ?? null,
@@ -127,12 +131,14 @@ export function designSnapshot(host, sim) {
   // refer to this list); methods in component order.
   const actions = (sim.actions ?? []).map((a) => ({
     comp: a.comp, name: a.name, kind: a.kind, summary: a.summary,
+    loc: sim.comps[a.comp]?.desc.actions.find((x) => x.name === a.name)?.loc ?? null,
   }));
   const methods = [];
   sim.comps.forEach((comp, ci) => {
     for (const m of comp.desc.methods) {
       methods.push({
         comp: ci,
+        loc: m.loc ?? null,
         name: m.name,
         summary: decodeSummaryRefs(m.summary_refs),
         guard: decodeSummaryRefs(m.guard_summary_refs),
@@ -150,6 +156,7 @@ export function designSnapshot(host, sim) {
       const rec = cf.cell ? host.bindRecords.get(cf.cell) : null;
       caller_fields.push({
         comp: ci,
+        loc: comp.desc.caller_fields?.find((x) => x.name === cf.name)?.loc ?? null,
         name: cf.name,
         elem: cf.elem,
         target: rec && rec.target.sim === sim.id
@@ -163,8 +170,8 @@ export function designSnapshot(host, sim) {
     const base = [...layout.compPaths[t.comp],
       t.index === null ? t.method : `${t.method}[${t.index}]`];
     const signals = [
-      { part: 'rdy', def: { path: [...base, 'rdy'], width: 1, kind: 1, enum_names: null } },
-      { part: 'call', def: { path: [...base, 'call'], width: 1, kind: 1, enum_names: null } },
+      { part: 'rdy', def: { path: [...base, 'rdy'], width: 1, kind: 1, enum_names: null, loc: iface.md.loc ?? null } },
+      { part: 'call', def: { path: [...base, 'call'], width: 1, kind: 1, enum_names: null, loc: iface.md.loc ?? null } },
     ];
     for (const leaf of iface.md.arg_leaves) {
       signals.push({ part: 'arg', def: leafDef(base, leaf) });
@@ -175,7 +182,7 @@ export function designSnapshot(host, sim) {
     if (iface.md.latency) {
       signals.push({
         part: 'resp_valid',
-        def: { path: [...base, 'resp_valid'], width: 1, kind: 1, enum_names: null },
+        def: { path: [...base, 'resp_valid'], width: 1, kind: 1, enum_names: null, loc: iface.md.loc ?? null },
       });
       for (const leaf of iface.md.resp_leaves) {
         signals.push({ part: 'resp', def: leafDef(base, leaf) });
@@ -191,6 +198,7 @@ export function designSnapshot(host, sim) {
     for (const pr of comp.desc.probes ?? []) {
       probes.push({
         comp: ci,
+        loc: pr.loc ?? null,
         name: pr.name,
         path: [...layout.compPaths[ci], pr.name].join('.'),
         layer: pr.layer,
@@ -216,6 +224,7 @@ export function designSnapshot(host, sim) {
         ? { action: step.action }
         : { external: step.external }),
     trace_signals: layout.defs,
+    sources: host.runtime.source_files ?? [],
     probes,
     layers,
     compose_edges: [],
@@ -226,9 +235,10 @@ export function designSnapshot(host, sim) {
 
 function buildListing(snap, project) {
   const lines = [
-    `// ${project}: generated design listing (placeholder source for KDB).`,
-    '// The live CL records carry no source locations; declaration and',
-    '// driver lines in the KDB point into this listing instead.',
+    `// ${project}: generated design listing (fallback source for KDB).`,
+    '// Entities with a recorded definition site point into the real',
+    '// model source files in the KDB source table; entities without',
+    '// one (synthetic, or source unavailable) point into this listing.',
     '',
   ];
   const compLine = new Array(snap.components.length).fill(1);
@@ -461,6 +471,62 @@ export function emitKdb(host, sim, project) {
 function buildPayload(snap, project) {
   const listing = buildListing(snap, project);
 
+  // Source table: file 1 = fallback listing, then real
+  // model files (path order) whose content the snapshot
+  // carries. A location resolves only into a carried
+  // file; otherwise the entity falls back to its
+  // listing line. Mirror of ratchet-kdb build_sources.
+  const carried = new Map((snap.sources ?? []).map((s) => [s.path, s.content]));
+  const referenced = new Set();
+  const noteLoc = (loc) => { if (loc?.file) referenced.add(loc.file); };
+  for (const comp of snap.components) {
+    noteLoc(comp.loc);
+    for (const f of comp.fields) {
+      noteLoc(f.info.loc);
+      for (const def of f.trace_defs) noteLoc(def.loc);
+    }
+  }
+  for (const a of snap.actions) noteLoc(a.loc);
+  for (const m of snap.methods) noteLoc(m.loc);
+  for (const cf of snap.caller_fields) noteLoc(cf.loc);
+  for (const pr of snap.probes) noteLoc(pr.loc);
+  for (const iface of snap.interfaces) {
+    for (const sig of iface.signals) noteLoc(sig.def.loc);
+  }
+  const realFiles = [...referenced].filter((f) => carried.has(f)).sort();
+  const fileId = new Map(realFiles.map((f, i) => [f, i + 2]));
+  const sources = [
+    { path: `${project.replaceAll('/', '_')}.ratchet.txt`, text: listing.text },
+    ...realFiles.map((f) => ({ path: f, text: carried.get(f) })),
+  ];
+  const resolve = (loc, fallbackLine) => {
+    const id = loc ? fileId.get(loc.file) : undefined;
+    return id !== undefined && loc.line > 0
+      ? { file: id, line: loc.line }
+      : { file: 1, line: fallbackLine };
+  };
+  const locs = {
+    comp: snap.components.map((c) => resolve(c.loc, listing.compLine[c.id])),
+    field: new Map(),
+    action: new Map(),
+    method: new Map(),
+  };
+  for (const comp of snap.components) {
+    for (const f of comp.fields) {
+      locs.field.set(`${comp.id}\0${f.info.name}`,
+        resolve(f.info.loc,
+          listing.fieldLine.get(`${comp.id}\0${f.info.name}`) ?? 1));
+    }
+  }
+  for (const a of snap.actions) {
+    locs.action.set(`${a.comp}\0${a.name}`,
+      resolve(a.loc, listing.actionLine.get(`${a.comp}\0${a.name}`) ?? 1));
+  }
+  for (const m of snap.methods) {
+    locs.method.set(`${m.comp}\0${m.name}`,
+      resolve(m.loc, listing.methodLine.get(`${m.comp}\0${m.name}`) ?? 1));
+  }
+
   // Scope tree from component paths + every trace leaf.
   const nodes = [];
   const byPath = new Map();
@@ -523,12 +589,18 @@ function buildPayload(snap, project) {
     walk(roots[0]);
   }
 
-  const declLineOf = (leaf) => {
+  // Declaration location: the leaf's own definition
+  // site first (struct member definition), else the
+  // owning field/method definition.
+  const declLocOf = (leaf) => {
     if (leaf.origin.kind === 'field') {
-      return listing.fieldLine.get(`${leaf.origin.comp}\0${leaf.origin.field}`) ?? 1;
+      const fallback = locs.field.get(
+        `${leaf.origin.comp}\0${leaf.origin.field}`) ?? { file: 1, line: 1 };
+      return leaf.def.loc ? resolve(leaf.def.loc, fallback.line) : fallback;
     }
     const t = snap.interfaces[leaf.origin.iface].target;
-    return listing.methodLine.get(`${t.comp}\0${t.method}`) ?? 1;
+    const fallback = locs.method.get(`${t.comp}\0${t.method}`) ?? { file: 1, line: 1 };
+    return leaf.def.loc ? resolve(leaf.def.loc, fallback.line) : fallback;
   };
 
   // Enum type definitions, deduplicated by (width, literals).
@@ -544,7 +616,7 @@ function buildPayload(snap, project) {
           enumTypeOf.set(key, name);
           enumTypes.push({
             name, width: leaf.def.width, literals: names,
-            declLine: declLineOf(leaf),
+            declLoc: declLocOf(leaf),
           });
         }
       }
@@ -562,7 +634,7 @@ function buildPayload(snap, project) {
     return {
       name: leaf.def.path[leaf.def.path.length - 1] ?? '',
       ty,
-      declLine: declLineOf(leaf),
+      declLoc: declLocOf(leaf),
       direction: leaf.direction,
       typeName,
       msb: Math.max(leaf.def.width - 1, 0),
@@ -577,9 +649,9 @@ function buildPayload(snap, project) {
   const defNameUsed = new Map();
   const nodeDef = new Map(); // preorder entry (idx|null) -> def position
   for (const entry of preorder) {
-    let label; let signals; let defLine;
+    let label; let signals; let defLoc;
     if (entry === null) {
-      label = 'TOP'; signals = []; defLine = 1;
+      label = 'TOP'; signals = []; defLoc = { file: 1, line: 1 };
     } else {
       const node = nodes[entry];
       if (node.comp !== null) {
@@ -590,15 +662,17 @@ function buildPayload(snap, project) {
         const seg = node.path[node.path.length - 1] ?? '';
         label = seg.split('[')[0];
       }
-      defLine = node.comp !== null
-        ? listing.compLine[node.comp]
-        : (node.signals.length ? declLineOf(node.signals[0]) : 1);
+      defLoc = node.comp !== null
+        ? locs.comp[node.comp]
+        : (node.signals.length ? declLocOf(node.signals[0]) : { file: 1, line: 1 });
       signals = node.signals;
     }
     const shape = signals.map((l) => {
       const [ty, signed] = signalType(l.def.kind);
+      const dl = declLocOf(l);
       return [l.def.path[l.def.path.length - 1] ?? '', l.def.width, ty,
-        signed, l.direction, (l.def.enum_names ?? []).join('\u0001')].join('\0');
+        signed, l.direction, (l.def.enum_names ?? []).join('\u0001'),
+        dl.file, dl.line].join('\0');
     }).join('\u0002');
     const key = `${label}\0${shape}`;
     let di = defIndex.get(key);
@@ -610,7 +684,7 @@ function buildPayload(snap, project) {
       defIndex.set(key, di);
       defs.push({
         name: n === 0 ? base : `${base}_${n}`,
-        parent: 0, defLine,
+        parent: 0, defLoc,
         signalDefs: signals.map(signalDefOf),
         isInstance: false, children: [], defModule: 0,
         widths: signals.map((l) => l.def.width),
@@ -627,11 +701,11 @@ function buildPayload(snap, project) {
   const leafGid = new Map(); // `${node},${pos}` -> gid
   let gidCursor = modules.reduce((a, m) => a + m.widths.length, 0);
   for (const entry of preorder) {
-    let name; let parent; let children; let widths; let defLine;
+    let name; let parent; let children; let widths; let defLoc;
     if (entry === null) {
       name = 'TOP'; parent = 0;
       children = roots.map((r) => instId.get(r));
-      widths = []; defLine = 1;
+      widths = []; defLoc = { file: 1, line: 1 };
     } else {
       const node = nodes[entry];
       parent = node.parent !== null
@@ -640,16 +714,16 @@ function buildPayload(snap, project) {
       name = node.path[node.path.length - 1] ?? '';
       children = node.children.map((c) => instId.get(c));
       widths = node.signals.map((l) => l.def.width);
-      defLine = node.comp !== null
-        ? listing.compLine[node.comp]
-        : (node.signals.length ? declLineOf(node.signals[0]) : 1);
+      defLoc = node.comp !== null
+        ? locs.comp[node.comp]
+        : (node.signals.length ? declLocOf(node.signals[0]) : { file: 1, line: 1 });
       node.signals.forEach((_, pos) => {
         leafGid.set(`${entry},${pos}`, gidCursor + pos);
       });
       gidCursor += widths.length;
     }
     modules.push({
-      name, parent, defLine, signalDefs: [], isInstance: true,
+      name, parent, defLoc, signalDefs: [], isInstance: true,
       children, defModule: nodeDef.get(entry) + 1, widths, startId: 0,
     });
   }
@@ -665,7 +739,7 @@ function buildPayload(snap, project) {
   // as ratchet-kdb): Nova-scale designs reach billions
   // of driver pairs and cannot materialize a KDB.
   // Count first and fail honestly instead of OOM.
-  const pairs = deriveDrivers(snap, nodes, leafGid, listing, totalInsts, true);
+  const pairs = deriveDrivers(snap, nodes, leafGid, locs, declLocOf, totalInsts, true);
   const cap = Number((typeof process !== 'undefined'
     ? process.env.RATCHET_KDB_MAX_DRIVER_PAIRS : undefined) ?? 48000000);
   if (cap && pairs > cap) {
@@ -675,8 +749,8 @@ function buildPayload(snap, project) {
       'driver tracing — set RATCHET_KDB_MAX_DRIVER_PAIRS to override, ' +
       'or skip KDB)');
   }
-  const drivers = deriveDrivers(snap, nodes, leafGid, listing, totalInsts);
-  return encode(project, listing, modules, drivers, enumTypes, topModuleId);
+  const drivers = deriveDrivers(snap, nodes, leafGid, locs, declLocOf, totalInsts);
+  return encode(project, sources, modules, drivers, enumTypes, topModuleId);
 }
 
 // ---- driver derivation (mirror of ratchet-kdb) ----
@@ -727,7 +801,7 @@ function slotOverlaps(a, b) {
       (ea?.index !== undefined && ea.index === eb?.index));
 }
 
-function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
+function deriveDrivers(snap, nodes, leafGid, locs, declLocOf, totalInsts,
                        countOnly = false) {
   const drivers = Array.from({ length: totalInsts }, () => []);
   const seen = Array.from({ length: totalInsts }, () => new Set());
@@ -800,7 +874,8 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
     i.target.comp === t.comp && i.target.method === t.method &&
     i.target.index === t.index);
 
-  const add = (driven, sources, line, kind, edge) => {
+  const add = (driven, sources, loc, kind, edge) => {
+    const { file, line } = loc;
     if (countOnly) {
       pairs += driven.length * sources.length;
       return;
@@ -810,12 +885,12 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
         if (s === d) continue;
         // Numeric dedup key while exact (< 2^53);
         // string fallback for huge designs.
-        const key = s < 0x200000 && line < 0x80000
-          ? ((s * 0x80000 + line) * 8 + kind) * 2 + (edge ? 1 : 0)
-          : `${s},${line},${kind},${edge ? 1 : 0}`;
+        const key = s < 0x200000 && line < 0x80000 && file < 0x1000
+          ? (((s * 0x1000 + file) * 0x80000 + line) * 8 + kind) * 2 + (edge ? 1 : 0)
+          : `${s},${file},${line},${kind},${edge ? 1 : 0}`;
         if (!seen[d].has(key)) {
           seen[d].add(key);
-          drivers[d].push({ gid: s, line, kind, edge });
+          drivers[d].push({ gid: s, file, line, kind, edge });
         }
       }
     }
@@ -873,7 +948,7 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
   };
 
   for (const action of snap.actions) {
-    const line = listing.actionLine.get(`${action.comp}\0${action.name}`) ?? 1;
+    const line = locs.action.get(`${action.comp}\0${action.name}`) ?? { file: 1, line: 1 };
     const edge = action.kind === 'commit';
     const reads = readGids(action.comp, action.summary, null);
     const have = new Set(reads);
@@ -916,7 +991,7 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
   }
 
   for (const method of snap.methods) {
-    const line = listing.methodLine.get(`${method.comp}\0${method.name}`) ?? 1;
+    const line = locs.method.get(`${method.comp}\0${method.name}`) ?? { file: 1, line: 1 };
     const ifaces = snap.interfaces
       .map((iface, i) => (iface.target.comp === method.comp &&
         iface.target.method === method.name ? i : -1))
@@ -965,7 +1040,7 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
 
   for (const comp of snap.components) {
     for (const f of comp.fields) {
-      const line = listing.fieldLine.get(`${comp.id}\0${f.info.name}`) ?? 1;
+      const line = locs.field.get(`${comp.id}\0${f.info.name}`) ?? { file: 1, line: 1 };
       if (f.info.class === 'next' && f.info.paired_state) {
         add(leavesOf(comp.id, f.info.paired_state, 'whole', OP.All, null),
           leavesOf(comp.id, f.info.name, 'whole', OP.All, null), line, 2, true);
@@ -985,58 +1060,54 @@ function deriveDrivers(snap, nodes, leafGid, listing, totalInsts,
     node.signals.forEach((leaf, pos) => {
       const g = gid(ni, pos);
       if (g >= firstInstanceGid && drivers[g].length === 0) {
-        let line;
-        if (leaf.origin.kind === 'field') {
-          line = listing.fieldLine.get(
-            `${leaf.origin.comp}\0${leaf.origin.field}`) ?? 1;
-        } else {
-          const t = snap.interfaces[leaf.origin.iface].target;
-          line = listing.methodLine.get(`${t.comp}\0${t.method}`) ?? 1;
-        }
-        drivers[g].push({ gid: 0, line, kind: 0, edge: false });
+        const loc = declLocOf(leaf);
+        drivers[g].push({ gid: 0, file: loc.file, line: loc.line, kind: 0, edge: false });
       }
     });
   });
   return countOnly ? pairs : drivers;
 }
 
-function encode(project, listing, modules, drivers, enumTypes, topModuleId) {
+function encode(project, sources, modules, drivers, enumTypes, topModuleId) {
   const kb = new Msg();
   const created = `${Math.floor(Date.now() / 1000)}s since epoch`;
   const header = new Msg();
   header.str(1, '1.0').str(2, project).str(3, created);
   kb.msg(1, header);
 
-  const filePath = `${project.replaceAll('/', '_')}.ratchet.txt`;
-  const textBytes = new TextEncoder().encode(listing.text);
-  const offsets = [0];
-  let lineNo = 1;
-  for (let i = 0; i < textBytes.length; i++) {
-    if (textBytes[i] === 0x0a) {
-      lineNo += 1;
-      if ((lineNo - 1) % 256 === 0 && lineNo <= listing.totalLines) {
-        offsets.push(i + 1);
+  for (const src of sources) {
+    const textBytes = new TextEncoder().encode(src.text);
+    const totalLines = Math.max(1,
+      src.text.split('\n').length - (src.text.endsWith('\n') ? 1 : 0));
+    const offsets = [0];
+    let lineNo = 1;
+    for (let i = 0; i < textBytes.length; i++) {
+      if (textBytes[i] === 0x0a) {
+        lineNo += 1;
+        if ((lineNo - 1) % 256 === 0 && lineNo <= totalLines) {
+          offsets.push(i + 1);
+        }
       }
     }
+    const info = new Msg();
+    info.str(1, src.path).u32(2, totalLines).packedU32(3, offsets);
+    kb.msg(2, info);
+    const content = new Msg();
+    content.bytes(1, textBytes);
+    kb.msg(3, content);
   }
-  const info = new Msg();
-  info.str(1, filePath).u32(2, listing.totalLines).packedU32(3, offsets);
-  kb.msg(2, info);
-  const content = new Msg();
-  content.bytes(1, textBytes);
-  kb.msg(3, content);
 
   for (const m of modules) {
     const mm = new Msg();
     mm.str(1, m.name).u32(2, m.parent);
     const defloc = new Msg();
-    defloc.u32(1, 1).u32(2, m.defLine).u32(3, m.defLine);
+    defloc.u32(1, m.defLoc.file).u32(2, m.defLoc.line).u32(3, m.defLoc.line);
     mm.msg(3, defloc);
     for (const sd of m.signalDefs) {
       const s = new Msg();
       s.str(2, sd.name).enum_(3, sd.ty);
       const decl = new Msg();
-      decl.u32(1, 1).u32(2, sd.declLine);
+      decl.u32(1, sd.declLoc.file).u32(2, sd.declLoc.line);
       s.msg(4, decl);
       s.enum_(5, sd.direction).str(6, sd.typeName)
         .u32(10, sd.msb).bool(13, sd.isSigned);
@@ -1082,14 +1153,15 @@ function encode(project, listing, modules, drivers, enumTypes, topModuleId) {
   for (const d of pool) {
     kb.tag(7, 2);
     kb.varint(fieldLen(d.gid) + fieldLen(d.line) +
-      fieldLen(d.kind) + (d.edge ? 2 : 0));
-    kb.u64(1, d.gid).u32(2, d.line).enum_(3, d.kind).bool(4, d.edge);
+      fieldLen(d.kind) + (d.edge ? 2 : 0) + fieldLen(d.file));
+    kb.u64(1, d.gid).u32(2, d.line).enum_(3, d.kind).bool(4, d.edge)
+      .u32(5, d.file);
   }
 
   for (const et of enumTypes) {
     const td = new Msg();
-    td.str(1, et.name).enum_(2, 12).u32(3, 1)
-      .u32(4, et.declLine).u32(5, et.declLine);
+    td.str(1, et.name).enum_(2, 12).u32(3, et.declLoc.file)
+      .u32(4, et.declLoc.line).u32(5, et.declLoc.line);
     et.literals.forEach((lit, i) => {
       const e = new Msg();
       e.str(1, lit).u32(2, i);

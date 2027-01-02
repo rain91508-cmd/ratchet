@@ -147,6 +147,7 @@ unsafe extern "C" fn source_clear(instance: u64, _desc: u64) -> i32 {
 const fn leaf(path: &'static str, width: u32, offset: u64, byte_len: u64) -> RawTraceLeaf {
     RawTraceLeaf {
         path,
+        loc_file: "", loc_line: 0,
         width,
         kind: 0,
         enum_names: &[],
@@ -160,12 +161,14 @@ const fn leaf(path: &'static str, width: u32, offset: u64, byte_len: u64) -> Raw
 
 static SINK_DESC: RawCompDesc = RawCompDesc {
     name: "Sink",
+    loc_file: "", loc_line: 0,
     mangled: "Sink",
     synth: "none",
     instance_size: 0,
     fields: &[
         RawFieldDesc {
             name: "val",
+            loc_file: "", loc_line: 0,
             class: "state",
             vis: None,
             shape: "single",
@@ -177,6 +180,7 @@ static SINK_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "req",
+            loc_file: "", loc_line: 0,
             class: "pending",
             vis: None,
             shape: "single",
@@ -189,12 +193,14 @@ static SINK_DESC: RawCompDesc = RawCompDesc {
     ],
     actions: &[RawActionDesc {
         name: "consume",
+        loc_file: "", loc_line: 0,
         kind: "commit",
         exec: Some(sink_consume),
         summary: &["consume_writes:req", "field_reads:val", "field_writes:val"],
     }],
     methods: &[RawMethodDesc {
         name: "recv",
+        loc_file: "", loc_line: 0,
         family: false,
         vis: None,
         latency_cycles: 0,
@@ -240,12 +246,14 @@ static SINK_DESC: RawCompDesc = RawCompDesc {
 
 static SOURCE_DESC: RawCompDesc = RawCompDesc {
     name: "Source",
+    loc_file: "", loc_line: 0,
     mangled: "Source",
     synth: "none",
     instance_size: 0,
     fields: &[
         RawFieldDesc {
             name: "count",
+            loc_file: "", loc_line: 0,
             class: "state",
             vis: None,
             shape: "single",
@@ -257,6 +265,7 @@ static SOURCE_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "count_next",
+            loc_file: "", loc_line: 0,
             class: "next",
             vis: None,
             shape: "single",
@@ -268,6 +277,7 @@ static SOURCE_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "out",
+            loc_file: "", loc_line: 0,
             class: "caller",
             vis: None,
             shape: "single",
@@ -280,6 +290,7 @@ static SOURCE_DESC: RawCompDesc = RawCompDesc {
     ],
     actions: &[RawActionDesc {
         name: "send",
+        loc_file: "", loc_line: 0,
         kind: "once",
         exec: Some(source_send),
         summary: &[
@@ -292,6 +303,7 @@ static SOURCE_DESC: RawCompDesc = RawCompDesc {
     methods: &[],
     caller_fields: &[RawCallerFieldDesc {
         name: "out",
+        loc_file: "", loc_line: 0,
         offset: std::mem::offset_of!(Source, out) as u64,
         elems: 1,
         stride: 16,
@@ -363,6 +375,7 @@ fn raw_registration_rejects_unresolved_helper_refs() {
     static BAD: RawCompDesc = RawCompDesc {
         actions: &[RawActionDesc {
             name: "consume",
+            loc_file: "", loc_line: 0,
             kind: "commit",
             exec: Some(sink_consume),
             summary: &["helper_call:req:pure::f"],
@@ -696,11 +709,13 @@ unsafe extern "C" fn lat_driver_clear(instance: u64, _desc: u64) -> i32 {
 
 static LAT_UNIT_DESC: RawCompDesc = RawCompDesc {
     name: "LatUnit",
+    loc_file: "", loc_line: 0,
     mangled: "LatUnit",
     synth: "none",
     instance_size: std::mem::size_of::<LatUnit>() as u64,
     fields: &[RawFieldDesc {
         name: "dummy",
+        loc_file: "", loc_line: 0,
         class: "state",
         vis: None,
         shape: "single",
@@ -713,6 +728,7 @@ static LAT_UNIT_DESC: RawCompDesc = RawCompDesc {
     actions: &[],
     methods: &[RawMethodDesc {
         name: "compute",
+        loc_file: "", loc_line: 0,
         family: false,
         vis: Some("pipe"),
         latency_cycles: 2,
@@ -758,12 +774,14 @@ static LAT_UNIT_DESC: RawCompDesc = RawCompDesc {
 
 static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
     name: "LatDriver",
+    loc_file: "", loc_line: 0,
     mangled: "LatDriver",
     synth: "none",
     instance_size: std::mem::size_of::<LatDriver>() as u64,
     fields: &[
         RawFieldDesc {
             name: "result",
+            loc_file: "", loc_line: 0,
             class: "state",
             vis: None,
             shape: "single",
@@ -775,6 +793,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "result_next",
+            loc_file: "", loc_line: 0,
             class: "next",
             vis: None,
             shape: "single",
@@ -786,6 +805,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "sent",
+            loc_file: "", loc_line: 0,
             class: "state",
             vis: None,
             shape: "single",
@@ -797,6 +817,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "sent_next",
+            loc_file: "", loc_line: 0,
             class: "next",
             vis: None,
             shape: "single",
@@ -808,6 +829,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
         },
         RawFieldDesc {
             name: "unit",
+            loc_file: "", loc_line: 0,
             class: "caller",
             vis: None,
             shape: "single",
@@ -820,6 +842,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
     ],
     actions: &[RawActionDesc {
         name: "drive",
+        loc_file: "", loc_line: 0,
         kind: "once",
         exec: Some(lat_driver_drive),
         summary: &[
@@ -835,6 +858,7 @@ static LAT_DRIVER_DESC: RawCompDesc = RawCompDesc {
     methods: &[],
     caller_fields: &[RawCallerFieldDesc {
         name: "unit",
+        loc_file: "", loc_line: 0,
         offset: std::mem::offset_of!(LatDriver, unit) as u64,
         elems: 1,
         stride: 16,

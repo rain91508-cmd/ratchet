@@ -45,11 +45,18 @@
 //!   Full driver sets live on instance signals; definition-module
 //!   signals carry none, which also keeps global signal 0 — the
 //!   constant-driver sentinel alias — driving nothing.
-//! - The live records carry no source locations, so the KDB carries
-//!   one placeholder source file: a generated listing of the
-//!   design's components, fields, actions, and methods. Declaration
-//!   and driver lines point into that listing (the action/method
-//!   that drives), never at invented source lines.
+//! - Source locations are real where registration carries them:
+//!   component/field/action/method definition sites and per-leaf
+//!   declaration sites (a struct member leaf points at the member
+//!   definition in its struct type, not the instance field). The
+//!   KDB source table carries those files with contents (from the
+//!   snapshot's carried sources, else read from disk); entities
+//!   without a resolvable location fall back to a generated
+//!   listing file (components, fields, actions, methods), so no
+//!   line is ever invented. Driver records carry the driving
+//!   action/method's line plus a file_id extension field (tag 5;
+//!   loaders without it derive the file from the driver signal's
+//!   declaration, which is exact when both share a file).
 //!
 //! Encoding is dependency-free: a hand-rolled protobuf writer plus
 //! a raw-block zstd frame (see [`zstd_raw`]).
@@ -59,7 +66,7 @@ mod zstd_raw;
 
 use proto::Msg;
 use ratchet::design::{
-    DesignSnapshot, InterfacePart, ScheduleStep,
+    DesignSnapshot, InterfacePart, ScheduleStep, SourceLoc,
 };
 use ratchet::{
     ActionKind, CallForm, Elem, FieldClass, Sim, SlotRef, Summary, Target, TraceKind,
@@ -153,18 +160,127 @@ impl ScopeTree {
 
 struct Listing {
     text: String,
-    total_lines: u32,
     comp_line: Vec<u32>,
     field_line: HashMap<(usize, String), u32>,
     action_line: HashMap<(usize, String), u32>,
     method_line: HashMap<(usize, String), u32>,
 }
 
+/// KDB source table: file 1 is the generated listing
+/// (fallback), real model files follow in path order.
+/// A `SourceLoc` resolves only when its file's content is
+/// available (carried in the snapshot or readable on disk);
+/// otherwise the entity falls back to its listing line.
+struct Sources {
+    /// (path, content); index + 1 = KDB file_id.
+    files: Vec<(String, String)>,
+    by_path: HashMap<String, u32>,
+}
+
+impl Sources {
+    fn resolve(&self, loc: &Option<SourceLoc>) -> Option<(u32, u32)> {
+        let loc = loc.as_ref()?;
+        if loc.line == 0 {
+            return None;
+        }
+        self.by_path.get(&loc.file).map(|&id| (id, loc.line))
+    }
+    /// Real loc when resolvable, else listing (file 1).
+    fn loc_or(&self, loc: &Option<SourceLoc>, listing_line: u32) -> (u32, u32) {
+        self.resolve(loc).unwrap_or((1, listing_line))
+    }
+}
+
+fn read_source(path: &str) -> Option<String> {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        return Some(s);
+    }
+    // file!() paths are crate/workspace-relative; the
+    // emitting process may run below the root.
+    let mut dir = std::env::current_dir().ok()?;
+    for _ in 0..8 {
+        if let Ok(s) = std::fs::read_to_string(dir.join(path)) {
+            return Some(s);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn build_sources(snap: &DesignSnapshot, listing: &Listing, project: &str) -> Sources {
+    let mut wanted: Vec<String> = Vec::new();
+    let mut want = |loc: &Option<SourceLoc>| {
+        if let Some(loc) = loc {
+            if loc.line > 0 && !wanted.contains(&loc.file) {
+                wanted.push(loc.file.clone());
+            }
+        }
+    };
+    for comp in &snap.components {
+        want(&comp.loc);
+        for f in &comp.fields {
+            want(&f.info.loc);
+            for def in &f.trace_defs {
+                want(&def.loc);
+            }
+        }
+    }
+    for a in &snap.actions {
+        want(&a.loc);
+    }
+    for m in &snap.methods {
+        want(&m.loc);
+    }
+    for iface in &snap.interfaces {
+        for sig in &iface.signals {
+            want(&sig.def.loc);
+        }
+    }
+    for pr in &snap.probes {
+        want(&pr.loc);
+        for def in &pr.leaves {
+            want(&def.loc);
+        }
+    }
+    wanted.sort();
+    let carried: HashMap<&str, &str> = snap
+        .sources
+        .iter()
+        .map(|s| (s.path.as_str(), s.content.as_str()))
+        .collect();
+    let mut files = vec![(
+        format!("{}.ratchet.txt", project.replace('/', "_")),
+        listing.text.clone(),
+    )];
+    let mut by_path = HashMap::new();
+    for path in wanted {
+        let content = carried
+            .get(path.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| read_source(&path));
+        if let Some(content) = content {
+            by_path.insert(path.clone(), files.len() as u32 + 1);
+            files.push((path, content));
+        }
+    }
+    Sources { files, by_path }
+}
+
+/// Resolved (file_id, line) per entity, listing fallback.
+struct LocMaps {
+    comp: Vec<(u32, u32)>,
+    field: HashMap<(usize, String), (u32, u32)>,
+    action: HashMap<(usize, String), (u32, u32)>,
+    method: HashMap<(usize, String), (u32, u32)>,
+}
+
 fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
     let mut lines: Vec<String> = vec![
         format!("// {project}: generated design listing (placeholder source for KDB)."),
-        "// The live CL records carry no source locations; declaration and".into(),
-        "// driver lines in the KDB point into this listing instead.".into(),
+        "// Entities without a resolvable source location point into".into(),
+        "// this listing instead of an invented source line.".into(),
         String::new(),
     ];
     let mut comp_line = vec![1u32; snap.components.len()];
@@ -281,10 +397,8 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
             }
         }
     }
-    let total_lines = lines.len() as u32;
     Listing {
         text: lines.join("\n") + "\n",
-        total_lines,
         comp_line,
         field_line,
         action_line,
@@ -297,6 +411,7 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
 struct SignalDefOut {
     name: String,
     ty: i32,
+    decl_file: u32,
     decl_line: u32,
     direction: u32,
     type_name: String,
@@ -308,6 +423,7 @@ struct SignalDefOut {
 struct ModuleOut {
     name: String,
     parent: u32, // module id, 0 = none
+    def_file: u32,
     def_line: u32,
     signal_defs: Vec<SignalDefOut>, // definition modules only
     is_instance: bool,
@@ -322,6 +438,7 @@ struct ModuleOut {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Driver {
     gid: u64,
+    file: u32,
     line: u32,
     kind: u32, // 0 unknown/constant, 1 blocking/combinational, 2 reg (cross-cycle storage), 4 port
     edge: bool,
@@ -346,6 +463,67 @@ fn signal_type(kind: TraceKind) -> (i32, bool) {
 
 fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
     let listing = build_listing(snap, project);
+    let sources = build_sources(snap, &listing, project);
+    let locs = LocMaps {
+        comp: snap
+            .components
+            .iter()
+            .map(|c| sources.loc_or(&c.loc, listing.comp_line[c.id]))
+            .collect(),
+        field: snap
+            .components
+            .iter()
+            .flat_map(|c| {
+                c.fields.iter().map(|f| {
+                    (
+                        (c.id, f.info.name.clone()),
+                        sources.loc_or(
+                            &f.info.loc,
+                            listing
+                                .field_line
+                                .get(&(c.id, f.info.name.clone()))
+                                .copied()
+                                .unwrap_or(1),
+                        ),
+                    )
+                })
+            })
+            .collect(),
+        action: snap
+            .actions
+            .iter()
+            .map(|a| {
+                (
+                    (a.comp, a.name.clone()),
+                    sources.loc_or(
+                        &a.loc,
+                        listing
+                            .action_line
+                            .get(&(a.comp, a.name.clone()))
+                            .copied()
+                            .unwrap_or(1),
+                    ),
+                )
+            })
+            .collect(),
+        method: snap
+            .methods
+            .iter()
+            .map(|m| {
+                (
+                    (m.comp, m.name.clone()),
+                    sources.loc_or(
+                        &m.loc,
+                        listing
+                            .method_line
+                            .get(&(m.comp, m.name.clone()))
+                            .copied()
+                            .unwrap_or(1),
+                    ),
+                )
+            })
+            .collect(),
+    };
 
     // Scope tree from component paths + every trace leaf.
     let mut tree = ScopeTree::new();
@@ -424,22 +602,27 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
     }
 
     // Enum type definitions, deduplicated by (width, literal names).
-    let mut enum_types: Vec<(String, u32, Vec<String>, u32)> = Vec::new(); // name, width, literals, decl line
+    let mut enum_types: Vec<(String, u32, Vec<String>, (u32, u32))> = Vec::new();
     let mut enum_type_of: HashMap<(u32, Vec<String>), String> = HashMap::new();
-    let decl_line_of = |leaf: &Leaf| -> u32 {
+    // Leaf declaration: the leaf's own site (struct member
+    // definition) when resolvable, else the owning field /
+    // method site (real or listing fallback).
+    let decl_loc_of = |leaf: &Leaf| -> (u32, u32) {
+        if let Some(loc) = sources.resolve(&leaf.def.loc) {
+            return loc;
+        }
         match &leaf.origin {
-            Origin::Field { comp, field } => listing
-                .field_line
+            Origin::Field { comp, field } => locs
+                .field
                 .get(&(*comp, field.clone()))
                 .copied()
-                .unwrap_or(1),
+                .unwrap_or((1, 1)),
             Origin::Interface { iface, .. } => {
                 let t = &snap.interfaces[*iface].target;
-                listing
-                    .method_line
+                locs.method
                     .get(&(t.comp, t.method.clone()))
                     .copied()
-                    .unwrap_or(1)
+                    .unwrap_or((1, 1))
             }
         }
     };
@@ -451,7 +634,7 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
                 if !enum_type_of.contains_key(&key) {
                     let name = format!("__ratchet_enum_{}", enum_types.len());
                     enum_type_of.insert(key, name.clone());
-                    enum_types.push((name, leaf.def.width, names, decl_line_of(leaf)));
+                    enum_types.push((name, leaf.def.width, names, decl_loc_of(leaf)));
                 }
             }
         }
@@ -471,10 +654,12 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
         } else {
             (String::new(), Vec::new())
         };
+        let (decl_file, decl_line) = decl_loc_of(leaf);
         SignalDefOut {
             name: leaf.def.path.last().cloned().unwrap_or_default(),
             ty,
-            decl_line: decl_line_of(leaf),
+            decl_file,
+            decl_line,
             direction: leaf.direction,
             type_name,
             msb: leaf.def.width.saturating_sub(1),
@@ -484,15 +669,15 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
     };
 
     // Definition modules: group instances by (label, signal shape).
-    type ShapeKey = Vec<(String, u32, i32, bool, u32, String)>;
+    type ShapeKey = Vec<(String, u32, i32, bool, u32, String, (u32, u32))>;
     let mut def_index: HashMap<(String, ShapeKey), usize> = HashMap::new();
     let mut defs: Vec<ModuleOut> = Vec::new();
     let mut def_name_used: HashMap<String, usize> = HashMap::new();
     // node index -> definition module position in `defs`
     let mut node_def: HashMap<Option<usize>, usize> = HashMap::new();
     for entry in &preorder {
-        let (label, signals, def_line): (String, &[Leaf], u32) = match entry {
-            None => ("TOP".to_string(), &[], 1),
+        let (label, signals, def_loc): (String, &[Leaf], (u32, u32)) = match entry {
+            None => ("TOP".to_string(), &[], (1, 1)),
             Some(idx) => {
                 let node = &tree.nodes[*idx];
                 let label = if let Some(ci) = node.comp {
@@ -503,11 +688,15 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
                     let seg = node.path.last().cloned().unwrap_or_default();
                     seg.split('[').next().unwrap_or(&seg).to_string()
                 };
-                let def_line = match node.comp {
-                    Some(ci) => listing.comp_line[ci],
-                    None => node.signals.first().map(|l| decl_line_of(l)).unwrap_or(1),
+                let def_loc = match node.comp {
+                    Some(ci) => locs.comp[ci],
+                    None => node
+                        .signals
+                        .first()
+                        .map(|l| decl_loc_of(l))
+                        .unwrap_or((1, 1)),
                 };
-                (label, &node.signals, def_line)
+                (label, &node.signals, def_loc)
             }
         };
         let shape: ShapeKey = signals
@@ -521,6 +710,7 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
                     signed,
                     l.direction,
                     l.def.enum_names.clone().unwrap_or_default().join("\u{1}"),
+                    decl_loc_of(l),
                 )
             })
             .collect();
@@ -533,7 +723,8 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
             defs.push(ModuleOut {
                 name,
                 parent: 0,
-                def_line,
+                def_file: def_loc.0,
+                def_line: def_loc.1,
                 signal_defs: signals.iter().map(&signal_def_of).collect(),
                 is_instance: false,
                 children: Vec::new(),
@@ -558,13 +749,13 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
     let mut leaf_gid: HashMap<(usize, usize), u32> = HashMap::new();
     let mut gid_cursor: u32 = modules.iter().map(|m| m.widths.len() as u32).sum();
     for entry in &preorder {
-        let (name, parent, children, widths, def_line) = match entry {
+        let (name, parent, children, widths, def_loc) = match entry {
             None => (
                 "TOP".to_string(),
                 0,
                 roots.iter().map(|r| inst_id[&Some(*r)]).collect::<Vec<_>>(),
                 Vec::new(),
-                1,
+                (1, 1),
             ),
             Some(idx) => {
                 let node = &tree.nodes[*idx];
@@ -584,8 +775,12 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
                     node.children.iter().map(|c| inst_id[&Some(*c)]).collect(),
                     node.signals.iter().map(|l| l.def.width).collect::<Vec<_>>(),
                     match node.comp {
-                        Some(ci) => listing.comp_line[ci],
-                        None => node.signals.first().map(|l| decl_line_of(l)).unwrap_or(1),
+                        Some(ci) => locs.comp[ci],
+                        None => node
+                            .signals
+                            .first()
+                            .map(|l| decl_loc_of(l))
+                            .unwrap_or((1, 1)),
                     },
                 )
             }
@@ -599,7 +794,8 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
         modules.push(ModuleOut {
             name,
             parent,
-            def_line,
+            def_file: def_loc.0,
+            def_line: def_loc.1,
             signal_defs: Vec::new(),
             is_instance: true,
             children,
@@ -618,9 +814,9 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
     let top_module_id = inst_id[&preorder[0]];
 
     // ---- driver derivation (field-level, from summaries) ----
-    let drivers = derive_drivers(snap, &tree, &leaf_gid, &listing, total_insts);
+    let drivers = derive_drivers(snap, &tree, &leaf_gid, &sources, &locs, total_insts);
 
-    encode(project, &listing, &modules, &drivers, &enum_types, top_module_id)
+    encode(project, &sources, &modules, &drivers, &enum_types, top_module_id)
 }
 
 /// Role of a leaf within its field: the first path segment below the
@@ -706,7 +902,8 @@ fn derive_drivers(
     snap: &DesignSnapshot,
     tree: &ScopeTree,
     leaf_gid: &HashMap<(usize, usize), u32>,
-    listing: &Listing,
+    srcs: &Sources,
+    locs: &LocMaps,
     total_insts: usize,
 ) -> Vec<Vec<Driver>> {
     let mut drivers: Vec<Vec<Driver>> = vec![Vec::new(); total_insts];
@@ -837,7 +1034,7 @@ fn derive_drivers(
                    seen: &mut Vec<HashSet<Driver>>,
                    driven: &[u32],
                    sources: &[u32],
-                   line: u32,
+                   loc: (u32, u32),
                    kind: u32,
                    edge: bool| {
         for &d in driven {
@@ -845,7 +1042,13 @@ fn derive_drivers(
                 if s == d {
                     continue;
                 }
-                let drv = Driver { gid: s as u64, line, kind, edge };
+                let drv = Driver {
+                    gid: s as u64,
+                    file: loc.0,
+                    line: loc.1,
+                    kind,
+                    edge,
+                };
                 if seen[d as usize].insert(drv) {
                     drivers[d as usize].push(drv);
                 }
@@ -952,11 +1155,11 @@ fn derive_drivers(
     // Actions: field writes <- action reads (+ call ret/rdy values);
     // callee argument + call strobe <- calling action's reads.
     for action in &snap.actions {
-        let line = listing
-            .action_line
+        let loc = locs
+            .action
             .get(&(action.comp, action.name.clone()))
             .copied()
-            .unwrap_or(1);
+            .unwrap_or((1, 1));
         // KDB driver kind is the target's storage class (state and
         // pipe-visible pending are reg, 2; bypass pending and next
         // are combinational, 1). `edge` marks COMMIT-phase drivers.
@@ -986,7 +1189,7 @@ fn derive_drivers(
         for (r, op) in write_ops(&action.summary) {
             let driven = leaves_of(action.comp, &r.field, r.elem, op, None);
             let kind = field_driver_kind(action.comp, &r.field);
-            add(&mut drivers, &mut seen, &driven, &reads, line, kind, edge);
+            add(&mut drivers, &mut seen, &driven, &reads, loc, kind, edge);
         }
         for call in &action.summary.calls {
             if !matches!(call.form, CallForm::Call | CallForm::TryCall) {
@@ -1005,7 +1208,7 @@ fn derive_drivers(
                     .into_iter()
                     .chain(iface_leaves(ii, InterfacePart::Call))
                     .collect();
-                add(&mut drivers, &mut seen, &driven, &sources, line, 4, false);
+                add(&mut drivers, &mut seen, &driven, &sources, loc, 4, false);
                 if is_latency_iface(ii) {
                     let own_resp: HashSet<u32> =
                         iface_leaves(ii, InterfacePart::RespValid)
@@ -1022,7 +1225,7 @@ fn derive_drivers(
                             .into_iter()
                             .chain(iface_leaves(ii, InterfacePart::Resp))
                             .collect();
-                    add(&mut drivers, &mut seen, &resp_driven, &resp_sources, line, 4, false);
+                    add(&mut drivers, &mut seen, &resp_driven, &resp_sources, loc, 4, false);
                 }
             }
         }
@@ -1031,11 +1234,11 @@ fn derive_drivers(
     // Methods: field writes and ret <- method reads + argument;
     // rdy <- guard reads + derived-rdy slot equation.
     for method in &snap.methods {
-        let line = listing
-            .method_line
+        let loc = locs
+            .method
             .get(&(method.comp, method.name.clone()))
             .copied()
-            .unwrap_or(1);
+            .unwrap_or((1, 1));
         let ifaces: Vec<usize> = snap
             .interfaces
             .iter()
@@ -1050,7 +1253,7 @@ fn derive_drivers(
             for (r, op) in write_ops(&method.summary) {
                 let driven = leaves_of(method.comp, &r.field, r.elem, op, None);
                 let kind = field_driver_kind(method.comp, &r.field);
-                add(&mut drivers, &mut seen, &driven, &field_reads, line, kind, false);
+                add(&mut drivers, &mut seen, &driven, &field_reads, loc, kind, false);
             }
             continue;
         }
@@ -1065,10 +1268,10 @@ fn derive_drivers(
             for (r, op) in write_ops(&method.summary) {
                 let driven = leaves_of(method.comp, &r.field, r.elem, op, family);
                 let kind = field_driver_kind(method.comp, &r.field);
-                add(&mut drivers, &mut seen, &driven, &reads, line, kind, false);
+                add(&mut drivers, &mut seen, &driven, &reads, loc, kind, false);
             }
             let ret = iface_leaves(ii, InterfacePart::Ret);
-            add(&mut drivers, &mut seen, &ret, &reads, line, 4, false);
+            add(&mut drivers, &mut seen, &ret, &reads, loc, 4, false);
             // Derived rdy: guard reads, plus validity/consumed (or
             // batch occupancy) of every set-write slot not freed on
             // every path before its set.
@@ -1098,7 +1301,7 @@ fn derive_drivers(
                 }
             }
             let rdy = iface_leaves(ii, InterfacePart::Rdy);
-            add(&mut drivers, &mut seen, &rdy, &rdy_sources, line, 4, false);
+            add(&mut drivers, &mut seen, &rdy, &rdy_sources, loc, 4, false);
         }
     }
 
@@ -1106,16 +1309,16 @@ fn derive_drivers(
     // Pending invalidation: valid <- consumed (edge, at COMMIT).
     for comp in &snap.components {
         for f in &comp.fields {
-            let line = listing
-                .field_line
+            let loc = locs
+                .field
                 .get(&(comp.id, f.info.name.clone()))
                 .copied()
-                .unwrap_or(1);
+                .unwrap_or((1, 1));
             if f.info.class == FieldClass::Next {
                 if let Some(state) = &f.info.paired_state {
                     let driven = leaves_of(comp.id, state, Elem::Whole, Op::All, None);
                     let sources = leaves_of(comp.id, &f.info.name, Elem::Whole, Op::All, None);
-                    add(&mut drivers, &mut seen, &driven, &sources, line, 2, true);
+                    add(&mut drivers, &mut seen, &driven, &sources, loc, 2, true);
                 }
             }
             if f.info.class == FieldClass::Pending && !f.info.batch {
@@ -1123,7 +1326,7 @@ fn derive_drivers(
                 let consumed =
                     leaves_of(comp.id, &f.info.name, Elem::Whole, Op::ConsumedTest, None);
                 let kind = field_driver_kind(comp.id, &f.info.name);
-                add(&mut drivers, &mut seen, &valid, &consumed, line, kind, true);
+                add(&mut drivers, &mut seen, &valid, &consumed, loc, kind, true);
             }
         }
     }
@@ -1137,22 +1340,31 @@ fn derive_drivers(
         for (pos, leaf) in node.signals.iter().enumerate() {
             let g = gid((ni, pos));
             if g >= first_instance_gid && drivers[g as usize].is_empty() {
-                let line = match &leaf.origin {
-                    Origin::Field { comp, field } => listing
-                        .field_line
-                        .get(&(*comp, field.clone()))
-                        .copied()
-                        .unwrap_or(1),
-                    Origin::Interface { iface, .. } => {
-                        let t = &snap.interfaces[*iface].target;
-                        listing
-                            .method_line
-                            .get(&(t.comp, t.method.clone()))
+                // Sentinel loc = the leaf's declaration site
+                // (member definition for struct members).
+                let loc = srcs.resolve(&leaf.def.loc).unwrap_or_else(|| {
+                    match &leaf.origin {
+                        Origin::Field { comp, field } => locs
+                            .field
+                            .get(&(*comp, field.clone()))
                             .copied()
-                            .unwrap_or(1)
+                            .unwrap_or((1, 1)),
+                        Origin::Interface { iface, .. } => {
+                            let t = &snap.interfaces[*iface].target;
+                            locs.method
+                                .get(&(t.comp, t.method.clone()))
+                                .copied()
+                                .unwrap_or((1, 1))
+                        }
                     }
-                };
-                drivers[g as usize].push(Driver { gid: 0, line, kind: 0, edge: false });
+                });
+                drivers[g as usize].push(Driver {
+                    gid: 0,
+                    file: loc.0,
+                    line: loc.1,
+                    kind: 0,
+                    edge: false,
+                });
             }
         }
     }
@@ -1163,10 +1375,10 @@ fn derive_drivers(
 
 fn encode(
     project: &str,
-    listing: &Listing,
+    sources: &Sources,
     modules: &[ModuleOut],
     drivers: &[Vec<Driver>],
-    enum_types: &[(String, u32, Vec<String>, u32)],
+    enum_types: &[(String, u32, Vec<String>, (u32, u32))],
     top_module_id: u32,
 ) -> Vec<u8> {
     let mut kb = Msg::new();
@@ -1180,43 +1392,46 @@ fn encode(
     header.str(1, "1.0").str(2, project).str(3, &created);
     kb.msg(1, &header);
 
-    // 2 file_infos / 3 file_contents: the one placeholder listing.
-    let file_path = format!("{}.ratchet.txt", project.replace('/', "_"));
-    let offsets: Vec<u32> = {
-        let bytes = listing.text.as_bytes();
-        let mut offs = vec![0u32];
-        let mut line = 1u32;
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' {
-                line += 1;
-                if (line - 1) % 256 == 0 && line <= listing.total_lines {
-                    offs.push((i + 1) as u32);
+    // 2 file_infos / 3 file_contents: listing first, then
+    // real model source files with contents.
+    for (file_path, text) in &sources.files {
+        let total_lines = text.lines().count().max(1) as u32;
+        let offsets: Vec<u32> = {
+            let bytes = text.as_bytes();
+            let mut offs = vec![0u32];
+            let mut line = 1u32;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' {
+                    line += 1;
+                    if (line - 1) % 256 == 0 && line <= total_lines {
+                        offs.push((i + 1) as u32);
+                    }
                 }
             }
-        }
-        offs
-    };
-    let mut info = Msg::new();
-    info.str(1, &file_path)
-        .u32(2, listing.total_lines)
-        .packed_u32(3, &offsets);
-    kb.msg(2, &info);
-    let mut content = Msg::new();
-    content.bytes(1, listing.text.as_bytes());
-    kb.msg(3, &content);
+            offs
+        };
+        let mut info = Msg::new();
+        info.str(1, file_path)
+            .u32(2, total_lines)
+            .packed_u32(3, &offsets);
+        kb.msg(2, &info);
+        let mut content = Msg::new();
+        content.bytes(1, text.as_bytes());
+        kb.msg(3, &content);
+    }
 
     // 4 modules
     for m in modules {
         let mut mm = Msg::new();
         mm.str(1, &m.name).u32(2, m.parent);
         let mut defloc = Msg::new();
-        defloc.u32(1, 1).u32(2, m.def_line).u32(3, m.def_line);
+        defloc.u32(1, m.def_file).u32(2, m.def_line).u32(3, m.def_line);
         mm.msg(3, &defloc);
         for sd in &m.signal_defs {
             let mut s = Msg::new();
             s.str(2, &sd.name).enum_(3, sd.ty);
             let mut decl = Msg::new();
-            decl.u32(1, 1).u32(2, sd.decl_line);
+            decl.u32(1, sd.decl_file).u32(2, sd.decl_line);
             s.msg(4, &decl);
             s.enum_(5, sd.direction as i32)
                 .str(6, &sd.type_name)
@@ -1259,18 +1474,26 @@ fn encode(
     }
     for d in &pool {
         let mut dm = Msg::new();
-        dm.u64(1, d.gid).u32(2, d.line).enum_(3, d.kind as i32).bool(4, d.edge);
+        // Tag 5 file_id is an extension: loaders without it
+        // derive the file from the driver signal's
+        // declaration (exact when action and source share
+        // a file, the common case).
+        dm.u64(1, d.gid)
+            .u32(2, d.line)
+            .enum_(3, d.kind as i32)
+            .bool(4, d.edge)
+            .u32(5, d.file);
         kb.msg(7, &dm);
     }
 
     // 8 type_definitions (enum literals survive only here).
-    for (name, _width, literals, decl_line) in enum_types {
+    for (name, _width, literals, decl_loc) in enum_types {
         let mut td = Msg::new();
         td.str(1, name)
             .enum_(2, 12)
-            .u32(3, 1)
-            .u32(4, *decl_line)
-            .u32(5, *decl_line);
+            .u32(3, decl_loc.0)
+            .u32(4, decl_loc.1)
+            .u32(5, decl_loc.1);
         for (i, lit) in literals.iter().enumerate() {
             let mut e = Msg::new();
             e.str(1, lit).u32(2, i as u32);

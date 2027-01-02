@@ -93,6 +93,20 @@ typedef struct {
   int32_t form;      /* enum ClCallForm when CL_SUM_CALL */
 } ClSummaryRef;
 
+/* Definition site in model source for KDB source
+ * locations; file NULL / line 0 = unknown (fallback
+ * listing). Struct member leaves point at the member
+ * definition, not the instance field. */
+typedef struct {
+  const char *file;
+  uint32_t line;
+} ClLoc;
+/* Model source file carried for the KDB source table. */
+typedef struct {
+  const char *path;
+  const char *content;
+} ClSourceFile;
+
 /* ---- trace leaves ---- */
 typedef struct {
   uint64_t offset;
@@ -112,6 +126,7 @@ typedef struct {
   uint32_t n_conds;
   const int64_t *tag_map;
   uint32_t n_tag_map;
+  ClLoc loc;
 } ClTraceLeaf;
 typedef struct {
   int64_t count; /* -1 = vec dimension, frozen at trace start */
@@ -141,12 +156,14 @@ typedef struct {
   int32_t batch;
   const char *paired_state;
   const char *ty_key;
+  ClLoc loc;
 } ClFieldDesc;
 typedef struct {
   const char *name;
   int64_t offset; /* -1 unknown */
   uint64_t elems; /* 0 = Vec<Caller>, 1 = single, n = array */
   uint64_t stride;
+  ClLoc loc;
 } ClCallerFieldDesc;
 typedef struct {
   const char *name;
@@ -155,6 +172,7 @@ typedef struct {
   int32_t exec_compiled;
   const ClSummaryRef *summary;
   uint32_t n_summary;
+  ClLoc loc;
 } ClActionDesc;
 typedef struct {
   const char *name;
@@ -179,6 +197,7 @@ typedef struct {
   uint32_t n_summary;
   const ClSummaryRef *guard_summary;
   uint32_t n_guard_summary;
+  ClLoc loc;
 } ClMethodDesc;
 typedef struct {
   const char *op;
@@ -196,6 +215,7 @@ typedef struct {
   ClTrampFn sample_fn;
   ClTrampFn apply_fn;
   ClTrampFn clear_force_fn;
+  ClLoc loc;
 } ClProbeDesc;
 /* Declared interface summary (batch 13d): field-name
  * lists the derived summary must be covered by. */
@@ -244,6 +264,7 @@ typedef struct {
   uint32_t n_trace_fields;
   const ClContract *contracts;
   uint32_t n_contracts;
+  ClLoc loc;
 } ClCompDesc;
 
 /* ---- format shims / plain methods / types / faults ---- */
@@ -291,6 +312,8 @@ extern const ClTypeLayout cl_type_layouts[];
 extern const uint32_t cl_n_type_layouts;
 extern const ClFault cl_faults[];
 extern const uint32_t cl_n_faults;
+extern const ClSourceFile cl_source_files[];
+extern const uint32_t cl_n_source_files;
 
 /* ---- host runtime API (ratchet-host.c) ---- */
 const ClCompDesc *cl_find_descriptor(const char *mangled);

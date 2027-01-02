@@ -53,6 +53,7 @@ unsafe extern "C" fn raw_clear(instance: u64, _desc: u64) -> i32 {
 
 static DESC: RawCompDesc = RawCompDesc {
     name: "Stage",
+    loc_file: "", loc_line: 0,
     mangled: "Stage",
     synth: "none",
     instance_size: 0,

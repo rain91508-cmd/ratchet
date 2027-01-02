@@ -161,9 +161,14 @@ pub fn note_fragment(cache_dir: &Path, canon: &Path, file_hash: u64, frag: &File
 /// Token hash of header items: whitespace-insensitive, so
 /// a body edit that only changes blanked-body length keeps
 /// the same header hash (header_src itself does not).
+/// Item start lines are included: definition-site
+/// locations (KDB) embed them, so a body edit that shifts
+/// later items by a line is a header change.
 pub fn compute_header_token_hash(items: &[syn::Item]) -> u64 {
+    use syn::spanned::Spanned as _;
     let mut h = FastHasher::new();
     for item in items {
+        h.write_u64(item.span().start().line as u64);
         h.write_str(&item.to_token_stream().to_string());
     }
     h.finish()

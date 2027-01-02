@@ -16,6 +16,30 @@
 
 pub mod elab;
 
+/// Source-location tokens for a definition site: line embedded
+/// as a literal when the span carries one (frontend parse and
+/// proc-macro spans both do, span-locations on), file via
+/// `file!()` at the expansion site. The frontend stub render
+/// rewrites the `file!()` placeholder to the parsed source
+/// path (the stub crate is not the model source).
+fn loc_tokens(span: proc_macro2::Span) -> TokenStream2 {
+    let line = span.start().line as u32;
+    if line > 0 {
+        quote!(::std::option::Option::Some(::ratchet::SourceLoc::new(
+            ::std::file!(),
+            #line,
+        )))
+    } else {
+        quote::quote_spanned!(span =>
+            ::std::option::Option::Some(::ratchet::SourceLoc::new(
+                ::std::file!(),
+                ::std::line!(),
+            ))
+        )
+    }
+}
+
+
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, ToTokens};
 use syn::parse::Parser as _;
@@ -5304,6 +5328,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             };
             let probe_state = f.probe.as_ref().is_some_and(|pa| pa.state);
             let fty = &f.ty;
+            let loc = loc_tokens(f.name.span());
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
             quote!({
                 let __cl_embedded = #probe;
@@ -5320,6 +5345,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     probe_layer: #probe_layer,
                     probe_target: #probe_target,
                     probe_state: #probe_state,
+                    loc: #loc,
                 }
             })
         })
@@ -5340,10 +5366,12 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 } else {
                     quote!(rc.borrow().#n.inner.clone())
                 };
+                let loc = loc_tokens(f.name.span());
                 caller_regs.push(quote!(
                     reg.caller_field(
                         comp,
                         #fname,
+                        #loc,
                         ::std::option::Option::None,
                         #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
                     );
@@ -5355,11 +5383,13 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 } else {
                     quote!(c.inner.clone())
                 };
+                let loc = loc_tokens(f.name.span());
                 caller_regs.push(quote!(
                     for (i, c) in rc.borrow().#n.iter().enumerate() {
                         reg.caller_field(
                             comp,
                             #fname,
+                            #loc,
                             ::std::option::Option::Some(i),
                             #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
                         );
@@ -5390,6 +5420,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         let layer = &pa.layer;
         let n = &f.name;
         let fname = f.name.to_string();
+        let loc = loc_tokens(f.name.span());
         if pa.state {
             let inner =
                 inner_of(&f.ty, "ProbeState").expect("probe type checked at parse");
@@ -5402,6 +5433,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 reg.probe(
                     comp,
                     #fname,
+                    #loc,
                     #layer,
                     ::std::rc::Rc::new(|| {}),
                     rc_cell.borrow().#n.__cl_cell()
@@ -5410,7 +5442,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ::std::rc::Rc::new(
                         move |path: &mut ::std::vec::Vec<::std::string::String>,
                               out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                            let __cl_start = out.len();
                             #describe
+                            ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#loc);
                         },
                     ),
                     ::std::option::Option::None,
@@ -5519,6 +5553,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             reg.probe(
                 comp,
                 #fname,
+                #loc,
                 #layer,
                 ::std::rc::Rc::new(move || {
                     let __cl_v = rc_probe.borrow().#eval_name();
@@ -5530,7 +5565,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ::std::rc::Rc::new(
                     move |path: &mut ::std::vec::Vec<::std::string::String>,
                           out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                        let __cl_start = out.len();
                         #describe
+                        ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#loc);
                     },
                 ),
                 #target_arg,
@@ -5602,6 +5639,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         .collect();
 
     let comp_name = name.to_string();
+    let comp_loc = loc_tokens(name.span());
     let synth_code = comp.synth.code();
     let synth_tokens = comp.synth.tokens();
     let synth_marker: TokenStream2 = match comp.synth {
@@ -5740,6 +5778,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let rc_clear = rc.clone();
                 let comp = reg.comp(
                     #comp_name,
+                    #comp_loc,
                     #synth_tokens,
                     fields,
                     vec![#(#trace_fields),*],
@@ -6550,10 +6589,13 @@ pub fn expand_impl_with(
                 &quote!(path),
                 &quote!(out),
             );
+            let resp_loc = loc_tokens(mname.span());
             let resp_describe = quote!(
+                let __cl_start = out.len();
                 path.push(::std::string::String::from("resp"));
                 #resp_describe_body
                 path.pop();
+                ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#resp_loc);
             );
             let resp_sample = sample_dispatch(
                 &ret_ty,
@@ -6651,6 +6693,7 @@ pub fn expand_impl_with(
         };
         let (divmod_toks, notes_toks) =
             divmod_tokens(&comp_display, &mname_str, &synth_scan);
+        let method_loc = loc_tokens(mname.span());
         match kind {
             MethodKind::Once | MethodKind::Commit => {
                 let summary = derived.summary_tokens();
@@ -6664,6 +6707,7 @@ pub fn expand_impl_with(
                     reg.action(
                         comp,
                         #mname_str,
+                        #method_loc,
                         #kind_tokens,
                         #summary,
                         #divmod_toks,
@@ -6687,7 +6731,7 @@ pub fn expand_impl_with(
                 };
                 let family_bool = callee_args.family;
                 registrations.push(quote!(
-                    reg.method(comp, #mname_str, #summary, #guard_summary, #vis_tokens, #family_bool, #divmod_toks, #notes_toks);
+                    reg.method(comp, #mname_str, #method_loc, #summary, #guard_summary, #vis_tokens, #family_bool, #divmod_toks, #notes_toks);
                 ));
 
                 // Guard + derived-rdy functions and method_ref constructor.
@@ -6859,6 +6903,7 @@ pub fn expand_impl_with(
                     &arg_ty,
                     &ret_ty,
                     &trace_bound_params(&item_impl.generics),
+                    &loc_tokens(mname.span()),
                 );
                 if callee_args.family {
                     let idx_ident = format_ident!("{}", family_param.as_ref().unwrap());
@@ -6955,6 +7000,7 @@ pub fn expand_impl_with(
                     reg.method(
                         comp,
                         #mname_str,
+                        #method_loc,
                         __summary,
                         __guard,
                         ::std::option::Option::Some(::ratchet::Vis::Pipe),
@@ -11369,6 +11415,7 @@ fn bit_def(path: &TokenStream2, out: &TokenStream2) -> TokenStream2 {
             width: 1,
             kind: ::ratchet::TraceKind::Bit,
             enum_names: ::std::option::Option::None,
+            loc: ::std::option::Option::None,
         });
     )
 }
@@ -11407,6 +11454,7 @@ fn slot_describe(
                         width: __cl_w,
                         kind: ::ratchet::TraceKind::Logic,
                         enum_names: ::std::option::Option::None,
+                        loc: ::std::option::Option::None,
                     });
                     #path.pop();
                     for __cl_i in 0..__cl_cap {
@@ -11621,6 +11669,7 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
         FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
                 FieldClassKind::Ghost => quote!(::ratchet::FieldClass::Ghost),
     };
+    let field_loc = loc_tokens(f.name.span());
     Some(quote!(::ratchet::FieldTrace {
         name: ::std::string::String::from(#fname),
         class: #class_tokens,
@@ -11628,7 +11677,9 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
             let rc = rc.clone();
             move |path: &mut ::std::vec::Vec<::std::string::String>,
                   out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                let __cl_start = out.len();
                 #describe_body
+                ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#field_loc);
             }
         }),
         sample: ::std::rc::Rc::new({
@@ -11648,17 +11699,21 @@ fn method_trace_meta_tokens(
     arg_ty: &TokenStream2,
     ret_ty: &Type,
     bound: &[String],
+    method_loc: &TokenStream2,
 ) -> TokenStream2 {
     let path = quote!(path);
     let out = quote!(out);
     let mut arg_describe = TokenStream2::new();
     for (aname, aty) in call_args {
         let aname_s = aname.to_string();
+        let aloc = loc_tokens(aname.span());
         let d = describe_dispatch(aty, bound, &path, &out);
         arg_describe.extend(quote!(
+            let __cl_start = out.len();
             path.push(::std::string::String::from(#aname_s));
             #d
             path.pop();
+            ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#aloc);
         ));
     }
     let ret_is_unit = type_key(ret_ty) == "()";
@@ -11667,9 +11722,11 @@ fn method_trace_meta_tokens(
     } else {
         let d = describe_dispatch(ret_ty, bound, &path, &out);
         quote!(
+            let __cl_start = out.len();
             path.push(::std::string::String::from("ret"));
             #d
             path.pop();
+            ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#method_loc);
         )
     };
     let mut arg_sample = TokenStream2::new();
@@ -11902,14 +11959,21 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
 
     // Field list helper: (segment, type, sample access on `self`,
     // pattern binding name) for named/tuple fields.
-    let fields_of = |fields: &syn::Fields| -> Vec<(String, Type, TokenStream2, Ident)> {
+    let fields_of = |fields: &syn::Fields| -> Vec<(
+        String,
+        Type,
+        TokenStream2,
+        Ident,
+        proc_macro2::Span,
+    )> {
         match fields {
             syn::Fields::Named(named) => named
                 .named
                 .iter()
                 .map(|f| {
                     let id = f.ident.clone().unwrap();
-                    (id.to_string(), f.ty.clone(), quote!(&self.#id), id)
+                    let span = id.span();
+                    (id.to_string(), f.ty.clone(), quote!(&self.#id), id, span)
                 })
                 .collect(),
             syn::Fields::Unnamed(unnamed) => unnamed
@@ -11923,20 +11987,33 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
                         f.ty.clone(),
                         quote!(&self.#idx),
                         format_ident!("__cl_f{}", i),
+                        syn::spanned::Spanned::span(&f.ty),
                     )
                 })
                 .collect(),
             syn::Fields::Unit => Vec::new(),
         }
     };
-    let describe_fields = |fields: &[(String, Type, TokenStream2, Ident)]| {
+    let describe_fields = |fields: &[(
+        String,
+        Type,
+        TokenStream2,
+        Ident,
+        proc_macro2::Span,
+    )]| {
         let mut body = TokenStream2::new();
-        for (seg, ty, _, _) in fields {
+        for (seg, ty, _, _, span) in fields {
+            // Member definition site: leaves under this member
+            // point here unless a nested struct member already
+            // stamped its own (innermost wins).
+            let loc = loc_tokens(*span);
             let d = describe_dispatch(ty, &bound, &path, &out);
             body.extend(quote!(
+                let __cl_start = out.len();
                 path.push(::std::string::String::from(#seg));
                 #d
                 path.pop();
+                ::ratchet::trace::stamp_trace_loc(out, __cl_start, &#loc);
             ));
         }
         body
@@ -11947,7 +12024,7 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
             let fields = fields_of(&data.fields);
             let describe = describe_fields(&fields);
             let mut sample = TokenStream2::new();
-            for (_, ty, access, _) in &fields {
+            for (_, ty, access, _, _) in &fields {
                 sample.extend(sample_dispatch(ty, &bound, access, &out));
             }
             (describe, sample)
@@ -11964,6 +12041,7 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
             };
             let names: Vec<String> =
                 variants.iter().map(|v| v.ident.to_string()).collect();
+            let enum_loc = loc_tokens(name.span());
             let mut describe = quote!(
                 out.push(::ratchet::TraceSignalDef {
                     path: path.clone(),
@@ -11972,6 +12050,7 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
                     enum_names: ::std::option::Option::Some(
                         ::std::vec![#(::std::string::String::from(#names)),*],
                     ),
+                    loc: #enum_loc,
                 });
             );
             for v in &variants {
@@ -12026,7 +12105,7 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
                     syn::Fields::Unit => quote!(Self::#vname),
                 };
                 let mut active = TokenStream2::new();
-                for (_, ty, _, binding) in &fields {
+                for (_, ty, _, binding, _) in &fields {
                     // Match ergonomics: bindings are &field-type.
                     active.extend(sample_dispatch(ty, &bound, &quote!(#binding), &out));
                 }
@@ -12090,7 +12169,7 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
             let fields = fields_of(&data.fields);
             let parts: Vec<TokenStream2> = fields
                 .iter()
-                .map(|(seg, ty, _, _)| {
+                .map(|(seg, ty, _, _, _)| {
                     quote!((#seg, ::ratchet::__cl_layout_probe!(#ty)?))
                 })
                 .collect();

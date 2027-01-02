@@ -8,7 +8,7 @@
 
 use ratchet::{
     bind, bind_latency, cl_component, cl_impl, cl_pure, Caller, LatencyCaller, Next, Pending,
-    PendingBatch, Poison, Sim,
+    ClTrace, PendingBatch, Poison, Sim,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -113,6 +113,7 @@ fn zstd_raw_decode(frame: &[u8]) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Driver {
     gid: u64,
+    file: u32,
     line: u32,
     kind: u32,
     edge: bool,
@@ -131,10 +132,14 @@ struct Signal {
     gid: u64,
     width: u64,
     drivers: Vec<Driver>,
+    decl_file: u32,
+    decl_line: u32,
 }
 
 struct Kdb {
-    listing: Vec<String>,
+    /// (path, lines) per KDB file_id (index + 1); file 1
+    /// is the generated listing fallback.
+    files: Vec<(String, Vec<String>)>,
     signals: HashMap<String, Signal>,
     names: HashMap<u64, String>,
     def_gids: HashSet<u64>,
@@ -148,10 +153,24 @@ impl Kdb {
         assert_eq!(declared, payload.len(), "header size = payload length");
         let kb = parse_msg(&payload);
         let contents = get_msgs(&kb, 3);
-        let listing = match get(&contents[0], 1).first() {
-            Some(Val::Bytes(b)) => String::from_utf8(b.clone()).unwrap().lines().map(str::to_string).collect(),
-            _ => panic!("file content present"),
-        };
+        let infos = get_msgs(&kb, 2);
+        assert_eq!(infos.len(), contents.len(), "file info/content pairing");
+        let files: Vec<(String, Vec<String>)> = infos
+            .iter()
+            .zip(contents.iter())
+            .map(|(info, content)| {
+                let path = get_str(info, 1);
+                let lines = match get(content, 1).first() {
+                    Some(Val::Bytes(b)) => String::from_utf8(b.clone())
+                        .unwrap()
+                        .lines()
+                        .map(str::to_string)
+                        .collect(),
+                    _ => panic!("file content present"),
+                };
+                (path, lines)
+            })
+            .collect();
         let modules: Vec<Module> = get_msgs(&kb, 4)
             .into_iter()
             .map(|m| Module {
@@ -197,14 +216,22 @@ impl Kdb {
                         .iter()
                         .map(|d| Driver {
                             gid: get_var(d, 1),
+                            file: get_var(d, 5) as u32,
                             line: get_var(d, 2) as u32,
                             kind: get_var(d, 3) as u32,
                             edge: get_var(d, 4) != 0,
                         })
                         .collect();
                     let width = get_var(inst, 3) + 1;
+                    let decl = get_msgs(sd, 4);
+                    let (decl_file, decl_line) = decl
+                        .first()
+                        .map(|d| (get_var(d, 1) as u32, get_var(d, 2) as u32))
+                        .unwrap_or((0, 0));
                     names.insert(gid, name.clone());
-                    assert!(signals.insert(name, Signal { gid, width, drivers }).is_none());
+                    assert!(signals
+                        .insert(name, Signal { gid, width, drivers, decl_file, decl_line })
+                        .is_none());
                 }
             } else {
                 for (pos, sd) in m.signal_defs.iter().enumerate() {
@@ -217,19 +244,27 @@ impl Kdb {
                         .iter()
                         .map(|d| Driver {
                             gid: get_var(d, 1),
+                            file: get_var(d, 5) as u32,
                             line: get_var(d, 2) as u32,
                             kind: get_var(d, 3) as u32,
                             edge: get_var(d, 4) != 0,
                         })
                         .collect();
                     let width = get_var(inst, 3) + 1;
+                    let decl = get_msgs(sd, 4);
+                    let (decl_file, decl_line) = decl
+                        .first()
+                        .map(|d| (get_var(d, 1) as u32, get_var(d, 2) as u32))
+                        .unwrap_or((0, 0));
                     names.insert(gid, name.clone());
-                    assert!(signals.insert(name, Signal { gid, width, drivers }).is_none());
+                    assert!(signals
+                        .insert(name, Signal { gid, width, drivers, decl_file, decl_line })
+                        .is_none());
                     def_gids.insert(gid);
                 }
             }
         }
-        Kdb { listing, signals, names, def_gids }
+        Kdb { files, signals, names, def_gids }
     }
 
     fn signal(&self, name: &str) -> &Signal {
@@ -263,18 +298,41 @@ impl Kdb {
         assert_eq!(got, want, "drivers of `{name}`");
     }
 
+    fn line_text(&self, d: &Driver) -> &str {
+        let (path, lines) = self
+            .files
+            .get(d.file as usize - 1)
+            .unwrap_or_else(|| panic!("driver file {} out of range", d.file));
+        lines.get(d.line as usize - 1).unwrap_or_else(|| {
+            panic!("driver line {} out of range in {path}", d.line)
+        })
+    }
+
     fn assert_line(&self, name: &str, source: &str, kind: u32, edge: bool, expected_prefix: &str) {
         let sig = self.signal(name);
         let mut found = false;
         for d in &sig.drivers {
             if self.source_name(d.gid) == source && d.kind == kind && d.edge == edge {
-                let line = self.listing.get(d.line as usize - 1).unwrap_or_else(|| {
-                    panic!("driver line {} out of range for `{name}`", d.line)
-                });
-                assert!(
-                    line.trim_start().starts_with(expected_prefix),
-                    "driver line for `{name}` from `{source}`: expected `{expected_prefix}`, got `{line}`"
-                );
+                let line = self.line_text(d);
+                if d.file == 1 {
+                    assert!(
+                        line.trim_start().starts_with(expected_prefix),
+                        "driver line for `{name}` from `{source}`: expected `{expected_prefix}`, got `{line}`"
+                    );
+                } else {
+                    // Real source: the definition line names the
+                    // action/method/field (`fn set_p`, `pub p:`).
+                    let entity = expected_prefix
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or(expected_prefix);
+                    assert!(
+                        line.contains(entity),
+                        "driver line for `{name}` from `{source}`: expected `{entity}` in `{line}` ({}:{})",
+                        self.files[d.file as usize - 1].0,
+                        d.line
+                    );
+                }
                 found = true;
             }
         }
@@ -311,10 +369,10 @@ impl Kdb {
                         "edge-triggered driver must target field storage: {d:?}"
                     );
                 }
-                let line = self
-                    .listing
-                    .get(d.line as usize - 1)
-                    .unwrap_or_else(|| panic!("driver line {} out of range on `{name}`", d.line));
+                let line = self.line_text(d);
+                if d.file != 1 {
+                    continue;
+                }
                 let trimmed = line.trim_start();
                 match d.kind {
                     4 => assert!(
@@ -2441,10 +2499,10 @@ fn vis_pipe_marks_pending_reg_and_bypass_marks_through_path() {
     // Schedule order in the listing: pipe consumer before its setter,
     // bypass setter before its consumer.
     let pos = |needle: &str| -> usize {
-        kdb.listing
+        kdb.files[0].1
             .iter()
             .position(|l| l.trim() == needle)
-            .unwrap_or_else(|| panic!("missing schedule line `{needle}` in {:?}", kdb.listing))
+            .unwrap_or_else(|| panic!("missing schedule line `{needle}` in {:?}", kdb.files[0].1))
     };
     assert!(
         pos("c.consume_pipe") < pos("top.drive_pipe"),
@@ -2548,5 +2606,58 @@ fn pending_field_vis_pipe_is_reg_and_no_vis_is_through_path() {
     kdb.assert_drivers(
         "m.p_none.valid",
         &[("m.s", 1, false), ("m.p_none.consumed", 1, true)],
+    );
+}
+
+// ---------- struct member declaration locations ----------
+
+#[derive(Clone, Copy, Default, ClTrace)]
+pub struct MemberPayload {
+    pub alpha: u32,
+    pub beta: u16,
+}
+
+#[cl_component]
+pub struct MemberModel {
+    #[state(default = MemberPayload { alpha: 0, beta: 0 })]
+    pub pkt: MemberPayload,
+    #[state(default = 0)]
+    pub plain: u64,
+}
+
+#[cl_impl]
+impl MemberModel {
+    #[commit]
+    pub fn step(&mut self) {
+        self.plain = self.pkt.alpha as u64;
+    }
+}
+
+#[test]
+fn struct_member_decl_loc_is_member_definition() {
+    let mut sim = Sim::new();
+    sim.add_named("m", MemberModel::cl_new());
+    sim.elaborate().expect("elaborate");
+    let kdb = emit(&sim);
+    let decl_text = |name: &str| -> (String, String) {
+        let sig = kdb.signal(name);
+        assert!(sig.decl_file > 1, "{name} decl in a real source file");
+        let (path, lines) = &kdb.files[sig.decl_file as usize - 1];
+        (
+            path.clone(),
+            lines[sig.decl_line as usize - 1].clone(),
+        )
+    };
+    let (alpha_path, alpha) = decl_text("m.pkt.alpha");
+    let (_, beta) = decl_text("m.pkt.beta");
+    let (_, plain) = decl_text("m.plain");
+    assert!(alpha_path.ends_with("driver_cases.rs"), "{alpha_path}");
+    assert!(alpha.contains("alpha"), "alpha decl: {alpha}");
+    assert!(beta.contains("beta"), "beta decl: {beta}");
+    assert!(plain.contains("plain"), "plain decl: {plain}");
+    // Members do not share the instance field's line.
+    assert_ne!(
+        kdb.signal("m.pkt.alpha").decl_line,
+        kdb.signal("m.pkt.beta").decl_line
     );
 }

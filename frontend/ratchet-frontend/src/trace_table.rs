@@ -15,7 +15,7 @@
 //! (honest fallback, never a partial table).
 
 use crate::layouts::canonical_layout_of;
-use crate::model::{ComponentDef, FieldClass, Model};
+use crate::model::{ComponentDef, FieldClass, Model, SrcLoc};
 use crate::types::{ArrayLen, Ty};
 
 #[derive(Clone, Debug)]
@@ -29,6 +29,22 @@ pub struct TraceLeaf {
     pub mode: u8,
     pub conds: Vec<(u64, i64, u8)>,
     pub tag_map: Vec<i64>,
+    /// Definition site: struct/enum member definition
+    /// for member leaves (innermost wins), else the
+    /// owning field/method definition.
+    pub loc: Option<SrcLoc>,
+}
+
+/// Stamp unstamped leaves with `loc` (innermost
+/// definition already stamped wins).
+pub fn stamp_unstamped(leaves: &mut [TraceLeaf], loc: &Option<SrcLoc>) {
+    if let Some(loc) = loc {
+        for l in leaves.iter_mut() {
+            if l.loc.is_none() {
+                l.loc = Some(loc.clone());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +80,7 @@ fn leaf(path: &str, width: u32, kind: u8, offset: u64, byte_len: u64, mode: u8, 
         },
         conds: conds.clone(),
         tag_map: Vec::new(),
+        loc: None,
     }
 }
 
@@ -191,6 +208,7 @@ fn leaves_for(
                 mode: 2,
                 conds: conds.clone(),
                 tag_map: vec![0, 1],
+                loc: None,
             }];
             // valid leaf: tag index 0/1 == bool. Payload
             // x-fills unless tag == 1.
@@ -235,7 +253,7 @@ fn leaves_for(
             let (sd, fields) = struct_fields(model, ty)?;
             let lay = canonical_layout_of(model, ty)?;
             let mut out = Vec::new();
-            for (i, (fname, fty)) in fields.iter().enumerate() {
+            for (i, (fname, fty, floc)) in fields.iter().enumerate() {
                 // Tuple structs use index segments.
                 let seg = if fname.starts_with("__cl_") || fname.chars().all(|c| c.is_ascii_digit()) {
                     i.to_string()
@@ -250,12 +268,14 @@ fn leaves_for(
                     .get(i)
                     .map(|(_, o)| offset + o)
                     .ok_or_else(|| format!("struct `{}` layout missing field `{fname}`", sd))?;
-                out.extend(leaves_for(model, fty, &join(path, &seg), off, conds, depth + 1)?);
+                let mut sub = leaves_for(model, fty, &join(path, &seg), off, conds, depth + 1)?;
+                stamp_unstamped(&mut sub, floc);
+                out.extend(sub);
             }
             Ok(out)
         }
         Ty::Enum(_) | Ty::EnumInst(_, _, _) => {
-            let (ed_name, variants) = enum_variants(model, ty)?;
+            let (ed_name, enum_loc, variants) = enum_variants(model, ty)?;
             let lay = canonical_layout_of(model, ty)?;
             let n = variants.len();
             let width = if n <= 1 {
@@ -282,6 +302,7 @@ fn leaves_for(
                 mode: 2,
                 conds: conds.clone(),
                 tag_map: tag_map.clone(),
+                loc: enum_loc.clone(),
             }];
             for (vi, (vname, vfields)) in variants.iter().enumerate() {
                 if vfields.is_empty() {
@@ -290,20 +311,22 @@ fn leaves_for(
                 let vl = lay.variants.iter().find(|v| &v.name == vname).unwrap();
                 let mut c = conds.clone();
                 c.push((offset, tag_map[vi], 2));
-                for (fi, (seg, fty)) in vfields.iter().enumerate() {
+                for (fi, (seg, fty, floc)) in vfields.iter().enumerate() {
                     let off = offset
                         + vl.field_offsets
                             .get(fi)
                             .copied()
                             .ok_or("variant layout missing field")?;
-                    out.extend(leaves_for(
+                    let mut sub = leaves_for(
                         model,
                         fty,
                         &join(&join(path, vname), seg),
                         off,
                         &c,
                         depth + 1,
-                    )?);
+                    )?;
+                    stamp_unstamped(&mut sub, floc);
+                    out.extend(sub);
                 }
             }
             Ok(out)
@@ -315,7 +338,10 @@ fn leaves_for(
 /// Struct name + (field name, substituted type) list
 /// for a struct type, mirroring canonical layout's
 /// resolution (specialized definition preferred).
-fn struct_fields(model: &Model, ty: &Ty) -> Result<(String, Vec<(String, Ty)>), String> {
+fn struct_fields(
+    model: &Model,
+    ty: &Ty,
+) -> Result<(String, Vec<(String, Ty, Option<SrcLoc>)>), String> {
     match ty {
         Ty::Struct(name) => {
             let sd = model
@@ -328,7 +354,10 @@ fn struct_fields(model: &Model, ty: &Ty) -> Result<(String, Vec<(String, Ty)>), 
             // reports uncovered (honest fallback).
             Ok((
                 name.clone(),
-                sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
+                sd.fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.ty.clone(), f.loc.clone()))
+                        .collect(),
             ))
         }
         Ty::StructInst(name, ts, cs) => {
@@ -336,7 +365,10 @@ fn struct_fields(model: &Model, ty: &Ty) -> Result<(String, Vec<(String, Ty)>), 
             if let Some(sd) = model.structs.get(&mangled).filter(|sd| !sd.is_generic) {
                 return Ok((
                     mangled,
-                    sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
+                    sd.fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.ty.clone(), f.loc.clone()))
+                        .collect(),
                 ));
             }
             let sd = model
@@ -357,7 +389,13 @@ fn struct_fields(model: &Model, ty: &Ty) -> Result<(String, Vec<(String, Ty)>), 
                 name.clone(),
                 sd.fields
                     .iter()
-                    .map(|f| (f.name.clone(), subst_ty(&f.ty, &type_map, &const_map)))
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            subst_ty(&f.ty, &type_map, &const_map),
+                            f.loc.clone(),
+                        )
+                    })
                     .collect(),
             ))
         }
@@ -407,7 +445,14 @@ fn subst_ty(
 fn enum_variants(
     model: &Model,
     ty: &Ty,
-) -> Result<(String, Vec<(String, Vec<(String, Ty)>)>), String> {
+) -> Result<
+    (
+        String,
+        Option<SrcLoc>,
+        Vec<(String, Vec<(String, Ty, Option<SrcLoc>)>)>,
+    ),
+    String,
+> {
     let (name, ts): (&str, &[Ty]) = match ty {
         Ty::Enum(n) => (n, &[]),
         Ty::EnumInst(n, ts, _) => (n, ts),
@@ -427,7 +472,8 @@ fn enum_variants(
         let fields = ed.variant_fields.get(v).cloned().unwrap_or_default();
         let named = ed.variant_named.get(v).copied().unwrap_or(false);
         let names = ed.variant_field_names.get(v).cloned().unwrap_or_default();
-        let vfields: Vec<(String, Ty)> = fields
+        let field_locs = ed.variant_field_locs.get(v).cloned().unwrap_or_default();
+        let vfields: Vec<(String, Ty, Option<SrcLoc>)> = fields
             .iter()
             .enumerate()
             .map(|(i, fty)| {
@@ -436,12 +482,16 @@ fn enum_variants(
                 } else {
                     i.to_string()
                 };
-                (seg, subst_ty(fty, &type_map, &const_map))
+                (
+                    seg,
+                    subst_ty(fty, &type_map, &const_map),
+                    field_locs.get(i).cloned().flatten(),
+                )
             })
             .collect();
         out.push((v.clone(), vfields));
     }
-    Ok((name.to_string(), out))
+    Ok((name.to_string(), ed.loc.clone(), out))
 }
 
 /// Slot leaves for one field element (derive
@@ -570,6 +620,7 @@ pub fn comp_trace_sections(
     }
     let mut sections = Vec::new();
     for f in &comp.fields {
+        let section_start = sections.len();
         if matches!(f.class, FieldClass::Caller | FieldClass::Probe | FieldClass::Ghost) {
             continue;
         }
@@ -711,6 +762,9 @@ pub fn comp_trace_sections(
                 });
             }
         }
+        for sec in &mut sections[section_start..] {
+            stamp_unstamped(&mut sec.leaves, &f.loc);
+        }
     }
     Ok(sections)
 }
@@ -722,15 +776,16 @@ pub fn comp_trace_sections(
 pub fn method_arg_leaves(
     model: &Model,
     args: &[(String, Ty)],
+    arg_locs: &[Option<SrcLoc>],
     family: bool,
 ) -> Result<Vec<TraceLeaf>, String> {
     // Family methods: the first argument is the
     // instance index, not part of the caller arg
     // tuple or its trace leaves.
-    let args = if family && !args.is_empty() {
-        &args[1..]
+    let (args, arg_locs) = if family && !args.is_empty() {
+        (&args[1..], &arg_locs[1.min(arg_locs.len())..])
     } else {
-        args
+        (args, arg_locs)
     };
     for (_, ty) in args {
         if !canonical_layout_of(model, ty)?.migrated {
@@ -740,7 +795,9 @@ pub fn method_arg_leaves(
     let mut out = Vec::new();
     if args.len() == 1 {
         let (name, ty) = &args[0];
-        out.extend(leaves_for(model, ty, name, 0, &Vec::new(), 0)?);
+        let mut sub = leaves_for(model, ty, name, 0, &Vec::new(), 0)?;
+        stamp_unstamped(&mut sub, &arg_locs.first().cloned().flatten());
+        out.extend(sub);
         return Ok(out);
     }
     let tuple = Ty::Tuple(args.iter().map(|(_, t)| t.clone()).collect());
@@ -751,7 +808,9 @@ pub fn method_arg_leaves(
             .get(i)
             .map(|(_, o)| *o)
             .ok_or("arg tuple layout missing field")?;
-        out.extend(leaves_for(model, ty, name, off, &Vec::new(), 0)?);
+        let mut sub = leaves_for(model, ty, name, off, &Vec::new(), 0)?;
+        stamp_unstamped(&mut sub, &arg_locs.get(i).cloned().flatten());
+        out.extend(sub);
     }
     Ok(out)
 }
@@ -759,14 +818,21 @@ pub fn method_arg_leaves(
 /// Method return / latency response leaves: path
 /// under `ret` / `resp`, offsets relative to the
 /// value. Unit returns no leaves.
-pub fn method_ret_leaves(model: &Model, ret: &Ty, seg: &str) -> Result<Vec<TraceLeaf>, String> {
+pub fn method_ret_leaves(
+    model: &Model,
+    ret: &Ty,
+    seg: &str,
+    loc: &Option<SrcLoc>,
+) -> Result<Vec<TraceLeaf>, String> {
     if !canonical_layout_of(model, ret)?.migrated {
         return Err(format!("ret type `{}` layout not migrated", ret.key()));
     }
     if matches!(ret, Ty::Unit) {
         return Ok(Vec::new());
     }
-    leaves_for(model, ret, seg, 0, &Vec::new(), 0)
+    let mut out = leaves_for(model, ret, seg, 0, &Vec::new(), 0)?;
+    stamp_unstamped(&mut out, loc);
+    Ok(out)
 }
 
 /// Stub source for one leaf table slice.
@@ -781,8 +847,12 @@ pub fn leaves_source(leaves: &[TraceLeaf]) -> String {
                 .map(|(o, v, k)| format!("({o}, {v}, {k})"))
                 .collect();
             let tags: Vec<String> = l.tag_map.iter().map(|t| t.to_string()).collect();
+            let (loc_file, loc_line) = match &l.loc {
+                Some(loc) => (loc.file.clone(), loc.line),
+                None => (String::new(), 0),
+            };
             format!(
-                "::ratchet::RawTraceLeaf {{ path: {:?}, width: {}, kind: {}, enum_names: &[{}], offset: {}, byte_len: {}, mode: {}, conds: &[{}], tag_map: &[{}] }}",
+                "::ratchet::RawTraceLeaf {{ path: {:?}, width: {}, kind: {}, enum_names: &[{}], offset: {}, byte_len: {}, mode: {}, conds: &[{}], tag_map: &[{}], loc_file: {:?}, loc_line: {} }}",
                 l.path,
                 l.width,
                 l.kind,
@@ -792,6 +862,8 @@ pub fn leaves_source(leaves: &[TraceLeaf]) -> String {
                 l.mode,
                 conds.join(", "),
                 tags.join(", "),
+                loc_file,
+                loc_line,
             )
         })
         .collect();

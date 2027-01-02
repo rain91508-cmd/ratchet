@@ -24,6 +24,7 @@
 //! see the bound syntactically), which is how the stdlib queues
 //! flatten their payloads.
 
+use crate::design::SourceLoc;
 use crate::summary::FieldClass;
 use crate::Bits;
 use std::cell::{Cell, RefCell};
@@ -54,11 +55,34 @@ pub struct TraceSignalDef {
     pub kind: TraceKind,
     /// Variant names for enum tags, in tag order, when known.
     pub enum_names: Option<Vec<String>>,
+    /// Declaration site of this leaf: for a struct member,
+    /// the member definition in its struct type (not the
+    /// instance field); for a plain field leaf, the field
+    /// definition. `None` when unknown.
+    pub loc: Option<SourceLoc>,
+}
+
+/// Stamp `loc` on leaves in `out[start..]` that carry none
+/// yet: innermost definition wins, so a struct member leaf
+/// keeps its member site when outer field/method describe
+/// passes stamp their own.
+pub fn stamp_trace_loc(
+    out: &mut [TraceSignalDef],
+    start: usize,
+    loc: &Option<SourceLoc>,
+) {
+    if let Some(loc) = loc {
+        for def in &mut out[start..] {
+            if def.loc.is_none() {
+                def.loc = Some(loc.clone());
+            }
+        }
+    }
 }
 
 impl TraceSignalDef {
     pub fn new(path: Vec<String>, width: u32) -> Self {
-        TraceSignalDef { path, width, kind: TraceKind::Logic, enum_names: None }
+        TraceSignalDef { path, width, kind: TraceKind::Logic, enum_names: None, loc: None }
     }
 
     /// Dotted full path, e.g. `fetch.redir.payload`. Array elements
@@ -150,6 +174,11 @@ pub fn raw_leaves_describe(
                 None
             } else {
                 Some(leaf.enum_names.iter().map(|n| n.to_string()).collect())
+            },
+            loc: if leaf.loc_line == 0 {
+                None
+            } else {
+                Some(SourceLoc::new(leaf.loc_file, leaf.loc_line))
             },
         });
     }
@@ -355,7 +384,7 @@ pub trait TraceValue: Copy {
 }
 
 fn leaf_def(path: &[String], width: u32, kind: TraceKind, out: &mut Vec<TraceSignalDef>) {
-    out.push(TraceSignalDef { path: path.to_vec(), width, kind, enum_names: None });
+    out.push(TraceSignalDef { path: path.to_vec(), width, kind, enum_names: None, loc: None });
 }
 
 macro_rules! trace_int {

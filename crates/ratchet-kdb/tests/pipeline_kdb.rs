@@ -179,10 +179,15 @@ fn pipeline_kdb_format_and_fst_match() {
     assert_eq!(header.len(), 1);
     assert_eq!(get_str(&header[0], 1), "1.0");
     assert_eq!(get_str(&header[0], 2), "pipeline");
-    // File infos/contents parallel, one placeholder listing.
+    // File infos/contents parallel: listing first, then the
+    // real model source files with contents.
     let infos = get_msgs(&kb, 2);
     let contents = get_msgs(&kb, 3);
-    assert_eq!(infos.len(), 1);
+    assert!(infos.len() > 1, "real source files present: {}", infos.len());
+    assert!(
+        infos[1..].iter().all(|i| get_str(i, 1).ends_with(".rs")),
+        "real files are model sources"
+    );
     assert_eq!(contents.len(), infos.len());
     assert_eq!(get_str(&infos[0], 1), "pipeline.ratchet.txt");
     let total_lines = get_var(&infos[0], 2);
@@ -272,7 +277,10 @@ fn pipeline_kdb_format_and_fst_match() {
         let gid = get_var(d, 1);
         assert!((gid as usize) < insts.len(), "driver gid in range");
         let line = get_var(d, 2);
-        assert!(line >= 1 && line <= total_lines, "driver line in listing");
+        let file = get_var(d, 5);
+        assert!(file >= 1 && (file as usize) <= infos.len(), "driver file in table");
+        let file_lines = get_var(&infos[file as usize - 1], 2);
+        assert!(line >= 1 && line <= file_lines, "driver line in its file");
     }
 
     // Instance signal full names (strip synthetic TOP) and widths.

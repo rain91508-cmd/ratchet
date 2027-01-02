@@ -407,6 +407,15 @@ Entry sequence (picorv32-shaped TB):
    `ratchet-host.h`). KDB is generated from elaborated
    host state, not at emit time — the instance
    hierarchy is runtime state (docs/KDB.md).
+   Descriptors carry definition-site locations
+   (`loc: {file, line}` on components, fields, caller
+   fields, actions, methods, probes, and trace leaves —
+   struct member leaves at the member definition), and
+   `runtime.source_files[]` carries the referenced model
+   source contents (`{path, content}`, crate-root-relative
+   paths); the C twin is `ClLoc` fields plus the
+   `cl_source_files` table in `descriptors.c`. Host KDB
+   generation joins both into the KDB source table.
 
 `RatchetHost` validates `runtime.abi.containers` on
 construction and throws on a Vec/String order it does

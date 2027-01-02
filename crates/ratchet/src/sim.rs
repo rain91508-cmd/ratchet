@@ -3,7 +3,7 @@
 use crate::design::{
     ActionSnapshot, CallerFieldSnapshot, ComponentSnapshot, DesignSnapshot, FieldSnapshot,
     InterfacePart, InterfaceSignal, InterfaceSnapshot, MethodSnapshot, ProbeSnapshot,
-    ScheduleStep,
+    ScheduleStep, SourceLoc,
 };
 use crate::summary::{
     ActionKind, ActionRecord, CallForm, CallSite, CallerFieldRecord, CallerState,
@@ -28,6 +28,15 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Descriptor loc pair ("" / 0 = unknown) as a snapshot loc.
+fn raw_loc(file: &'static str, line: u32) -> Option<SourceLoc> {
+    if line == 0 || file.is_empty() {
+        None
+    } else {
+        Some(SourceLoc::new(file, line))
+    }
+}
 
 #[derive(Debug)]
 pub struct ElabError(pub String);
@@ -1222,6 +1231,7 @@ pub fn __cl_bind_latency_raw_entry(
                 width: 1,
                 kind: crate::TraceKind::Bit,
                 enum_names: None,
+                loc: None,
             });
         }),
         resp_describe: Rc::new(move |path, out| {
@@ -1789,6 +1799,7 @@ impl Sim {
                     probe_layer: None,
                     probe_target: None,
                     probe_state: false,
+                    loc: raw_loc(f.loc_file, f.loc_line),
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -1835,6 +1846,7 @@ impl Sim {
             });
         }
         self.reg.comps.push(CompRecord {
+            loc: raw_loc(desc.loc_file, desc.loc_line),
             name: desc.name.to_string(),
             synth: match desc.synth {
                 "synth" => SynthClass::Synth,
@@ -1856,6 +1868,7 @@ impl Sim {
             self.reg.actions.push(ActionRecord {
                 comp: comp_id,
                 name: a.name.to_string(),
+                loc: raw_loc(a.loc_file, a.loc_line),
                 kind: match a.kind {
                     "once" => ActionKind::Once,
                     "commit" => ActionKind::Commit,
@@ -1887,6 +1900,7 @@ impl Sim {
             self.reg.methods.push(MethodRecord {
                 comp: comp_id,
                 name: m.name.to_string(),
+                loc: raw_loc(m.loc_file, m.loc_line),
                 latency,
                 summary: decode_summary(m.summary)?,
                 guard: decode_summary(m.guard_summary)?,
@@ -1920,6 +1934,7 @@ impl Sim {
                         probe_layer: None,
                         probe_target: None,
                         probe_state: false,
+                        loc: raw_loc(m.loc_file, m.loc_line),
                     });
                 }
                 // Raw ring state (batch 11c): header
@@ -2008,6 +2023,7 @@ impl Sim {
                 self.reg.caller_fields.push(CallerFieldRecord {
                     comp: comp_id,
                     name: cf.name.to_string(),
+                    loc: raw_loc(cf.loc_file, cf.loc_line),
                     elem: if count == 1 && cf.elems == 1 {
                         None
                     } else {
@@ -3712,6 +3728,7 @@ impl Sim {
             .iter()
             .enumerate()
             .map(|(ci, comp)| ComponentSnapshot {
+                loc: comp.loc.clone(),
                 id: ci,
                 type_name: comp.name.clone(),
                 synth: comp.synth,
@@ -3741,6 +3758,7 @@ impl Sim {
                 .map(|a| ActionSnapshot {
                     comp: a.comp,
                     name: a.name.clone(),
+                    loc: a.loc.clone(),
                     kind: a.kind,
                     summary: a.summary.clone(),
                 })
@@ -3752,6 +3770,7 @@ impl Sim {
                 .map(|m| MethodSnapshot {
                     comp: m.comp,
                     name: m.name.clone(),
+                    loc: m.loc.clone(),
                     summary: m.summary.clone(),
                     guard: m.guard.clone(),
                     vis: m.vis,
@@ -3766,6 +3785,7 @@ impl Sim {
                 .map(|cf| CallerFieldSnapshot {
                     comp: cf.comp,
                     name: cf.name.clone(),
+                    loc: cf.loc.clone(),
                     elem: cf.elem,
                     target: cf.state.target(),
                     contract: cf.state.contract(),
@@ -3806,6 +3826,7 @@ impl Sim {
                     ProbeSnapshot {
                         comp: rec.comp,
                         name: rec.name.clone(),
+                        loc: rec.loc.clone(),
                         path: path.join("."),
                         layer: rec.layer.clone(),
                         type_name: rec.type_name.clone(),
@@ -3823,6 +3844,7 @@ impl Sim {
                 .collect(),
             layers: self.layers(),
             compose_edges: self.compose_edges.clone(),
+            sources: Vec::new(),
         }
     }
 

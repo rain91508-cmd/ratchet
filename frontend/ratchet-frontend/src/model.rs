@@ -20,6 +20,27 @@ pub enum FieldClass {
     Plain,
 }
 
+/// Definition site in model source (absolute parsed path +
+/// 1-based line), for KDB source locations. Struct member
+/// leaves point at the member definition, not the instance
+/// field (mirrors ratchet::SourceLoc).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrcLoc {
+    pub file: String,
+    pub line: u32,
+}
+
+impl SrcLoc {
+    pub fn at(file: &str, span: proc_macro2::Span) -> Option<SrcLoc> {
+        let line = span.start().line as u32;
+        if line == 0 || file.is_empty() {
+            None
+        } else {
+            Some(SrcLoc { file: file.to_string(), line })
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldDef {
     pub name: String,
@@ -29,6 +50,7 @@ pub struct FieldDef {
     pub probe_target: Option<syn::Expr>,
     pub probe_state: bool,
     pub probe_default: Option<syn::Expr>,
+    pub loc: Option<SrcLoc>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +71,7 @@ pub struct StructDef {
     pub generics: syn::Generics,
     pub type_params: Vec<String>,
     pub const_params: Vec<String>,
+    pub loc: Option<SrcLoc>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +105,9 @@ pub struct EnumDef {
     /// `CompHandle<Alias<C, G, H>>` arguments, which payload
     /// specialization at a concrete enum instantiation needs.
     pub variant_field_tys_syn: BTreeMap<String, Vec<syn::Type>>,
+    pub loc: Option<SrcLoc>,
+    pub variant_locs: BTreeMap<String, Option<SrcLoc>>,
+    pub variant_field_locs: BTreeMap<String, Vec<Option<SrcLoc>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +155,7 @@ pub struct ActionDef {
     pub sig: syn::Signature,
     pub line: usize,
     pub col: usize,
+    pub file: Option<String>,
     /// `#[callee(rdy = expr)]` guard expression, when declared
     /// (batch 5b: frontend owns summary derivation and
     /// derived-`rdy` compilation).
@@ -181,6 +208,7 @@ pub struct ComponentDef {
     /// `registration_error` set when derivation failed.
     pub registration: Option<ratchet_derive::ComponentRegistration>,
     pub registration_error: Option<String>,
+    pub loc: Option<SrcLoc>,
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +232,7 @@ pub struct PlainMethodDef {
     pub sig: syn::Signature,
     pub line: usize,
     pub col: usize,
+    pub file: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2718,6 +2747,7 @@ fn specialize_generic_structs(
                 probe_target: f.probe_target.clone(),
                 probe_state: f.probe_state,
                 probe_default: f.probe_default.clone(),
+                loc: f.loc.clone(),
             })
             .collect();
         for f in &fields {
@@ -2770,6 +2800,7 @@ fn specialize_generic_structs(
                 generics: syn::Generics::default(),
                 type_params: Vec::new(),
                 const_params: Vec::new(),
+                loc: structs.get(&name).and_then(|o| o.loc.clone()),
             },
         );
     }
@@ -2955,6 +2986,7 @@ fn specialize_plain_methods(
                     sig: pm.sig.clone(),
                     line: pm.line,
                     col: pm.col,
+                    file: pm.file.clone(),
                 },
             ));
         }
@@ -3354,6 +3386,7 @@ fn specialize_enum_plain_methods(
                     sig: pm.sig.clone(),
                     line: pm.line,
                     col: pm.col,
+                    file: pm.file.clone(),
                 },
             ));
         }
@@ -4158,16 +4191,28 @@ fn parse_model_inner(
     let mut enum_names: FastSet<String> = FastSet::default();
 
     let mut item_paths: FastMap<String, Vec<String>> = FastMap::default();
-    for (path, item) in &module_items {
+    // Definition-site files for KDB source locations:
+    // (module path, type name) -> parsed file, and
+    // (owner type, method name) -> impl file.
+    let mut type_files: FastMap<(Vec<String>, String), String> = FastMap::default();
+    let mut method_files: FastMap<(String, String), String> = FastMap::default();
+    for (idx, (path, item)) in module_items.iter().enumerate() {
+        let item_file = item_files
+            .get(idx)
+            .and_then(|&fi| source_files.get(fi as usize))
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
         match item {
             syn::Item::Struct(s) => {
                 let name = s.ident.to_string();
+                type_files.insert((path.clone(), name.clone()), item_file.clone());
                 struct_names.insert(name.clone());
                 item_paths.entry(name).or_insert_with(|| path.clone());
                 struct_items.push((path.clone(), s.clone()));
             }
             syn::Item::Enum(e) => {
                 let name = e.ident.to_string();
+                type_files.insert((path.clone(), name.clone()), item_file.clone());
                 enum_names.insert(name.clone());
                 item_paths.entry(name).or_insert_with(|| path.clone());
                 enum_items.push((path.clone(), e.clone()));
@@ -4204,6 +4249,16 @@ fn parse_model_inner(
                 }
             }
             syn::Item::Impl(imp) => {
+                if let Some(owner) = type_name(&imp.self_ty) {
+                    for ii in &imp.items {
+                        if let syn::ImplItem::Fn(f) = ii {
+                            method_files.insert(
+                                (owner.clone(), f.sig.ident.to_string()),
+                                item_file.clone(),
+                            );
+                        }
+                    }
+                }
                 if has_attr(&imp.attrs, "cl_impl") {
                     cl_impls.push(imp.clone());
                 } else if imp.trait_.is_none() {
@@ -4877,6 +4932,12 @@ fn parse_model_inner(
             BTreeMap::new();
         let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
         let mut variant_field_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let enum_file = type_files
+            .get(&(path.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let mut variant_locs: BTreeMap<String, Option<SrcLoc>> = BTreeMap::new();
+        let mut variant_field_locs: BTreeMap<String, Vec<Option<SrcLoc>>> = BTreeMap::new();
         let mut default_variant: Option<String> = None;
         let mut ok = true;
         for v in &e.variants {
@@ -4928,6 +4989,18 @@ fn parse_model_inner(
                 field_iter.iter().map(|f| f.ty.clone()).collect(),
             );
             variant_fields.insert(vname.clone(), fields);
+            variant_locs.insert(vname.clone(), SrcLoc::at(&enum_file, v.ident.span()));
+            variant_field_locs.insert(
+                vname.clone(),
+                field_iter
+                    .iter()
+                    .map(|f| {
+                        f.ident
+                            .as_ref()
+                            .and_then(|id| SrcLoc::at(&enum_file, id.span()))
+                    })
+                    .collect(),
+            );
             variant_field_names.insert(vname.clone(), field_names);
             variant_named.insert(vname, named);
         }
@@ -4977,6 +5050,9 @@ fn parse_model_inner(
                         })
                         .collect(),
                     variant_field_tys_syn,
+                    loc: SrcLoc::at(&enum_file, e.ident.span()),
+                    variant_locs,
+                    variant_field_locs,
                 },
             );
             if is_generic {
@@ -5057,6 +5133,10 @@ fn parse_model_inner(
                 }
             };
             let (probe_expr, probe_target, probe_state, probe_default) = parse_probe_attrs(&f.attrs);
+            let struct_file = type_files
+                .get(&(path.clone(), name.clone()))
+                .cloned()
+                .unwrap_or_default();
             fields.push(FieldDef {
                 name: fname,
                 ty,
@@ -5065,6 +5145,10 @@ fn parse_model_inner(
                 probe_target,
                 probe_state,
                 probe_default,
+                loc: f
+                    .ident
+                    .as_ref()
+                    .and_then(|id| SrcLoc::at(&struct_file, id.span())),
             });
         }
         if !ok {
@@ -5091,6 +5175,13 @@ fn parse_model_inner(
                 generics: s.generics.clone(),
                 type_params,
                 const_params,
+                loc: SrcLoc::at(
+                    type_files
+                        .get(&(path.clone(), name.clone()))
+                        .map(|s| s.as_str())
+                        .unwrap_or(""),
+                    s.ident.span(),
+                ),
             },
         );
         if !is_component && path.is_empty() {
@@ -5156,6 +5247,10 @@ fn parse_model_inner(
                 }
             };
             let (probe_expr, probe_target, probe_state, probe_default) = parse_probe_attrs(&f.attrs);
+            let comp_file = type_files
+                .get(&(path.clone(), name.clone()))
+                .cloned()
+                .unwrap_or_default();
             fields.push(FieldDef {
                 name: fname,
                 ty,
@@ -5164,6 +5259,10 @@ fn parse_model_inner(
                 probe_target,
                 probe_state,
                 probe_default,
+                loc: f
+                    .ident
+                    .as_ref()
+                    .and_then(|id| SrcLoc::at(&comp_file, id.span())),
             });
         }
         if !ok {
@@ -5314,6 +5413,10 @@ fn parse_model_inner(
                     sig: f.sig.clone(),
                     line: pos.line,
                     col: pos.column + 1,
+                    file: method_files
+                        .get(&(name.clone(), f.sig.ident.to_string()))
+                        .cloned()
+                        .filter(|s| !s.is_empty()),
                     guard: None,
                     summary: Default::default(),
                     guard_summary: Default::default(),
@@ -5445,6 +5548,7 @@ fn parse_model_inner(
                         sig,
                         line: pos.line,
                         col: pos.column + 1,
+                        file: f.loc.as_ref().map(|l| l.file.clone()),
                         guard: None,
                         summary: Default::default(),
                         guard_summary: Default::default(),
@@ -5551,6 +5655,7 @@ fn parse_model_inner(
                                     sig,
                                     line: pos.line,
                                     col: pos.column + 1,
+                                    file: f.loc.as_ref().map(|l| l.file.clone()),
                                     guard: None,
                                     summary: Default::default(),
                                     guard_summary: Default::default(),
@@ -5618,6 +5723,7 @@ fn parse_model_inner(
                         sig,
                         line: pos.line,
                         col: pos.column + 1,
+                        file: f.loc.as_ref().map(|l| l.file.clone()),
                         guard: None,
                         summary: Default::default(),
                         guard_summary: Default::default(),
@@ -5693,6 +5799,7 @@ fn parse_model_inner(
                 method_kinds,
                 registration,
                 registration_error,
+                loc: sd.loc.clone(),
             },
         );
     }
@@ -5786,6 +5893,7 @@ fn parse_model_inner(
                 probe_target: f.probe_target.clone(),
                 probe_state: f.probe_state,
                 probe_default: f.probe_default.clone(),
+                loc: f.loc.clone(),
             })
             .collect();
         let actions: Vec<ActionDef> = gcomp
@@ -5807,6 +5915,7 @@ fn parse_model_inner(
                 sig: a.sig.clone(),
                 line: a.line,
                 col: a.col,
+                file: a.file.clone(),
                 guard: a.guard.clone(),
                 summary: a.summary.clone(),
                 guard_summary: a.guard_summary.clone(),
@@ -5851,6 +5960,7 @@ fn parse_model_inner(
             method_kinds: gcomp.method_kinds.clone(),
             registration: gcomp.registration.clone(),
             registration_error: gcomp.registration_error.clone(),
+            loc: gcomp.loc.clone(),
             type_args: gcomp
                 .type_params
                 .iter()
@@ -5875,6 +5985,7 @@ fn parse_model_inner(
             generics: syn::Generics::default(),
             type_params: Vec::new(),
             const_params: Vec::new(),
+            loc: gcomp.loc.clone(),
         };
         structs.insert(inst.mangled.clone(), sdef);
         components.insert(inst.mangled.clone(), scomp);
@@ -5971,6 +6082,10 @@ fn parse_model_inner(
                     sig: f.sig.clone(),
                     line: f.sig.ident.span().start().line,
                     col: f.sig.ident.span().start().column,
+                    file: method_files
+                        .get(&(cname.clone(), f.sig.ident.to_string()))
+                        .cloned()
+                        .filter(|s| !s.is_empty()),
                 },
             );
         }
@@ -6070,6 +6185,10 @@ fn parse_model_inner(
                 sig: f.sig.clone(),
                 line: f.sig.ident.span().start().line,
                 col: f.sig.ident.span().start().column,
+                file: method_files
+                    .get(&(cname.clone(), f.sig.ident.to_string()))
+                    .cloned()
+                    .filter(|s| !s.is_empty()),
             };
             if sd_generic {
                 // Generic composite struct (e.g. O3Core): not
@@ -6156,6 +6275,10 @@ fn parse_model_inner(
                 sig: f.sig.clone(),
                 line: f.sig.ident.span().start().line,
                 col: f.sig.ident.span().start().column,
+                file: method_files
+                    .get(&(cname.clone(), f.sig.ident.to_string()))
+                    .cloned()
+                    .filter(|s| !s.is_empty()),
             });
         }
     }
@@ -7045,6 +7168,7 @@ fn parse_model_inner(
                 probe_target: None,
                 probe_state: false,
                 probe_default: None,
+                loc: None,
             },
             FieldDef {
                 name: "args".to_string(),
@@ -7054,6 +7178,7 @@ fn parse_model_inner(
                 probe_target: None,
                 probe_state: false,
                 probe_default: None,
+                loc: None,
             },
             FieldDef {
                 name: "ret".to_string(),
@@ -7063,6 +7188,7 @@ fn parse_model_inner(
                 probe_target: None,
                 probe_state: false,
                 probe_default: None,
+                loc: None,
             },
         ],
         rust_name: "TapEvent<A, R>".to_string(),
@@ -7071,6 +7197,7 @@ fn parse_model_inner(
         generics: syn::parse_quote!(<A, R>),
         type_params: vec!["A".to_string(), "R".to_string()],
         const_params: Vec::new(),
+        loc: None,
     });
 
     if !probe_errors.is_empty() {

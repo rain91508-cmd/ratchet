@@ -157,7 +157,7 @@ refinement.
   parses the emitted payload with an independent generic protobuf
   decoder and raw-frame zstd reader (and the system `zstd` when
   present), then asserts: container magic/size and frame
-  round-trip; header and placeholder file; definition/instance
+  round-trip; header, fallback listing, and real source files; definition/instance
   structure and parent/child consistency; exactly one hierarchy;
   the signal-instance range partition in module order and
   definition/instance parallelism; the driver-pool partition;
@@ -185,7 +185,8 @@ refinement.
   and the global invariants (pool partition, no self/duplicate
   drivers, field/port/constant kind and edge consistency,
   definition signals driverless, every instance signal driven,
-  driver lines pointing at the right listing kind). Loading the
+  driver locations pointing at the right definition kind,
+  struct-member declaration locations at the member definition). Loading the
   pair in WHAT itself remains the manual end-to-end check.
 
 ## Mapping details
@@ -216,22 +217,44 @@ refinement.
   client storage). Widths are `[width-1:0]`. Interface argument /
   `call` leaves are inputs, `ret` / `rdy` outputs; field leaves
   have no direction.
-- Source locations: the live records carry none. The KDB carries
-  one placeholder source file, `<project>.ratchet.txt`, a
-  generated listing of components, fields, actions, methods, and
-  schedule order. Declaration lines point at the field/method in
-  the listing; driver lines point at the driving action/method
-  (the file is derived from the driver signal's definition, and
-  the single placeholder file keeps every line valid in it). No
-  source line is ever invented. Real locations wait for a
-  source-text layer.
+- Source locations are real definition sites. Registration
+  carries `ratchet::SourceLoc` (file + line) for components,
+  fields, caller fields, probes, actions, and methods — derive
+  expansion spans on the rustc path (`file!()` + span line),
+  frontend model syn spans through the sidecar/descriptors on
+  the wasm/NO_STUB path (crate-root-relative paths, matching
+  `file!()` form). Trace leaves carry their own location with
+  innermost-definition-wins stamping: a struct/enum member leaf
+  points at the member definition inside the struct/enum type,
+  not at the instance field holding it; unstamped leaves (plain
+  scalars, slot valid/consumed, array elements) fall back to the
+  owning field/method/argument definition. The KDB source table
+  carries the fallback listing first (`<project>.ratchet.txt`,
+  generated components/fields/actions/methods/schedule), then
+  every referenced model source file with contents, in path
+  order. A location resolves into a real file only when that
+  file's content is available (snapshot-carried on the frontend
+  path, read from disk on the rustc path); otherwise the entity
+  points at its listing line — no source line is ever invented.
+  Module definition locations are the component definition;
+  signal declaration locations are the leaf definition above;
+  enum type definitions carry the enum leaf's declaration site.
+  Driver records carry the driving action/method/field
+  definition line plus extension field tag 5 `file_id` on
+  DriverLocation (unknown fields are ignored by loaders without
+  it, which derive the file from the driver signal's
+  declaration — exact when action and source share a file, the
+  common case; WHAT needs tag-5 support for cross-file driver
+  jumps, e.g. a struct member defined in a types file driven by
+  an action in a component file). The constant-driver sentinel
+  points at the signal's own declaration site. Definition-module
+  grouping keys include declaration locations, so same-shape
+  definitions at different sites do not merge.
 
 ## Known gaps / follow-ons
 
 - SV-layer database (schedule-versioned wires, port groups) with a
   CL↔SV name mapping.
-- Real source locations (needs registration to carry file/line, or
-  a source-text pass like the SV emitter's).
 - Driver granularity is field-level with role refinement, not
   expression-level: within a field pair, edges are the cartesian
   product of the participating leaves (element-index refinement

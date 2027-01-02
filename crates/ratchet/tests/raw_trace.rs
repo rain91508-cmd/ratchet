@@ -48,6 +48,7 @@ const fn leaf(
 ) -> RawTraceLeaf {
     RawTraceLeaf {
         path,
+        loc_file: "", loc_line: 0,
         width,
         kind,
         enum_names: &[],
@@ -61,6 +62,7 @@ const fn leaf(
 
 static DESC: RawCompDesc = RawCompDesc {
     name: "Stage",
+    loc_file: "", loc_line: 0,
     mangled: "Stage",
     synth: "none",
     instance_size: 0,
@@ -115,6 +117,7 @@ static DESC: RawCompDesc = RawCompDesc {
                 leaf("req.consumed", 1, 1, 9, 1, 3),
                 RawTraceLeaf {
                     path: "req.payload",
+                    loc_file: "", loc_line: 0,
                     width: 64,
                     kind: 0,
                     enum_names: &[],
@@ -137,6 +140,7 @@ static DESC: RawCompDesc = RawCompDesc {
                 leaf("val_next.valid", 1, 1, 8, 1, 3),
                 RawTraceLeaf {
                     path: "val_next.value",
+                    loc_file: "", loc_line: 0,
                     width: 64,
                     kind: 0,
                     enum_names: &[],

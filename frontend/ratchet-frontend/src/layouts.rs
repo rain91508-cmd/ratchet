@@ -2184,6 +2184,7 @@ mod tests {
                 generics: syn::Generics::default(),
                 type_params: Vec::new(),
                 const_params: Vec::new(),
+                loc: None,
             },
         );
         assert_eq!(

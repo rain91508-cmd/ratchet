@@ -2,7 +2,7 @@ use crate::codegen;
 use crate::hash::{FastMap, FastSet};
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
+use crate::model::{ActionDef, ActionKind, HelperDef, Model, SelfKind, SrcLoc, StructDef};
 use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
@@ -115,7 +115,7 @@ const MANIFEST_VERSION: u32 = 8;
 // for loops; stub text changes under the same hashes).
 // 64: pure::Type::method UFCS conversion in retained
 // bodies; cl_pure plain methods collected in core emit.
-const STUB_MODULE_CACHE_VERSION: &str = "64";
+const STUB_MODULE_CACHE_VERSION: &str = "64-loc1";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -679,6 +679,7 @@ impl DepHashes {
 }
 
 fn module_cache_key(
+    model: &Model,
     index: &ModuleIndex,
     path: &[String],
     dep_hash: u64,
@@ -688,6 +689,30 @@ fn module_cache_key(
     h.write_str(STUB_MODULE_CACHE_VERSION);
     for seg in path {
         h.write_str(seg);
+    }
+    // Rendered text embeds item source paths (KDB
+    // definition-site file!() rewrite), so identical
+    // module content at a different path is a
+    // different entry.
+    if let Some(idxs) = index.items.get(path) {
+        let mut last_file = u32::MAX;
+        for &idx in idxs {
+            // Definition lines are embedded in rendered
+            // text; a body edit that shifts later items
+            // must not hit a pre-shift entry (source hash
+            // blanks compiled bodies).
+            {
+                use syn::spanned::Spanned as _;
+                h.write_u64(model.module_items[idx].1.span().start().line as u64);
+            }
+            let fid = model.item_files.get(idx).copied().unwrap_or(u32::MAX);
+            if fid != last_file {
+                last_file = fid;
+                if let Some((p, _)) = model.source_files.get(fid as usize) {
+                    h.write_str(&display_source_path(model, p));
+                }
+            }
+        }
     }
     h.write_u64(dep_hash);
     h.write_u64(if pure {
@@ -943,7 +968,7 @@ fn write_module_cache(
 /// RATCHET_FRONTEND_NO_EXPAND_CACHE=1 (same pattern as
 /// NO_PARSE_CACHE). Concurrent writers merge on save
 /// (temp + rename, last wins; lost entries are just misses).
-const EXPAND_CACHE_VERSION: u32 = 5;
+const EXPAND_CACHE_VERSION: u32 = 6;
 const EXPAND_CACHE_MAX_BYTES: usize = 256 << 20;
 
 struct ExpandCache {
@@ -1136,6 +1161,19 @@ impl ExpandCache {
         h.write_u64(EXPAND_CACHE_VERSION as u64);
         h.write_str(&attr.to_string());
         h.write_str(&item.to_string());
+        // Expansions embed definition-site line literals
+        // (KDB locations); identical tokens at shifted
+        // lines are a different expansion.
+        fn hash_span_lines(h: &mut crate::hash::FastHasher, ts: &TokenStream) {
+            for tt in ts.clone() {
+                h.write_u64(tt.span().start().line as u64);
+                if let proc_macro2::TokenTree::Group(g) = tt {
+                    hash_span_lines(h, &g.stream());
+                }
+            }
+        }
+        hash_span_lines(&mut h, attr);
+        hash_span_lines(&mut h, item);
         let key = h.finish();
         if let Some(text) = self.map.get(&key) {
             self.hits += 1;
@@ -3660,6 +3698,34 @@ fn emit_source_item(
     cg: &codegen::CodegenOutput,
     index: &ModuleIndex,
     ec: &mut ExpandCache,
+    item_file: &str,
+) -> Result<(), String> {
+    let start = out.len();
+    emit_source_item_inner(item, model, out, cg, index, ec)?;
+    // Derive expansions carry `::std::file!()` for KDB
+    // source locations; in the stub crate that would
+    // name the stub file. Rewrite to the model source
+    // file this item was parsed from (line literals in
+    // the expansion are already the definition lines).
+    if !item_file.is_empty() {
+        let display = display_source_path(model, item_file);
+        let tail = out[start..].replace(
+            ":: std :: file ! ()",
+            &format!("{display:?}"),
+        );
+        out.truncate(start);
+        out.push_str(&tail);
+    }
+    Ok(())
+}
+
+fn emit_source_item_inner(
+    item: &syn::Item,
+    model: &Model,
+    out: &mut String,
+    cg: &codegen::CodegenOutput,
+    index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<(), String> {
     match item {
         syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
@@ -4981,7 +5047,7 @@ fn module_own_text(
     index: &ModuleIndex,
     ec: &mut ExpandCache,
 ) -> Result<String, String> {
-    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, false), false);
+    let key = module_cache_key(model, index, path, dep.module_dep_hash(model, index, path, false), false);
     if let Some(cached) = read_module_cache(cache_dir, path, "", key) {
         return Ok(cached);
     }
@@ -5026,11 +5092,17 @@ fn module_own_text(
         if model.lazy_bodies {
             model.fill_item_bodies(&mut it)?;
         }
+        let item_file = model
+            .item_files
+            .get(idx)
+            .and_then(|&fi| model.source_files.get(fi as usize))
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
         if path.is_empty() {
-            emit_source_item(&it, model, &mut own, cg, index, ec)?;
+            emit_source_item(&it, model, &mut own, cg, index, ec, &item_file)?;
         } else {
             widen_item_vis(&mut it);
-            emit_source_item(&it, model, &mut own, cg, index, ec)?;
+            emit_source_item(&it, model, &mut own, cg, index, ec, &item_file)?;
         }
     }
     let comps: &[String] = index
@@ -5058,7 +5130,7 @@ fn pure_module_text(
     ec: &mut ExpandCache,
 ) -> Result<String, String> {
     let c = path.last().cloned().unwrap_or_default();
-    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, true), true);
+    let key = module_cache_key(model, index, path, dep.module_dep_hash(model, index, path, true), true);
     let suffix = if inner { ".pure.inner" } else { ".pure" };
     if let Some(cached) = read_module_cache(cache_dir, path, suffix, key) {
         return Ok(cached);
@@ -6328,6 +6400,91 @@ fn summary_refs_source(sm: &ratchet_derive::DerivedSummary) -> String {
     format!("&[{}]", items.join(", "))
 }
 
+/// Display form of a model source path for KDB/sidecar
+/// locations: relative to the crate root (nearest
+/// ancestor of the root source file holding Cargo.toml),
+/// matching rustc `file!()` form (`src/cl/fetch.rs`).
+/// Falls back to the path as parsed.
+pub fn display_source_path(model: &Model, path: &str) -> String {
+    thread_local! {
+        static PREFIX: std::cell::RefCell<Option<(String, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let root = model
+        .source_files
+        .first()
+        .map(|(p, _)| p.clone())
+        .unwrap_or_default();
+    let prefix = PREFIX.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some((r, p)) = &*cell {
+            if *r == root {
+                return p.clone();
+            }
+        }
+        let mut prefix = String::new();
+        let mut dir = std::path::Path::new(&root).parent();
+        while let Some(d) = dir {
+            if d.join("Cargo.toml").exists() {
+                prefix = format!("{}/", d.display());
+                break;
+            }
+            dir = d.parent();
+        }
+        *cell = Some((root.clone(), prefix.clone()));
+        prefix
+    });
+    if !prefix.is_empty() {
+        if let Some(rest) = path.strip_prefix(&prefix) {
+            return rest.to_string();
+        }
+    }
+    // No crate root found (single-file model outside a
+    // crate): keep the `src/...` tail when present so
+    // KDB source paths stay project-relative in form.
+    if let Some(pos) = path.rfind("/src/") {
+        return path[pos + 1..].to_string();
+    }
+    path.to_string()
+}
+
+fn loc_pair(model: &Model, loc: &Option<SrcLoc>) -> (String, u32) {
+    match loc {
+        Some(l) => (display_source_path(model, &l.file), l.line),
+        None => (String::new(), 0),
+    }
+}
+
+fn action_loc(a: &ActionDef) -> Option<SrcLoc> {
+    match (&a.file, a.line) {
+        (Some(f), line) if line > 0 => Some(SrcLoc {
+            file: f.clone(),
+            line: line as u32,
+        }),
+        _ => None,
+    }
+}
+
+/// Argument definition sites aligned with `a.args`
+/// (signature input idents in the action's file).
+fn arg_locs(a: &ActionDef) -> Vec<Option<SrcLoc>> {
+    let file = a.file.clone().unwrap_or_default();
+    let mut out = Vec::new();
+    for input in &a.sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            let loc = match &*pt.pat {
+                syn::Pat::Ident(pi) => SrcLoc::at(&file, pi.ident.span()),
+                _ => None,
+            };
+            out.push(loc);
+        }
+    }
+    while out.len() < a.args.len() {
+        out.push(None);
+    }
+    out
+}
+
 fn opt_str_source(v: &Option<String>) -> String {
     match v {
         Some(s) => format!("Some({s:?})"),
@@ -6470,8 +6627,9 @@ fn raw_desc_source(
                 .get(&f.ty.key())
                 .map(|c| c.size)
                 .unwrap_or(0);
+            let (loc_file, loc_line) = loc_pair(model, &f.loc);
             format!(
-                "::ratchet::RawFieldDesc {{ name: {:?}, class: {:?}, vis: {}, shape: {:?}, shape_len: {}, offset: {}, size: {}, batch: {}, paired_state: {} }}",
+                "::ratchet::RawFieldDesc {{ name: {:?}, class: {:?}, vis: {}, shape: {:?}, shape_len: {}, offset: {}, size: {}, batch: {}, paired_state: {}, loc_file: {:?}, loc_line: {} }}",
                 f.name,
                 rf.map(|x| x.class.as_str()).unwrap_or("plain"),
                 opt_str_source(&rf.and_then(|x| x.vis.clone())),
@@ -6481,6 +6639,8 @@ fn raw_desc_source(
                 size,
                 rf.map(|x| x.batch).unwrap_or(false),
                 opt_str_source(&rf.and_then(|x| x.paired_state.clone())),
+                loc_file,
+                loc_line,
             )
         })
         .collect();
@@ -6495,12 +6655,15 @@ fn raw_desc_source(
             } else {
                 "None".to_string()
             };
+            let (loc_file, loc_line) = loc_pair(model, &action_loc(a));
             format!(
-                "::ratchet::RawActionDesc {{ name: {:?}, kind: {:?}, exec: {}, summary: {} }}",
+                "::ratchet::RawActionDesc {{ name: {:?}, kind: {:?}, exec: {}, summary: {}, loc_file: {:?}, loc_line: {} }}",
                 a.name,
                 if a.kind == ActionKind::Once { "once" } else { "commit" },
                 exec,
                 charged_summary_refs(model, comp, &a.summary),
+                loc_file,
+                loc_line,
             )
         })
         .collect();
@@ -6547,14 +6710,14 @@ fn raw_desc_source(
             };
             // Trace leaf tables (batch 10c); empty on
             // uncovered types (typed metadata serves).
-            let arg_leaves = crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+            let arg_leaves = crate::trace_table::method_arg_leaves(model, &a.args, &arg_locs(a), a.family)
                 .map(|l| crate::trace_table::leaves_source(&l))
                 .unwrap_or_else(|_| "&[]".to_string());
-            let ret_leaves = crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+            let ret_leaves = crate::trace_table::method_ret_leaves(model, &a.ret, "ret", &action_loc(a))
                 .map(|l| crate::trace_table::leaves_source(&l))
                 .unwrap_or_else(|_| "&[]".to_string());
             let resp_leaves = if a.latency.is_some() {
-                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                crate::trace_table::method_ret_leaves(model, &a.ret, "resp", &action_loc(a))
                     .map(|l| crate::trace_table::leaves_source(&l))
                     .unwrap_or_else(|_| "&[]".to_string())
             } else {
@@ -6569,8 +6732,9 @@ fn raw_desc_source(
                 } else {
                     ("None".to_string(), "None".to_string())
                 };
+            let (loc_file, loc_line) = loc_pair(model, &action_loc(a));
             format!(
-                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, resp_size: {}, resp_align: {}, entry_stride: {}, payload_off: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {} }}",
+                "::ratchet::RawMethodDesc {{ name: {:?}, family: {}, vis: {}, latency_cycles: {}, latency_kind: {}, call: {}, rdy: {}, advance_fn: {}, clear_fn: {}, resp_size: {}, resp_align: {}, entry_stride: {}, payload_off: {}, arg_leaves: {}, ret_leaves: {}, resp_leaves: {}, summary: {}, guard_summary: {}, loc_file: {:?}, loc_line: {} }}",
                 a.name,
                 a.family,
                 opt_str_source(&a.callee_vis),
@@ -6589,6 +6753,8 @@ fn raw_desc_source(
                 resp_leaves,
                 charged_summary_refs(model, comp, &a.summary),
                 charged_summary_refs(model, comp, &a.guard_summary),
+                loc_file,
+                loc_line,
             )
         })
         .collect();
@@ -6602,11 +6768,15 @@ fn raw_desc_source(
                 Some(Ty::Vec(_)) => 0,
                 _ => 1,
             };
+            let (loc_file, loc_line) =
+                loc_pair(model, &f.and_then(|x| x.loc.clone()));
             format!(
-                "::ratchet::RawCallerFieldDesc {{ name: {:?}, offset: {}, elems: {}, stride: 16 }}",
+                "::ratchet::RawCallerFieldDesc {{ name: {:?}, offset: {}, elems: {}, stride: 16, loc_file: {:?}, loc_line: {} }}",
                 name,
                 offset_of(name),
                 elems,
+                loc_file,
+                loc_line,
             )
         })
         .collect();
@@ -6643,8 +6813,16 @@ fn raw_desc_source(
                     "None".to_string()
                 }
             };
+            let (loc_file, loc_line) = loc_pair(
+                model,
+                &comp
+                    .fields
+                    .iter()
+                    .find(|x| x.name == pr.name)
+                    .and_then(|x| x.loc.clone()),
+            );
             format!(
-                "::ratchet::RawProbeDesc {{ name: {:?}, layer: {:?}, rw: {}, apply_at_end: {}, sample_fn: {}, apply_fn: {}, clear_force_fn: {} }}",
+                "::ratchet::RawProbeDesc {{ name: {:?}, layer: {:?}, rw: {}, apply_at_end: {}, sample_fn: {}, apply_fn: {}, clear_force_fn: {}, loc_file: {:?}, loc_line: {} }}",
                 pr.name,
                 pr.layer,
                 pr.rw,
@@ -6652,6 +6830,8 @@ fn raw_desc_source(
                 f("sample"),
                 f("apply"),
                 f("clear_force"),
+                loc_file,
+                loc_line,
             )
         })
         .collect();
@@ -6661,11 +6841,13 @@ fn raw_desc_source(
         .map(|secs| crate::trace_table::sections_source(&secs))
         .unwrap_or_default();
     s.push_str(&format!(
-        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    instance_size: {},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
+        "pub static __CL_RAW_DESC_{}: ::ratchet::RawCompDesc = ::ratchet::RawCompDesc {{\n    name: {:?},\n    mangled: {:?},\n    synth: {:?},\n    loc_file: {:?},\n    loc_line: {},\n    instance_size: {},\n    fields: &[{}],\n    actions: &[{}],\n    methods: &[{}],\n    caller_fields: &[{}],\n    reset: &[{}],\n    auto_commit: &[{}],\n    clear: &[{}],\n    reset_fn: {},\n    auto_commit_fn: {},\n    clear_fn: {},\n    probes: &[{}],\n    trace_fields: &[{}],\n    fault_panic: Some(__cl_fault_panic),\n}};\n\n",
         comp.name,
         reg.name,
         comp.name,
         reg.synth,
+        loc_pair(model, &comp.loc).0,
+        loc_pair(model, &comp.loc).1,
         canon.map(|c| c.size).unwrap_or(0),
         fields.join(", "),
         actions.join(", "),
@@ -7840,6 +8022,10 @@ fn stub_signature(
             .get(fid as usize)
             .map(|(_, fh)| *fh)
             .unwrap_or(0);
+        // Stub text embeds display source paths.
+        if let Some((p, _)) = model.source_files.get(fid as usize) {
+            h.write_str(&display_source_path(model, p));
+        }
         let first_path = items[i].0.join("::");
         let count = j - i;
         let contrib = match cache.get(&(file_hash, first_path.as_str(), count)) {
@@ -8625,6 +8811,15 @@ fn runtime_abi_sidecar(
     // and ticks from these tables alone; `complete`
     // mirrors the stub descriptor-table completeness
     // gate (batch 11a/11c).
+    let loc_json = |loc: &Option<SrcLoc>| -> serde_json::Value {
+        match loc {
+            Some(l) => serde_json::json!({
+                "file": display_source_path(model, &l.file),
+                "line": l.line,
+            }),
+            None => serde_json::Value::Null,
+        }
+    };
     let leaf_json = |l: &crate::trace_table::TraceLeaf| {
         serde_json::json!({
             "path": l.path, "width": l.width, "kind": l.kind,
@@ -8632,7 +8827,48 @@ fn runtime_abi_sidecar(
             "byte_len": l.byte_len, "mode": l.mode,
             "conds": l.conds.iter().map(|(o, v, k)| serde_json::json!([o, v, k])).collect::<Vec<_>>(),
             "tag_map": l.tag_map,
+            "loc": loc_json(&l.loc),
         })
+    };
+    // Referenced model source contents for KDB source
+    // locations (host KDB source table). Only files a
+    // descriptor/struct/enum location points into.
+    let source_files_json: Vec<serde_json::Value> = {
+        let mut files: std::collections::BTreeSet<String> = Default::default();
+        let mut note = |loc: &Option<SrcLoc>, files: &mut std::collections::BTreeSet<String>| {
+            if let Some(l) = loc {
+                files.insert(l.file.clone());
+            }
+        };
+        for comp in model.components.values() {
+            note(&comp.loc, &mut files);
+            for f in &comp.fields {
+                note(&f.loc, &mut files);
+            }
+            for a in &comp.actions {
+                note(&action_loc(a), &mut files);
+            }
+        }
+        for sd in model.structs.values() {
+            note(&sd.loc, &mut files);
+            for f in &sd.fields {
+                note(&f.loc, &mut files);
+            }
+        }
+        for ed in model.enums.values() {
+            note(&ed.loc, &mut files);
+        }
+        files
+            .iter()
+            .filter_map(|path| {
+                std::fs::read_to_string(path).ok().map(|content| {
+                    serde_json::json!({
+                        "path": display_source_path(model, path),
+                        "content": content,
+                    })
+                })
+            })
+            .collect()
     };
     let descriptors: Vec<serde_json::Value> = model
         .components
@@ -8707,6 +8943,7 @@ fn runtime_abi_sidecar(
             };
             serde_json::json!({
                 "mangled": comp.name,
+                "loc": loc_json(&comp.loc),
                 "name": reg.map(|r| r.name.clone()),
                 "synth": reg.map(|r| r.synth.clone()),
                 "instance_size": canon.map(|c| c.size).unwrap_or(0),
@@ -8732,6 +8969,7 @@ fn runtime_abi_sidecar(
                         "batch": rf.map(|x| x.batch).unwrap_or(false),
                         "paired_state": rf.and_then(|x| x.paired_state.clone()),
                         "ty_key": f.ty.key(),
+                        "loc": loc_json(&f.loc),
                     })
                 }).collect::<Vec<_>>(),
                 "caller_fields": reg.map(|r| r.caller_fields.iter().map(|name| {
@@ -8744,6 +8982,7 @@ fn runtime_abi_sidecar(
                     serde_json::json!({
                         "name": name, "offset": offset_of(name),
                         "elems": elems, "stride": 16,
+                        "loc": loc_json(&f.and_then(|x| x.loc.clone())),
                     })
                 }).collect::<Vec<_>>()).unwrap_or_default(),
                 "methods": comp.actions.iter()
@@ -8768,6 +9007,7 @@ fn runtime_abi_sidecar(
                             };
                         serde_json::json!({
                             "name": a.name,
+                            "loc": loc_json(&action_loc(a)),
                             "family": a.family,
                             "vis": a.callee_vis,
                             "latency": a.latency.as_ref().map(|(c, k)| serde_json::json!({"cycles": c, "kind": k})),
@@ -8787,14 +9027,14 @@ fn runtime_abi_sidecar(
                                 || (latency && hook_compiled),
                             "resp_size": resp_size, "resp_align": resp_align,
                             "entry_stride": entry_stride, "payload_off": payload_off,
-                            "arg_leaves": crate::trace_table::method_arg_leaves(model, &a.args, a.family)
+                            "arg_leaves": crate::trace_table::method_arg_leaves(model, &a.args, &arg_locs(a), a.family)
                                 .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
                                 .unwrap_or_default(),
-                            "ret_leaves": crate::trace_table::method_ret_leaves(model, &a.ret, "ret")
+                            "ret_leaves": crate::trace_table::method_ret_leaves(model, &a.ret, "ret", &action_loc(a))
                                 .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
                                 .unwrap_or_default(),
                             "resp_leaves": if latency {
-                                crate::trace_table::method_ret_leaves(model, &a.ret, "resp")
+                                crate::trace_table::method_ret_leaves(model, &a.ret, "resp", &action_loc(a))
                                     .map(|ls| ls.iter().map(&leaf_json).collect::<Vec<_>>())
                                     .unwrap_or_default()
                             } else {
@@ -8809,6 +9049,7 @@ fn runtime_abi_sidecar(
                     .filter(|a| matches!(a.kind, crate::model::ActionKind::Once | crate::model::ActionKind::Commit))
                     .map(|a| serde_json::json!({
                         "name": a.name,
+                        "loc": loc_json(&action_loc(a)),
                         "kind": if a.kind == crate::model::ActionKind::Once { "once" } else { "commit" },
                         "exec_symbol": format!("__cl_exectramp_{}_{}", comp.name, a.name),
                         "exec_compiled": cg.exec_compiled.contains(&format!("{}::{}", comp.name, a.name)),
@@ -8823,6 +9064,7 @@ fn runtime_abi_sidecar(
                 "clear_symbol": hook_compiled.then(|| format!("__cl_hooktramp_{}_clear", comp.name)),
                 "probes": reg.map(|r| r.probes.iter().map(|pr| serde_json::json!({
                     "name": pr.name, "layer": pr.layer, "rw": pr.rw,
+                    "loc": loc_json(&comp.fields.iter().find(|x| x.name == pr.name).and_then(|x| x.loc.clone())),
                     "state": pr.state,
                     "target": pr.target,
                     "inner_ty": pr.inner_ty,
@@ -9065,6 +9307,7 @@ fn runtime_abi_sidecar(
         "registration_summary": registration_summary,
         "construction_summary": construction_summary,
         "descriptors": descriptors,
+        "source_files": source_files_json,
         "format_shims": format_shims,
         "plain_methods": plain_methods,
         "wiring_summary": wiring_summary,

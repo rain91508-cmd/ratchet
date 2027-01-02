@@ -56,6 +56,7 @@ pub use sim::{
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
 pub use tap::{TapQueue, TapRecorder};
+pub use design::SourceLoc;
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
     HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
@@ -873,6 +874,9 @@ pub type RawExecFn = unsafe extern "C" fn(instance: u64, desc: u64) -> i32;
 #[doc(hidden)]
 pub struct RawFieldDesc {
     pub name: &'static str,
+    /// Field definition site ("" / 0 = unknown).
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub class: &'static str,
     pub vis: Option<&'static str>,
     pub shape: &'static str,
@@ -891,6 +895,8 @@ pub struct RawFieldDesc {
 #[doc(hidden)]
 pub struct RawActionDesc {
     pub name: &'static str,
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub kind: &'static str,
     pub exec: Option<RawExecFn>,
     pub summary: &'static [&'static str],
@@ -902,6 +908,8 @@ pub struct RawActionDesc {
 #[doc(hidden)]
 pub struct RawMethodDesc {
     pub name: &'static str,
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub family: bool,
     pub vis: Option<&'static str>,
     pub latency_cycles: u64,
@@ -944,6 +952,8 @@ pub struct RawMethodDesc {
 #[doc(hidden)]
 pub struct RawCallerFieldDesc {
     pub name: &'static str,
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub offset: u64,
     pub elems: u64,
     pub stride: u64,
@@ -970,6 +980,8 @@ pub struct RawHookDesc {
 #[doc(hidden)]
 pub struct RawProbeDesc {
     pub name: &'static str,
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub layer: &'static str,
     pub rw: bool,
     pub apply_at_end: bool,
@@ -1004,6 +1016,10 @@ pub struct RawProbeDesc {
 #[doc(hidden)]
 pub struct RawTraceLeaf {
     pub path: &'static str,
+    /// Leaf declaration site: struct member definition
+    /// for member leaves ("" / 0 = unknown).
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub width: u32,
     pub kind: u8,
     pub enum_names: &'static [&'static str],
@@ -1106,6 +1122,9 @@ pub const RAW_SIM_VERSION: u64 = 1;
 #[derive(Clone, Copy)]
 pub struct RawCompDesc {
     pub name: &'static str,
+    /// Component struct definition site ("" / 0 = unknown).
+    pub loc_file: &'static str,
+    pub loc_line: u32,
     pub mangled: &'static str,
     pub synth: &'static str,
     /// Canonical instance size in bytes (batch 10f:
